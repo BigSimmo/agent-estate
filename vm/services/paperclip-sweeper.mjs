@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Paperclip 5-Minute Sweeper
 // - Report expired leases and hold wake/retry candidates pending reconciliation
-// - Faster escalation (urgent 1h/4h, normal 6/12/24/36h) paused during waiting-for-pc & 22:30-07:00 AWST
+// - Faster escalation (urgent 1h/4h, normal 6/12/24/36h) paused during waiting-for-pc & 21:00-07:00 AWST
 // - Deterministic cloud deputy (requeue/reassign/escalate only, max 3 retries / 2 handoffs)
 // - Report due deferred-until:YYYY-MM-DD wakes
 // - 07:00 AWST morning brief and Sunday review saved in Paperclip
@@ -18,6 +18,7 @@ import { commentsSinceCheckout, findStoredAssigneeProof, hasStalledClosure, late
 import { redactForStoreSend } from './paperclip-phi.mjs';
 import { reconcileShadow } from './paperclip-shadow.mjs';
 import { completeCheckOverdue, DEFAULT_CHECK_INTERVAL_MS, DEFAULT_REGISTER_PATH, ensureHubOpen, loadRegister, parseDocKeys, resolveRegister, runAutomationCheck, STALE_TITLE_PREFIX } from './paperclip-automation-checker.mjs';
+import { notePcLife } from './paperclip-automation-direct-checks.mjs';
 import { missingReportOwner, titleKey } from './paperclip-b10-gate.mjs';
 import { assignmentCompletionEvidence, assignmentEvidencePlan } from './paperclip-completion-evidence.mjs';
 import { autoHandoffNote, checkHandoff, evaluateRepair, handoffBySkillEnabled, handoffNoteMode, loungeEnabled, LOUNGE_DESCRIPTION, LOUNGE_PREFIX, nightShiftEnabled, nightShiftGate, nightWindow, onPlan, pickAgentBySkill, planHoldEnabled, planLounge, planSelfAssign, recordRepair, repairGraceMs, repairSelfcheckEnabled, selfAssignEnabled, selfAssignExclusion, selfAssignMax, skillReasonLine, unprovenRepairComment } from './paperclip-discipline.mjs';
@@ -67,16 +68,16 @@ export function toAwstParts(utcMs) {
 }
 
 /**
- * Perth quiet hours: 22:30 - 07:00 AWST (UTC+8, no DST).
+ * Perth quiet hours: 21:00 - 07:00 AWST (UTC+8, no DST), matching AGENT-CONTRACT.md.
  */
 export function isQuietHoursAWST(utcMs) {
   const { minutesOfDay } = toAwstParts(utcMs);
-  return minutesOfDay >= 22 * 60 + 30 || minutesOfDay < 7 * 60;
+  return minutesOfDay >= 21 * 60 || minutesOfDay < 7 * 60;
 }
 
 /**
  * Compute active (non-paused) escalation milliseconds between startMs and endMs.
- * Excludes Perth quiet hours (22:30-07:00 AWST) and any explicit pauseWindows ([start, end]).
+ * Excludes Perth quiet hours (21:00-07:00 AWST) and any explicit pauseWindows ([start, end]).
  * Uses 1-minute resolution for exactness without floating-point drift.
  */
 export function computeActiveEscalationMs(startMs, endMs, { waitingForPc = false, pauseWindows = [] } = {}) {
@@ -2348,8 +2349,10 @@ export async function sweepOnce(options = {}) {
     continuationCapFailures: [], // Retained for existing report consumers; no cap writes are attempted.
   };
 
+  let workerStatus = null;
   const readLeases = async () => {
     const res = await httpJson(sidecarHost, sidecarPort, 'GET', '/worker-leases/status', sidecarHeaders, null, timeoutMs).catch(() => null);
+    workerStatus ??= res;
     const leases = res?.json?.activeLeases;
     return res?.statusCode === 200 && Array.isArray(leases) && leases.every((l) => l?.leaseId && l.issueId && Number.isFinite(l.expiresAt))
       ? leases : null;
@@ -3506,6 +3509,8 @@ export async function sweepOnce(options = {}) {
   // Automation register check: read-only against the register and JOSA-770; throttled; never fails the sweep.
   const automationOff = options.automationCheck === false || process.env.PAPERCLIP_AUTOMATION_CHECK === 'off';
   const checkEvery = Number(options.automationCheckIntervalMs ?? process.env.PAPERCLIP_AUTOMATION_CHECK_INTERVAL_MS) || DEFAULT_CHECK_INTERVAL_MS;
+  // Does nothing until the checker has started watching the PC worker.
+  if (!dryRun) notePcLife(state.automationDirect?.pc, workerStatus, nowMs);
   if (!automationOff && (dryRun || nowMs - (state.lastAutomationCheckAt || 0) >= checkEvery)) {
     try {
       let register = options.automationRegister;
@@ -3536,6 +3541,7 @@ export async function sweepOnce(options = {}) {
       report.automationCheck = await runAutomationCheck({
         call, companyPath, issues: [...alerts.values()], agentsById, register, hubIssueId: hubId, projectId: alertProject, nowMs, dryRun,
         writerKey: Boolean(writerKey), registerCheck, unreadableSince: (state.automationUnreadableSince ??= {}),
+        directState: (state.automationDirect ??= {}), workerStatus,
         docKeys: options.automationDocKeys ?? parseDocKeys(process.env.PAPERCLIP_AUTOMATION_DOC_KEYS),
         selfEvidence: {
           'paperclip-sweeper': nowMs,

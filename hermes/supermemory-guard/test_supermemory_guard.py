@@ -300,10 +300,13 @@ class WorkingFilter(Guarded):
 
     def test_saving_needs_the_guards_own_switch(self):
         self.assertFalse(self.module._load_supermemory_config()["auto_capture"])
-        self.assertFalse(self.config(self.module, auto_capture=True)["auto_capture"])
-        for value in ({}, [], {"autoCapture": False}, {"autoCapture": "true"}):
+        # No filter-switches.json and no autosave.json: the shared default, memory_auto_capture on (Josh #31, 23 Dec 2026).
+        self.assertTrue(self.config(self.module, auto_capture=False)["auto_capture"])
+        for value in ({}, [], {"autoCapture": "true"}):  # unreadable: the shared default again
             self.switch(value)
-            self.assertFalse(self.config(self.module, auto_capture=True)["auto_capture"])
+            self.assertTrue(self.config(self.module, auto_capture=False)["auto_capture"])
+        self.switch({"autoCapture": False})  # an explicit off still counts
+        self.assertFalse(self.config(self.module, auto_capture=True)["auto_capture"])
         self.switch({"autoCapture": True})
         on = self.config(self.module, auto_capture=False)
         self.assertTrue(on["auto_capture"])
@@ -439,6 +442,7 @@ class Address(Guarded):
 
     def test_guard_with_switch_off_allows_manual_saves_only(self):
         self.install()
+        self.switch({"autoCapture": False})
         plugin = self.loaded()
         provider = plugin.SupermemoryMemoryProvider(self.home)
         self.assertFalse(provider._config["auto_capture"])

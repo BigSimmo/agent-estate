@@ -23,7 +23,8 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
 API = "https://api.github.com"
-CRON = re.compile(r"""^\s*-\s*["']?cron["']?\s*:\s*(["']?)([^"'#]+?)\1\s*(?:#.*)?$""")
+CRON = re.compile(r"""^\s*-?\s*["']?cron["']?\s*:\s*(["']?)([^"'#]+?)\1\s*(?:#.*)?$""")
+ZONE = re.compile(r"""^\s*-?\s*["']?timezone["']?\s*:\s*(["']?)([^"'#\s]+)\1\s*(?:#.*)?$""")
 PASSED = {"success"}
 FAILED = {"failure", "timed_out", "startup_failure"}
 
@@ -48,7 +49,7 @@ def github_get(path):
 
 def crons(text):
     """Cron lines inside the top-level `schedule:` trigger, ignoring comments and the rest of the file."""
-    found, indent = [], None
+    entries, indent = [], None  # one {"cron", "zone"} per list item, whichever key comes first
     for line in text.splitlines():
         if not line.strip() or line.lstrip().startswith("#"):
             continue
@@ -57,23 +58,30 @@ def crons(text):
             if re.match(r"^\s+schedule\s*:\s*(?:#.*)?$", line):
                 indent = depth
             continue
-        match = CRON.match(line)
-        if match and depth >= indent:
-            found.append(match[2].strip())
-        elif depth <= indent:
+        item = line.lstrip().startswith("-")
+        if depth < indent or (depth == indent and not item):
             break
-    return found
+        if item:
+            entries.append({})
+        for key, pattern in (("cron", CRON), ("zone", ZONE)):
+            match = pattern.match(line)
+            if match and entries:
+                entries[-1][key] = match[2].strip()
+    return [f"CRON_TZ={entry['zone']} {entry['cron']}" if "zone" in entry else entry["cron"] for entry in entries if "cron" in entry]
 
 
 def pages(get, path, key):
     rows, page = [], 1
     while True:
-        batch = get(f"{path}{'&' if '?' in path else '?'}per_page=100&page={page}").get(key)
-        if not isinstance(batch, list):
+        found = get(f"{path}{'&' if '?' in path else '?'}per_page=100&page={page}")
+        batch = found.get(key)
+        if not isinstance(batch, list) or not isinstance(found.get("total_count"), int):
             raise Unreadable("unexpected response")
         rows += batch
-        if len(batch) < 100:
+        if len(rows) >= found["total_count"]:
             return rows
+        if not batch:
+            raise Unreadable("list incomplete")
         page += 1
 
 
@@ -87,6 +95,7 @@ def observe_repo(repo, get=github_get):
             content = get(f"/repos/{repo}/contents/{urllib.parse.quote(path)}")
         except Unreadable as error:
             if str(error) == "HTTP 404":
+                get(f"/repos/{repo}/contents")  # GitHub also answers 404 when files may not be read: this then fails too
                 continue  # removed from the default branch, so it can no longer run on a schedule
             raise
         schedule = crons(base64.b64decode(content["content"]).decode("utf-8", "replace"))
@@ -108,7 +117,12 @@ def observe_repo(repo, get=github_get):
 
 def private_id(repo, workflow):
     """Record name for a job in a private repository. This registry is public, so such a record names neither."""
-    return "github-private-" + hashlib.sha256(f"{repo}/{workflow}".lower().encode()).hexdigest()[:16]
+    return private_prefix(repo) + hashlib.sha256(f"{repo}/{workflow}".lower().encode()).hexdigest()[:8]
+
+
+def private_prefix(repo):
+    """The part of `private_id` shared by one repository, so a scan can tell whose jobs it was able to check."""
+    return "github-private-" + hashlib.sha256(repo.lower().encode()).hexdigest()[:8]
 
 
 def registered(root=ROOT):
@@ -131,7 +145,7 @@ def registered(root=ROOT):
     return keys
 
 
-def compare(jobs, repos, unreadable, keys, complete=False):
+def compare(jobs, repos, unreadable, keys):
     seen = {(job["repo"].split("/")[1].lower(), job["workflow"].lower()) for job in jobs}
     known = {repo.split("/")[1].lower() for repo in repos}
     read = known - {repo.split("/")[1].lower() for repo in unreadable}
@@ -142,10 +156,8 @@ def compare(jobs, repos, unreadable, keys, complete=False):
             owner = max(owners, key=len)
             keys = {**keys, (owner, label[len(f"gha-{owner}-"):]): name}
     private = {private_id(*job) for job in seen}
-    # A private record does not say which repository it is in, so it has vanished only when every one was read.
-    # `complete` says `repos` is the whole list: a caller that leaves any out must not pass it.
-    gone = {name for (repo, label), name in keys.items()
-            if not repo and label.startswith("github-private-") and label not in private} if complete and read == known else set()
+    read_private = tuple(private_prefix(repo) for repo in read)
+    gone = {name for (repo, label), name in keys.items() if not repo and label.startswith(read_private) and label not in private}
     return {
         "unclaimed": sorted(f"{repo}/{workflow}" for repo, workflow in seen - keys.keys()
                             if ("", f"gha-{repo}-{workflow}") not in keys and ("", private_id(repo, workflow)) not in keys),
@@ -154,7 +166,7 @@ def compare(jobs, repos, unreadable, keys, complete=False):
     }
 
 
-def observe(repos, get=github_get, keys=None, now=None, archived=frozenset(), complete=False):
+def observe(repos, get=github_get, keys=None, now=None, archived=frozenset()):
     """GitHub runs no schedules in an archived repository, so its listed jobs count as vanished."""
     def attempt(repo):
         if repo in archived:
@@ -170,7 +182,7 @@ def observe(repos, get=github_get, keys=None, now=None, archived=frozenset(), co
     unreadable = {repo: error for repo, (_, error) in zip(repos, results) if error}
     now = now or datetime.datetime.now(datetime.timezone.utc)
     return {"readAt": now.strftime("%Y-%m-%dT%H:%M:%SZ"), "source": "github-actions", "jobs": jobs, "unreadable": unreadable,
-            **compare(jobs, repos, unreadable, registered() if keys is None else keys, complete)}
+            **compare(jobs, repos, unreadable, registered() if keys is None else keys)}
 
 
 if __name__ == "__main__":

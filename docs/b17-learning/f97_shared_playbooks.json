@@ -1,0 +1,298 @@
+{
+  "generated_at": "2026-12-23T12:50:12Z",
+  "playbooks": [
+    {
+      "playbook_id": "PB-01",
+      "title": "Manage High Churn PRs",
+      "when_to_use": "When there are multiple high-churn PRs in the BigSimmo repos",
+      "preconditions": [
+        "High number of open PRs in BigSimmo repos"
+      ],
+      "steps": [
+        "Identify PRs with high churn",
+        "Add clear labels indicating ownership and review requirements",
+        "Route PRs based on labels",
+        "Monitor PR progress and adjust routing as needed"
+      ],
+      "stop_conditions": [
+        "Number of high-churn PRs decreases"
+      ],
+      "rollback": "Remove custom labels and revert to default PR management",
+      "evidence_refs": [
+        "https://claude.ai/code/project/chan_01BaTuiGUafwqMfScjhxbqJx?thread=cmsg_01BaTuiGUafwqMfScjhxbqJxLKY5DG"
+      ],
+      "llm_fallback": false
+    },
+    {
+      "playbook_id": "PB-02",
+      "title": "Instant PR Review Task Creation",
+      "when_to_use": "When a PR is opened in an agent repository",
+      "preconditions": [
+        "PR opened in agent repo"
+      ],
+      "steps": [
+        "Create a Paperclip review task immediately upon PR opening",
+        "Assign reviewers based on availability and expertise",
+        "Notify assigned reviewers of the task creation"
+      ],
+      "stop_conditions": [
+        "Review task successfully created and assigned"
+      ],
+      "rollback": "None",
+      "evidence_refs": [
+        "JOSA-992"
+      ],
+      "llm_fallback": false
+    },
+    {
+      "playbook_id": "PB-03",
+      "title": "Shared Component Deployment Review",
+      "when_to_use": "When deploying shared components across multiple systems",
+      "preconditions": [
+        "Identify all affected systems",
+        "Gather relevant team members"
+      ],
+      "steps": [
+        "Review PR for consistency and compatibility",
+        "Conduct integration tests",
+        "Obtain approvals from all affected teams"
+      ],
+      "stop_conditions": [
+        "All teams approve the PR",
+        "Integration tests pass"
+      ],
+      "rollback": "Revert changes if any issue arises post-deployment",
+      "evidence_refs": [
+        "JOSA-885",
+        "JOSA-1755",
+        "PR:BigSimmo/agent-estate#397"
+      ],
+      "llm_fallback": false
+    },
+    {
+      "playbook_id": "PB-04",
+      "title": "Test Delayed Supermemory Opt-Outs",
+      "when_to_use": "After compaction and worker exit",
+      "preconditions": [
+        "Compaction completed",
+        "Worker exit confirmed"
+      ],
+      "steps": [
+        "Simulate delayed opt-outs",
+        "Verify opt-outs are processed correctly",
+        "Log results"
+      ],
+      "stop_conditions": [
+        "Privacy breach detected",
+        "Opt-outs processed correctly"
+      ],
+      "rollback": "None",
+      "evidence_refs": [
+        "JOSA-895"
+      ],
+      "llm_fallback": false
+    },
+    {
+      "playbook_id": "PB-05",
+      "title": "Manage PC Job Cap to Prevent Overload",
+      "when_to_use": "When PC CPU usage reaches 95-100% with 4 jobs running",
+      "preconditions": [
+        "Ensure PC job cap is set to 4",
+        "Monitor CPU usage"
+      ],
+      "steps": [
+        "Reduce job count to below 4 if necessary",
+        "Investigate long-running jobs and optimize them",
+        "Run CPU checks to confirm stability"
+      ],
+      "stop_conditions": [
+        "CPU usage remains stable below 90%",
+        "All jobs optimized"
+      ],
+      "rollback": "Increase job cap back to 4 after confirming stability",
+      "evidence_refs": [
+        "KP-24"
+      ],
+      "llm_fallback": false
+    },
+    {
+      "playbook_id": "PB-06",
+      "title": "Prevent Token Filter Loops",
+      "when_to_use": "When deploying custom agents or scripts that interact with multiple systems",
+      "preconditions": [
+        "Agent has full estate access",
+        "Cross-system communication enabled"
+      ],
+      "steps": [
+        "Review task wording for potential triggers of token filters",
+        "Modify wording to avoid triggering filters",
+        "Test modified wording in a controlled environment",
+        "Deploy changes and monitor for loop conditions"
+      ],
+      "stop_conditions": [
+        "Agent operates as intended without entering loops"
+      ],
+      "rollback": "Revert to previous task wording and disable cross-system communication temporarily",
+      "evidence_refs": [
+        "JOSA-708"
+      ],
+      "llm_fallback": false
+    },
+    {
+      "playbook_id": "PB-07",
+      "title": "MCP Connector Read-Only Checks",
+      "when_to_use": "When conducting regular health checks on MCP connectors",
+      "preconditions": [
+        "Ensure all MCP connectors are in a stable state",
+        "Have access to the necessary tools and environments"
+      ],
+      "steps": [
+        "Run read-only checks on each MCP connector",
+        "Log the results of each check",
+        "Review logs for any errors or unexpected behavior"
+      ],
+      "stop_conditions": [
+        "All checks pass successfully",
+        "Logs show no errors or unexpected behavior"
+      ],
+      "rollback": "None required if checks pass",
+      "evidence_refs": [
+        "JOSA-439",
+        "JOSA-778",
+        "JOSA-816",
+        "JOSA-819",
+        "JOSA-517"
+      ],
+      "llm_fallback": false
+    },
+    {
+      "playbook_id": "PB-08",
+      "title": "Edge Hub PR Review Process",
+      "when_to_use": "When deploying Edge Hub PRs that require multiple rounds of review",
+      "preconditions": [
+        "Initial review identifies issues",
+        "Subsequent PR heads address identified issues"
+      ],
+      "steps": [
+        "Conduct initial review of PR",
+        "Address identified issues in PR",
+        "Conduct independent re-review",
+        "Confirm resolution of all issues",
+        "Deploy PR if all issues are resolved"
+      ],
+      "stop_conditions": [
+        "All issues resolved and verified",
+        "Deployment completed"
+      ],
+      "rollback": "Rollback deployment if issues arise post-deployment",
+      "evidence_refs": [
+        "JOSA-666",
+        "JOSA-667",
+        "JOSA-674"
+      ],
+      "llm_fallback": false
+    },
+    {
+      "playbook_id": "PB-09",
+      "title": "Reduce Cron Frequency to Alleviate Resource Contention",
+      "when_to_use": "When container memory usage consistently approaches or exceeds limits due to frequent cron jobs",
+      "preconditions": [
+        "Identify cron jobs contributing to high memory usage"
+      ],
+      "steps": [
+        "Adjust cron job schedules to reduce frequency",
+        "Monitor memory usage post-adjustment",
+        "Ensure no critical services are affected by reduced frequency"
+      ],
+      "stop_conditions": [
+        "Memory usage stabilizes below threshold",
+        "No critical service disruptions"
+      ],
+      "rollback": "Revert cron job schedule if necessary",
+      "evidence_refs": [
+        "JOSA-641"
+      ],
+      "llm_fallback": false
+    },
+    {
+      "playbook_id": "PB-10",
+      "title": "Reduce Ward-Flow PR Churn",
+      "when_to_use": "When there is high churn in Ward-Flow PRs",
+      "preconditions": [
+        "Multiple PRs from the same contributor",
+        "Frequent updates"
+      ],
+      "steps": [
+        "Identify PRs that can be consolidated",
+        "Review and merge consolidated PRs",
+        "Monitor PR activity for consolidation opportunities"
+      ],
+      "stop_conditions": [
+        "Reduced PR churn",
+        "Stable PR activity"
+      ],
+      "rollback": "Revert to previous PR management process if consolidation fails",
+      "evidence_refs": [
+        "https://github.com/BigSimmo/Ward-Flow/pull/1849",
+        "https://github.com/BigSimmo/Ward-Flow/pull/1848",
+        "https://github.com/BigSimmo/Ward-Flow/pull/1830",
+        "https://github.com/BigSimmo/Ward-Flow/pull/1828",
+        "https://github.com/BigSimmo/Ward-Flow/pull/1827",
+        "https://github.com/BigSimmo/Ward-Flow/pull/1846"
+      ],
+      "llm_fallback": false
+    },
+    {
+      "playbook_id": "PB-11",
+      "title": "Dot Connectivity Test Failure",
+      "when_to_use": "When Dot connectivity tests fail",
+      "preconditions": [
+        "Network stability",
+        "Correct Dot configuration"
+      ],
+      "steps": [
+        "Verify network connectivity",
+        "Check Dot configuration",
+        "Rerun connectivity tests",
+        "Document findings"
+      ],
+      "stop_conditions": [
+        "Connectivity tests pass consistently"
+      ],
+      "rollback": "None required if tests pass after rerun",
+      "evidence_refs": [
+        "JOSA-662",
+        "JOSA-642",
+        "JOSA-638",
+        "JOSA-634"
+      ],
+      "llm_fallback": false
+    },
+    {
+      "playbook_id": "PB-12",
+      "title": "Handle Personal Mail and Calendar Renewals and Expiry Notifications",
+      "when_to_use": "When new results from saved searches indicate personal mail and calendar renewals and expiry notifications",
+      "preconditions": [
+        "Access to personal mail and calendar systems"
+      ],
+      "steps": [
+        "Review all notifications related to renewals and expiry",
+        "Take necessary actions such as renewing subscriptions or addressing expiry notices",
+        "Document actions taken and any issues encountered"
+      ],
+      "stop_conditions": [
+        "All notifications reviewed and actions completed"
+      ],
+      "rollback": "None",
+      "evidence_refs": [
+        "JOSA-1503",
+        "JOSA-1250",
+        "JOSA-857",
+        "JOSA-773",
+        "JOSA-687",
+        "JOSA-669"
+      ],
+      "llm_fallback": false
+    }
+  ]
+}

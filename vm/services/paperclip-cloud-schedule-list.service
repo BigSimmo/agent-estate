@@ -1,0 +1,32 @@
+[Unit]
+Description=List Hermes Cloud and OpenClaw Cloud jobs for the automation checker (read-only)
+# The cloud worker's start fetches the secrets both connections use.
+After=network-online.target tailscaled.service paperclip-cloud-worker.service
+Wants=network-online.target tailscaled.service
+
+[Service]
+Type=oneshot
+# The service user that already makes both connections, with its own settings and secrets.
+User=paperclip-worker
+Group=paperclip-worker
+EnvironmentFile=/etc/paperclip/cloud-worker.env
+# Its own subfolder: the server listing's folder stays root-owned. The fixed names are links into it.
+StateDirectory=paperclip-schedules/cloud
+StateDirectoryMode=0755
+ExecStartPre=+/usr/bin/ln -sfn cloud/hermes-cloud.md /var/lib/paperclip-schedules/hermes-cloud.md
+ExecStartPre=+/usr/bin/ln -sfn cloud/openclaw-cloud.md /var/lib/paperclip-schedules/openclaw-cloud.md
+ExecStart=/usr/bin/node /opt/paperclip/services/paperclip-cloud-schedule-list.mjs
+CapabilityBoundingSet=
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+ReadOnlyPaths=-/run/paperclip-secrets
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true
+TimeoutStartSec=420

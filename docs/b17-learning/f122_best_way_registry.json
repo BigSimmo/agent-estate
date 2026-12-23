@@ -1,0 +1,181 @@
+{
+  "generated_at": "2026-12-23T12:50:12Z",
+  "entries": [
+    {
+      "entry_id": "BW-01",
+      "domain": "PR Management",
+      "preferred_way": "Implement clear PR labels and routing mechanisms",
+      "deprecated_ways": [],
+      "why": "Improves PR management efficiency and reduces churn",
+      "source_refs": [
+        "https://claude.ai/code/project/chan_01BaTuiGUafwqMfScjhxbqJx?thread=cmsg_01BaTuiGUafwqMfScjhxbqJxLKY5DG"
+      ],
+      "review_cadence": "Monthly",
+      "status": "proposed"
+    },
+    {
+      "entry_id": "BW-02",
+      "domain": "Merge and Review",
+      "preferred_way": "Instantly create Paperclip review tasks for PRs",
+      "deprecated_ways": [],
+      "why": "Ensures timely and efficient PR reviews",
+      "source_refs": [
+        "JOSA-992"
+      ],
+      "review_cadence": "quarterly",
+      "status": "proposed"
+    },
+    {
+      "entry_id": "BW-03",
+      "domain": "Merge and Review",
+      "preferred_way": "Centralized pre-PR review process for shared components",
+      "deprecated_ways": [
+        "Individual PR reviews",
+        "No review"
+      ],
+      "why": "Ensures consistency and prevents conflicts across systems",
+      "source_refs": [
+        "JOSA-885",
+        "JOSA-1755",
+        "PR:BigSimmo/agent-estate#397"
+      ],
+      "review_cadence": "Monthly",
+      "status": "proposed"
+    },
+    {
+      "entry_id": "BW-04",
+      "domain": "Supermemory Operations",
+      "preferred_way": "Regularly test delayed opt-outs post-compaction and worker exit",
+      "deprecated_ways": [],
+      "why": "To prevent privacy breaches due to delayed opt-outs",
+      "source_refs": [
+        "JOSA-895"
+      ],
+      "review_cadence": "Monthly",
+      "status": "proposed"
+    },
+    {
+      "entry_id": "BW-05",
+      "domain": "PC Sidecar and VM Management",
+      "preferred_way": "Maintain a strict job cap of 4 to avoid CPU overload",
+      "deprecated_ways": [
+        "Increasing job cap without monitoring CPU usage"
+      ],
+      "why": "Ensures stable CPU usage and prevents system crashes",
+      "source_refs": [
+        "KP-24"
+      ],
+      "review_cadence": "Monthly",
+      "status": "proposed"
+    },
+    {
+      "entry_id": "BW-06",
+      "domain": "DevOps",
+      "preferred_way": "Regularly review and update task wording to avoid triggering token filters",
+      "deprecated_ways": [],
+      "why": "Avoiding token filters ensures smooth operation and prevents unintended loops",
+      "source_refs": [
+        "JOSA-708"
+      ],
+      "review_cadence": "Monthly",
+      "status": "proposed"
+    },
+    {
+      "entry_id": "BW-07",
+      "domain": "MCP Operations",
+      "preferred_way": "Conducting periodic read-only checks on MCP connectors",
+      "deprecated_ways": [],
+      "why": "Ensures MCP connectors remain functional and stable without affecting live systems",
+      "source_refs": [
+        "JOSA-439",
+        "JOSA-778",
+        "JOSA-816",
+        "JOSA-819",
+        "JOSA-517"
+      ],
+      "review_cadence": "Monthly",
+      "status": "proposed"
+    },
+    {
+      "entry_id": "BW-08",
+      "domain": "Cloudflare Edge Hub Operations",
+      "preferred_way": "Thorough initial review and continuous monitoring of PRs",
+      "deprecated_ways": [
+        "Rapid initial review without thorough issue identification"
+      ],
+      "why": "Ensures fewer rounds of re-reviews and smoother deployments",
+      "source_refs": [
+        "JOSA-666",
+        "JOSA-667",
+        "JOSA-674"
+      ],
+      "review_cadence": "Monthly",
+      "status": "proposed"
+    },
+    {
+      "entry_id": "BW-09",
+      "domain": "Cron Job Management",
+      "preferred_way": "Regularly review and adjust cron job frequencies to optimize resource utilization",
+      "deprecated_ways": [],
+      "why": "Frequent cron jobs can lead to resource exhaustion and instability",
+      "source_refs": [
+        "JOSA-641",
+        "JOSA-644"
+      ],
+      "review_cadence": "Monthly",
+      "status": "proposed"
+    },
+    {
+      "entry_id": "BW-10",
+      "domain": "Merge and Review",
+      "preferred_way": "Consolidate similar PRs before merging",
+      "deprecated_ways": [
+        "Multiple small PRs",
+        "Frequent PR updates"
+      ],
+      "why": "Reduces churn and simplifies review process",
+      "source_refs": [
+        "https://github.com/BigSimmo/Ward-Flow/pull/1849",
+        "https://github.com/BigSimmo/Ward-Flow/pull/1848",
+        "https://github.com/BigSimmo/Ward-Flow/pull/1830",
+        "https://github.com/BigSimmo/Ward-Flow/pull/1828",
+        "https://github.com/BigSimmo/Ward-Flow/pull/1827",
+        "https://github.com/BigSimmo/Ward-Flow/pull/1846"
+      ],
+      "review_cadence": "Monthly",
+      "status": "proposed"
+    },
+    {
+      "entry_id": "BW-11",
+      "domain": "connectivity",
+      "preferred_way": "Regularly scheduled connectivity tests with automated reruns",
+      "deprecated_ways": [],
+      "why": "Ensures continuous network health and quick identification of issues",
+      "source_refs": [
+        "JOSA-662",
+        "JOSA-642",
+        "JOSA-638",
+        "JOSA-634"
+      ],
+      "review_cadence": "Monthly",
+      "status": "proposed"
+    },
+    {
+      "entry_id": "BW-12",
+      "domain": "Operations",
+      "preferred_way": "Regularly scheduled reviews of personal mail and calendar renewals and expiry notifications",
+      "deprecated_ways": [],
+      "why": "Ensures timely handling of renewals and expiries to maintain uninterrupted services",
+      "source_refs": [
+        "JOSA-1503",
+        "JOSA-1250",
+        "JOSA-857",
+        "JOSA-773",
+        "JOSA-687",
+        "JOSA-669"
+      ],
+      "review_cadence": "Monthly",
+      "status": "proposed"
+    }
+  ]
+}

@@ -2146,7 +2146,8 @@ test('stuck reassignment defaults to dry-run (reports candidate, writes nothing)
 });
 
 test('stuck reassignment enforces at most 3 reassignments per task in sweeper state, then escalates', async (t) => {
-  const t0 = at('06:00:00');
+  // Start at 12:00 AWST (04:00Z) so all 4 hops (+7.5h = 19:30 AWST) stay outside 21:00-07:00 AWST quiet hours.
+  const t0 = at('04:00:00');
   const agents = [
     { id: 'ag-claude', name: 'claude-cli', role: 'engineer', status: 'paused' },
     { id: 'ag-codex', name: 'codex', role: 'engineer', status: 'idle' },
@@ -4437,6 +4438,27 @@ test('review router: a future revisit date parks the review; today or past still
   const due = await routerSweep(t, { issue: rrIssue({ kvLabels: { revisit: '2026-12-12' } }) });
   await due.sweep();
   assert.equal(due.reviewerName(), 'hermes-cloud');
+});
+
+test('the sweeper passes worker status to the PC check and saves signs of life between checks', async (t) => {
+  const nowMs = at('05:20:00');
+  let polledAt = nowMs - 60_000;
+  const hub = { id: 'hub', identifier: 'JOSA-770', status: 'backlog', projectId: 'ops' };
+  const { options } = await mockSweep(t, {
+    '/api/companies/company/issues': ({ url }) => url.includes('?q=') ? [] : [hub],
+    '/api/issues/hub/documents/schedule': { body: `| other | ${new Date(nowMs).toISOString()} |` },
+    '/worker-leases/status': () => ({ activeLeases: [], lastPoll: { pc: { at: polledAt, workerId: 'desk' } } }),
+  });
+  const input = { ...options, dryRun: false, writerKey: 'synthetic-writer', automationHubIssueId: 'hub',
+    automationDocKeys: ['schedule'], automationRegister: { hubIssue: 'JOSA-770', jobs: [
+      { id: 'other', status: 'active', maxGapMinutes: 60 },
+      { id: 'pc-paperclip-pc-worker', status: 'active', maxGapMinutes: 30 }] } };
+  const first = await sweepOnce(input);
+  assert.equal(first.automationCheck.results[1].state, 'fresh');
+  polledAt = nowMs + 60_000;
+  const second = await sweepOnce({ ...input, nowMs: nowMs + 120_000 });
+  assert.equal(second.automationCheck, undefined);
+  assert.equal(JSON.parse(readFileSync(input.stateFile, 'utf8')).automationDirect.pc.lastSeenAt, polledAt);
 });
 
 test('test expiry never claims or clears a stop that happened close to its own write', async (t) => {
