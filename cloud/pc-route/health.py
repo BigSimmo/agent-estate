@@ -29,6 +29,15 @@ def probe(config, host, timeout=75):
                     pass
 
 
+def allowed():
+    """Same safety check as pc, including ESTOP. Anything but a clean pass means do not log in."""
+    try:
+        return subprocess.run(["python3", "-B", "/opt/data/scripts/preflight_safety.py", "check", "--route", "pc", "--command", "hostname"],
+                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=20).returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+
 def update(state, results, now):
     """Pure. Returns the new state and the lines to send."""
     new, changed = {}, []
@@ -54,6 +63,8 @@ def update(state, results, now):
 
 
 def main():
+    if not allowed():
+        return
     path = DIR + "/health.json"
     try:
         with open(path) as f:
@@ -65,6 +76,9 @@ def main():
     with open(path + ".tmp", "w") as f:
         json.dump(new, f)
     os.replace(path + ".tmp", path)
+    with open(DIR + "/down.tmp", "w") as f:
+        f.write("".join(n + "\n" for n, v in new.items() if v["down"]))
+    os.replace(DIR + "/down.tmp", DIR + "/down")
     if lines:
         print("\n".join(lines))
 

@@ -12,7 +12,11 @@ if '-O' in a:
     sys.exit(0)
 if '-fN' in a:
     log('open '+host)
-    if host in os.environ.get('DOWN','').split(): sys.exit(255)
+    if host in os.environ.get('HANG','').split():
+        import time; time.sleep(30)
+    n=open(D+'/log').read().count('open ')
+    if host in os.environ.get('DOWN','').split() or n<=int(os.environ.get('DOWN_FIRST','0')) or n>int(os.environ.get('DOWN_AFTER','999')):
+        sys.stderr.write('made-up login error\\n'); sys.exit(255)
     socket.socket(socket.AF_UNIX).bind(sock[0]); sys.exit(0)
 assert 'ProxyCommand=false' in a and 'ControlMaster=no' in a
 log('send '+host); print('ran'); sys.exit(int(os.environ.get('RC','0')))
@@ -22,16 +26,17 @@ D=os.environ['FAKE']; n=len(open(D+'/gate').read()) if os.path.exists(D+'/gate')
 open(D+'/gate','a').write('x'); sys.exit(3 if n>=int(os.environ.get('STOP_AFTER','999')) else 0)
 '''
 class T(unittest.TestCase):
-    def go(self,order='cloudflare\ntailscale\n',cmd='do-thing',**env):
+    def go(self,order='cloudflare\ntailscale\n',cmd='do-thing',down=None,limit=None,**env):
         d=tempfile.mkdtemp(dir=os.environ.get('TMPDIR','/tmp'))
         for p in('bin','pc-ssh','r/run','scripts','cache'): os.makedirs(d+'/'+p)
         open(d+'/bin/ssh','w').write(SSH); os.chmod(d+'/bin/ssh',0o755); open(d+'/scripts/preflight_safety.py','w').write(GATE)
+        if down is not None: open(d+'/r/down','w').write(down)
         if order is not None: open(d+'/r/order','w').write(order)
         M={'cf-route':'r','pc-ssh':'pc-ssh','scripts':'scripts','cache':'cache'}
         s=re.sub(r'/opt/data/(cf-route|pc-ssh|scripts|cache)\b',lambda m:d+'/'+M[m[1]],open(SRC).read()).replace('backoff=(2 5 15)','backoff=(0 0 0)')
         assert '/opt/data' not in s.replace(d,''),'real path left in the test copy'
         open(d+'/pc','w').write(s)
-        r=subprocess.run(['bash',d+'/pc',cmd],capture_output=True,text=True,timeout=60,env={**os.environ,'PATH':d+'/bin:'+os.environ['PATH'],'FAKE':d,**env})
+        r=subprocess.run((['timeout',limit] if limit else [])+['bash',d+'/pc',cmd],capture_output=True,text=True,timeout=60,env={**os.environ,'PATH':d+'/bin:'+os.environ['PATH'],'FAKE':d,**env})
         log=open(d+'/log').read().split('\n')[:-1] if os.path.exists(d+'/log') else []
         self.assertEqual(os.listdir(d+'/r/run'),[],'link left behind')
         return r,log
@@ -49,6 +54,18 @@ class T(unittest.TestCase):
         r,l=self.go(DOWN='cloudflare tailscale'); self.assertEqual((r.returncode,self.sends(l)),(255,[])); self.assertIn('nothing was sent',r.stderr)
     def test_cut_after_send_never_resends(self):
         r,l=self.go(RC='255'); self.assertEqual((r.returncode,self.sends(l)),(255,['send cloudflare'])); self.assertIn('may already have run',r.stderr)
+    def test_caller_time_limit_is_kept_when_a_login_hangs(self):
+        import time; s=time.time(); r,l=self.go(limit='3',HANG='cloudflare'); self.assertLess(time.time()-s,12); self.assertEqual((r.returncode,self.sends(l)),(124,[]))
+    def test_reads_retry_when_no_route_opens_at_first(self):
+        r,l=self.go(cmd='hostname',DOWN_FIRST='2'); self.assertEqual((r.returncode,self.sends(l)),(0,['send cloudflare']))
+        r,l=self.go(DOWN_FIRST='2'); self.assertEqual((r.returncode,self.sends(l)),(255,[]))
+    def test_never_says_unsent_after_a_send(self):
+        r,l=self.go(PC_IDEMPOTENT='1',RC='255',DOWN_AFTER='1'); self.assertEqual((r.returncode,len(self.sends(l))),(255,1)); self.assertNotIn('nothing was sent',r.stderr)
+    def test_route_marked_down_goes_last(self):
+        r,l=self.go(down='cloudflare\n'); self.assertEqual(l[0],'open tailscale')
+        r,l=self.go(down='cloudflare\ntailscale\n'); self.assertEqual(self.sends(l),['send cloudflare'])
+    def test_login_error_is_shown(self):
+        r,l=self.go(DOWN='cloudflare'); self.assertIn('made-up login error',r.stderr)
     def test_exit_code_passes_through(self):
         r,l=self.go(RC='77'); self.assertEqual((r.returncode,len(self.sends(l))),(77,1))
     def test_only_allowlisted_reads_retry(self):

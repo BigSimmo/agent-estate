@@ -8,7 +8,7 @@
 - **Fails closed.** `proxy.sh` refuses if the pass file is missing, incomplete or not private. `pc` then uses Tailscale.
 - **Not covered.** The Paperclip VM to Hermes Cloud link stays on Tailscale only. The Paperclip queue also relies on Cloudflare, so it is not a backup for the Cloudflare route.
 
-`health.py` opens and closes a login on each route every five minutes. It uses no model and sends no command. It speaks after two misses in a row and once on recovery.
+`health.py` opens and closes a login on each route every five minutes. It uses no model and sends no command. It speaks after two misses in a row and once on recovery. It runs the same safety check first and stays out if that refuses. A route it finds down is tried last for the next 15 minutes.
 
 ## Files on Hermes Cloud
 

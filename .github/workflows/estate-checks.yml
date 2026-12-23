@@ -82,6 +82,7 @@ jobs:
         if: runner.os == 'Linux'
         run: python -B -W error tools/deployment-receipt/test_verify.py
       - name: Two routes to the PC (fakes only)
+        if: runner.os == 'Linux'
         run: |
           python -B cloud/pc-route/test_pc_route.py
           python -B cloud/pc-route/test_health.py
