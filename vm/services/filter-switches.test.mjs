@@ -6,16 +6,14 @@ import test from 'node:test';
 
 import {
   DEFAULT_SWITCHES,
+  HARDLINE_SWITCHES,
   clearFilterSwitchesCache,
   isFilterEnabled,
   readSwitches,
 } from './filter-switches.mjs';
+import { applyItem8RoutePolicy, checkPaperclipPhi, checkSecrets } from './paperclip-phi.mjs';
 import {
-  applyItem8RoutePolicy,
-  checkPaperclipPhi,
-  checkSecrets,
-} from './paperclip-phi.mjs';
-import {
+  applyItem8RoutePolicy as pcApplyItem8RoutePolicy,
   checkPaperclipPhiTier,
   detectSecrets,
   redactForStoreSend,
@@ -47,70 +45,126 @@ test('filter-switches copies stay identical across vm/services, pc/worker, and o
   assert.equal(ocSrc, vmSrc);
 });
 
-test('missing or malformed switch file falls back safely to defaults', async () => {
+// The shared table (pr-fixes 2026-12-23 shared-filter-switch-spec.md, ai-rules STANDING-DECISIONS #12, #31, #40).
+const SPEC_TABLE = {
+  paperclip_privacy_filter: false,
+  paperclip_secret_filter: false,
+  paperclip_upload_scan: false,
+  memory_auto_capture: true,
+  memory_patient_filter: true,
+  documents_cloud_privacy_gate: true,
+  documents_unlabelled_strict: false,
+  documents_colab_filter: false,
+  mail_wa_health_draft_only: true,
+  outbound_secret_filter: true,
+};
+
+const future = () => Date.now() + 60_000;
+const ownAgent = () => ({ verified: true, verificationMethod: 'bearer_token', agentId: 'hermes-cloud', expiresAt: future() });
+const pcOwnAgent = () => ({ verified: true, verificationMethod: 'upstream_agents_me', agentId: 'hermes-cloud', expiresAt: future() });
+const unverified = { verified: false };
+const samplePatient = 'Patient: Jane Citizen, UMRN A1234567';
+const sampleSecret = `password: ${['Zebra', 'Quartz', '8841'].join('-')}`;
+const sampleToken = ['sk', 'proj', 'A1b2C3d4E5f6G7h8I9j0K1l2'].join('-');
+// Made-up secrets that only the Paperclip scanners know (the shared core filter, which always runs, does not flag them).
+const vmOnlySecret = `key ${['pcp', 'abcdef123456'].join('_')}`;
+const pcOnlySecret = `tok ${['eyJ' + 'abcdefghijk', 'abcdefghijkl', 'abcdefghijkl'].join('.')}`;
+
+test('DEFAULT_SWITCHES is exactly the shared table, Paperclip filters off', () => {
+  assert.deepEqual({ ...DEFAULT_SWITCHES }, SPEC_TABLE);
+  assert.deepEqual([...HARDLINE_SWITCHES].sort(), ['mail_wa_health_draft_only', 'outbound_secret_filter']);
+});
+
+test('a missing or malformed switch file means the shared defaults', async () => {
   await withTempSwitches(async (file) => {
-    assert.deepEqual(readSwitches(), DEFAULT_SWITCHES);
-    assert.equal(isFilterEnabled('paperclip_privacy_filter'), true);
+    assert.deepEqual({ ...readSwitches() }, SPEC_TABLE);
+    assert.equal(isFilterEnabled('paperclip_privacy_filter'), false);
+    assert.equal(isFilterEnabled('paperclip_secret_filter'), false);
+    assert.equal(isFilterEnabled('paperclip_upload_scan'), false);
+    assert.equal(isFilterEnabled('memory_auto_capture'), true);
     assert.equal(isFilterEnabled('documents_cloud_privacy_gate'), true);
     assert.equal(isFilterEnabled('documents_colab_filter'), false);
 
-    writeFileSync(file, '{not valid json', 'utf8');
-    await sleep(300);
-    assert.deepEqual(readSwitches(), DEFAULT_SWITCHES);
+    for (const bad of ['{not valid json', '[]', 'null', '"on"']) {
+      writeFileSync(file, bad, 'utf8');
+      await sleep(300);
+      assert.deepEqual({ ...readSwitches() }, SPEC_TABLE, bad);
+    }
 
-    writeFileSync(file, JSON.stringify({ paperclip_privacy_filter: 'no', outbound_secret_filter: 0 }), 'utf8');
+    writeFileSync(file, JSON.stringify({ paperclip_privacy_filter: 'yes', memory_auto_capture: 0 }), 'utf8');
     await sleep(300);
-    assert.equal(isFilterEnabled('paperclip_privacy_filter'), true);
-    assert.equal(isFilterEnabled('outbound_secret_filter'), true);
+    assert.equal(isFilterEnabled('paperclip_privacy_filter'), false);
+    assert.equal(isFilterEnabled('memory_auto_capture'), true);
   });
 });
 
-test('hot-reload flips paperclip_privacy_filter and paperclip_secret_filter live without restart', async () => {
+test('hard lines always read true, whatever the file says', async () => {
   await withTempSwitches(async (file) => {
-    const samplePatient = 'Patient: Jane Citizen, UMRN A1234567';
-    const sampleSecret = `password: ${['Zebra', 'Quartz', '8841'].join('-')}`;
-    const sampleToken = ['sk', 'proj', 'A1b2C3d4E5f6G7h8I9j0K1l2'].join('-');
+    writeFileSync(file, JSON.stringify({ mail_wa_health_draft_only: false, outbound_secret_filter: false, paperclip_secret_filter: true }), 'utf8');
+    await sleep(300);
+    const values = readSwitches();
+    assert.equal(values.mail_wa_health_draft_only, true);
+    assert.equal(values.outbound_secret_filter, true);
+    assert.equal(values.paperclip_secret_filter, true, 'ordinary switches still follow the file');
+    assert.equal(isFilterEnabled('mail_wa_health_draft_only'), true);
+    assert.equal(isFilterEnabled('outbound_secret_filter'), true);
+    assert.throws(() => { values.outbound_secret_filter = false; });
+  });
+});
 
-    // Start ON
-    writeFileSync(file, JSON.stringify({
-      paperclip_privacy_filter: true,
-      paperclip_secret_filter: true,
-      outbound_secret_filter: true,
-    }), 'utf8');
+test('detectors never read the switches: the masking and route guards keep their full checks', async () => {
+  await withTempSwitches(async (file) => {
+    writeFileSync(file, JSON.stringify({ paperclip_privacy_filter: false, paperclip_secret_filter: false }), 'utf8');
     await sleep(300);
     assert.equal(checkPaperclipPhi(samplePatient).blocked, true);
     assert.equal(checkSecrets(sampleSecret).blocked, true);
     assert.equal(checkPaperclipPhiTier(samplePatient).allowed, false);
     assert.ok(detectSecrets(sampleToken).length > 0);
-    assert.equal(applyItem8RoutePolicy(samplePatient, { verified: false }).allowed, false);
+  });
+});
 
-    // Flip OFF live (no restart, no manual cache clear)
-    writeFileSync(file, JSON.stringify({
-      paperclip_privacy_filter: false,
-      paperclip_secret_filter: false,
-      outbound_secret_filter: true,
-    }), 'utf8');
+for (const [label, apply, own, onlySecret] of [
+  ['VM', applyItem8RoutePolicy, ownAgent, vmOnlySecret],
+  ['PC', pcApplyItem8RoutePolicy, pcOwnAgent, pcOnlySecret],
+]) {
+  test(`${label} Item 8 with the Paperclip switches off (the default): masking and the public secret guard stay on`, async () => {
+    await withTempSwitches(async () => {
+      // Own agent: the Paperclip secret scanner is off (Josh #12), name+UMRN is still masked, and the shared core
+      // filter (secrets, card, bank, TFN, Medicare, passport) still refuses what it knows.
+      const ownSecret = apply(`deploy note ${onlySecret}`, own());
+      assert.equal(ownSecret.allowed, true);
+      assert.equal(ownSecret.outcome, 'pass_clean');
+      const ownPatient = apply({ title: 'Review', body: samplePatient }, own());
+      assert.equal(ownPatient.allowed, true);
+      assert.equal(ownPatient.outcome, 'masked_own_agent');
+      assert.ok(!JSON.stringify(ownPatient.value).includes('A1234567'));
+      assert.equal(apply(`deploy note ${sampleSecret}`, own()).outcome, 'blocked_core');
+      // Public, external or unverified caller: secrets blocked, patient items hidden.
+      assert.equal(apply(`deploy note ${onlySecret}`, unverified).outcome, 'blocked_secret');
+      assert.equal(apply(samplePatient, unverified).outcome, 'hidden_unverified_caller');
+    });
+  });
+
+  test(`${label} Item 8 hot-reloads paperclip_secret_filter for own agents only`, async () => {
+    await withTempSwitches(async (file) => {
+      writeFileSync(file, JSON.stringify({ paperclip_secret_filter: true }), 'utf8');
+      await sleep(300);
+      assert.equal(apply(`deploy note ${onlySecret}`, own()).outcome, 'blocked_secret');
+
+      writeFileSync(file, JSON.stringify({ paperclip_secret_filter: false, outbound_secret_filter: false }), 'utf8');
+      await sleep(300);
+      assert.equal(apply(`deploy note ${onlySecret}`, own()).outcome, 'pass_clean');
+      assert.equal(apply(`deploy note ${onlySecret}`, unverified).outcome, 'blocked_secret', 'hard line holds');
+      assert.equal(apply(samplePatient, unverified).outcome, 'hidden_unverified_caller');
+    });
+  });
+}
+
+test('outbound store_send masking ignores the switch file (outbound_secret_filter is a hard line)', async () => {
+  await withTempSwitches(async (file) => {
+    writeFileSync(file, JSON.stringify({ outbound_secret_filter: false, paperclip_secret_filter: false, paperclip_privacy_filter: false }), 'utf8');
     await sleep(300);
-    assert.equal(checkPaperclipPhi(samplePatient).blocked, false);
-    assert.equal(checkPaperclipPhi(samplePatient).skipped, 'switch_off');
-    assert.equal(checkSecrets(sampleSecret).blocked, false);
-    assert.equal(checkPaperclipPhiTier(samplePatient).allowed, true);
-    assert.deepEqual(detectSecrets(sampleToken), []);
-    assert.equal(applyItem8RoutePolicy(samplePatient, { verified: false }).allowed, true);
-
-    // Outbound store_send secret & clinical protection stays ON when outbound_secret_filter is true
     assert.ok(!redactForStoreSend(`token ${sampleToken}`).includes(sampleToken));
-
-    // Flip back ON live
-    writeFileSync(file, JSON.stringify({
-      paperclip_privacy_filter: true,
-      paperclip_secret_filter: true,
-      outbound_secret_filter: true,
-    }), 'utf8');
-    await sleep(300);
-    assert.equal(checkPaperclipPhi(samplePatient).blocked, true);
-    assert.equal(checkSecrets(sampleSecret).blocked, true);
-    assert.equal(checkPaperclipPhiTier(samplePatient).allowed, false);
-    assert.ok(detectSecrets(sampleToken).length > 0);
+    assert.ok(!redactForStoreSend(samplePatient).includes('A1234567'));
   });
 });

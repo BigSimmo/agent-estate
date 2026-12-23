@@ -14,7 +14,7 @@ Puts the shared patient filter in front of everything the Hermes Supermemory plu
 
 **Updates.** The plugin's own config holds a dead address, `"base_url": "http://127.0.0.1:9"`, which leads nowhere. Only the guard swaps in the real one, and only while the patient filter works. So if a plugin update drops the guard block, everything goes to the dead address and fails: automatic saves, saves an agent asks for, mirrored notes and searches. Memory stops working until the guard is put back with `apply`.
 
-Automatic saving and the mirroring of memory notes (`on_memory_write`) also need `autosave.json` in the guard folder, which only the guard reads, each time. Turning it off stops a running Hermes at once, retries and shutdown included; turning it on needs a restart. Saves an agent asks for and searches do not need it. Keep the plugin's `auto_capture` `false` in its config.
+Automatic saving and the mirroring of memory notes (`on_memory_write`) follow `memory_auto_capture` in the shared switch file (`JOSH_FILTER_SWITCHES_PATH`, else `/opt/data/filter-switches.json`), which only the guard reads, each time. With no switch file, `{"autoCapture": false}` in `autosave.json` in the guard folder still turns them off; otherwise the shared default applies, which is on (Josh, 23 Dec 2026). `memory_patient_filter` (default on) does the same for the patient filter. Turning it off stops a running Hermes at once, retries and shutdown included; turning it on needs a restart. Saves an agent asks for and searches do not need it. Keep the plugin's `auto_capture` `false` in its config.
 
 **What can still send unfiltered:**
 
@@ -31,7 +31,7 @@ Automatic saving and the mirroring of memory notes (`on_memory_write`) also need
 1. Make a guard folder outside the plugin, for example `/opt/data/patient-filter/`, with `supermemory_guard.py` from here and `patient_filter.py` and `sensitive-patterns.json` from the same ai-rules commit.
 2. `python apply.py apply --plugin /opt/data/plugins/supermemory --guard /opt/data/patient-filter --home <home> --backup <new backup folder>`. It backs up the plugin file and each config file, sets the dead address, then adds the guard. It refuses if a config file already names another address.
 3. Restart Hermes when it is idle, then check the log has no `Supermemory guard:` error.
-4. Write `{"autoCapture": true}` to `autosave.json` in the guard folder and restart once more.
+4. Automatic saving is on by default. To keep it off, set `memory_auto_capture` to `false` in the switch file, or with no switch file write `{"autoCapture": false}` to `autosave.json` in the guard folder, and restart once more.
 
 `python apply.py check --plugin <plugin> --guard <guard> --home <home>` says `installed` only if the block is in place and the address is dead.
 

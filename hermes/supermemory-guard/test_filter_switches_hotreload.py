@@ -150,5 +150,66 @@ class TestHermesFilterSwitchesHotReload(unittest.TestCase):
             client.add_memory(patient_text)
 
 
+class TestSharedSwitchTable(unittest.TestCase):
+    """The Python reader uses the same table as filter-switches.mjs and enforces the hard lines."""
+
+    SPEC_TABLE = {
+        "paperclip_privacy_filter": False,
+        "paperclip_secret_filter": False,
+        "paperclip_upload_scan": False,
+        "memory_auto_capture": True,
+        "memory_patient_filter": True,
+        "documents_cloud_privacy_gate": True,
+        "documents_unlabelled_strict": False,
+        "documents_colab_filter": False,
+        "mail_wa_health_draft_only": True,
+        "outbound_secret_filter": True,
+    }
+
+    def setUp(self) -> None:
+        here = Path(__file__).resolve().parent
+        self.sw = _load(here / "filter_switches.py", "filter_switches_table_test")
+        self.tmp = Path(tempfile.mkdtemp(prefix="hermes-sw-table-"))
+        self.file = self.tmp / "filter-switches.json"
+        self.prev_env = os.environ.get("JOSH_FILTER_SWITCHES_PATH")
+        os.environ["JOSH_FILTER_SWITCHES_PATH"] = str(self.file)
+        self.sw.clear_cache()
+
+    def tearDown(self) -> None:
+        if self.prev_env is None:
+            os.environ.pop("JOSH_FILTER_SWITCHES_PATH", None)
+        else:
+            os.environ["JOSH_FILTER_SWITCHES_PATH"] = self.prev_env
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def test_defaults_match_the_js_reader_and_the_spec(self):
+        self.assertEqual(self.sw.DEFAULT_SWITCHES, self.SPEC_TABLE)
+        js = (Path(__file__).resolve().parents[2] / "vm" / "services" / "filter-switches.mjs").read_text(encoding="utf-8")
+        block = js[js.index("export const DEFAULT_SWITCHES"):js.index("});", js.index("export const DEFAULT_SWITCHES"))]
+        js_table = {k: v == "true" for k, v in re.findall(r"^\s+(\w+): (true|false),", block, re.M)}
+        self.assertEqual(js_table, self.SPEC_TABLE)
+
+    def test_missing_or_malformed_file_means_the_defaults(self):
+        self.assertEqual(self.sw.read_switches(), self.SPEC_TABLE)
+        for bad in ("{not json", "[]", "null"):
+            self.file.write_text(bad, encoding="utf-8")
+            self.sw.clear_cache()
+            self.assertEqual(self.sw.read_switches(), self.SPEC_TABLE, bad)
+
+    def test_hard_lines_always_read_true(self):
+        self.file.write_text(json.dumps({
+            "mail_wa_health_draft_only": False,
+            "outbound_secret_filter": False,
+            "paperclip_secret_filter": True,
+        }), encoding="utf-8")
+        self.sw.clear_cache()
+        values = self.sw.read_switches()
+        self.assertTrue(values["mail_wa_health_draft_only"])
+        self.assertTrue(values["outbound_secret_filter"])
+        self.assertTrue(values["paperclip_secret_filter"])
+        self.assertTrue(self.sw.is_filter_enabled("mail_wa_health_draft_only"))
+        self.assertTrue(self.sw.is_filter_enabled("outbound_secret_filter"))
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -212,11 +212,12 @@ test("Item 8: validatePaperclipWritePayload enforces route policy at active pc-w
     );
   }
 
-  // Secret and Medicare stay blocked even for verified allowlisted own-agent.
+  // Secret and Medicare stay blocked even for verified allowlisted own-agent. With paperclip_secret_filter off (Josh #12,
+  // the default) the Paperclip secret scanner skips own agents, and the shared core filter refuses the key instead.
   const listed = buildLeaseVerifiedCallerAuth("hermes-cloud", future);
   assert.throws(
     () => validatePaperclipWritePayload({ title: "x", body: "api_key = sk-proj-AbCdEfGhIjKlMnOpQrStUvWx012345" }, { callerAuth: listed }),
-    (err) => err.statusCode === 422 && err.phiCheck?.outcome === "blocked_secret",
+    (err) => err.statusCode === 422 && err.phiCheck?.outcome === "blocked_core",
   );
   assert.throws(
     () => validatePaperclipWritePayload({ title: "x", body: "Medicare: 2123 45678 1" }, { callerAuth: listed }),

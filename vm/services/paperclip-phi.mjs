@@ -4,7 +4,13 @@
 import { existsSync } from 'node:fs';
 import { isFilterEnabled } from './filter-switches.mjs';
 
-const DEFAULT_PAPERCLIP_SWITCHES_PATH = '/etc/paperclip/filter-switches.json';
+// Josh's filter switches on the Paperclip VM (filter-switches.mjs, hot reload). The detectors below never read them;
+// each place that refuses a run decides with paperclipSwitchOn().
+export const PAPERCLIP_SWITCHES_PATH = '/etc/paperclip/filter-switches.json';
+
+export function paperclipSwitchOn(name) {
+  return isFilterEnabled(name, PAPERCLIP_SWITCHES_PATH);
+}
 
 // Load the canonical filter from the same ./vendor/patient-filter.mjs layout
 // as paperclip-guard-proxy.mjs (/opt/paperclip/services/vendor/ on the VM, or
@@ -308,9 +314,6 @@ function hasNameSignal(text) {
  * filter errors or malformed verdicts.
  */
 export function checkPaperclipPhi(payload, { canonicalCheck = checkObjectCoreContent } = {}) {
-  if (!isFilterEnabled('paperclip_privacy_filter', DEFAULT_PAPERCLIP_SWITCHES_PATH)) {
-    return { blocked: false, tier: 'paperclip', reasons: [], skipped: 'switch_off' };
-  }
   let canonical;
   try {
     canonical = canonicalCheck(payload ?? '');
@@ -358,9 +361,6 @@ export function checkPaperclipPhi(payload, { canonicalCheck = checkObjectCoreCon
  * Detect provider secrets, Paperclip API keys, PEM keys, CLI secret flags, or labelled secret assignments.
  */
 export function checkSecrets(payload) {
-  if (!isFilterEnabled('paperclip_secret_filter', DEFAULT_PAPERCLIP_SWITCHES_PATH)) {
-    return { blocked: false, reasons: [], skipped: 'switch_off' };
-  }
   const joined = normalizeForScan(
     typeof payload === 'string' ? payload : collectPayloadText(payload).join('\n'),
   );
@@ -750,17 +750,21 @@ export function maskItem8Payload(value, originals) {
 
 /**
  * Item 8 route outcome using existing shared filter patterns unchanged:
- * - Secrets, bank/card, TFN, Medicare, and passport stay blocked for EVERY caller.
+ * - Bank/card, TFN, Medicare, and passport stay blocked for EVERY caller. Secrets stay blocked for every caller except a
+ *   verified own agent while paperclip_secret_filter is off (Josh #12, 23 Dec 2026; the default).
  * - Verified allowlisted own-agent routes mask name+UMRN and return the rest (fail closed if unmaskable).
  * - Unknown, unlisted, expired, public, free, or unverifiable callers have patient-bearing items hidden.
  */
 export function applyItem8RoutePolicy(payload, callerAuth, options = {}) {
-  const secretRes = checkSecrets(payload);
+  // Switches (Josh #12, 23 Dec 2026, Paperclip has no filter): only paperclip_secret_filter acts here, and only for a
+  // verified own agent. Every other caller keeps the secret block through outbound_secret_filter, a hard line. The
+  // patient masking below runs for every caller whatever the switches say.
+  const caller = classifyItem8Caller(callerAuth, options);
+  const secretGuard = paperclipSwitchOn(caller.ownAgent ? 'paperclip_secret_filter' : 'outbound_secret_filter');
+  const secretsIn = (value) => (secretGuard ? checkSecrets(value) : { blocked: false, reasons: [] });
+  const secretRes = secretsIn(payload);
   if (secretRes.blocked) {
     return { allowed: false, hidden: true, masked: false, outcome: 'blocked_secret', value: null, reasons: secretRes.reasons };
-  }
-  if (!isFilterEnabled('paperclip_privacy_filter', DEFAULT_PAPERCLIP_SWITCHES_PATH)) {
-    return { allowed: true, hidden: false, masked: false, outcome: 'pass_clean', value: payload, reasons: [], skipped: 'switch_off' };
   }
   const phiRes = checkPaperclipPhi(payload);
   const masked = redactObjectPatientData(payload, { maskCore: false });
@@ -772,7 +776,6 @@ export function applyItem8RoutePolicy(payload, callerAuth, options = {}) {
   if (!hasPatientData) {
     return { allowed: true, hidden: false, masked: false, outcome: 'pass_clean', value: payload, reasons: [] };
   }
-  const caller = classifyItem8Caller(callerAuth, options);
   if (!caller.ownAgent) {
     return {
       allowed: false,
@@ -793,7 +796,7 @@ export function applyItem8RoutePolicy(payload, callerAuth, options = {}) {
   } catch {
     return { allowed: false, hidden: true, masked: false, outcome: 'blocked_unmaskable', value: null, reasons: coreReasons };
   }
-  const postSecret = checkSecrets(value);
+  const postSecret = secretsIn(value);
   const postPhi = checkPaperclipPhi(value);
   if (postSecret.blocked || postPhi.blocked) {
     return {

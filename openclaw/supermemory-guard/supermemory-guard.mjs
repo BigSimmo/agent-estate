@@ -16,7 +16,8 @@
 //     with nested JSON opened up;
 //   - if the filter is missing, broken, on its built-in fallback patterns, or too old to pass the self-test, no text is
 //     sent;
-//   - automatic saving is on only when the filter passed its self-test AND autosave.json here says {"autoCapture": true};
+//   - automatic saving is on only when the filter passed its self-test AND memory_auto_capture is on (the shared switch
+//     file; with none, autosave.json here when it says true or false, else the shared default, on);
 //     `apply.mjs remove` turns autosave.json off as well;
 //   - the plugin's own `baseUrl` setting in the OpenClaw config is DEAD_URL, an address where nothing listens. Only this
 //     guard swaps in the real one, and only with a working filter. An update that drops the block therefore sends
@@ -206,9 +207,20 @@ export function autosaveOn(folder = HERE) {
   try { return JSON.parse(readFileSync(path.join(folder, 'autosave.json'), 'utf8'))?.autoCapture === true; } catch { return false; }
 }
 
+// autosave.json's own answer: true or false when it says so, null when it is missing or unreadable.
+function autosaveSetting(folder = HERE) {
+  try {
+    const value = JSON.parse(readFileSync(path.join(folder, 'autosave.json'), 'utf8'))?.autoCapture;
+    return typeof value === 'boolean' ? value : null;
+  } catch { return null; }
+}
+
+// The switch file decides. Without one, an explicit autosave.json still counts; with neither, the shared default
+// (memory_auto_capture on, Josh #31, 23 Dec 2026) applies, as the spec says for a missing switch file.
 function autoCaptureEnabled(folder = HERE) {
   const { exists, values } = _readSwitchState();
-  return exists ? Boolean(values.memory_auto_capture) : autosaveOn(folder);
+  if (exists) return Boolean(values.memory_auto_capture);
+  return autosaveSetting(folder) ?? _SWITCH_DEFAULTS.memory_auto_capture;
 }
 
 function patientFilterEnabled() {

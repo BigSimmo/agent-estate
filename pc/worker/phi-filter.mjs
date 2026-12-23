@@ -170,18 +170,7 @@ export function detectNameSignals(rawText) {
  * Refuses ONLY when BOTH a UMRN/MRN signal and a name-like signal appear
  * anywhere in the payload (including across different fields like { title, body }).
  */
-export function checkPaperclipPhiTier(payload, { canonicalCheck = checkObjectPatientData, honorSwitch = true } = {}) {
-  if (honorSwitch && !isFilterEnabled("paperclip_privacy_filter")) {
-    return {
-      allowed: true,
-      tier: "paperclip",
-      reason: "switch_off",
-      umrnHits: [],
-      nameHits: [],
-      canonicalBlocked: false,
-      canonicalReasons: [],
-    };
-  }
+export function checkPaperclipPhiTier(payload, { canonicalCheck = checkObjectPatientData } = {}) {
   const entries = collectStrings(payload);
   const umrnHits = [];
   const nameHits = [];
@@ -228,10 +217,7 @@ export function checkPaperclipPhiTier(payload, { canonicalCheck = checkObjectPat
 /**
  * Scan text for secrets.
  */
-export function detectSecrets(rawText, { honorSwitch = true } = {}) {
-  if (honorSwitch && !isFilterEnabled("paperclip_secret_filter")) {
-    return [];
-  }
+export function detectSecrets(rawText) {
   const text = normalizeTextForScan(rawText);
   const hits = [];
   for (const { name, re } of SECRET_PATTERNS) {
@@ -251,14 +237,12 @@ export function redactForStoreSend(rawText) {
   let text = normalizeTextForScan(rawText);
   if (!text) return "";
 
-  if (isFilterEnabled("outbound_secret_filter")) {
-    for (const { re } of SECRET_PATTERNS) {
-      re.lastIndex = 0;
-      text = text.replace(re, "[SECRET_REDACTED]");
-    }
+  for (const { re } of SECRET_PATTERNS) {
+    re.lastIndex = 0;
+    text = text.replace(re, "[SECRET_REDACTED]");
   }
 
-  const phi = checkPaperclipPhiTier(text, { honorSwitch: false });
+  const phi = checkPaperclipPhiTier(text);
   if (!phi.allowed || WA_HEALTH_CLINICAL_RE.test(text)) {
     return STORE_SEND_REDACTION_STUB;
   }
@@ -596,20 +580,24 @@ export function maskItem8Payload(value, originals) {
 
 /**
  * Item 8 route outcome using existing shared filter patterns unchanged:
- * - Secrets, bank/card, TFN, Medicare, and passport stay blocked for EVERY caller.
+ * - Bank/card, TFN, Medicare, and passport stay blocked for EVERY caller. Secrets stay blocked for every caller except a
+ *   verified own agent while paperclip_secret_filter is off (Josh #12, 23 Dec 2026; the default).
  * - Verified allowlisted own-agent routes mask name+UMRN and return the rest (fail closed if unmaskable).
  * - Unknown, unlisted, expired, public, free, or unverifiable callers have patient-bearing items hidden.
  * - `options.context` is task text the write is read beside (its description). It is never returned, and secrets or
  *   identity numbers in it do not count against the write; a name or number in the write that pairs with it does.
  */
 export function applyItem8RoutePolicy(payload, callerAuth, options = {}) {
+  // Switches (Josh #12, 23 Dec 2026, Paperclip has no filter): only paperclip_secret_filter acts here, and only for a
+  // verified own agent. Every other caller keeps the secret block through outbound_secret_filter, a hard line. The
+  // patient masking below runs for every caller whatever the switches say.
+  const caller = classifyItem8Caller(callerAuth, options);
+  const secretGuard = isFilterEnabled(caller.ownAgent ? "paperclip_secret_filter" : "outbound_secret_filter");
+  const secretsIn = (text) => (secretGuard ? detectSecrets(text) : []);
   const joined = typeof payload === "string" ? payload : collectStrings(payload).map((e) => e.text).join("\n");
-  const secretHits = detectSecrets(joined);
+  const secretHits = secretsIn(joined);
   if (secretHits.length > 0) {
     return { allowed: false, hidden: true, masked: false, outcome: "blocked_secret", value: null, reasons: secretHits };
-  }
-  if (!isFilterEnabled("paperclip_privacy_filter")) {
-    return { allowed: true, hidden: false, masked: false, outcome: "pass_clean", value: payload, reasons: [], skipped: "switch_off" };
   }
   const phiRes = checkPaperclipPhiTier(payload);
   const masked = redactObjectPatientData(payload, { maskCore: false });
@@ -637,7 +625,6 @@ export function applyItem8RoutePolicy(payload, callerAuth, options = {}) {
   if (!hasPatientData) {
     return { allowed: true, hidden: false, masked: false, outcome: "pass_clean", value: payload, reasons: [] };
   }
-  const caller = classifyItem8Caller(callerAuth, options);
   if (!caller.ownAgent) {
     return {
       allowed: false,
@@ -662,7 +649,7 @@ export function applyItem8RoutePolicy(payload, callerAuth, options = {}) {
   const postJoined = typeof final.value === "string"
     ? final.value
     : collectStrings(final.value).map((e) => e.text).join("\n");
-  const postSecrets = detectSecrets(postJoined);
+  const postSecrets = secretsIn(postJoined);
   const postPhi = checkPaperclipPhiTier(final.value);
   if (postSecrets.length > 0 || !postPhi.allowed) {
     return {

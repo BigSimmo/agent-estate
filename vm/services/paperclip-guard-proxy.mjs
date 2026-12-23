@@ -10,12 +10,9 @@ import {
   storedAssigneeProofRefusal, isCompletionProof, terminalStatusRefusal, latestHumanStatusChange, TERMINAL_ISSUE_STATUSES,
 } from './paperclip-ops-common.mjs';
 import { redactObjectPatientData } from './vendor/patient-filter.mjs';
-import { applyItem8RoutePolicy, checkPaperclipPhi, checkSecrets } from './paperclip-phi.mjs';
-import { isFilterEnabled } from './filter-switches.mjs';
+import { applyItem8RoutePolicy, checkPaperclipPhi, checkSecrets, classifyItem8Caller, paperclipSwitchOn } from './paperclip-phi.mjs';
 import { createMeCache } from './paperclip-me-cache.mjs';
 import { scanUploadBody } from './paperclip-upload-scan.mjs';
-
-const DEFAULT_PAPERCLIP_SWITCHES_PATH = '/etc/paperclip/filter-switches.json';
 
 // The proof validators live in ops-common so the sweeper can use them without the patient filter.
 export { textHasValidProof, findStoredAssigneeProof, commentsSinceCheckout, storedAssigneeProofRefusal, isCompletionProof };
@@ -1078,7 +1075,10 @@ export function createGuardProxyServer(userOptions = {}) {
       // 2b. Attachment upload: scan the extractable text with the shared secret and patient filters, refuse if it
       // cannot be scanned or holds patient details (a binary cannot be masked), otherwise forward the bytes untouched.
       if (isUpload) {
-        if (!isFilterEnabled('paperclip_upload_scan', DEFAULT_PAPERCLIP_SWITCHES_PATH)) {
+        // paperclip_upload_scan (Josh #12, 23 Dec 2026, Paperclip has no filter; off by default) skips the scan only for a
+        // verified own agent. Any other caller keeps the full scan whatever the switch file says.
+        const ownAgent = classifyItem8Caller(toItem8CallerAuth(caller), item8OptionsFor(caller)).ownAgent;
+        if (ownAgent && !paperclipSwitchOn('paperclip_upload_scan')) {
           res.setHeader('x-paperclip-upload-scanned', 'disabled');
           return forwardToUpstream(req, rawBody, res, opts);
         }

@@ -12,7 +12,7 @@ Puts the shared patient filter in front of everything the OpenClaw Supermemory p
 
 **Updates.** The plugin's own `baseUrl` setting is `http://127.0.0.1:9`, where nothing listens. Only the guard swaps in the real address (`https://api.supermemory.ai`, fixed in the guard), and only when the filter works. An update that drops the guard block therefore sends no memory text anywhere: automatic saves, saves an agent asks for, searches, profile and forget all fail until the guard is put back. `apply.mjs check` reports the missing block. The plugin's `debug` setting is forced off by the guard. The plugin's update check still asks npm for its latest version number; it carries no text.
 
-Saving automatically is switched on separately, by `autosave.json` in the guard folder. The switch covers saving only: recall still sends each clean prompt as a search. Keep `autoCapture` `false` in the OpenClaw config.
+Saving automatically follows `memory_auto_capture` in the shared switch file (`JOSH_FILTER_SWITCHES_PATH`, else `/data/.openclaw/filter-switches.json`, read live). With no switch file, `{"autoCapture": false}` in `autosave.json` in the guard folder still turns it off; otherwise the shared default applies, which is on (Josh, 23 Dec 2026). `memory_patient_filter` (default on) does the same for the patient filter. The switch covers saving only: recall still sends each clean prompt as a search. Keep `autoCapture` `false` in the OpenClaw config.
 
 ## Install (needs its own go-ahead; not done by merging)
 
@@ -20,7 +20,7 @@ Saving automatically is switched on separately, by `autosave.json` in the guard 
 2. Make a guard folder outside the plugin, for example `/data/.openclaw/patient-filter/`, with `supermemory-guard.mjs` from here and `patient-filter.mjs` and `sensitive-patterns.json` from the same ai-rules commit.
 3. `node apply.mjs apply --plugin <installed plugin folder> --guard /data/.openclaw/patient-filter --config <openclaw.json> --backup <new backup folder>`. It only reads the config, which must be plain JSON, and refuses if step 1 is not done.
 4. Reload the gateway when it is idle, then check the log has no `supermemory guard:` warning. Never reset or recreate the container.
-5. To save automatically, write `{"autoCapture": true}` to `autosave.json` in the guard folder and reload once more.
+5. Saving automatically is on by default. To keep it off, set `memory_auto_capture` to `false` in the switch file, or with no switch file write `{"autoCapture": false}` to `autosave.json` in the guard folder, and reload once more.
 
 After a plugin update, run `apply.mjs check` with the same `--plugin`, `--guard` and `--config`.
 

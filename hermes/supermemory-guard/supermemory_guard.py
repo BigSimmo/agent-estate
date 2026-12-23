@@ -19,7 +19,8 @@
   nothing anywhere. Only this guard swaps in the real address, and only when the filter works and the dead one is there.
   A client pointed at any other address is refused;
 - automatic saving and the mirroring of memory notes are on only when the filter passed its self-test AND
-  autosave.json in this folder says {"autoCapture": true}. `apply.py remove` turns autosave.json off as well.
+  memory_auto_capture is on (the shared switch file; with none, autosave.json here when it says true or false, else the
+  shared default, on). `apply.py remove` turns autosave.json off as well.
 
 Nothing here logs or raises with any of the text it checked.
 """
@@ -62,10 +63,22 @@ def _load_switches_module():
 _SWITCHES = _load_switches_module()
 
 
+def _autosave_setting(folder: Path) -> bool | None:
+    """autosave.json's own answer: True or False when it says so, None when it is missing or unreadable."""
+    try:
+        value = json.loads((folder / SWITCH_FILE).read_text(encoding="utf-8")).get("autoCapture")
+    except Exception:
+        return None
+    return value if isinstance(value, bool) else None
+
+
 def _auto_capture_enabled(folder: Path) -> bool:
+    # The switch file decides. Without one, an explicit autosave.json still counts; with neither, the shared default
+    # (memory_auto_capture on, Josh #31, 23 Dec 2026) applies, as the spec says for a missing switch file.
     if _SWITCHES is not None and _SWITCHES.has_switches_file(DEFAULT_HERMES_SWITCHES_PATH):
         return _SWITCHES.is_filter_enabled("memory_auto_capture", DEFAULT_HERMES_SWITCHES_PATH)
-    return autosave_on(folder)
+    setting = _autosave_setting(folder)
+    return True if setting is None else setting
 
 
 def _patient_filter_enabled() -> bool:
