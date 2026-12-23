@@ -45,19 +45,24 @@ export const AGENT_DISPLAY_NAMES = Object.freeze({
 
 // Only agents with a verified, isolated, tool-free, stateless wake recipe are allowed
 // to launch from createRecipes(). All others fail closed with an explicit reason.
-export const SAFE_WAKE_AGENTS = Object.freeze([
-  'openclaw-cloud',
-  'hermes-local',
-])
+// Each safe agent answers through one of the two verified recipes. codex uses the same stateless
+// Codex transport as hermes-local: Codex is that model and login. These are text-only model answers,
+// not full agent runs. Another agent's model never answers under a different agent's name.
+export const SAFE_WAKE_RECIPES = Object.freeze({
+  'openclaw-cloud': 'openclaw',
+  'hermes-local': 'hermes',
+  codex: 'hermes',
+})
+
+export const SAFE_WAKE_AGENTS = Object.freeze(Object.keys(SAFE_WAKE_RECIPES))
 
 export const UNSAFE_WAKE_REASONS = Object.freeze({
   antigravity: 'blocked: agy.exe lacks tool-disable, strict-mcp, and no-persistence flags',
   'claude-cli': 'blocked: candidate recipe (claude-answer.mjs) unverified live; managed settings/built-in MCP still apply and --bare disables OAuth',
-  codex: 'blocked: codex exec lacks a guaranteed tool-free mode (built-in shell/exec tools remain available)',
   dot: 'blocked: no local Dot CLI or isolated wake transport on this account',
   'grok-bot': 'blocked: local grok.exe is not cloud grok-bot and lacks strict-mcp/no-persistence/empty-tool receipt',
-  'hermes-cloud': 'blocked: remote cloud VM agent has no isolated tool-free non-SSH wake transport on the PC host',
-  'openclaw-local': 'blocked: local openclaw.cmd wraps the hosted OpenClaw Cloud gateway, not a separate local runtime',
+  'hermes-cloud': 'blocked: lives on the cloud VM; needs its own tool-free route (see README), never the PC model under its name',
+  'openclaw-local': 'blocked: local openclaw.cmd wraps the hosted OpenClaw Cloud gateway, so it is not a separate agent yet',
 })
 
 const AGENT_SET = new Set(AGENT_IDS)
@@ -67,6 +72,8 @@ const SAFE_WAKE_SET = new Set(SAFE_WAKE_AGENTS)
 const EXTRA_STOP_ALIASES = Object.freeze({
   antigravity: ['antigravity-local'],
   'claude-cli': ['claude'],
+  // codex answers through Hermes's runtime and login, so a Hermes stop also stops it.
+  codex: ['hermes', 'hermes-local'],
   'grok-bot': ['grok', 'grokbot'],
   'hermes-cloud': ['hermes'],
   'hermes-local': ['hermes'],
@@ -76,6 +83,19 @@ const EXTRA_STOP_ALIASES = Object.freeze({
 
 export function isAgentId(id) {
   return typeof id === 'string' && AGENT_SET.has(id)
+}
+
+// An agent answered by another agent's model says so in every reply, so codex never passes for the full Codex agent.
+export const ANSWER_LABELS = Object.freeze({
+  codex: '[Codex, answered by the Hermes model, text only] ',
+})
+
+export function answerLabel(id) {
+  return Object.hasOwn(ANSWER_LABELS, id) ? ANSWER_LABELS[id] : ''
+}
+
+export function wakeRecipe(id) {
+  return isSafeWakeAgent(id) ? SAFE_WAKE_RECIPES[id] : null
 }
 
 export function isSafeWakeAgent(id) {

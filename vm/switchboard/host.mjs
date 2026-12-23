@@ -2,6 +2,7 @@ import { spawn } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
 import { checkObjectCoreContent } from '../../pc/worker/vendor/patient-filter.mjs'
 import { createBackoff } from './pc-pipe.mjs'
+import { answerLabel } from './agents.mjs'
 
 const recipe = fileURLToPath(new URL('./stub.mjs', import.meta.url))
 const permission = process.allowedNodeEnvironmentFlags.has('--permission') ? '--permission' : '--experimental-permission'
@@ -154,7 +155,7 @@ export function createHost({
       if (!Array.isArray(result?.tools) || result.tools.length || typeof result.text !== 'string' ||
           Object.keys(result).length !== 2) return failed()
       if (!clean(result.text)) return finish('unresolved', 'refused by filter')
-      if (poll()) finish('answered', null, result.text)
+      if (poll()) finish('answered', null, answerLabel(agent) + result.text)
     })
     return true
   }

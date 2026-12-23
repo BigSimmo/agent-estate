@@ -55,8 +55,8 @@ $pins = [ordered]@{
     'switchboard-store.ps1' = '2C4930E6399FC9B17C1D287AE385D49B25E7A7C563B9D4B0B13AE7961F04B84A'
     'switchboard-provision.ps1' = 'B3E83D1588E844B2DF930508B01EDD4D2D05A10FFFC774CAE89C1A1743C79880'
     # Note (B1): live C:\Users\joshs\ai-rules\hardstops.mjs drifted in commit 7a061f33 (C789FC63...).
-    # Keep the e356709 reviewed pin until owner explicitly reviews and approves re-pinning hardstops.mjs.
-    'hardstops.mjs' = 'AEB8B75F4FE1390D433DCB44CE6FE583F13977899EE29EC5C8A7A70DC7D73C1C'
+    # Pinned to ai-rules 7a061f33, approved by the owner on 23 Dec 2026 (scratch-notes carve-out from PR 820).
+    'hardstops.mjs' = 'C789FC63E58C67A9E7FE04726A16A040474D15673863B2FF9DB4F2701B300C7B'
     'protect-ward-flow.mjs' = 'E0DCF624D05A44F038D882B525D83D1A31F6A588BFCFB74EF2BEA68B8EF71BDA'
     'save-before-delete.mjs' = 'B20A56A001FC1D3D07125A68F227202AEA4AE23EF7957237AE07BE4E33E84DBE'
     'op.exe' = '09626037AF4AAA71703185447E111DC69761AA863E52EAAFC3E0B6238F9FD1F0'
