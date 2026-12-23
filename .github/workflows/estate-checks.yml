@@ -81,6 +81,11 @@ jobs:
       - name: Verify staged release receipts in an isolated Git repository
         if: runner.os == 'Linux'
         run: python -B -W error tools/deployment-receipt/test_verify.py
+      - name: Two routes to the PC (fakes only)
+        if: runner.os == 'Linux'
+        run: |
+          python -B cloud/pc-route/test_pc_route.py
+          python -B cloud/pc-route/test_health.py
       - name: Run the synthetic backup gate
         if: runner.os == 'Windows'
         shell: pwsh

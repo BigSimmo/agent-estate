@@ -1,0 +1,147 @@
+#!/usr/bin/env bash
+# pc '<PowerShell>' or PowerShell piped on stdin. Retry transport failures only (PLAN-S2-B-RETRY).
+# ssh exit 255 can follow a command that already ran on the PC, so a retry could run it twice.
+# Retry ONLY when the caller sets PC_IDEMPOTENT=1, or the whole command is exactly one of the
+# read-only commands in PC_RETRY_ALLOW below. No parsing: prefixes, extra arguments, case or
+# spacing changes do not match. PC_IDEMPOTENT=0 never retries. Everything else gets one try.
+CMD="$*"
+# Gate before reading stdin, encoding, or opening any PC transport.
+python3 -B /opt/data/scripts/preflight_safety.py check --route pc --command "$CMD" || exit $?
+[ -z "$CMD" ] && CMD=$(cat)
+# The inbox poll exception must never turn an empty stdin command into a bypass.
+python3 -B /opt/data/scripts/preflight_safety.py check --route pc --command "$CMD" || exit $?
+CMD_ORIGINAL="$CMD"
+
+# Exact, whole-command matches only. Changing this list needs a new reviewed package.
+PC_RETRY_ALLOW=(
+  'hostname'
+  'whoami'
+  'tailscale status'
+  'hostname; (Get-Date).ToString("s"); (Get-Service sshd).Status'
+  '$d="C:/Users/joshs/hermes-cloud-inbox"; foreach($s in "new","taken","done","failed"){ "{0}: {1}" -f $s, (Get-ChildItem "$d/$s" -File).Count }'
+)
+retry_why=''
+if [[ ${PC_IDEMPOTENT-} == 1 ]]; then
+  retry_why='PC_IDEMPOTENT=1'
+elif [[ ${PC_IDEMPOTENT-} != 0 ]]; then
+  for allowed in "${PC_RETRY_ALLOW[@]}"; do
+    [[ $CMD_ORIGINAL == "$allowed" ]] && { retry_why='read-only allowlist'; break; }
+  done
+fi
+
+CMD="\$ProgressPreference='SilentlyContinue'; $CMD"
+B64=$(printf '%s' "$CMD" | iconv -f UTF-8 -t UTF-16LE | base64 -w0)
+backoff=(2 5 15)
+MUX_DIR=/opt/data/pc-ssh
+MUX_COUNT=/opt/data/pc-ssh/mux-timeouts.count
+MUX_ARCHIVE=/opt/data/cache/pc-mux-archive
+# Recycle only PC control sockets; never include tunnel-cm.
+evict_pc_mux() {
+  timeout -k 1 3 ssh -F "$MUX_DIR/config" -O exit pc >/dev/null 2>&1 || true
+  local socket archived
+  for socket in "$MUX_DIR"/cm-*; do
+    [[ -S $socket ]] || continue
+    (umask 077; mkdir -p -- "$MUX_ARCHIVE") || return 1
+    [[ -d $MUX_ARCHIVE && ! -L $MUX_ARCHIVE ]] || return 1
+    archived=$(mktemp -d "$MUX_ARCHIVE/pc-mux.XXXXXXXX") || return 1
+    mv -T -- "$socket" "$archived/${socket##*/}" || return 1
+  done
+}
+reset_mux_timeouts() {
+  ( umask 077; flock -w 4 -x 8 && printf '0\n' >"$MUX_COUNT" ) 8>>"$MUX_DIR/mux-timeouts.lock"
+}
+record_mux_timeout() {
+  (
+    umask 077
+    flock -w 4 -x 8 || exit 1
+    local count=0
+    if [[ -f $MUX_COUNT ]]; then read -r count <"$MUX_COUNT" || count=0; fi
+    if [[ $count == 1 ]]; then
+      evict_pc_mux && printf '0\n' >"$MUX_COUNT"
+    else
+      printf '1\n' >"$MUX_COUNT"
+    fi
+  ) 8>>"$MUX_DIR/mux-timeouts.lock"
+}
+if [[ -n $(find "$MUX_DIR" -maxdepth 1 -type s -name 'cm-*' -mmin +240 -print -quit) ]]; then
+  evict_pc_mux
+  reset_mux_timeouts
+fi
+trap 'trap "" TERM INT; record_mux_timeout; exit 124' TERM INT
+# Route choice (JOSA-1894). A route counts only once its login is open. Nothing has been sent by then, so
+# trying the next route is safe. The command then goes once, over the open link. Order file: one route per line.
+ROUTE_DIR=${PC_ROUTE_DIR:-/opt/data/cf-route}
+ROUTE_SOCK=''
+close_route() {
+  [[ -n $ROUTE_SOCK ]] || return 0
+  timeout -k 1 3 ssh -F "$ROUTE_CFG" -o ControlPath="$ROUTE_SOCK" -O exit "$ROUTE_HOST" >/dev/null 2>&1 || true
+  rm -f -- "${ROUTE_SOCK%/*}/e"
+  rmdir -- "${ROUTE_SOCK%/*}" 2>/dev/null || true
+  ROUTE_SOCK=''
+}
+open_route() {
+  local order name dir down='' first='' last=''
+  order=$(cat "$ROUTE_DIR/order" 2>/dev/null) || order=tailscale
+  # A route the health check found down in the last 15 minutes goes last, so short callers reach the good one.
+  [[ -n $(find "$ROUTE_DIR/down" -mmin -15 2>/dev/null) ]] && down=$(cat "$ROUTE_DIR/down")
+  for name in $order; do
+    if [[ " ${down//$'\n'/ } " == *" $name "* ]]; then last+=" $name"; else first+=" $name"; fi
+  done
+  order="$first $last"
+  find "$ROUTE_DIR/run" -mindepth 1 -maxdepth 1 -type d -mmin +15 -empty -delete 2>/dev/null || true
+  for name in $order; do
+    case $name in
+      cloudflare) ROUTE_CFG=$ROUTE_DIR/config; ROUTE_HOST=pc-cf ;;
+      tailscale) ROUTE_CFG=$MUX_DIR/config; ROUTE_HOST=pc ;;
+      *) continue ;;
+    esac
+    python3 -B /opt/data/scripts/preflight_safety.py check --route pc --command "$CMD_ORIGINAL" || exit $?
+    dir=$(mktemp -d "$ROUTE_DIR/run/XXXXXX") || return 1
+    ROUTE_SOCK=$dir/s
+    # --foreground: the caller's TERM must reach this ssh, or a stalled login outlives the caller's limit.
+    if timeout --foreground -k 2 "${PC_ROUTE_OPEN_TIMEOUT:-60}" ssh -F "$ROUTE_CFG" -o ControlMaster=yes -o ControlPath="$ROUTE_SOCK" \
+        -o ControlPersist=60 -o ConnectTimeout=20 -fN "$ROUTE_HOST" </dev/null >/dev/null 2>"$dir/e" && [[ -S $ROUTE_SOCK ]]; then
+      return 0
+    fi
+    echo "pc: the $name route did not open. $(tail -n 1 "$dir/e" 2>/dev/null | cut -c1-200)" >&2
+    close_route
+  done
+  return 1
+}
+trap close_route EXIT
+sent=''
+for attempt in 0 1 2 3; do
+  python3 -B /opt/data/scripts/preflight_safety.py check --route pc --command "$CMD_ORIGINAL" || exit $?
+  rc=255
+  if open_route; then
+    python3 -B /opt/data/scripts/preflight_safety.py check --route pc --command "$CMD_ORIGINAL" || exit $?
+    sent=1
+    # ProxyCommand=false: if the open link has died, ssh must fail and not dial a second connection.
+    ssh -F "$ROUTE_CFG" -o ControlMaster=no -o ControlPath="$ROUTE_SOCK" -o ProxyCommand=false "$ROUTE_HOST" "powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand $B64"
+    rc=$?
+    close_route
+  fi
+  case "$rc" in
+    124|137) record_mux_timeout; exit "$rc" ;;
+    255) evict_pc_mux; reset_mux_timeouts ;;
+    *) reset_mux_timeouts; exit "$rc" ;;
+  esac
+  if [[ -z $retry_why && -z $sent ]]; then
+    echo "pc: no route to the PC opened, so nothing was sent." >&2
+    exit 255
+  fi
+  if [[ -z $retry_why ]]; then
+    if [[ ${PC_IDEMPOTENT-} == 0 ]]; then
+      echo "pc: connection failed (ssh exit 255). NOT retried: the caller set PC_IDEMPOTENT=0. The command may already have run on the PC; check before running it again." >&2
+    else
+      echo "pc: connection failed (ssh exit 255). NOT retried: the command is not on the read-only allowlist and PC_IDEMPOTENT=1 was not set. It may already have run on the PC; check before running it again (set PC_IDEMPOTENT=1 only if running it twice is harmless)." >&2
+    fi
+    exit 255
+  fi
+  if (( attempt == 3 )); then
+    echo "pc: connection failed (ssh exit 255); gave up after 4 attempts ($retry_why)." >&2
+    exit 255
+  fi
+  echo "pc: connection failed (ssh exit 255); retry $((attempt + 1)) of 3 in ${backoff[$attempt]} s ($retry_why)." >&2
+  sleep "${backoff[$attempt]}"
+done
