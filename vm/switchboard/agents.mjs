@@ -45,6 +45,7 @@ export const AGENT_DISPLAY_NAMES = Object.freeze({
 
 // Only agents with a verified, isolated, tool-free, stateless wake recipe are allowed
 // to launch from createRecipes(). All others fail closed with an explicit reason.
+// hermes-cloud answers on its own server with its own install and login, reached over the PC's SSH login.
 // Each safe agent answers through one of the fixed recipes. codex uses the same stateless
 // Codex transport as hermes-local: Codex is that model and login. These are text-only model answers,
 // not full agent runs. Another agent's model never answers under a different agent's name.
@@ -57,6 +58,7 @@ export const SAFE_WAKE_RECIPES = Object.freeze({
   'openclaw-cloud': 'openclaw',
   'openclaw-local': 'openclaw',
   'hermes-local': 'hermes',
+  'hermes-cloud': 'hermes-cloud',
   codex: 'hermes',
   antigravity: 'gemini',
   'grok-bot': 'xai',
@@ -67,7 +69,6 @@ export const SAFE_WAKE_AGENTS = Object.freeze(Object.keys(SAFE_WAKE_RECIPES))
 
 export const UNSAFE_WAKE_REASONS = Object.freeze({
   dot: 'blocked: no local Dot CLI or isolated wake transport on this account',
-  'hermes-cloud': 'blocked: lives on the cloud VM; needs its own tool-free route (see README), never the PC model under its name',
 })
 
 const AGENT_SET = new Set(AGENT_IDS)

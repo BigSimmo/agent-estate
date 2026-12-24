@@ -64,7 +64,7 @@ test('createRecipes fails closed with explicit reason for all unverified/unsafe 
     return Object.assign(new PassThrough(), { exitCode: null, signalCode: null })
   }, () => ({ status: 0 }))
 
-  assert.deepEqual([...SAFE_WAKE_AGENTS], ['openclaw-cloud', 'openclaw-local', 'hermes-local', 'codex', 'antigravity', 'grok-bot', 'claude-cli'])
+  assert.deepEqual([...SAFE_WAKE_AGENTS], ['openclaw-cloud', 'openclaw-local', 'hermes-local', 'hermes-cloud', 'codex', 'antigravity', 'grok-bot', 'claude-cli'])
   assert.equal(Object.keys(UNSAFE_WAKE_REASONS).sort().join(','),
     AGENT_IDS.filter(id => !isSafeWakeAgent(id)).sort().join(','))
 
@@ -80,7 +80,7 @@ test('createRecipes fails closed with explicit reason for all unverified/unsafe 
       assert.throws(() => start(id), new RegExp('^Error: blocked:'))
     }
   }
-  assert.equal(launched.length, 7)
+  assert.equal(launched.length, 8)
   // codex runs the Hermes stateless Codex transport, never the codex CLI.
   assert.equal(byAgent.codex, byAgent['hermes-local'])
   assert.match(byAgent.codex, /python\.exe$/)
@@ -91,6 +91,8 @@ test('createRecipes fails closed with explicit reason for all unverified/unsafe 
   assert.match(byAgent['grok-bot'], /nodejs[\\/]node\.exe$/)
   // claude-cli runs the Anthropic API under plain Node, never claude.exe.
   assert.match(byAgent['claude-cli'], /nodejs[\\/]node\.exe$/)
+  // hermes-cloud runs its own SSH script under plain Node, never this PC's Hermes.
+  assert.match(byAgent['hermes-cloud'], /nodejs[\\/]node\.exe$/)
   assert.throws(() => start('pc'), /unknown agent/)
   assert.throws(() => start('not-an-agent'), /unknown agent/)
 })
@@ -223,7 +225,8 @@ test('claude-answer.mjs stays fail-closed by default and validates isolation fla
 
 test('codex uses the hermes recipe and is killed as a local process, never as a gateway run', () => {
   assert.equal(wakeRecipe('codex'), 'hermes')
-  assert.equal(wakeRecipe('hermes-cloud'), null)
+  assert.equal(wakeRecipe('hermes-cloud'), 'hermes-cloud')
+  assert.equal(answerLabel('hermes-cloud'), '', 'its own model and login need no label')
   assert.equal(wakeRecipe('openclaw-local'), 'openclaw')
   assert.equal(wakeRecipe('antigravity'), 'gemini')
   assert.equal(wakeRecipe('grok-bot'), 'xai')

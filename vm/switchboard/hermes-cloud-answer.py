@@ -2,8 +2,8 @@
 
 It reuses answer_once, prevent_mutations and main from hermes-answer.py unchanged, so the
 payload checks (tools=[], store=False, no tool calls) are the same reviewed code. Only the
-install and home locations differ. Confirm HERMES_HOME on the machine before deploying:
-/opt/hermes/.venv/bin/python -I -c "from hermes_constants import get_hermes_home; print(get_hermes_home())"
+install and home locations differ. The caller sets HERMES_HOME=/opt/data: without it an SSH login
+resolves to /opt/data/.hermes, which is not the running agent's home.
 """
 
 import importlib.util
@@ -13,11 +13,14 @@ from pathlib import Path
 import sys
 
 INSTALL = Path("/opt/hermes")
-HERMES_HOME = Path("/opt/data")  # confirm on the machine before deploying (see above)
+HERMES_HOME = Path("/opt/data")
 
-_spec = importlib.util.spec_from_file_location("hermes_answer", Path(__file__).with_name("hermes-answer.py"))
-base = importlib.util.module_from_spec(_spec)
-_spec.loader.exec_module(base)
+# hermes-cloud-ssh.mjs sends both files in memory and registers the first one under this name.
+base = sys.modules.get("hermes_answer")
+if base is None:
+    _spec = importlib.util.spec_from_file_location("hermes_answer", Path(__file__).with_name("hermes-answer.py"))
+    base = importlib.util.module_from_spec(_spec)
+    _spec.loader.exec_module(base)
 require = base.require
 
 
