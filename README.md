@@ -77,6 +77,7 @@ This repository is the reviewable source snapshot. Merging a pull request update
 | `vm/services/paperclip-blocked-sort.mjs` | `/opt/paperclip/services/paperclip-blocked-sort.mjs` (used by the sweeper; install it first; does nothing until its switch is set) |
 | `vm/services/paperclip-seen-before.mjs` | `/opt/paperclip/services/paperclip-seen-before.mjs` (used by the sweeper; install it first; does nothing until its switch is set) |
 | `vm/services/paperclip-failed-run-notes.mjs` | `/opt/paperclip/services/paperclip-failed-run-notes.mjs` (imported by the sweeper; install it first) |
+| `vm/services/paperclip-hub-cleared-alerts.mjs` | `/opt/paperclip/services/paperclip-hub-cleared-alerts.mjs` (imported by the sweeper; install it first) |
 | `vm/services/paperclip-spend-meter.mjs` | `/opt/paperclip/services/paperclip-spend-meter.mjs` (imported by the sweeper) |
 | `vm/services/paperclip-spend-readers.mjs` | `/opt/paperclip/services/paperclip-spend-readers.mjs` (imported by the sweeper) |
 | `vm/services/paperclip-shadow.mjs` | `/opt/paperclip/services/paperclip-shadow.mjs` (imported by the sweeper) |
