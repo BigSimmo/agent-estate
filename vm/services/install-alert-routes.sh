@@ -10,7 +10,7 @@ BK=$R/root/audit-fix-backups/alert-routes
 NAME=paperclip-alert-routes; OWNER="${OWNER:-root:root}"
 DROP=$UNIT/$NAME.service.d
 FILES="
-c2c6336a839465cf638c9283860228ed4adaf76e17f645e77edabbdd1bcb6dfd $NAME.mjs $SVC
+cb141fbb5a50d8b3b5e7c7e65e25cf32afbff4414a6559d9a57613293bab1343 $NAME.mjs $SVC
 43120ce58db11f55d50915d59a51a91c204f8fb13ce9cfb1f451d82b0bde7359 quiet-hours.mjs $SVC
 e5f6ad5e92f609d83382f75304ae73c156da49653f6b739a31fbe1e7971ddaf5 quiet-hours.json $SVC
 89e4700965fdf01aa5327e5ac90ece6f0771d0dd329ecef9d7687ee890fa79e5 $NAME.service $UNIT

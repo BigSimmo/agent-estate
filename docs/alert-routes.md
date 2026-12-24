@@ -2,7 +2,7 @@
 
 A small job on the Paperclip VM that makes sure an alert can reach Josh, and tells him if it can't. Josh approved it on 22 Dec 2026.
 
-Every 5 minutes it checks the data disk, the main disk, the emergency stop and when the worker keys run out, tests Telegram and Pushover without sending a message, and pings its own Healthchecks.io check. It reads no tasks and it can't start, repair or change anything.
+Every 5 minutes it checks the data disk, the main disk, the emergency stop and when the worker keys run out, tests Telegram and Pushover without sending a message, checks from outside Cloudflare that the hub and the tool gateway answer and that no private page opens without Cloudflare's sign-in, and pings its own Healthchecks.io check. It reads no tasks and it can't start, repair or change anything.
 
 It is separate from the sweeper on purpose. The sweeper, and its outside ping, stop while the emergency stop is on, and the server turns that stop on by itself after 10 minutes without the hub. This job keeps running.
 
@@ -10,12 +10,12 @@ It is separate from the sweeper on purpose. The sweeper, and its outside ping, s
 
 | Event | Route | When |
 | --- | --- | --- |
-| Emergency stop on, or data disk under 0.5 GB | Both. Pushover repeats until tapped | Any hour |
-| Either disk under 1 GB, disks unreadable, or Telegram failing | Both that work | 07:00 to 21:00 |
-| Either disk under 2 GB, a worker key within 14 days of running out, worker key dates that can't be read, Pushover failing, or no outside signal | Telegram, or Pushover if Telegram is down | 07:00 to 21:00 |
+| Emergency stop on, data disk under 0.5 GB, or a private page that opens without sign-in | Both. Pushover repeats until tapped | Any hour |
+| Either disk under 1 GB, disks unreadable, Telegram failing, or the hub not answering or unable to read its stop | Both that work | 07:00 to 21:00 |
+| Either disk under 2 GB, a worker key within 14 days of running out, worker key dates that can't be read, Pushover failing, the tool gateway not answering, or no outside signal | Telegram, or Pushover if Telegram is down | 07:00 to 21:00 |
 | Fixed (two good checks in a row) | Telegram, or Pushover if Telegram is down | 07:00 to 21:00 |
 
-A route must fail twice in a row before it counts as broken. If a route passes its check but refuses a real message, the other route carries the message straight away, and the refusing route must pass a silent test before it is trusted again. Each problem is sent once, and again only if it gets worse. At 06:30 each route gets one silent test. Telegram's is deleted straight away and Pushover's expires after a minute. All wording is fixed in the script, so no task text, error text or stop reason leaves the server.
+A route, the hub or the tool gateway must fail twice in a row before it counts as broken. If a route passes its check but refuses a real message, the other route carries the message straight away, and the refusing route must pass a silent test before it is trusted again. Each problem is sent once, and again only if it gets worse. At 06:30 each route gets one silent test. Telegram's is deleted straight away and Pushover's expires after a minute. All wording is fixed in the script, so no task text, error text or stop reason leaves the server.
 
 Each attempt is saved before it is sent, so a disk that fills part-way through can repeat a message only once. If the job can't save its state, it sends nothing and fails its outside check, so one alarm goes out instead of one every 5 minutes.
 
@@ -49,6 +49,8 @@ A check that has never been pinged may never alert, so the install isn't finishe
 4. It ends with `INSTALLED` only after a real run saved its state, reached both routes and pinged the outside watcher. If not, it undoes itself. Run it with `verify` at any time to check the last 10 minutes.
 
 The first run sends each route its silent daily test.
+
+An older version of this job must be removed with its own script's `undo` before this one is installed; `install` refuses to replace it.
 
 Undo: run the script with `undo`. Then pause its Healthchecks.io check, or it will alert.
 

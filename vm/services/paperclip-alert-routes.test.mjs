@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import {
-  FIXED, LOUD_TEST_TEXT, MESSAGES, TEST_TEXT, fetchChoices, loudTest, readChoices, pushoverRoute, renderMessage, runPass, telegramRoute, watcherAddress,
+  asksForSignIn, FIXED, LOUD_TEST_TEXT, MESSAGES, SITES, TEST_TEXT, fetchChoices, loudTest, readChoices, pushoverRoute, renderMessage, runPass, telegramRoute, watcherAddress,
 } from './paperclip-alert-routes.mjs';
 import { WorkerKeyStore } from './paperclip-ops-common.mjs';
 
@@ -17,7 +17,7 @@ const ENV = { HEALTHCHECKS_ALERT_ROUTES_PING_URL: 'https://hc-ping.com/synthetic
 /** A fake server. Change its fields between passes; `messages` and `pings` record what left it. */
 function rig(overrides = {}) {
   const stateFile = path.join(mkdtempSync(path.join(tmpdir(), 'alert-routes-')), 'state.json');
-  const w = { data: 9, main: 9, stop: false, telegramUp: true, pushoverUp: true, pingUp: true, messages: [], tests: [], pings: [], env: ENV, ...overrides };
+  const w = { data: 9, main: 9, stop: false, telegramUp: true, pushoverUp: true, pingUp: true, down: [], messages: [], tests: [], pings: [], env: ENV, ...overrides };
   const route = (name) => ({
     probe: async () => w[`${name}Up`],
     send: async (text, level) => { if (!w[`${name}Up`] || w[`${name}SendFails`]) return false; w.messages.push({ name, text, level }); return true; },
@@ -27,6 +27,8 @@ function rig(overrides = {}) {
     env: w.env, nowMs, stateFile,
     freeGb: async (dir) => { const v = dir === '/' ? w.main : w.data; if (v === null) throw new Error('unreadable'); return v; },
     estop: () => ({ active: w.stop, reason: 'synthetic private reason' }),
+    locked: async () => w.signIn ?? true,
+    siteUp: async (site) => !w.down.includes(site.id),
     telegram: route('telegram'), pushover: route('pushover'),
     choices: async () => w.choices ?? null,
     workerKeys: new WorkerKeyStore(w.keyFile ?? keyFile([{ id: 'far', agent: '*', expiresAt: '2030-01-01T00:00:00Z' }])),
@@ -587,4 +589,79 @@ test('a date held overnight is still told after the warning clears and one pass 
   assert.deepEqual(texts(w), []);
   await w.pass(at + 12 * 60 * MIN);
   assert.deepEqual(texts(w), [KEY_DUE]);
+});
+
+test('the hub or tool gateway not answering: told on the second miss, once, then one fixed message', async () => {
+  for (const [id, routes] of [['hub', ['telegram', 'pushover']], ['tool-gateway', ['telegram']]]) {
+    const w = rig();
+    let at = NOON;
+    const run = async (...results) => { for (const ok of results) { w.down = ok ? [] : [id]; await w.pass(at += 5 * MIN); } };
+    await run(true, false, true, false);
+    assert.deepEqual(w.take(), [], 'one miss at a time is not an alert');
+    await run(false, false);
+    assert.deepEqual(w.take().map((m) => [m.name, m.text]), routes.map((name) => [name, renderMessage(`${id}:1`)]));
+    await run(true, false, true);
+    assert.deepEqual(w.take(), [], 'one good answer is not a fix');
+    await run(true);
+    assert.deepEqual(w.take().map((m) => m.text), [FIXED[id]]);
+  }
+});
+
+test('the hub and tool gateway wait for the morning, and a check that throws counts as a miss', async () => {
+  const w = rig();
+  const siteUp = async () => { throw new Error('synthetic private address'); };
+  await w.pass(NIGHT, { siteUp });
+  await w.pass(NIGHT + 5 * MIN, { siteUp });
+  assert.deepEqual(w.take(), []);
+  await w.pass(NIGHT + 8 * 60 * MIN + 5 * MIN, { siteUp });
+  assert.deepEqual(new Set(w.take().map((m) => m.text)), new Set([renderMessage('hub:1'), renderMessage('tool-gateway:1')]));
+});
+
+test('what counts as a good answer: the hub must know its own stop state, whichever way it is set', () => {
+  const [hub, gateway] = SITES;
+  assert.ok(hub.good({ stopped: true, corrupt: false }) && hub.good({ stopped: false, corrupt: false }));
+  for (const bad of [null, {}, { ok: true }, { stopped: true, corrupt: true }, { stopped: false }]) assert.ok(!hub.good(bad));
+  assert.ok(gateway.good({ ok: true }) && !gateway.good(null) && !gateway.good({ ok: false }));
+});
+
+test('an open site fault is saved apart, so an older version of this job can still read its state', async () => {
+  const w = rig({ down: ['hub'] });
+  await w.pass(NOON);
+  await w.pass(NOON + 5 * MIN);
+  const saved = JSON.parse(readFileSync(w.stateFile, 'utf8'));
+  assert.deepEqual([Object.keys(saved.faults), Object.keys(saved.siteFaults)], [[], ['hub']]);
+  w.take();
+  await w.pass(NOON + 10 * MIN);
+  assert.deepEqual(w.take(), [], 'and this version still remembers it was sent');
+});
+
+test('a private page: the sign-in page is healthy, an open page is a fault, an error proves nothing', () => {
+  const login = 'https://team.cloudflareaccess.com/cdn-cgi/access/login/x';
+  assert.equal(asksForSignIn({ status: 302, location: login }), true);
+  for (const r of [{ status: 200 }, { status: 302, location: '/home' }, { status: 302 }, { status: 302, location: 'https://team.cloudflareaccess.com.evil.example/' }]) assert.equal(asksForSignIn(r), false);
+  for (const status of [0, 403, 429, 502, 530]) assert.equal(asksForSignIn({ status }), null);
+});
+
+test('a page that opens without sign-in is told at any hour after two passes, and "fixed" needs two sure answers', async () => {
+  const w = rig();
+  let at = NIGHT;
+  const run = async (...answers) => { for (const a of answers) { await w.pass(at += 5 * MIN, { locked: async () => a }); } };
+  await run(true, null, null, null, false);
+  assert.deepEqual(w.take(), [], 'no answer is never an alarm, and one open answer is checked again');
+  await run(false, false);
+  assert.deepEqual(w.take().map((m) => [m.name, m.text]), ['telegram', 'pushover'].map((name) => [name, renderMessage('sign-in:1')]));
+  at = NOON + 24 * 60 * MIN;
+  await run(true, null, true);
+  assert.deepEqual(w.take(), []);
+  await run(true);
+  assert.deepEqual(w.take().map((m) => m.text), [FIXED['sign-in']]);
+});
+
+test('single odd answers from a page that is otherwise healthy never add up, even while the other page is silent', async () => {
+  const w = rig();
+  let at = NIGHT;
+  for (const browser of [false, ...Array(20).fill(true), false]) {
+    await w.pass(at += 5 * MIN, { locked: async (host) => (host.startsWith('browser') ? browser : null) });
+  }
+  assert.deepEqual(w.take(), []);
 });
