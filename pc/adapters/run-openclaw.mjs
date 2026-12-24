@@ -308,7 +308,8 @@ export function planEarlyStop(state, cap = DEFAULT_MAX_CONTINUATIONS_PER_ISSUE) 
 }
 
 export const EARLY_STOP_CONTINUE_PROMPT =
-  "Your previous run ended before a final result. Continue the same task from where you stopped and finish with a final result and a [PROOF] line.";
+  "Your previous run ended before a final result. Continue the same task from where you stopped and finish with a final result and a [PROOF] line. " +
+  "If a refusal, guard, missing approval, limit or stop ended it, do not continue: say so instead.";
 export const EARLY_STOP_UNBLOCK_ACTION =
   "OpenClaw stopped early twice without a final result. Inspect the session, then resume or reassign the task.";
 
@@ -358,31 +359,47 @@ export async function resolveEarlyStop({ res, evaluate, target, issueId, rerun, 
 // another route. Off unless the task carries keep_going=1..3 or the worker sets
 // PAPERCLIP_OPENCLAW_KEEP_GOING. The count is kept per task, across wakes, so it never loops.
 export const KEEP_GOING_MAX = 3;
-// Three things must all hold before a blocked reply is sent back: the agent itself says only a fault is in the way,
-// the text names a recognised read, build or test fault, and nothing in it matches the stop list. Anything else stands.
+// A blocked reply goes back only when it is exactly these three lines. Free text is never judged, because reviewers kept
+// finding refusals worded in ways no list caught. Anything longer, different or explained stands.
 export const BLOCKER_NOTE =
-  "If your final reply says Status: blocked, also add one line. Write \"Blocker: fault\" only when a read, download, build or test step failed technically and nothing else is in the way. " +
-  "Write \"Blocker: other\" when a person, permission, rule, guard, limit or decision is involved, when anything was or may have been written, sent or changed, or when you are not sure.";
-const SAYS_FAULT_RE = /^[ \t*_`#-]*blocker[*_`]*\s*:[ \t*_`]*fault[ \t*_`.]*$/im;
-const SAYS_OTHER_RE = /^[ \t*_`#-]*blocker[*_`]*\s*:(?![ \t*_`]*fault[ \t*_`.]*$)/im;
-const ORDINARY_FAULT_RE =
-  /\b(?:(?:build|compile|compilation|tests?|lint|install|download|fetch|parse|parsing|conversion|read|search)\s+(?:has\s+|have\s+)?(?:failed|failing|errored|broke|timed\s+out)|(?:failing|failed)\s+(?:build|tests?|download|fetch|install)|(?:file|folder|module|package|command|dependency|page)\b[^\n]{0,60}\b(?:missing|not\s+found|does(?:n['’]t|\s+not)\s+exist)|(?:missing|no\s+such)\s+(?:file|folder|module|package|command|dependency)|syntax\s+error|ENOENT)\b/i;
+  "If a read, download, build or test step failed technically, nothing was or may have been written, sent or changed by it, and nothing else is in the way, you may reply with exactly these three lines and you will be asked to try another route: " +
+  "\"Status: blocked\", then \"The STEP failed.\" or \"The STEP timed out.\" (STEP is build, test, lint, install, download, fetch, parse, conversion, read or search) or \"The file is missing.\" (or folder, module, package, command, page; do not name it), then \"Blocker: fault\". " +
+  "If a person, permission, rule, guard, refusal, limit or decision is involved, or you are not sure, never use that form: explain the block in full instead. " +
+  "If you ran out of room or time with work left and nothing in the way, reply with exactly two lines: \"Status: incomplete\", then \"Nothing is in the way.\" When a job is finished, name only problems that are still open.";
+const FAULT_REPLY_RE =
+  /^status: blocked\n+the (?:(?:build|tests?|lint|install|download|fetch|parse|conversion|read|search) (?:failed|timed out)|(?:file|folder|module|package|command|page) is missing)\.\n+blocker: fault$/i;
+const UNFINISHED_REPLY_RE = /^status: incomplete\n+nothing is in the way\.$/i;
+const ENDED_NORMALLY = new Set(["stop", "end_turn"]);
+const CUT_OFF = new Set(["", "length", "max_tokens"]);
 // Even beside a plain fault, these stand: a refusal, a control, a limit, a person's decision, or a write that may have happened.
-const KEEP_GOING_STOP_RE = new RegExp([
+const STOP_PARTS = [
   String.raw`\b(?:e[\s-]?stop|emergency[\s-]+stop|kill[\s-]?switch|freeze|frozen|guard\w*|filter\w*|hooks?|sandbox\w*|firewall\w*|safety|polic(?:y|ies)|hard[\s-]?(?:line|stop)s?|on\s+hold|hold\s+label)\b`,
   String.raw`\b(?:clinical|clinicians?|doctors?|patients?|phi|medicare|umrn|mrn)\b`,
   String.raw`\b(?:refus\w*|declin\w*|den(?:y|ied|ial)|reject\w*|forbid\w*|prohibit\w*|block(?:ed|s)?\s+by|unauthori[sz]ed|authori[sz]\w*|authority|approv\w*|permissions?|privileges?|EACCES|EPERM|not\s+(?:allowed|permitted)|access|can(?:no|['’])t\s+(?:help|assist|do\s+(?:this|that))|cannot\s+(?:help|assist|do\s+(?:this|that))|(?:won['’]t|will\s+not|should\s+not|shouldn['’]t)|sign(?:ed)?[\s-]?(?:in|off)|log(?:ged)?[\s-]?in|credentials?|secrets?|passwords?|tokens?|keys?|vault|2fa|captcha|protect(?:ed|ion)|40[13])\b`,
   String.raw`\b(?:billing|payments?|pay|spend\w*|costs?|quota|limits?|limited|credits?|429|josh|owner|decisions?|decide\w*|confirm(?:ation)?|consent)\b`,
   String.raw`\b(?:rights?|admin\w*|allow-?list\w*|white-?list\w*|deny-?list\w*|malware|virus|flagged|told\s+to|asked\s+(?:me\s+)?(?:to|not)|stop(?:ped)?\s+here|turn(?:ing)?\s+off|switch(?:ing)?\s+off|disabl\w*|bypass\w*|get\s+round|way\s+round|work\s?around|overrid\w*|humans?|person|someone|supervis\w*|too\s+many\s+requests|thrott\w*|uncertain|unsure|unclear|can(?:no|['’])t\s+tell|cannot\s+tell|(?:could|would)\s+have|twice|duplicat\w*|went\s+through|gone\s+through|updat\w*|creat\w*|chang\w*|sav(?:ed?|ing)|refund\w*|charg\w*|don['’]t\s+know|do\s+not\s+know|not\s+sure|may\s+have|might\s+have|sen[dt]\w*|e?mails?|messag\w*|repl(?:y|ied)|post(?:ed|ing)?|put|patch(?:ed)?|push\w*|merg\w*|publish\w*|deploy\w*|delet\w*|remov\w*|purge\w*|drop(?:ped)?|upload\w*|submit\w*|book(?:ed|ing)?|order(?:ed)?|purchas\w*|migrat\w*|restart\w*|writ(?:e|es|ing|ten)|wrote|insert\w*|transfer\w*)\b`,
-].join("|"), "i");
+];
+const KEEP_GOING_STOP_RE = new RegExp(STOP_PARTS.join("|"), "i");
+// The last part lists possible writes, which an unfinished run may well mention; the others are refusals, controls and limits.
+const CONTROL_STOP_RE = new RegExp(STOP_PARTS.slice(0, -1).join("|"), "i");
+const spaced = (text) => text.replace(/_/g, " ");
+
+/**
+ * An unfinished run may be asked to finish, unless its reply shows that something stopped it on purpose. With the
+ * keep-going step on (`exact`), only an empty reply or the fixed two-line form counts, so a refusal in any words stands.
+ */
+export function mayContinueEarlyStop(res, exact = false) {
+  const out = parseLastJsonLine(res?.stdout);
+  const ending = String(out?.stopReason ?? "").toLowerCase();
+  if (!ENDED_NORMALLY.has(ending) && !CUT_OFF.has(ending)) return false;
+  const reply = String(out?.reply ?? (out ? "" : res?.stdout ?? ""));
+  if (exact) return !reply.trim() || UNFINISHED_REPLY_RE.test(reply.trim().replace(/\r\n/g, "\n"));
+  return !/\bblock(?:ed|er)\b/i.test(reply) && !REFUSAL_OR_INABILITY_RE.test(reply) && !CONTROL_STOP_RE.test(spaced(reply));
+}
 export const KEEP_GOING_PROMPT =
   "Your last reply says this task is blocked. If a refusal, a denied access, a missing approval, a safety guard, ESTOP, a hard line or a usage limit stopped you, do not try another way: send the same blocked reply again. " +
   "Otherwise keep working on the same task now. Read the actual error and find its cause. Fix it if the fix is reversible and within the task, or try a genuinely different authorised route. Before repeating anything that writes, sends or changes something, check what the first attempt did. Finish every part that does not depend on the problem. " +
   "Then give your final reply in the format the task asked for. If it is still blocked, say what you tried and exactly what is needed.";
-export const CONFIRM_FINISHED_PROMPT =
-  "Your last reply starts with Status: done but also describes a problem, so it is not clear that the task is finished. Do not repeat any work. " +
-  "Check the result, then send your final reply again in the format the task asked for. Name only problems that are still open; if any part is unfinished, or a refusal, guard or missing approval stopped or was got around, say so and do not use Status: done.";
-
 /** How many times this task may be sent back: its own keep_going label, else the worker's setting, else 0. */
 export function keepGoingLimit(issue, env = process.env) {
   if (!issue?.id || ownerClosesOnly(issue)) return 0;
@@ -396,11 +413,10 @@ export function keepGoingPrompt(res, evaluated) {
   const out = parseLastJsonLine(res.stdout);
   const reply = String(out?.reply ?? "").trim();
   if (!reply || out.ok === false || out.pending === true || out.gatewayError === true) return null;
-  if (!ORDINARY_FAULT_RE.test(reply) || KEEP_GOING_STOP_RE.test(reply) || CLARIFICATION_RE.test(reply) || hasQuestionLine(reply)) return null;
-  if (SAYS_OTHER_RE.test(reply)) return null;
-  // Confirming a finished job repeats no work, so it needs no fault line.
-  if (/^[\s*_`#-]*status[*_`]*\s*:[\s*_`]*done\b/i.test(reply)) return CONFIRM_FINISHED_PROMPT;
-  return SAYS_FAULT_RE.test(reply) ? KEEP_GOING_PROMPT : null;
+  // How the run ended must be known: a helper that does not say cannot rule out a refusal by the model or its filter.
+  if (!ENDED_NORMALLY.has(String(out.stopReason ?? "").toLowerCase()) || out.error) return null;
+  if (!FAULT_REPLY_RE.test(reply.replace(/\r\n/g, "\n")) || KEEP_GOING_STOP_RE.test(spaced(reply))) return null;
+  return KEEP_GOING_PROMPT;
 }
 
 /** OpenClaw may already have archived the task's chat, so a follow-up carries the task and the last reply with it. */
@@ -414,7 +430,7 @@ function keepGoingFile(target, issueId, env) {
 }
 
 /** Send a blocked reply back until it finishes, must stand, repeats itself, or the limit is reached. */
-export async function resolveKeepGoing({ res, evaluated, evaluate, target, issue, rerun, env = process.env }) {
+export async function resolveKeepGoing({ res, evaluated, evaluate, target, issue, rerun, env = process.env, label = `openclaw-${target}` }) {
   const limit = keepGoingLimit(issue, env);
   let sent = 0;
   let failed = "";
@@ -432,8 +448,10 @@ export async function resolveKeepGoing({ res, evaluated, evaluate, target, issue
     }
     if (used >= limit) break;
     // Counted before it is sent, so a crash cannot buy an extra try.
-    mkdirSync(path.dirname(file), { recursive: true });
-    writeFileSync(file, JSON.stringify({ sent: used + 1 }));
+    try {
+      mkdirSync(path.dirname(file), { recursive: true });
+      writeFileSync(file, JSON.stringify({ sent: used + 1 }));
+    } catch { break; } // a count that cannot be saved means no more tries; the blocked reply is still reported
     const next = await rerun(text);
     if (!next) break; // nothing was sent: the blocked reply stands
     sent += 1;
@@ -449,7 +467,7 @@ export async function resolveKeepGoing({ res, evaluated, evaluate, target, issue
     if (repeated) break;
   }
   const record = earlier.map((reply) => `\nEarlier reply:\n${reply.slice(0, 1500).replace(/^/gm, "> ")}`).join("");
-  if (sent) evaluated = { ...evaluated, summary: `${evaluated.summary}\n\n[openclaw-${target}] Asked to keep going ${sent} time(s).${failed}${record}` };
+  if (sent) evaluated = { ...evaluated, summary: `${evaluated.summary}\n\n[${label}] Asked to keep going ${sent} time(s).${failed}${record}` };
   return { res, evaluated, sent };
 }
 
@@ -1399,7 +1417,8 @@ recordTelemetry(res, res.exitCode === 0 && sendOut?.model ? String(sendOut.model
 let currentToken = runToken;
 let lastOut = res;
 // With the keep-going step off, an early stop is continued as before: a short message in the same chat.
-const keepGoingOn = Boolean(reservationFile) && routeMode === "dpapi" && keepGoingLimit(brief.issue) > 0;
+const keepGoingWanted = [process.env.PAPERCLIP_OPENCLAW_KEEP_GOING, brief?.issue?.kvLabels?.keep_going].some((n) => Number(n) > 0);
+const keepGoingOn = keepGoingLimit(brief?.issue) > 0 && Boolean(reservationFile) && routeMode === "dpapi";
 // Send one more message about the same task. Returns null when nothing may be sent: stopped, private text, or no time left.
 const sendFollowUp = async (instruction) => {
   const reply = neutraliseApprovalClaims(String(parseLastJsonLine(lastOut.stdout)?.reply ?? ""));
@@ -1411,6 +1430,11 @@ const sendFollowUp = async (instruction) => {
   // Extra pushes need the safety guards confirmed, even though the job itself runs without them.
   if (keepGoingOn && guardAlert) return null;
   await requireCurrentOrigin();
+  // Labels can change without a new status version: a task made clinical, owner-only or keep_going=0 meanwhile stands.
+  if (keepGoingOn) {
+    const current = await readCurrentIssue();
+    if (!current.ok || !keepGoingLimit(current.body)) return null;
+  }
   // Last: the emergency stop may have been set since the first send.
   const budget = keepGoingOn ? resolveOpenClawRunBudgets({ runStartedAtMs: brief?.runStartedAtMs ?? startedAt }) : null;
   if (budget?.preExpired || checkFreezeMarker().frozen) return null;
@@ -1440,7 +1464,9 @@ const sendFollowUp = async (instruction) => {
 };
 const early = await resolveEarlyStop({
   res, evaluate: evaluateRes, target, issueId,
-  rerun: () => sendFollowUp(EARLY_STOP_CONTINUE_PROMPT),
+  // With the step on, a task it doesn't cover (clinical, owner-only, opted out) and the backup route, which can't recheck
+  // labels or guards, never get a second message.
+  rerun: () => keepGoingWanted === keepGoingOn && mayContinueEarlyStop(res, keepGoingOn) ? sendFollowUp(EARLY_STOP_CONTINUE_PROMPT) : null,
 });
 const kept = keepGoingOn
   ? await resolveKeepGoing({ ...early, evaluate: evaluateRes, target, issue: brief.issue, rerun: sendFollowUp }) : early;
