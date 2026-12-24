@@ -4,7 +4,7 @@
 // nothing needs a restart. Undo: delete that file.
 
 import { randomUUID } from "node:crypto";
-import { existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -41,7 +41,7 @@ export function agentsBrowserRequest(issue, idFile = DEVICE_ID_FILE) {
 export function agentsBrowserPreamble(deviceId) {
   return [
     "This job uses the shared Agents browser, a separate Edge window signed in for agents. Rules for this run:",
-    `- First list the connected browsers and select device ${deviceId}. Every other browser call is refused until then. If it is missing or can't be selected, stop and report that. Never use another browser: it may be Josh's own.`,
+    `- First list the connected browsers and select device ${deviceId}. Every other browser call is refused until then, and after a failed call, so select it again when told to. If it is missing or can't be selected, stop and report that. Never use another browser: it may be Josh's own.`,
     "- Work only in tabs you open, and close them when you finish. Other agents may be using the same window.",
     `- Never open these sites or their subdomains: ${OFF_LIMITS_SITES.join(", ")}. The same goes for any other bank, webmail or password manager.`,
     "- Never type a password or code, sign in or out, accept a consent screen, pay, or save a password. If a site asks for a sign-in, stop and report which site.",
@@ -68,8 +68,15 @@ function namesOffLimitsSite(value) {
     texts.some((text) => new RegExp(`(?<![a-z0-9-])${site.replaceAll(".", "\\.")}(?!\\.?[a-z0-9-])`, "i").test(text)));
 }
 
-// Why this browser call must be refused, or "" to let it through.
-export function browserCallRefusal(call, deviceId, selected) {
+// If the selected window closes, Claude Code may pick another connected browser without saying so. A call for a tab from
+// the old window should fail there, but one that names no tab would work, so that needs a selection made moments ago.
+const FRESH_MS = 30_000;
+const namesItsTab = (tool, input) => tool === "browser_batch"
+  ? Array.isArray(input?.actions) && input.actions.length > 0 && input.actions.every((action) => action?.input?.tabId !== undefined)
+  : input?.tabId !== undefined;
+
+// Why this browser call must be refused, or "" to let it through. selectedAgo: milliseconds since the selection, or null.
+export function browserCallRefusal(call, deviceId, selectedAgo) {
   const name = String(call?.tool_name || "");
   if (!name.startsWith(TOOL_PREFIX)) return "";
   const tool = name.slice(TOOL_PREFIX.length);
@@ -78,42 +85,57 @@ export function browserCallRefusal(call, deviceId, selected) {
     return String(call.tool_input?.deviceId || "").toLowerCase() === deviceId
       ? "" : `Only the Agents browser (${deviceId}) may be selected. If it is not connected, stop and report that.`;
   }
-  if (tool === "switch_browser" || (tool === "browser_batch" && PICKS_BROWSER.test(JSON.stringify(call.tool_input ?? "")))) {
+  if (PICKS_BROWSER.test(tool + JSON.stringify(call.tool_input ?? ""))) {
     return "This job may not change browser.";
   }
-  if (!selected) return `Select the Agents browser first: select_browser with deviceId ${deviceId}. If that fails, stop and report it.`;
+  if (selectedAgo === null || (selectedAgo > FRESH_MS && !namesItsTab(tool, call.tool_input))) return `Select the Agents browser first, then repeat this call: select_browser with deviceId ${deviceId}. If that fails, stop and report it.`;
   const site = namesOffLimitsSite(call.tool_input);
   return site ? `${site} is off limits in the Agents browser. Stop and report that.` : "";
 }
 
-// Settings for one run: Claude Code asks this file before every browser call, and tells it when the browser was selected.
-// A failed selection is an error, which never reaches PostToolUse, so it can't count as selected.
+// Whether the selection still stands after a call. Some failures come back as ordinary text, so only Claude Code's own
+// confirmation naming this browser counts as selected, and any sign of a lost browser ends it.
+export function selectionAfter(call, deviceId, selected) {
+  if (call.hook_event_name !== "PostToolUse") return false;
+  const reply = JSON.stringify(call.tool_response ?? "");
+  if (call.tool_name === `${TOOL_PREFIX}select_browser`) {
+    return new RegExp(`selected browser\\b.*deviceid ${deviceId}`, "i").test(reply);
+  }
+  return selected && !/not connected|disconnected|no (?:connected )?(?:browser|chrome extension)|"is_?error":true/i.test(reply);
+}
+
+// Settings for one run: Claude Code runs this file before and after every browser call.
 export function agentsBrowserRun(deviceId) {
   const stateFile = path.join(tmpdir(), `agents-browser-${randomUUID()}.ok`);
   const quoted = [process.execPath, fileURLToPath(import.meta.url), deviceId, stateFile].map((part) => `"${part.replaceAll("\\", "/")}"`);
   const hook = (matcher, extra) => [{ matcher, hooks: [{ type: "command", shell: "bash", command: quoted.join(" "), timeout: 20, ...extra }] }];
   const settings = { disableAllHooks: false, hooks: {
     PreToolUse: hook(`${TOOL_PREFIX}.*`, { onFailure: "block" }), // a check that crashes or times out refuses the call too
-    PostToolUse: hook(`${TOOL_PREFIX}select_browser`),
+    PostToolUse: hook(`${TOOL_PREFIX}.*`),
+    PostToolUseFailure: hook(`${TOOL_PREFIX}.*`),
   } };
   return { args: ["--chrome", "--settings", JSON.stringify(settings)], cleanUp: () => rmSync(stateFile, { force: true }) };
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  // Exit code 2 refuses the call. Any fault here must refuse too.
+  // Exit code 2 refuses the call. Any fault here must refuse too, and forget the selection.
+  const [deviceId, stateFile] = process.argv.slice(2);
   try {
-    const [deviceId, stateFile] = process.argv.slice(2);
     if (!DEVICE_ID.test(deviceId || "") || !stateFile) throw new Error("bad set-up");
     const call = JSON.parse(readFileSync(0, "utf8"));
-    const refusal = browserCallRefusal(call, deviceId.toLowerCase(), existsSync(stateFile));
-    if (call.hook_event_name === "PostToolUse") {
-      if (!refusal && call.tool_name === `${TOOL_PREFIX}select_browser`) writeFileSync(stateFile, "selected");
-    } else if (call.hook_event_name !== "PreToolUse") throw new Error("unexpected event");
-    else if (refusal) {
-      process.stderr.write(refusal);
-      process.exitCode = 2;
-    } else if (call.tool_name === `${TOOL_PREFIX}select_browser`) rmSync(stateFile, { force: true });
+    const selecting = call.tool_name === `${TOOL_PREFIX}select_browser`;
+    const selectedAt = statSync(stateFile, { throwIfNoEntry: false })?.mtimeMs;
+    if (call.hook_event_name === "PreToolUse") {
+      const refusal = browserCallRefusal(call, deviceId.toLowerCase(), selectedAt === undefined ? null : Date.now() - selectedAt);
+      if (refusal) {
+        process.stderr.write(refusal);
+        process.exitCode = 2;
+      } else if (selecting) rmSync(stateFile, { force: true });
+    } else if (!["PostToolUse", "PostToolUseFailure"].includes(call.hook_event_name)) throw new Error("unexpected event");
+    else if (!selectionAfter(call, deviceId.toLowerCase(), selectedAt !== undefined)) rmSync(stateFile, { force: true });
+    else if (selecting) writeFileSync(stateFile, "selected");
   } catch (error) {
+    if (stateFile) rmSync(stateFile, { force: true });
     process.stderr.write(`Agents browser check failed, so the call was refused: ${error.message}`);
     process.exitCode = 2;
   }
