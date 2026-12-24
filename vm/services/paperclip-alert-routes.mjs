@@ -2,7 +2,8 @@
 // Alert routes watch: stage 1 of the alert plan (Josh, 22 Dec 2026).
 //
 // Every 5 minutes: check the disks, the emergency stop and worker key expiry, test both routes to Josh's phone without
-// sending anything, send fixed messages when something changes, then ping an outside watcher.
+// sending anything, look at the hub and the tool gateway from outside Cloudflare, send fixed messages when something
+// changes, then ping an outside watcher.
 //
 // Read-only by design. It reads no tasks, starts nothing and repairs nothing. It keeps running while
 // the emergency stop is on, because the sweeper and its outside ping do not.
@@ -33,6 +34,22 @@ export const DISKS = [
   { id: 'main-disk', path: '/', limitsGb: [2, 1], clearGb: 2.3 },
 ];
 
+// Public pages that need no key. The hub's page is the one the emergency stop is read from, so a hub that is up but
+// can't read its own stop counts as a fault too.
+export const SITES = [
+  { id: 'hub', host: 'edge.joshsimpson.me', reqPath: '/api/estop/state', good: (json) => typeof json?.stopped === 'boolean' && json.corrupt === false },
+  { id: 'tool-gateway', host: 'mcp.joshsimpson.me', reqPath: '/health', good: (json) => json?.ok === true },
+];
+
+// Private pages that must always meet Cloudflare's sign-in page first.
+export const LOCKED = ['hub.joshsimpson.me', 'browser.joshsimpson.me'];
+
+/** true = sign-in is asked for, false = the page opened or went somewhere else without it, null = can't tell. */
+export function asksForSignIn({ status, location }) {
+  if (status >= 300 && status < 400) return Boolean(URL.parse(String(location ?? ''))?.hostname.endsWith('.cloudflareaccess.com'));
+  return status >= 200 && status < 300 ? false : null; // an error page or no answer proves nothing about the sign-in
+}
+
 /** level: amber = Telegram in the daytime; red = both routes in the daytime; now = both routes at any hour. */
 export const MESSAGES = {
   'data-disk:1': ['amber', 'AMBER: The server data disk is getting low, under 2 GB free.',
@@ -50,6 +67,12 @@ export const MESSAGES = {
   'stop:1': ['now', 'RED: The emergency stop is on. Agents on the server have stopped.',
     'No agent work or repairs will run on the server. The stop also turns on by itself if the server loses the hub.',
     `Open the hub and decide whether to clear it: ${HUB}`],
+  'hub:1': ['red', 'RED: The hub is not answering, so its emergency stop button may not work.',
+    'Agents on the server stop by themselves if this lasts more than 10 minutes. Other agents may keep going.', 'Ask Claude in the main chat to check the hub now.'],
+  'tool-gateway:1': ['amber', 'AMBER: The tool gateway is not answering.',
+    'Agents may not be able to use your mail, library or other tools.', 'Nothing yet. Ask Claude in the main chat to check it.'],
+  'sign-in:1': ['now', 'RED: A private page opened without asking for sign-in.',
+    'Someone else may be able to open the hub or your PC browser page.', 'Ask Claude in the main chat to check the sign-in now.'],
   'worker-key:1': ['amber', 'AMBER: A worker key runs out within 14 days, or has already run out.',
     'The PC or server worker can no longer take jobs once its key runs out.', 'Ask Claude in the main chat to renew the worker key, or retire it if it has been replaced.'],
   'worker-key-check:1': ['amber', 'AMBER: The server cannot read when its worker keys run out.',
@@ -66,6 +89,9 @@ export const FIXED = {
   'main-disk': 'FIXED: The server main disk has enough space again.',
   'disk-check': 'FIXED: The server can read its disk space again.',
   stop: 'FIXED: The emergency stop is off.',
+  hub: 'FIXED: The hub is answering again.',
+  'tool-gateway': 'FIXED: The tool gateway is answering again.',
+  'sign-in': 'FIXED: The private pages ask for sign-in again.',
   'worker-key': 'FIXED: No worker key is close to running out.',
   'worker-key-check': 'FIXED: The server can read when its worker keys run out.',
   telegram: 'FIXED: Telegram is taking alerts from the server again.',
@@ -80,12 +106,12 @@ export function renderMessage(key) {
   return `${headline}\nWhat it means: ${means}\nYou need to: ${need}\nNext: you will get one message when this is fixed.`;
 }
 
-/** One HTTPS call. Resolves { ok, status, json }; never throws and never exposes the address, which can hold a key. */
+/** One HTTPS call. Resolves { ok, status, location, json }; never throws and never exposes the address, which can hold a key. */
 export function httpsCall({ host, method = 'GET', reqPath, json, timeoutMs = 15_000, headers = {} }) {
   return new Promise((resolve) => {
     const body = json === undefined ? null : JSON.stringify(json);
-    // family 4: the server has no IPv6 route.
-    const req = https.request({ hostname: host, family: 4, method, path: reqPath, timeout: timeoutMs,
+    // family 4: the server has no IPv6 route. The signal limits the whole call; `timeout` alone lets a slow trickle run on.
+    const req = https.request({ hostname: host, family: 4, method, path: reqPath, timeout: timeoutMs, signal: AbortSignal.timeout(timeoutMs),
       headers: body === null ? headers : { ...headers, 'content-type': 'application/json; charset=utf-8', 'content-length': Buffer.byteLength(body) } },
     (res) => {
       let text = '';
@@ -95,7 +121,7 @@ export function httpsCall({ host, method = 'GET', reqPath, json, timeoutMs = 15_
       res.on('end', () => {
         let parsed = null;
         try { parsed = JSON.parse(text); } catch { /* not JSON */ }
-        resolve({ ok: res.statusCode >= 200 && res.statusCode < 300, status: res.statusCode, json: parsed });
+        resolve({ ok: res.statusCode >= 200 && res.statusCode < 300, status: res.statusCode, location: res.headers.location, json: parsed });
       });
     });
     req.on('timeout', () => req.destroy(new Error('timeout')));
@@ -247,19 +273,21 @@ export function loadState(file) {
     const saved = JSON.parse(readFileSync(file, 'utf8'));
     if (!saved || typeof saved !== 'object' || Array.isArray(saved)) return emptyState();
     const base = emptyState();
-    return { ...base, ...saved, faults: { ...saved.faults, ...saved.keyFaults }, lastDailyTest: { ...base.lastDailyTest, ...saved.lastDailyTest } };
+    return { ...base, ...saved, faults: { ...saved.faults, ...saved.keyFaults, ...saved.siteFaults }, lastDailyTest: { ...base.lastDailyTest, ...saved.lastDailyTest } };
   } catch {
     return emptyState();
   }
 }
 
-/** Key faults are kept apart, so putting back a version of this job that has no wording for them can't stop its alerts. */
+/** Key and site faults are kept apart, so putting back a version of this job that has no wording for them can't stop its alerts. */
 export function saveState(file, state) {
   mkdirSync(path.dirname(file), { recursive: true });
   const tmp = `${file}.tmp`;
   const isKey = ([id]) => id.startsWith('worker-key');
+  const isSite = ([id]) => id === 'sign-in' || SITES.some((site) => site.id === id);
   const all = Object.entries(state.faults);
-  const saved = { ...state, faults: Object.fromEntries(all.filter((f) => !isKey(f))), keyFaults: Object.fromEntries(all.filter(isKey)) };
+  const saved = { ...state, faults: Object.fromEntries(all.filter((f) => !isKey(f) && !isSite(f))), keyFaults: Object.fromEntries(all.filter(isKey)),
+    siteFaults: Object.fromEntries(all.filter(isSite)) };
   writeFileSync(tmp, JSON.stringify(saved), { mode: 0o600 });
   renameSync(tmp, file);
 }
@@ -280,7 +308,9 @@ export async function runPass({
   disks = DISKS,
   freeGb = async (dir) => { const s = await statfs(dir); return (Number(s.bavail) * Number(s.bsize)) / GB; },
   estop = () => readEstop(),
+  siteUp = async (site) => { const r = await httpsCall({ ...site, timeoutMs: 10_000, headers: { 'user-agent': 'paperclip-alert-routes' } }); return r.ok && site.good(r.json); },
   workerKeys = new WorkerKeyStore(env.PAPERCLIP_WORKER_KEYS_FILE || undefined),
+  locked = async (host) => asksForSignIn(await httpsCall({ host, reqPath: '/', timeoutMs: 10_000, headers: { 'user-agent': 'paperclip-alert-routes' } })),
   telegram = telegramRoute(env),
   pushover = pushoverRoute(env),
   ping = async (address, suffix) => (await httpsCall({ host: address.host, reqPath: `${address.reqPath}${suffix}`, timeoutMs: 10_000 })).ok,
@@ -361,7 +391,20 @@ export async function runPass({
   // While the warning is open, remember every date he was told, so one that drops out and returns isn't sent twice.
   // The second clean pass forgets them, as the warning is then over.
   if (due.length || !unsure) state.keysDue = keyFault && (due.length || keyFault.clear + 1 < PASSES_BEFORE_CLEAR) ? [...new Set([...(state.keysDue ?? []), ...due])] : due;
-  for (const name of ['telegram', 'pushover', 'disk-check', 'worker-key-check']) {
+  await Promise.all(SITES.map(async (site) => {
+    state.fails[site.id] = await siteUp(site).catch(() => false) ? 0 : (state.fails[site.id] ?? 0) + 1;
+  }));
+  const signIn = await Promise.all(LOCKED.map((host) => locked(host).catch(() => null)));
+  // Counted for each page, so single odd answers from two pages, or far apart, can't add up to a night alarm.
+  const opened = LOCKED.map((host, i) => {
+    const key = `open:${host}`;
+    if (signIn[i] !== null) state.fails[key] = signIn[i] ? 0 : (state.fails[key] ?? 0) + 1;
+    return signIn[i] === false && state.fails[key] >= FAILS_BEFORE_ALERT;
+  });
+  if (opened.includes(true)) levels['sign-in'] = 1;
+  else if (signIn.every(Boolean)) levels['sign-in'] = 0;
+  else notClear('sign-in'); // unknown is not an alarm, and never "fixed"
+  for (const name of ['telegram', 'pushover', 'disk-check', 'worker-key-check', ...SITES.map((site) => site.id)]) {
     if (state.fails[name] >= FAILS_BEFORE_ALERT) levels[name] = 1;
     else if (state.fails[name] === 0) levels[name] = 0;
     else notClear(name); // one failure is not yet an alert, and it is not proof of a fix either
