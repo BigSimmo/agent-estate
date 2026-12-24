@@ -122,6 +122,16 @@ class NudgeTests(unittest.TestCase):
             self.assertIn("cannot use simulated state", gated.stderr)
 
 
+class ApiClientTests(unittest.TestCase):
+    def test_sends_its_own_client_name(self):
+        with patch.dict(os.environ, {"PAPERCLIP_API_KEY": "synthetic"}), patch.object(nudge_live, "build_opener") as opener:
+            opener.return_value.open.side_effect = TimeoutError
+            with self.assertRaises(RuntimeError):
+                nudge_live.api_client()("GET", "/agents")
+        request = opener.return_value.open.call_args.args[0]
+        self.assertEqual(request.get_header("User-agent"), "estate-registry")
+
+
 class LiveNudgeTests(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
