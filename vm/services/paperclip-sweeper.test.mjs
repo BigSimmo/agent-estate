@@ -1,3 +1,5 @@
+import { WorkerKeyStore } from './paperclip-ops-common.mjs';
+import { keyExpiryWarnings } from './paperclip-sweeper.mjs';
 import { DEFAULT_CONTINUATION_WINDOW_MS, DEFAULT_MAX_CONTINUATIONS_PER_ISSUE, resolveMaxContinuationsPerIssue, countRecentIssueRuns } from './paperclip-sweeper.mjs';
 import { runBoardCadence } from './paperclip-sweeper.mjs';
 
@@ -4690,4 +4692,75 @@ test('review handover: the sweeper moves an opted-in job, and the older router l
   assert.equal(later.reviewHandover.moved[0].to, 'openclaw-cloud');
   assert.equal(m.issue().assigneeAgentId, 'id-openclaw-cloud');
   assert.equal(m.reviewerName(), 'openclaw-cloud');
+});
+
+test('worker keys: warned at 14, 7, 3 and 1 days and once when run out, without showing key details', async (t) => {
+  const { options } = await mockSweep(t, { '/api/companies/company/issues': [] });
+  const DAY = 86_400_000;
+  const start = options.nowMs;
+  const file = join(mkdtempSync(join(tmpdir(), 'keys-')), 'worker-keys.json');
+  const sha = 'a'.repeat(64);
+  const save = async (keys) => writeFileSync(file, JSON.stringify({ keys }));
+  const key = (days, over = {}) => ({ id: 'synthetic-id', sha256: sha, agent: '*', expiresAt: new Date(start + days * DAY).toISOString(), ...over });
+  const sent = [];
+  let works = true;
+  const sweep = async (days, extra = {}) => {
+    sent.length = 0;
+    const report = await sweepOnce({ ...options, automationCheck: false, taskHygieneCheck: false, keyWarning: 'on',
+      workerKeys: new WorkerKeyStore(file), nowMs: start + days * DAY,
+      notify: (text) => { if (text.startsWith('🔑')) sent.push(text); return { sent: works }; }, ...extra });
+    return report.keyWarnings;
+  };
+  await save([key(20), key(1, { revoked: true, agent: 'gone' })]);
+  assert.deepEqual(await sweep(0), { read: true, lines: [] });
+  works = false; // not sent: tried again on the next sweep
+  await sweep(7);
+  works = true;
+  await sweep(7);
+  assert.equal(sent.length, 1);
+  assert.match(sent[0], /PC worker key runs out at 2027-01-01 13:20 Perth, in 13 day/);
+  assert.doesNotMatch(sent[0], /synthetic-id|aaaa/);
+  await sweep(8);
+  assert.equal(sent.length, 0);
+  for (const day of [13, 17, 19, 20]) {
+    await sweep(day);
+    assert.equal(sent.length, 1, `day ${day}`);
+    await sweep(day);
+    assert.equal(sent.length, 0, `day ${day} again`);
+  }
+  // Quiet hours hold the message; a dry run and the off switch send nothing.
+  await save([key(30, { agent: 'cloud-seat', profile: 'cloud' })]);
+  await sweep(20 + 9 / 24);
+  assert.equal(sent.length, 0);
+  assert.equal((await sweep(21, { dryRun: true })).lines.length, 1);
+  assert.equal(await sweep(21, { keyWarning: 'off' }), undefined);
+  assert.equal(sent.length, 0);
+  await sweep(21);
+  assert.match(sent[0], /cloud worker \(cloud-seat\) key/);
+  // An unreadable list is said once, and again only after it has been readable.
+  writeFileSync(file, '{broken');
+  await sweep(22);
+  assert.match(sent[0], /can no longer be read/);
+  await sweep(22);
+  assert.equal(sent.length, 0);
+  await save([key(90)]);
+  await sweep(22);
+  writeFileSync(file, '{broken');
+  await sweep(22);
+  assert.equal(sent.length, 1);
+});
+
+test('worker keys: a replaced key is quiet once it has run out, and a key with no date is said once', () => {
+  const now = Date.parse('2027-01-10T06:00:00Z');
+  const store = (keys) => ({ keys, loadError: null, hasKeys: () => keys.length > 0 });
+  const old = { agent: '*', expiresAt: '2027-01-10T05:00:00Z' };
+  const renewed = { agent: '*', expiresAt: '2027-04-10T05:00:00Z' };
+  assert.equal(keyExpiryWarnings(store([old]), {}, now).lines.length, 1);
+  assert.deepEqual(keyExpiryWarnings(store([old, renewed]), {}, now).lines, []);
+  assert.equal(keyExpiryWarnings(store([old, { ...renewed, profile: 'cloud' }]), {}, now).lines.length, 1);
+  assert.equal(keyExpiryWarnings(store([old, renewed]), {}, now - 2 * 86_400_000).lines.length, 1);
+  const undated = keyExpiryWarnings(store([{ agent: '*' }]), {}, now);
+  assert.equal(undated.lines.length, 1);
+  assert.deepEqual(keyExpiryWarnings(store([{ agent: '*' }]), undated.next, now).lines, []);
+  assert.deepEqual(keyExpiryWarnings(store([]), {}, now), { lines: [], next: { seen: false, sent: {}, unreadable: false } });
 });

@@ -14,7 +14,7 @@ import https from 'node:https';
 import fs from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { commentsSinceCheckout, findStoredAssigneeProof, hasStalledClosure, latestHumanStatusChange, ownerClosesOnly, ownerMarks, readEstop, storedAssigneeProofRefusal, takenFromOwner } from './paperclip-ops-common.mjs';
+import { commentsSinceCheckout, findStoredAssigneeProof, hasStalledClosure, latestHumanStatusChange, ownerClosesOnly, ownerMarks, readEstop, storedAssigneeProofRefusal, takenFromOwner, WorkerKeyStore } from './paperclip-ops-common.mjs';
 import { redactForStoreSend } from './paperclip-phi.mjs';
 import { reconcileShadow } from './paperclip-shadow.mjs';
 import { completeCheckOverdue, DEFAULT_CHECK_INTERVAL_MS, DEFAULT_REGISTER_PATH, ensureHubOpen, loadRegister, parseDocKeys, resolveRegister, runAutomationCheck, STALE_TITLE_PREFIX } from './paperclip-automation-checker.mjs';
@@ -672,6 +672,46 @@ export function suggestOwnersForUnownedTasks(issues, agentsById, deferredProject
       : { id: issue.id, suggested: null, reason: 'no_available_agent' });
   }
   return suggestions;
+}
+
+const KEY_WARNING_DAYS = [14, 7, 3, 1, 0];
+
+/**
+ * Worker sign-in keys that are close to running out, each reported once at 14, 7, 3 and 1 days and once when it has run out.
+ * Reads seat names and expiry dates only: no key, hash or id is returned. `next` is the saved memory, `lines` what is new.
+ */
+export function keyExpiryWarnings(store, prev = {}, nowMs = Date.now()) {
+  const next = { seen: false, sent: {} };
+  const lines = [];
+  const seenBefore = Boolean(prev.seen);
+  if (!store.hasKeys() || store.loadError) {
+    // Only a file that could be read before is worth an alert: say so once, until it can be read again.
+    if (seenBefore && !prev.unreadable) lines.push('The list of Paperclip worker keys can no longer be read, so their end dates are not being watched.');
+    return { lines, next: { seen: seenBefore, sent: prev.sent || {}, unreadable: seenBefore } };
+  }
+  next.seen = true;
+  const live = store.keys.filter((k) => !k.revoked)
+    .map((k) => ({ seat: `${k.profile === 'cloud' ? 'cloud' : 'PC'} worker${k.agent && k.agent !== '*' ? ` (${k.agent})` : ''}`, exp: Date.parse(k.expiresAt || '') }));
+  for (const { seat, exp } of live) {
+    const id = `${seat}|${exp}`;
+    if (!Number.isFinite(exp)) {
+      if (!prev.sent?.[id]) lines.push(`The ${seat} key has no end date, so Paperclip refuses it.`);
+      next.sent[id] = 'no-date';
+      continue;
+    }
+    const stage = KEY_WARNING_DAYS.findLast((days) => exp - nowMs <= days * DAY_MS);
+    if (stage === undefined) continue;
+    // A key that has run out needs nothing once the same seat has a longer-lived one. Before then it may still be in use.
+    if (stage === 0 && live.some((o) => o.seat === seat && o.exp > nowMs)) continue;
+    next.sent[id] = stage;
+    if (prev.sent?.[id] !== undefined && prev.sent[id] <= stage) continue;
+    const at = toAwstParts(exp);
+    const when = `${at.dateStr} ${String(at.hour).padStart(2, '0')}:${String(at.minute).padStart(2, '0')} Perth`;
+    lines.push(stage === 0
+      ? `The ${seat} key ran out at ${when}. Jobs that use it have stopped.`
+      : `The ${seat} key runs out at ${when}, in ${Math.ceil((exp - nowMs) / DAY_MS)} day(s). Jobs that use it stop then.`);
+  }
+  return { lines, next };
 }
 
 export function formatEscalationAlert(items) {
@@ -3476,6 +3516,22 @@ export async function sweepOnce(options = {}) {
       const r = await notify(text);
       report.notified[report.notified.length - 1].result = r;
       if (r.sent) state.pendingNotify = [];
+    }
+  }
+
+  // 2d-bis. Worker keys close to running out. Off with PAPERCLIP_KEY_WARNING=off. Never fails the sweep.
+  if ((options.keyWarning ?? process.env.PAPERCLIP_KEY_WARNING) !== 'off') {
+    try {
+      const { lines, next } = keyExpiryWarnings(options.workerKeys ?? new WorkerKeyStore(), state.keyWarnings, nowMs);
+      report.keyWarnings = { read: next.seen && !next.unreadable, lines };
+      if (!dryRun && !lines.length) state.keyWarnings = next;
+      else if (!dryRun && !isQuietHoursAWST(nowMs)) {
+        const r = await notify(`🔑 Paperclip keys\n${lines.join('\n')}\nAsk Claude in the Paperclip thread to renew it.`);
+        report.notified.push({ kind: 'key_warning', result: r });
+        if (r.sent) state.keyWarnings = next; // not sent: the next sweep tries again
+      }
+    } catch {
+      report.keyWarnings = { read: false, lines: [], error: true };
     }
   }
 
