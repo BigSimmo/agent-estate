@@ -1,4 +1,5 @@
-// Stateless, text-only answer through a paid model API (Gemini for antigravity, xAI for grok-bot).
+// Stateless, text-only answer through a paid model API (Gemini for antigravity, xAI for grok-bot,
+// Anthropic for claude-cli).
 // No tools are offered, nothing is stored, and a monthly call cap is reserved before every call.
 // Exit codes follow the host: 0 answered (one JSON line), 75 limited (cap reached or 429),
 // 77 signed out (no key yet, or the key is refused), anything else failed.
@@ -23,6 +24,9 @@ const INSTRUCTIONS = [
 export const PROVIDERS = Object.freeze({
   gemini: Object.freeze({ model: 'gemini-3.8-flash', monthlyCalls: 500 }),
   xai: Object.freeze({ model: 'grok-4.3', monthlyCalls: 800 }),
+  // Sonnet 5.6 at US$2/US$10 per million tokens (claude.com/pricing, 24 Dec 2026). Extended thinking
+  // is never requested, so there are no hidden reasoning tokens: about US$0.013 a worst-case call.
+  anthropic: Object.freeze({ model: 'claude-sonnet-5-6', monthlyCalls: 700 }),
 })
 
 export class Exit extends Error {
@@ -39,6 +43,19 @@ function request(provider, key, text) {
         systemInstruction: { parts: [{ text: INSTRUCTIONS }] },
         contents: [{ role: 'user', parts: [{ text }] }],
         generationConfig: { maxOutputTokens: MAX_OUTPUT_TOKENS, candidateCount: 1 },
+      },
+    }
+  }
+  if (provider === 'anthropic') {
+    return {
+      url: 'https://api.anthropic.com/v1/messages',
+      headers: { 'content-type': 'application/json', 'x-api-key': key, 'anthropic-version': '2023-06-01' },
+      body: {
+        model,
+        system: INSTRUCTIONS,
+        messages: [{ role: 'user', content: text }],
+        max_tokens: MAX_OUTPUT_TOKENS,
+        stream: false,
       },
     }
   }
@@ -62,6 +79,14 @@ function extract(provider, data) {
       throw new Exit(1, 'unexpected reply')
     }
     return parts.filter(p => !p.thought).map(p => p.text).join('')
+  }
+  if (provider === 'anthropic') {
+    const blocks = data?.content
+    if (data?.type !== 'message' || data?.stop_reason === 'tool_use' || !Array.isArray(blocks) || !blocks.length
+      || blocks.some(b => !b || b.type !== 'text' || typeof b.text !== 'string')) {
+      throw new Exit(1, 'unexpected reply')
+    }
+    return blocks.map(b => b.text).join('')
   }
   const message = data?.choices?.[0]?.message
   if (!message || typeof message.content !== 'string' || !(message.tool_calls == null || (Array.isArray(message.tool_calls) && message.tool_calls.length === 0)) || message.function_call != null) {

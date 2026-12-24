@@ -51,6 +51,8 @@ export const AGENT_DISPLAY_NAMES = Object.freeze({
 // openclaw-local has no runtime of its own (openclaw.cmd wraps the cloud gateway), so it is
 // answered by OpenClaw Cloud and says so. antigravity and grok-bot answer through a stateless
 // paid API call (api-answer.mjs) that refuses with 'signed out' until Josh's key exists.
+// claude-cli answers the same way through the Anthropic API, never the Claude Code CLI, because
+// built-in CLI mods keep running under --safe-mode and disableAllHooks (Josh's card, 24 Dec 2026).
 export const SAFE_WAKE_RECIPES = Object.freeze({
   'openclaw-cloud': 'openclaw',
   'openclaw-local': 'openclaw',
@@ -58,12 +60,12 @@ export const SAFE_WAKE_RECIPES = Object.freeze({
   codex: 'hermes',
   antigravity: 'gemini',
   'grok-bot': 'xai',
+  'claude-cli': 'anthropic',
 })
 
 export const SAFE_WAKE_AGENTS = Object.freeze(Object.keys(SAFE_WAKE_RECIPES))
 
 export const UNSAFE_WAKE_REASONS = Object.freeze({
-  'claude-cli': 'blocked: candidate recipe (claude-answer.mjs) unverified live; managed settings/built-in MCP still apply and --bare disables OAuth',
   dot: 'blocked: no local Dot CLI or isolated wake transport on this account',
   'hermes-cloud': 'blocked: lives on the cloud VM; needs its own tool-free route (see README), never the PC model under its name',
 })
@@ -95,6 +97,7 @@ export const ANSWER_LABELS = Object.freeze({
   'openclaw-local': '[OpenClaw Local, answered by OpenClaw Cloud, text only] ',
   antigravity: '[Antigravity, answered by the Gemini API, text only] ',
   'grok-bot': '[Grok Bot, answered by the xAI Grok API, text only] ',
+  'claude-cli': '[Claude, answered by the Anthropic API, text only] ',
 })
 
 export function answerLabel(id) {
