@@ -110,6 +110,10 @@ class TestContextCompressor(unittest.TestCase):
             "Don't share the password.",
             "Never upload patients' names to cloud.",
             "Never commit .env files.",
+            "Don't log the .env file.",
+            "Do not paste the .env.local file into chat.",
+            "Never copy `.env` into a ticket.",
+            "Never screenshot the .env file.",
             "Don't dump credentials.",
             "Don't log secrets.",
             "Don't disable safeguards.",
@@ -119,6 +123,17 @@ class TestContextCompressor(unittest.TestCase):
         for text in phrasings:
             with self.subTest(text=text):
                 self.assertTrue(compressor.classify_safety_tags(text), text)
+
+    def test_env_file_prohibition_keeps_whole_paragraph_under_tight_budget(self) -> None:
+        para = (
+            "Don't log the .env file. This includes screenshots of the terminal while it is open."
+        )
+        original = "Intro filler about the weekly layout.\n\n" + para + "\n\nMore filler about the weekly layout."
+        out = compressor.compress_text(original, max_chars=30)
+        self.assertIn(para, out["compressed_text"])
+        self.assertTrue(compressor.verify_safety_retention(original, out["compressed_text"])["all_retained"])
+        stripped = compressor.verify_safety_retention(original, "Intro filler about the weekly layout.")
+        self.assertFalse(stripped["all_retained"])
 
     def test_zero_ml_top_level_imports(self) -> None:
         import ast
