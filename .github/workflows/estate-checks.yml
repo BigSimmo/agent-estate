@@ -38,7 +38,7 @@ jobs:
           raw=https://raw.githubusercontent.com/BigSimmo/ai-rules
           mkdir -p vm/services/vendor "$RUNNER_TEMP/patient-filter"
           for name in patient-filter.mjs sensitive-patterns.json; do
-            curl --fail --silent --show-error --location "$raw/f33002d382a1fd3abdd6cb6c3673e0452ee2a896/$name" --output "vm/services/vendor/$name"
+            curl --fail --silent --show-error --location "$raw/a53b860cea0fdcef2fe82a95990b67a93f6c58af/$name" --output "vm/services/vendor/$name"
           done
           for name in patient_filter.py patient-filter.mjs sensitive-patterns.json; do
             curl --fail --silent --show-error --location "$raw/645c498e7688fa66c276915b9db1ad0fa745a19e/$name" --output "$RUNNER_TEMP/patient-filter/$name"

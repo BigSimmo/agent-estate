@@ -45,6 +45,8 @@
     { "file": "pc/scripts/test-switchboard-reader.cs", "reason": "C# test program for Windows; no automatic check builds or runs it yet. Run it on the PC before a Switchboard install." },
     { "file": "pc/scripts/test-switchboard-runtime.cs", "reason": "C# test program for Windows; no automatic check builds or runs it yet. Run it on the PC before a Switchboard install." },
     { "file": "pc/scripts/test-switchboard-send.cs", "reason": "C# test program for Windows; no automatic check builds or runs it yet. Run it on the PC before a Switchboard install." },
-    { "file": "pc/scripts/test-switchboard-stop-pipe.cs", "reason": "C# test program for Windows; no automatic check builds or runs it yet. Run it on the PC before a Switchboard install." }
+    { "file": "pc/scripts/test-switchboard-stop-pipe.cs", "reason": "C# test program for Windows; no automatic check builds or runs it yet. Run it on the PC before a Switchboard install." },
+    { "file": "pc/scripts/heavy-queue/test-install-heavy-queue.ps1", "reason": "Started on Windows by pc/scripts/heavy-queue/heavy-queue.test.mjs, which runs in the Windows check." },
+    { "file": "pc/scripts/heavy-queue/test-real-scheduler.ps1", "reason": "Started on Windows by pc/scripts/heavy-queue/heavy-queue.test.mjs, which runs in the Windows check." }
   ]
 }
