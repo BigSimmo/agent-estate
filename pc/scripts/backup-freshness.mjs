@@ -27,6 +27,17 @@ export function proofSources(value, config = sources) {
 export const verdictNotes = results => results.map(result =>
   `::notice title=backup-verdict::${result.source} ${result.verdict ?? result.status} newest=${result.newestAt ?? 'none'}`);
 
+// A source nobody could check must not look like a good one.
+export const skipNotes = results => results.filter(result => result.status.startsWith('skipped')).map(result =>
+  `::warning title=backup-not-checked::${result.source} was not checked (${result.reason ?? result.status}). Its age is unknown.`);
+
+// The run is red when a backup is stale, a check failed, or nothing at all was checked.
+export function exitCodeFor(results) {
+  if (results.some(result => result.status === 'error' || result.verdict === 'stale')) return 1;
+  const active = results.filter(result => result.status !== 'retired');
+  return active.length && active.every(result => result.status.startsWith('skipped')) ? 1 : 0;
+}
+
 const sha256 = value => createHash('sha256').update(value).digest('hex');
 const hmac = (key, value) => createHmac('sha256', key).update(value).digest();
 const emptyPayloadHash = sha256('');
@@ -238,11 +249,6 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   });
   console.log(JSON.stringify(results, null, 2));
   for (const note of verdictNotes(results)) console.log(note);
-  const skipped = results.filter(result => result.status === 'skipped: no token');
-  const checked = results.some(result => result.status === 'fresh' || result.status === 'stale');
-  if (skipped.length && !checked) {
-    console.error('No active backup source checked: skipped: no token');
-    process.exitCode = 1;
-  }
-  if (results.some(result => result.status === 'error')) process.exitCode = 1;
+  for (const note of skipNotes(results)) console.log(note);
+  process.exitCode = exitCodeFor(results);
 }

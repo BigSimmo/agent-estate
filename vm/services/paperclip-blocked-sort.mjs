@@ -328,7 +328,9 @@ export async function runBlockedSortUndo({ report, call, apply, writerKey, estop
       : fresh.status !== row.to ? 'issue_changed' : isLocked(fresh) ? 'issue_locked'
       : row.to === 'todo' ? handsOff(fresh, nowMs) : null;
     if (why) { hold(why); continue; }
-    const res = await call('PATCH', route, { status: row.from, ...(row.unblockDescriptor ? { unblockDescriptor: row.unblockDescriptor } : {}) }).catch(() => null);
+    const res = await call('PATCH', route, { status: row.from,
+      // Paperclip refuses to block a task that names no reason.
+      unblockDescriptor: row.unblockDescriptor ?? { owner: 'board', action: 'Put back to blocked by the sweeper undo.' } }).catch(() => null);
     if (!ok(res)) { out.failures.push({ issueId: row.id, reason: res ? `HTTP ${res.statusCode}` : 'request failed' }); continue; }
     state.blockedSort.reopen = state.blockedSort.reopen.filter((r) => r !== row);
     out.done.push({ issueId: row.id, to: row.from });

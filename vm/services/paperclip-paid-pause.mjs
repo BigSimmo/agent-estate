@@ -3,7 +3,7 @@
 // PAPERCLIP_PAID_PAUSE: off (default), report (lists what it would hold), on, release (gives back every held task). Paid means labelled paid=true, or given to an
 // agent named in PAPERCLIP_PAID_AGENTS. The cap is the spend meter's own (spendCapAud); this never changes it.
 // The amount used is month-to-date spend, never the forecast. A reading with a service missing counts only when it already reaches the cap.
-// Undo: set the switch to release for one sweep, then off. (Off alone leaves held tasks blocked.)
+// Undo: set the switch to release until a sweep reports nothing left to restore (20 a sweep), then off. (Off alone leaves held tasks blocked.)
 import { inNightWindow, isPaidTask, paidAgentNames } from './paperclip-discipline.mjs';
 import { fullList, handsOff, isLive, isLocked, kvOf } from './paperclip-recovery-guards.mjs';
 import { collectSpend, spendCapAud, spendPeriod } from './paperclip-spend-meter.mjs';

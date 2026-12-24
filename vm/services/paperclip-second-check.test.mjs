@@ -271,6 +271,13 @@ test('the record is saved before the check job is made, and a job we have no rec
   assert.equal(b.writes.length, 1);
 });
 
+test('an older check job handed back by the server is not taken as the new one', async (t) => {
+  const old = { id: 'old', status: 'todo', title: 'Second check of JOSA-1', assigneeAgentId: 'a2', updatedAt: iso(-1), kvLabels: { kind: 'second-check', checks: 'i1', completion: '1', checker: 'a2' } };
+  const b = board(t, [job(), old], { onCall: (m) => (m === 'POST' ? { statusCode: 200, json: old } : null) });
+  assert.deepEqual(reasons(await b.sweep()), ['create_returned_another_job']);
+  assert.deepEqual(b.state.secondCheck.checks, {});
+});
+
 test('at most three new checks in one sweep', async (t) => {
   const b = board(t, [1, 2, 3, 4, 5].map((n) => job(n)));
   const out = await b.sweep();

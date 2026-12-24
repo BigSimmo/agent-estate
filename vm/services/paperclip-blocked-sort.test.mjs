@@ -122,6 +122,8 @@ test('planted duplicate and cleared task are acted on, others untouched, and und
   await runBlockedSortUndo({ report, call: ctx.call, apply: true, writerKey: 'k', estopFile: noStop, state, readLeases: async () => [], nowMs: NOW });
   assert.equal(w.db.get(ready.id).status, 'blocked');
   assert.equal(w.db.get(dup.id).status, 'blocked');
+  assert.ok(w.db.get(ready.id).unblockDescriptor.action); // Paperclip refuses blocked without a reason
+  assert.equal(w.db.get(dup.id).unblockDescriptor.action, 'x');
   assert.equal(state.blockedSort.reopen.length, 0);
 });
 

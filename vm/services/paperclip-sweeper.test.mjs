@@ -1,5 +1,5 @@
 import { WorkerKeyStore } from './paperclip-ops-common.mjs';
-import { keyExpiryWarnings, noProofComment } from './paperclip-sweeper.mjs';
+import { keyExpiryWarnings, noProofComment, openclawGuardNotice } from './paperclip-sweeper.mjs';
 import { DEFAULT_CONTINUATION_WINDOW_MS, DEFAULT_MAX_CONTINUATIONS_PER_ISSUE, resolveMaxContinuationsPerIssue, countRecentIssueRuns } from './paperclip-sweeper.mjs';
 import { runBoardCadence } from './paperclip-sweeper.mjs';
 
@@ -4811,4 +4811,100 @@ test('worker keys: a replaced key is quiet once it has run out, and a key with n
   assert.equal(undated.lines.length, 1);
   assert.deepEqual(keyExpiryWarnings(store([{ agent: '*' }]), undated.next, now).lines, []);
   assert.deepEqual(keyExpiryWarnings(store([]), {}, now), { lines: [], next: { seen: false, sent: {}, unreadable: false } });
+});
+
+test('OpenClaw guards: one message per outage, one when it clears, and the next outage is told again', async (t) => {
+  const { options } = await mockSweep(t, { '/api/companies/company/issues': [] });
+  const MIN = 60_000;
+  const noon = Date.parse('2026-12-24T04:00:00Z'); // 12:00 Perth
+  const iso = (min) => new Date(noon + min * MIN).toISOString();
+  const file = join(mkdtempSync(join(tmpdir(), 'guards-')), 'openclaw-guards.json');
+  const missing = (...names) => `OpenClaw is running without its safety guard(s): ${names.join(', ')}.`;
+  const unsure = "Could not confirm that OpenClaw's safety guards are loaded.";
+  const save = (alert, since, at) => writeFileSync(file, JSON.stringify({ alert, since: iso(since), at: iso(at) }));
+  const sent = [];
+  let works = true;
+  const sweep = async (min, extra = {}) => {
+    sent.length = 0;
+    const report = await sweepOnce({ ...options, automationCheck: false, taskHygieneCheck: false, keyWarning: 'off', openclawGuardsFile: file,
+      nowMs: noon + min * MIN, notify: (text) => { if (text.startsWith('🛡️')) sent.push(text); return { sent: works }; }, ...extra });
+    return report.openclawGuards;
+  };
+  assert.deepEqual(await sweep(0), { read: false, reason: 'ENOENT' });
+  save(null, 0, 0);
+  assert.deepEqual(await sweep(1), { read: true, state: 'ok', checkedAt: iso(0) });
+  assert.equal(sent.length, 0);
+
+  save(missing('vital-path-guard'), 5, 5);
+  assert.equal((await sweep(10, { dryRun: true })).state, 'vital-path-guard');
+  assert.equal(await sweep(10, { openclawGuardAlert: 'off' }), undefined);
+  assert.equal(sent.length, 0);
+  works = false; // not sent: tried again on the next sweep
+  await sweep(10);
+  works = true;
+  await sweep(10);
+  assert.deepEqual(sent, ['🛡️ OpenClaw is running without a safety guard (vital-path-guard) since 12:05 pm Perth. Jobs are still running. Last checked 12:05 pm Perth.']);
+  // More jobs, a slow moment and a damaged file in the same outage stay quiet.
+  for (const [alert, since, at] of [[missing('vital-path-guard'), 5, 30], [unsure, 40, 60], [missing('vital-path-guard'), 65, 70]]) {
+    save(alert, since, at);
+    await sweep(at + 1);
+    assert.equal(sent.length, 0);
+  }
+  writeFileSync(file, '{broken');
+  assert.deepEqual(await sweep(75), { read: false, reason: 'damaged' });
+  assert.equal(sent.length, 0);
+  save(missing('vital-path-guard', 'shared-guard'), 80, 80); // a second guard drops out
+  await sweep(81);
+  assert.match(sent[0], /without safety guards \(vital-path-guard, shared-guard\) since 1:20 pm/);
+  save(null, 90, 90);
+  await sweep(91);
+  assert.deepEqual(sent, ["🛡️ OpenClaw's safety guards were all loaded at the last check, 1:30 pm Perth."]);
+  await sweep(95);
+  assert.equal(sent.length, 0);
+
+  save(missing('vital-path-guard'), 100, 100);
+  await sweep(101);
+  assert.match(sent[0], /since 1:40 pm Perth/);
+  save(null, 110, 110);
+  await sweep(10 * 60); // 22:00: quiet hours hold it
+  assert.equal(sent.length, 0);
+  await sweep(20 * 60); // 08:00 the next day
+  assert.match(sent[0], /all loaded at the last check, 1:50 pm on 2026-12-24 Perth/);
+});
+
+test('OpenClaw guards: a single slow check is quiet, a lasting one is told, and an old result is not called current', () => {
+  const file = join(mkdtempSync(join(tmpdir(), 'guards-')), 'openclaw-guards.json');
+  const noon = Date.parse('2026-12-24T04:00:00Z');
+  const at = (min) => new Date(noon + min * 60_000).toISOString();
+  const unsure = "Could not confirm that OpenClaw's safety guards are loaded.";
+  const look = (saved, prev, min) => {
+    writeFileSync(file, JSON.stringify(saved));
+    return openclawGuardNotice(file, prev, noon + min * 60_000);
+  };
+  // One slow check, however often it is read, and two jobs in the same slow moment.
+  let seen = look({ alert: unsure, since: at(0), at: at(0) }, {}, 1);
+  assert.equal(seen.text, null);
+  seen = look({ alert: unsure, since: at(0), at: at(0) }, seen.next, 60);
+  assert.equal(seen.text, null);
+  assert.equal(look({ alert: unsure, since: at(0), at: at(0.1) }, {}, 1).text, null);
+  // A later check agrees, or checks 15 minutes apart agree.
+  const told = look({ alert: unsure, since: at(0), at: at(5) }, seen.next, 61);
+  assert.match(told.text, /^Could not confirm .* since 12:00 pm Perth\. OpenClaw may be slow or unreachable\. Jobs are still running/);
+  assert.match(look({ alert: unsure, since: at(0), at: at(15) }, {}, 16).text, /^Could not confirm/);
+  assert.equal(look({ alert: unsure, since: at(0), at: at(20) }, told.next, 62).text, null);
+  // A guard then named as missing is new. A good check in between starts the wait again.
+  const missing = 'OpenClaw is running without its safety guard(s): shared-guard, Not Safe!.';
+  assert.match(look({ alert: missing, since: at(30), at: at(30) }, told.next, 62).text, /a safety guard \(shared-guard\)/);
+  assert.equal(look({ alert: unsure, since: at(40), at: at(40) }, seen.next, 41).text, null);
+  const stale = look({ alert: missing, since: at(30), at: at(30) }, {}, 26 * 60).text;
+  assert.match(stale, /^OpenClaw was running without .* from 12:30 pm on 2026-12-24 Perth\. No job has checked since/);
+  assert.doesNotMatch(stale, /still running/);
+  for (const bad of [null, [], { alert: 5, since: at(0), at: at(0) }, { alert: missing, since: 'x', at: at(0) }]) {
+    assert.deepEqual(look(bad, told.next, 1), { report: { read: false, reason: 'damaged' }, text: null, next: told.next });
+  }
+});
+
+test('OpenClaw guards: the printed report says whether the saved check was read', () => {
+  const source = readFileSync(new URL('./paperclip-sweeper.mjs', import.meta.url), 'utf8');
+  assert.match(source, /console\.log\(`\[paperclip-sweeper\] \$\{JSON\.stringify\(\{ dryRun[^\n]*openclawGuards: r\.openclawGuards/);
 });

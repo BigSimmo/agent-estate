@@ -1,0 +1,15 @@
+{
+  "tasks": [
+    "AI_Setup_Backups_Drive_Sync",
+    "Clinical_RAG_Monthly_Drive_Check",
+    "ColabHub-WALaw-Weekly",
+    "Estate_Codex_Store_Compact",
+    "Estate_Maintain_Agent_Stores",
+    "Estate_Monthly_Stress_Drill",
+    "Estate weekly Drive copy",
+    "Estate weekly unpushed-work backup",
+    "File-tidy weekly sync check",
+    "OpenClaw BrowserNode Daily Backup",
+    "Ward Flow offsite backup"
+  ]
+}
