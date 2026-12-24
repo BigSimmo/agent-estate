@@ -1417,8 +1417,8 @@ recordTelemetry(res, res.exitCode === 0 && sendOut?.model ? String(sendOut.model
 let currentToken = runToken;
 let lastOut = res;
 // With the keep-going step off, an early stop is continued as before: a short message in the same chat.
-const keepGoingWanted = keepGoingLimit(brief.issue) > 0;
-const keepGoingOn = keepGoingWanted && Boolean(reservationFile) && routeMode === "dpapi";
+const keepGoingWanted = [process.env.PAPERCLIP_OPENCLAW_KEEP_GOING, brief?.issue?.kvLabels?.keep_going].some((n) => Number(n) > 0);
+const keepGoingOn = keepGoingLimit(brief?.issue) > 0 && Boolean(reservationFile) && routeMode === "dpapi";
 // Send one more message about the same task. Returns null when nothing may be sent: stopped, private text, or no time left.
 const sendFollowUp = async (instruction) => {
   const reply = neutraliseApprovalClaims(String(parseLastJsonLine(lastOut.stdout)?.reply ?? ""));
@@ -1464,7 +1464,8 @@ const sendFollowUp = async (instruction) => {
 };
 const early = await resolveEarlyStop({
   res, evaluate: evaluateRes, target, issueId,
-  // The backup route can't recheck labels or guards, so with the step on it never sends a second message.
+  // With the step on, a task it doesn't cover (clinical, owner-only, opted out) and the backup route, which can't recheck
+  // labels or guards, never get a second message.
   rerun: () => keepGoingWanted === keepGoingOn && mayContinueEarlyStop(res, keepGoingOn) ? sendFollowUp(EARLY_STOP_CONTINUE_PROMPT) : null,
 });
 const kept = keepGoingOn

@@ -79,7 +79,7 @@ async function setup(t) {
   const calls = () => (existsSync(log) ? readFileSync(log, "utf8").trim().split("\n").map((l) => JSON.parse(l)) : []);
   // Each wake is a new Paperclip run, which holds the task while it works.
   // When a monitor fires, Paperclip keeps its note and marks it triggered (seen on a real parked task, 23 Dec 2026).
-  const wake = async (runId, { ready = false, agent = "agent", change, script = [], relabel } = {}) => {
+  const wake = async (runId, { ready = false, agent = "agent", change, script = [], relabel, setting = "0" } = {}) => {
     if (issue.executionState) issue.executionState.monitor.status = "triggered";
     change?.(issue);
     relabelAfterSend = relabel;
@@ -91,7 +91,7 @@ async function setup(t) {
         PAPERCLIP_AGENT_ID: agent, PAPERCLIP_RUN_ID: runId, PAPERCLIP_TASK_ID: "issue-1", PAPERCLIP_WAKE_REASON: "issue_monitor_due",
         PAPERCLIP_RUN_STARTED_AT: new Date().toISOString(), PAPERCLIP_OPENCLAW_PENDING_DIR: path.join(dir, "pending"),
         PAPERCLIP_BRIDGE_TELEMETRY_LOG: path.join(dir, "telemetry.jsonl"), PAPERCLIP_SKIP_APPROVAL_NOTIFY: "1",
-        HERMES_FREEZE_DIR: path.join(dir, "freeze"), OPENCLAW_DEVICE_KEY_FILE: key, OPENCLAW_CLOUD_TOKEN_FILE: key,
+        HERMES_FREEZE_DIR: path.join(dir, "freeze"), PAPERCLIP_OPENCLAW_KEEP_GOING: setting, OPENCLAW_DEVICE_KEY_FILE: key, OPENCLAW_CLOUD_TOKEN_FILE: key,
       },
     });
     let out = "";
@@ -214,4 +214,16 @@ test("a task made clinical while it runs is not sent back", opts, async (t) => {
   const s = await allowed(t);
   const out = await s.wake("run-1", { script: [BLOCKED, FINISHED], relabel: { keep_going: "2", lane: "clinical" } });
   assert.equal(s.calls().length, 1, out);
+});
+
+test("with the step on for the worker, a task it does not cover gets no second message", opts, async (t) => {
+  for (const [kvLabels, setting, sends] of [
+    [{ lane: "clinical" }, "2", 1], [{ owner_only: "true" }, "2", 1], [{ keep_going: "0" }, "2", 1],
+    [{ lane: "clinical", keep_going: "2" }, "0", 1], [{}, "0", 2],
+  ]) for (const reply of [EARLY, "Status: incomplete\nThe operator pressed pause."]) {
+    const s = await setup(t);
+    s.issue.kvLabels = kvLabels;
+    const out = await s.wake("run-1", { script: [reply, FINISHED], setting });
+    assert.equal(s.calls().length, sends, `${JSON.stringify(kvLabels)} ${setting}: ${out}`);
+  }
 });
