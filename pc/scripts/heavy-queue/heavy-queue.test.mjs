@@ -146,3 +146,9 @@ for (const shell of shells) {
     assert.equal(p.status, 0, p.stdout + p.stderr);
   });
 }
+
+// The real Task Scheduler, only on a throwaway build machine: one made-up task that is never started, then removed.
+test('Windows: a real task joins the queue and comes back unchanged', { skip: !WIN || !process.env.GITHUB_ACTIONS }, () => {
+  const p = spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', path.join(HERE, 'test-real-scheduler.ps1')], { encoding: 'utf8', timeout: 100_000 });
+  assert.equal(p.status, 0, p.stdout + p.stderr);
+});

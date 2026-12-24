@@ -1,7 +1,7 @@
 # Puts chosen heavy scheduled tasks behind the one-at-a-time queue. See README.md.
 #   (no switch)  preview: says what would change and why any task is left alone. Changes nothing.
 #   -Apply       backs up each task, then changes only its action and its time limit.
-#   -Undo        puts every changed task back from its backup.
+#   -Undo        puts back every changed task's own command and time limit.
 # Tasks that run as administrator, as another account, or while signed out are never touched: the queue's files can be
 # edited without administrator rights, so an administrator task must not run them.
 [CmdletBinding()]
@@ -14,6 +14,8 @@ param(
   [int]$MaxWaitMinutes = 120
 )
 $ErrorActionPreference = 'Stop'
+# The scheduler commands live in a module, which does not always follow the line above.
+$PSDefaultParameterValues = @{ '*-ScheduledTask*:ErrorAction' = 'Stop' }
 if ($Apply -and $Undo) { throw 'Use -Apply or -Undo, not both.' }
 $here = Split-Path -Parent $MyInvocation.MyCommand.Path
 if (-not $ListPath) { $ListPath = Join-Path $here 'heavy-tasks.json' }
@@ -54,9 +56,13 @@ if ($Undo) {
     if (-not $task) { "GONE     $($job.name): the task no longer exists, nothing to undo"; continue }
     if (-not (Test-Queued @($task.Actions)[0])) { "SKIPPED  $($job.name): changed since, so left as it is"; continue }
     try {
-      $wasOff = [string]$task.State -eq 'Disabled'
-      Register-ScheduledTask -TaskPath $job.taskPath -TaskName $job.name -Xml (Get-Content -LiteralPath $job.backup -Raw -Encoding UTF8) -Force | Out-Null
-      if ($wasOff) { Disable-ScheduledTask -TaskPath $job.taskPath -TaskName $job.name | Out-Null }
+      # Only the action and time limit go back, so later changes to the schedule or other settings are kept.
+      $a = @{ Execute = $job.exe }
+      if ($job.arguments) { $a.Argument = $job.arguments }
+      if ($job.cwd) { $a.WorkingDirectory = $job.cwd }
+      $task.Settings.ExecutionTimeLimit = $job.limit
+      Set-ScheduledTask -TaskPath $job.taskPath -TaskName $job.name -Action (New-ScheduledTaskAction @a) -Settings $task.Settings | Out-Null
+      if (Test-Queued @((Get-ScheduledTask -TaskPath $job.taskPath -TaskName $job.name).Actions)[0]) { throw 'the change did not take' }
       "RESTORED $($job.name)"
     } catch { $left += $job; "FAILED   $($job.name): $($_.Exception.Message)" }
   }
@@ -88,13 +94,15 @@ foreach ($task in $plan) {
   $jobs = @(Read-Jobs | Where-Object { $_.id -ne $id })
   $backup = Join-Path $backupDir ("{0}-{1}.xml" -f $id, (Get-Date -Format 'yyyyMMdd-HHmmss'))
   try {
-    [IO.File]::WriteAllText($backup, (Export-ScheduledTask -TaskPath $task.TaskPath -TaskName $task.TaskName), $utf8)
+    $xml = [string](Export-ScheduledTask -TaskPath $task.TaskPath -TaskName $task.TaskName)
+    if (-not $xml.Trim()) { throw 'the backup came back empty' }
+    [IO.File]::WriteAllText($backup, $xml, $utf8)
     # The job keeps its own time limit, counted from when it starts. The task's limit also has to cover the wait.
     $limit = [string]$task.Settings.ExecutionTimeLimit
     $limitMin = if ($limit -and $limit -ne 'PT0S') { [int][Math]::Ceiling([Xml.XmlConvert]::ToTimeSpan($limit).TotalMinutes) } else { 0 }
     $entry = [ordered]@{
       id = $id; name = $task.TaskName; taskPath = $task.TaskPath; exe = [string]$old.Execute; arguments = [string]$old.Arguments
-      cwd = [string]$old.WorkingDirectory; limitMin = $limitMin; backup = $backup
+      cwd = [string]$old.WorkingDirectory; limitMin = $limitMin; limit = $limit; backup = $backup
     }
     Save-Jobs ($jobs + [pscustomobject]$entry)
     $new = New-ScheduledTaskAction -Execute $wscript -Argument ('//B //Nologo "{0}" "{1}" "{2}"' -f (Join-Path $InstallDir 'run-hidden.vbs'), $NodeExe, $id)

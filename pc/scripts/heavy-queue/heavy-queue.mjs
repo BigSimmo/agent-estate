@@ -157,5 +157,9 @@ async function main(argv) {
 }
 
 if (process.argv[1] && fs.realpathSync(process.argv[1]) === fs.realpathSync(fileURLToPath(import.meta.url))) {
-  main(process.argv.slice(2)).then((c) => { process.exitCode = c; }, (e) => { console.error(e.message); process.exitCode = 2; });
+  main(process.argv.slice(2)).then((c) => { process.exitCode = c; }, (e) => {
+    log(settings().dir, `not run: ${e.code || e.name}. Command: ${process.argv.slice(2, 5).join(' ').slice(0, 120)}`);
+    console.error(e.message);
+    process.exitCode = 2;
+  });
 }
