@@ -297,6 +297,33 @@ def call_read_with_retry(state, method, params, timeout_s=25.0, attempts=2):
     return {"ok": False, "error": last_err}
 
 
+# OpenClaw only logs a plugin that fails to load and then carries on without it, so a missing guard is
+# otherwise silent. The gateway's own plugin list is the evidence: "active" means loaded in this process.
+REQUIRED_GUARDS = ("josh-estop-guard", "vital-path-guard", "shared-guard")
+
+
+def guard_check(state):
+    """Return {"guardsOk", "guardsMissing"}; guardsOk is None when the gateway gave no usable plugin list."""
+    resp = call_read_with_retry(state, "plugins.list", {}, timeout_s=25.0, attempts=3)
+    payload = resp.get("payload") if isinstance(resp, dict) and resp.get("ok") else None
+    plugins = payload.get("plugins") if isinstance(payload, dict) else None
+    if not isinstance(plugins, list):
+        return {"guardsOk": None, "guardsMissing": []}
+    states = {}
+    for plugin in plugins:
+        if isinstance(plugin, dict) and plugin.get("id") in REQUIRED_GUARDS:
+            runtime = plugin.get("runtime")
+            states.setdefault(plugin["id"], []).append(runtime.get("state") if isinstance(runtime, dict) else None)
+    missing = [guard for guard in REQUIRED_GUARDS if states.get(guard) != ["active"]]
+    return {"guardsOk": not missing, "guardsMissing": missing}
+
+
+def guard_error(check):
+    if check["guardsOk"] is None:
+        return "could not confirm that OpenClaw's safety guards are loaded; nothing was sent"
+    return f"OpenClaw safety guards not loaded: {', '.join(check['guardsMissing'])}; nothing was sent"
+
+
 WAIT_HISTORY_LIMIT = 100
 # A run that has produced nothing new for longer than the longest single tool call (2 h exec
 # limit) plus margin is treated as gone, even when the gateway cannot report a restart.
@@ -687,8 +714,8 @@ def record_session_choice(path, slug):
 
 def main():
     args = sys.argv[1:]
-    if not args or args[0] not in ("send", "history", "wait"):
-        emit({"ok": False, "error": 'usage: send "<text>" [--from name] [--session name] [--wait s] [--token t] | history --session name | wait --session name --token t [--wait s]'}, 1)
+    if not args or args[0] not in ("send", "history", "wait", "guards"):
+        emit({"ok": False, "error": 'usage: send "<text>" [--from name] [--session name] [--wait s] [--token t] | history --session name | wait --session name --token t [--wait s] | guards'}, 1)
 
     mode = args[0]
     from_slug = safe_name(get_opt(args, "--from", "pc")) or "pc"
@@ -708,6 +735,11 @@ def main():
         features = hello.get("features") if isinstance(hello, dict) else None
         methods = features.get("methods") if isinstance(features, dict) else None
         state["agent_wait"] = isinstance(methods, list) and "agent.wait" in methods
+
+        if mode == "guards":
+            check = guard_check(state)
+            ok = check["guardsOk"] is True
+            emit({"ok": ok, **check, **({} if ok else {"error": guard_error(check)})}, 0 if ok else 1, state["redact"])
 
         if mode == "history":
             limit = max(1, min(parse_int(get_opt(args, "--limit", "6"), 6), 100))
@@ -746,6 +778,12 @@ def main():
         task_text = args[1] if len(args) > 1 else ""
         if not task_text or task_text.startswith("--"):
             emit({"ok": False, "sessionKey": session_key, "error": "no task text"}, 1, state["redact"])
+
+        # Checked on the sending connection too: a restart since the adapter's check, and any other caller of this helper.
+        check = guard_check(state)
+        if check["guardsOk"] is not True:
+            emit({"ok": False, "sessionKey": session_key, "status": "blocked", "notSent": True, **check,
+                  "error": guard_error(check)}, 1, state["redact"])
 
         wait_s = max(10, min(parse_int(get_opt(args, "--wait", "180"), 180), 780))
         token = safe_name(get_opt(args, "--token", "")) or uuid.uuid4().hex[:16]
