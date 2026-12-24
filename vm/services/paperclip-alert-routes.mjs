@@ -174,6 +174,12 @@ export function pushoverRoute(env, call = httpsCall) {
   };
 }
 
+/** Pushover and the outside watcher are optional. Half a Pushover pair counts as set up, and so as broken. */
+export const optionalSetUp = (env) => ({
+  pushover: Boolean(env.PUSHOVER_APP_TOKEN || env.PUSHOVER_USER_KEY),
+  watcher: Boolean(env.HEALTHCHECKS_ALERT_ROUTES_PING_URL),
+});
+
 export function watcherAddress(value) {
   const url = URL.parse(String(value ?? ''));
   if (!url || url.protocol !== 'https:' || url.host !== 'hc-ping.com' || url.username || url.password) return null;
@@ -312,7 +318,7 @@ export async function runPass({
   workerKeys = new WorkerKeyStore(env.PAPERCLIP_WORKER_KEYS_FILE || undefined),
   locked = async (host) => asksForSignIn(await httpsCall({ host, reqPath: '/', timeoutMs: 10_000, headers: { 'user-agent': 'paperclip-alert-routes' } })),
   telegram = telegramRoute(env),
-  pushover = pushoverRoute(env),
+  pushover,
   ping = async (address, suffix) => (await httpsCall({ host: address.host, reqPath: `${address.reqPath}${suffix}`, timeoutMs: 10_000 })).ok,
   hold = (category, at) => shouldHold(category, at),
   choices = () => fetchChoices(env, nowMs),
@@ -322,7 +328,12 @@ export async function runPass({
 } = {}) {
   const state = loadState(stateFile);
   const address = watcherAddress(env.HEALTHCHECKS_ALERT_ROUTES_PING_URL);
-  const routes = { telegram, pushover };
+  // One that was set up before and is now missing is a fault, not a choice, so remember which were seen.
+  const found = optionalSetUp(env);
+  state.setUp = { pushover: Boolean(pushover) || found.pushover || state.setUp?.pushover === true, watcher: found.watcher || state.setUp?.watcher === true };
+  const routes = { telegram, ...(state.setUp.pushover ? { pushover: pushover ?? pushoverRoute(env) } : {}) };
+  if (!state.setUp.pushover) log('Not set up: Pushover. Alerts go by Telegram only, so nothing arrives if Telegram fails.');
+  if (!state.setUp.watcher) log('Not set up: the outside watcher (Healthchecks). Nobody is told if this server dies.');
 
   // Without a saved memory every pass would send the same message again. Send nothing and let the outside
   // watcher raise it once.
@@ -340,7 +351,7 @@ export async function runPass({
   state.choices = (await choices().catch(() => null)) ?? state.choices ?? {};
 
   // 1. Test both routes.
-  const up = {};
+  const up = { telegram: false, pushover: null }; // null = not set up
   for (const [name, route] of Object.entries(routes)) {
     let good = await route.probe();
     // A route that refused a real message has to pass a real (silent) test before it counts as working again.
@@ -404,13 +415,13 @@ export async function runPass({
   if (opened.includes(true)) levels['sign-in'] = 1;
   else if (signIn.every(Boolean)) levels['sign-in'] = 0;
   else notClear('sign-in'); // unknown is not an alarm, and never "fixed"
-  for (const name of ['telegram', 'pushover', 'disk-check', 'worker-key-check', ...SITES.map((site) => site.id)]) {
+  for (const name of [...Object.keys(routes), 'disk-check', 'worker-key-check', ...SITES.map((site) => site.id)]) {
     if (state.fails[name] >= FAILS_BEFORE_ALERT) levels[name] = 1;
     else if (state.fails[name] === 0) levels[name] = 0;
     else notClear(name); // one failure is not yet an alert, and it is not proof of a fix either
   }
   levels.stop = estop().active ? 1 : 0;
-  levels.watcher = !address || (state.fails.watcher ?? 0) >= FAILS_BEFORE_ALERT ? 1 : 0;
+  levels.watcher = (!address && state.setUp.watcher) || (state.fails.watcher ?? 0) >= FAILS_BEFORE_ALERT ? 1 : 0;
   if (state.fails.watcher) notClear('watcher');
 
   // 3. Update open faults.
@@ -449,8 +460,11 @@ export async function runPass({
   for (const [id, fault] of Object.entries(state.faults)) {
     const key = `${id}:${fault.level}`;
     if (!fault.fixed && (fault.level <= fault.sentLevel || fault.clear > 0)) continue; // improved or clearing: stay quiet
-    const { level, order, needed, wait } = plan(id, fault, state.choices[id], nowMs, hold);
-    if (wait) continue;
+    const planned = plan(id, fault, state.choices[id], nowMs, hold);
+    if (planned.wait) continue;
+    const { level } = planned;
+    const order = planned.order.filter((name) => routes[name]);
+    const needed = Math.min(planned.needed, order.length);
     const text = fault.fixed ? FIXED[id] : renderMessage(key);
     const oneIsEnough = needed === 1;
     for (const name of order) {
@@ -469,7 +483,7 @@ export async function runPass({
       if (oneIsEnough) break;
     }
     if (dryRun) continue;
-    const delivered = ['telegram', 'pushover'].filter((name) => fault.routes[name]).length;
+    const delivered = Object.keys(routes).filter((name) => fault.routes[name]).length;
     if (delivered >= needed) {
       if (fault.fixed) delete state.faults[id];
       else fault.sentLevel = fault.level;
@@ -493,9 +507,9 @@ export async function runPass({
   return report;
 }
 
-/** One loud test on both routes, only at a time Josh chose. */
-export async function loudTest({ env = process.env, telegram = telegramRoute(env), pushover = pushoverRoute(env) } = {}) {
-  return { telegram: await telegram.send(LOUD_TEST_TEXT, 'now'), pushover: await pushover.send(LOUD_TEST_TEXT, 'now') };
+/** One loud test on each route that is set up, only at a time Josh chose. */
+export async function loudTest({ env = process.env, telegram = telegramRoute(env), pushover = optionalSetUp(env).pushover ? pushoverRoute(env) : null } = {}) {
+  return { telegram: await telegram.send(LOUD_TEST_TEXT, 'now'), pushover: pushover && await pushover.send(LOUD_TEST_TEXT, 'now') };
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
@@ -507,7 +521,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   } else if (args[0] === '--loud-test') {
     const result = await loudTest();
     console.log(JSON.stringify({ event: 'alert_routes_loud_test', ...result }));
-    if (!result.telegram || !result.pushover) process.exitCode = 1;
+    if (!result.telegram || result.pushover === false) process.exitCode = 1;
   } else {
     await runPass({ dryRun: args[0] === '--dry-run' });
   }

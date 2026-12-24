@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Installs the alert routes job on the Paperclip server. Run as root: bash -s <check|install|verify|block-telegram|unblock-telegram|undo>
-# Holds no secrets. /etc/paperclip/alert-routes.env must already exist (see docs/alert-routes.md).
+# Holds no secrets. Telegram must already be set up. Pushover and Healthchecks are optional (see docs/alert-routes.md).
 set -euo pipefail
 SHA=7923c16cf46bd7cd5c40378ee3286c2b4a19c82a
 RAW="${RAW:-https://raw.githubusercontent.com/BigSimmo/agent-estate/$SHA/vm/services}"
@@ -10,10 +10,10 @@ BK=$R/root/audit-fix-backups/alert-routes
 NAME=paperclip-alert-routes; OWNER="${OWNER:-root:root}"
 DROP=$UNIT/$NAME.service.d
 FILES="
-cb141fbb5a50d8b3b5e7c7e65e25cf32afbff4414a6559d9a57613293bab1343 $NAME.mjs $SVC
+e8b50f247017ef92a5f94e982383cfe5883790882d68f8e050d192056fae7926 $NAME.mjs $SVC
 43120ce58db11f55d50915d59a51a91c204f8fb13ce9cfb1f451d82b0bde7359 quiet-hours.mjs $SVC
 e5f6ad5e92f609d83382f75304ae73c156da49653f6b739a31fbe1e7971ddaf5 quiet-hours.json $SVC
-89e4700965fdf01aa5327e5ac90ece6f0771d0dd329ecef9d7687ee890fa79e5 $NAME.service $UNIT
+d1ff16c36baac664f5ee26644a057b462d74761a3e78fad249eecba6b1da8f7b $NAME.service $UNIT
 74c737a0935e6fb79633ed635237444834042704e53c3ecfc37c9647c92fd40e $NAME.timer $UNIT
 "
 die() { echo "STOP: $*" >&2; exit 1; }
@@ -44,15 +44,23 @@ check() {
   echo "check ok"
 }
 
+has() { [ -f "$ENVD/alert-routes.env" ] && grep -qE "^$1=.+" "$ENVD/alert-routes.env"; }
+
+# Telegram is required (see check), so there is never no route at all. Says plainly which optional ones are missing.
 envcheck() {
   local e=$ENVD/alert-routes.env k
-  [ -f "$e" ] || die "alert-routes.env missing"
-  [ "$(stat -c '%a %U:%G' "$e")" = "600 $OWNER" ] || die "alert-routes.env must be 600 $OWNER"
-  for k in PUSHOVER_APP_TOKEN PUSHOVER_USER_KEY HEALTHCHECKS_ALERT_ROUTES_PING_URL; do [ "$(grep -cE "^$k=.+" "$e")" = 1 ] || die "$k missing or repeated"; done
+  if [ -e "$e" ]; then
+    [ "$(stat -c '%a %U:%G' "$e")" = "600 $OWNER" ] || die "alert-routes.env must be 600 $OWNER"
+    for k in PUSHOVER_APP_TOKEN PUSHOVER_USER_KEY HEALTHCHECKS_ALERT_ROUTES_PING_URL; do [ "$(grep -cE "^$k=" "$e")" -le 1 ] || die "$k repeated"; done
+  fi
+  if has PUSHOVER_APP_TOKEN; then has PUSHOVER_USER_KEY || die "PUSHOVER_USER_KEY missing"
+  elif has PUSHOVER_USER_KEY; then die "PUSHOVER_APP_TOKEN missing"
+  else echo "NOT SET UP: Pushover. Alerts will go by Telegram only, so nothing arrives if Telegram fails."; fi
+  has HEALTHCHECKS_ALERT_ROUTES_PING_URL || echo "NOT SET UP: Healthchecks. Nobody will be told if this server dies."
 }
 
 run() { systemd-run --quiet --pipe --wait --collect -p User=paperclip-auto -p EnvironmentFile=/etc/paperclip/paperclip.env \
-  -p EnvironmentFile=/etc/paperclip/notify.env -p EnvironmentFile=/etc/paperclip/alert-routes.env \
+  -p EnvironmentFile=/etc/paperclip/notify.env -p EnvironmentFile=-/etc/paperclip/alert-routes.env \
   /usr/bin/node /opt/paperclip/services/$NAME.mjs "$1"; }
 
 # Removes only this script's own test drop-in.
@@ -93,7 +101,8 @@ install_all() {
   systemctl daemon-reload
   systemd-analyze verify "$UNIT/$NAME.service" "$UNIT/$NAME.timer"
   local out; out=$(run --dry-run); echo "$out"
-  grep -q '"up":{"telegram":true,"pushover":true}' <<<"$out"
+  local pushover=null; if has PUSHOVER_APP_TOKEN; then pushover=true; fi
+  grep -q '"up":{"telegram":true,"pushover":'$pushover'}' <<<"$out"
   grep -q '"sent":\[\]' <<<"$out"
   (stopcheck)
   local from; from=$(date +%s)
@@ -105,16 +114,18 @@ install_all() {
   echo "INSTALLED"
 }
 
-# Healthy means: a report since the given time (default: the last 10 minutes) that saved its state, reached both routes and
-# pinged the outside watcher.
+# Healthy means: a report since the given time (default: the last 10 minutes) that saved its state, reached every
+# route that is set up and pinged the outside watcher if there is one.
 verify() {
-  local from=${1:-$(( $(date +%s) - 600 ))} report
+  local from=${1:-$(( $(date +%s) - 600 ))} report pushover=null pinged=null
+  if has PUSHOVER_APP_TOKEN; then pushover=true; fi
+  if has HEALTHCHECKS_ALERT_ROUTES_PING_URL; then pinged=true; fi
   [ "$(systemctl is-active $NAME.timer)" = active ] || { echo "NOT HEALTHY: timer is not running" >&2; return 1; }
   report=$(journalctl -u $NAME.service --since "@$from" --no-pager -o cat | grep '"event":"alert_routes"' | tail -1) || true
   echo "${report:-no report}"
-  REPORT=$report node -e '
+  REPORT=$report PUSHOVER=$pushover PINGED=$pinged node -e '
     let r; try { r = JSON.parse(process.env.REPORT); } catch { process.exit(1); }
-    process.exit(r.dryRun === false && r.ok === true && r.stateSaved === true && r.up?.telegram === true && r.up?.pushover === true && r.pinged === true ? 0 : 1);
+    process.exit(r.dryRun === false && r.ok === true && r.stateSaved === true && r.up?.telegram === true && String(r.up?.pushover) === process.env.PUSHOVER && String(r.pinged) === process.env.PINGED ? 0 : 1);
   ' || { echo "NOT HEALTHY: see the report above" >&2; return 1; }
   echo "HEALTHY"
 }
@@ -124,7 +135,7 @@ case "${1:-}" in
   install) install_all ;;
   verify) verify ;;
   # EnvironmentFile beats Environment=, so the wrong chat has to come from a later file.
-  block-telegram) mkdir -p "$DROP"; echo 'PAPERCLIP_NOTIFY_TELEGRAM_CHAT=1' > "$DROP/blocked.env"; printf '[Service]\nEnvironmentFile=/etc/systemd/system/%s.service.d/blocked.env\n' $NAME > "$DROP/blocked.conf"; systemctl daemon-reload; echo blocked ;;
+  block-telegram) has PUSHOVER_APP_TOKEN || die "Telegram is the only route; blocking it would silence every alert"; mkdir -p "$DROP"; echo 'PAPERCLIP_NOTIFY_TELEGRAM_CHAT=1' > "$DROP/blocked.env"; printf '[Service]\nEnvironmentFile=/etc/systemd/system/%s.service.d/blocked.env\n' $NAME > "$DROP/blocked.conf"; systemctl daemon-reload; echo blocked ;;
   unblock-telegram) unblock; systemctl daemon-reload; echo unblocked ;;
   loud-test) run --loud-test ;;
   undo) undo ;;
