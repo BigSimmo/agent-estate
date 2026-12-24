@@ -6,7 +6,7 @@ import json
 import pathlib
 import tempfile
 import unittest
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from unittest import mock
 
 HERE = pathlib.Path(__file__).resolve().parent
@@ -20,6 +20,7 @@ def load(name):
 
 
 probe, held = load("openclaw-health-probe"), load("held-alerts-digest")
+READ, EMPTY = {"ok": True, "messages": [{"role": "assistant", "text": "OK"}]}, {"ok": True, "messages": []}
 ANSWER, HUNG, DOWN = {"ok": True, "reply": "OK"}, {"ok": False, "pending": True}, {"ok": False, "error": "refused"}
 
 
@@ -56,6 +57,58 @@ class ProbeTests(unittest.TestCase):
 
     def test_an_answer_resets_the_slow_count(self):
         self.assertEqual(self.check(HUNG, ANSWER, HUNG), [(True, [])] * 3)
+
+
+    def used(self, *pairs):
+        """One check per (what the read gives, what the question gives): the helper commands each check ran, and its alerts."""
+        seen = []
+        for read, answer in pairs:
+            ran, alerts = [], []
+
+            def run(args, **_):
+                ran.append(args[2])
+                if (reply := {"history": read, "send": answer}[args[2]]) is None:
+                    raise TimeoutError("made up")
+                return mock.Mock(stdout=json.dumps(reply))
+            with mock.patch.object(probe.subprocess, "run", run), mock.patch.object(probe, "STATE", self.root / "state.json"), \
+                    mock.patch.object(probe, "write_alert", lambda sev, body, dry: alerts.append(sev)), \
+                    mock.patch.object(probe, "ALERTS_NEW", self.root / "alerts" / "new"), mock.patch.object(probe, "board_status", lambda *_: "x"), \
+                    mock.patch.object(probe.sys, "argv", ["probe"]), contextlib.redirect_stdout(io.StringIO()):
+                probe.main()
+            seen.append((" ".join(ran), alerts))
+        return seen
+
+    def test_asks_once_then_only_reads(self):
+        self.assertEqual(self.used((None, ANSWER), (READ, None), (READ, None)), [("send", []), ("history", []), ("history", [])])
+
+    def test_asks_again_after_a_day(self):
+        self.used((None, ANSWER))
+        state = self.root / "state.json"
+        for age, ran in ((22, "history"), (24, "send"), (-5, "send")):
+            saved = {**json.loads(state.read_text()), "answeredAt": (datetime.now(timezone.utc) - timedelta(hours=age)).isoformat()}
+            state.write_text(json.dumps(saved))
+            self.assertEqual(self.used((READ, ANSWER)), [(ran, [])], age)
+
+    def test_reading_never_counts_as_the_daily_answer(self):
+        self.used((None, ANSWER))
+        before = json.loads((self.root / "state.json").read_text())
+        self.used((READ, None))
+        after = json.loads((self.root / "state.json").read_text())
+        self.assertEqual([after[k] for k in ("answeredAt", "session")], [before[k] for k in ("answeredAt", "session")])
+
+    def test_a_read_that_fails_in_any_way_is_settled_by_a_question(self):
+        for read in (EMPTY, DOWN, None):
+            self.assertEqual(self.used((None, ANSWER), (read, ANSWER), (read, DOWN), (READ, HUNG), (READ, ANSWER)),
+                             [("send", mock.ANY), ("history send", []), ("history send", ["RED"]), ("send", []), ("send", ["INFO"])], read)
+            (self.root / "state.json").unlink()
+
+    def test_a_slow_answer_is_asked_again_next_time(self):
+        self.assertEqual([ran for ran, _ in self.used((None, HUNG), (READ, ANSWER), (READ, None))], ["send", "send", "history"])
+
+    def test_old_or_damaged_state_asks(self):
+        now = datetime.now(timezone.utc)
+        for prev in ({}, {"ok": True}, {"ok": True, "answeredAt": "junk"}, {"ok": True, "answeredAt": 5}, {"ok": True, "answeredAt": "2026-12-24T00:00:00"}):
+            self.assertTrue(probe.question_due(prev, now), prev)
 
 
 class HeldAlertTests(unittest.TestCase):
