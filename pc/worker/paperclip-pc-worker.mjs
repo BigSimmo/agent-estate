@@ -55,6 +55,7 @@ export const PC_AGENT_SLUGS = new Set([
   "claude-desktop",
   "hermes-cloud",
   "openclaw-cloud",
+  "summarizer",
 ]);
 
 // Live Dec 9 adapter filenames in C:\Users\joshs\.paperclip\adapters\ (verified read-only).
@@ -70,6 +71,8 @@ export const AGENT_ADAPTER_FILES = Object.freeze({
   "claude-desktop": "run-claude-desktop.mjs",
   "hermes-cloud": "run-hermes-cloud.mjs",
   "openclaw-cloud": "run-openclaw.mjs",
+  // Live-only addition made 24 Dec 2026 01:02 Perth on the PC: the Summarizer seat runs through the Codex adapter.
+  summarizer: "run-codex.mjs",
 });
 
 /** Extra fixed adapter args, as in each agent's original Paperclip process config. */

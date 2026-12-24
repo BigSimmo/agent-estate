@@ -100,6 +100,10 @@ export const REMOTE_RUN_PC_AGENTS = new Set([
   'claude-desktop',
   'hermes-cloud',
   'openclaw-cloud',
+  // Live-only addition made 24 Dec 2026 01:02 Perth on the VM, recorded here so an install does not drop it.
+  // Not in DEFAULT_PC_AGENTS, but a todo assigned to it and labelled needs-pc or any-agent can still be
+  // self-claimed (see the label check below). The PC worker runs it with the Codex adapter.
+  'summarizer',
 ]);
 
 // The two seats the VM cloud worker (vm/worker/paperclip-cloud-worker.mjs) runs. A worker whose key has
