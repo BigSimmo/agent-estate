@@ -25,12 +25,13 @@ const success = {
   exitCode: 0, timedOut: false, stderr: "",
   stdout: "Verified fixture.\n[PROOF] command=node --test fixture.mjs exit_code=0 scope=assignment",
 };
+const guardsLoaded = { exitCode: 0, timedOut: false, stderr: "", stdout: JSON.stringify({ ok: true, guardsOk: true, guardsMissing: [] }) };
 const dataModule = (source) => `data:text/javascript,${encodeURIComponent(source)}`;
 
 // Run the actual wrapper entrypoint and reporter. Replace only brief, provider execution,
 // local I/O and telemetry in the subprocess; the reporter talks to the loopback fixture.
 async function run(wrapper, { child = success, brief = {}, patch = "verified", reattached = false, pending = {}, tray = false, args = [], scenario,
-  currentIssue = brief.issue ?? issue, context = {}, lateIssue } = {}) {
+  currentIssue = brief.issue ?? issue, context = {}, lateIssue, guards = guardsLoaded } = {}) {
   let snapshot = currentIssue;
   const requests = [];
   const dir = scenario?.dir || mkdtempSync(path.join(os.tmpdir(), "wrapper-outcomes-"));
@@ -88,6 +89,8 @@ async function run(wrapper, { child = success, brief = {}, patch = "verified", r
         return ${JSON.stringify({ issue, prompt: "Synthetic job", ...brief })};
       };
       export const execChecked = async ({ args }) => {
+        if (args[2] === "guards") { process.stderr.write("fixture: guard check\\n"); return ${JSON.stringify(guards)}; }
+        process.stderr.write("fixture: transport " + args[${tray ? 1 : 2}] + "\\n");
         ${scenario ? `
           const log = ${JSON.stringify(path.join(dir, "calls.ndjson"))};
           const value = (name) => args.includes(name) ? args[args.indexOf(name) + 1] : null;
@@ -337,6 +340,53 @@ for (const mode of ["no JSON/nonzero", "crash after admission", "tray ambiguous 
     }
   });
 }
+
+const notLoaded = (missing) => ({ ...success, exitCode: 1, stdout: JSON.stringify({ ok: false, guardsOk: missing.length ? false : null, guardsMissing: missing }) });
+for (const [name, guards, reason] of [
+  ["one guard is not loaded", notLoaded(["vital-path-guard"]), /without its safety guard\(s\): vital-path-guard/],
+  ["the guards cannot be confirmed", notLoaded([]), /Could not confirm/],
+  ["the check times out", { ...success, exitCode: 1, timedOut: true, stdout: "" }, /Could not confirm/],
+  ["an older helper answers without guard details", { ...success, stdout: JSON.stringify({ ok: true }) }, /Could not confirm/],
+]) {
+  for (const tray of [false, true]) {
+    test(`OpenClaw sends nothing and blocks the task when ${name} (${tray ? "tray" : "direct"} route)`, async (t) => {
+      const dir = mkdtempSync(path.join(os.tmpdir(), "openclaw-guards-"));
+      t.after(() => rmSync(dir, { recursive: true, force: true }));
+      const refused = await run("openclaw", { guards, tray, context: { PAPERCLIP_OPENCLAW_PENDING_DIR: dir } });
+      assert.equal(refused.code, 0, refused.stderr);
+      assert.doesNotMatch(refused.stderr, /fixture: transport/);
+      assert.deepEqual(readdirSync(dir, { recursive: true }).filter((file) => file.endsWith(".json")), []);
+      assert.deepEqual(refused.writes.map(({ body }) => body.status), ["blocked"], refused.stderr);
+      const comment = JSON.stringify(refused.writes[0].body);
+      assert.match(comment, reason);
+      assert.match(comment, /get all three loaded/);
+      // Nothing was reserved, so the same task goes through once the guards are back.
+      const sent = await run("openclaw", { tray, child: finalReply, context: { PAPERCLIP_OPENCLAW_PENDING_DIR: dir } });
+      assert.match(sent.stderr, /guard check[^]*fixture: transport/);
+      assert.deepEqual(sent.writes.map(({ body }) => body.status), ["done"], sent.stderr);
+    });
+  }
+}
+
+test("OpenClaw frees the task when a guard drops out just before the send", async (t) => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "openclaw-guards-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const context = { PAPERCLIP_OPENCLAW_PENDING_DIR: dir };
+  const child = { ...success, exitCode: 1, stdout: JSON.stringify({ ok: false, status: "blocked", notSent: true, guardsOk: false, guardsMissing: ["shared-guard"] }) };
+  const refused = await run("openclaw", { child, context });
+  assert.deepEqual(refused.writes.map(({ body }) => body.status), ["blocked"], refused.stderr);
+  assert.match(JSON.stringify(refused.writes[0].body), /safety guard\(s\): shared-guard/);
+  assert.deepEqual(readdirSync(dir, { recursive: true }).filter((file) => file.endsWith(".json")), []);
+  const sent = await run("openclaw", { child: finalReply, context });
+  assert.deepEqual(sent.writes.map(({ body }) => body.status), ["done"], sent.stderr);
+});
+
+test("OpenClaw still collects an answer already sent when a guard is missing", async () => {
+  const { stderr, writes } = await run("openclaw", { reattached: true, child: finalReply, guards: notLoaded(["shared-guard"]) });
+  assert.match(stderr, /waited on original run/);
+  assert.doesNotMatch(stderr, /guard check/);
+  assert.deepEqual(writes.map(({ body }) => body.status), ["done"], stderr);
+});
 
 const codexDone = { ...success, stdout: `Status: done\n${success.stdout}` };
 

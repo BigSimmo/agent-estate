@@ -599,6 +599,19 @@ export function classifyRewait(res) {
   return "retry_later";
 }
 
+export const GUARDS_UNBLOCK_ACTION =
+  "Check why OpenClaw's safety guards did not load, get all three loaded, then set this task back to todo.";
+
+/** Refusal text when the helper's `guards` reply does not prove all three OpenClaw guards are loaded; else null. */
+export function openClawGuardRefusal(res) {
+  const out = parseLastJsonLine(res?.stdout);
+  if (res?.exitCode === 0 && !res.timedOut && out?.ok === true && out.guardsOk === true) return null;
+  const missing = Array.isArray(out?.guardsMissing) ? out.guardsMissing.filter((id) => /^[a-z0-9-]{1,60}$/.test(id)) : [];
+  return missing.length
+    ? `OpenClaw is running without its safety guard(s): ${missing.join(", ")}. Nothing was sent.`
+    : "Could not confirm that OpenClaw's safety guards are loaded. Nothing was sent.";
+}
+
 // JOSA-560: the same adapter also runs on the Linux cloud VM (target cloud). The Windows paths below are unchanged.
 // On Linux there is no tray route; the gateway helper sits beside this file (openclaw-dpapi-task.py with the Linux
 // watchdog_gw.py) and the paired device key and cloud token are root-only files, loaded at boot from the
@@ -1112,6 +1125,40 @@ if (!route.allowed) {
   process.exit(2);
 }
 
+// OpenClaw starts even when a guard plugin fails to load. Refuse new work until all three are proved loaded.
+// This runs before the reservation, so a refused task can be sent normally once the guards are back.
+const refuseForGuards = async (refusal) => {
+  process.stderr.write(`[run-openclaw] ${refusal}\n`);
+  recordBridgeTelemetry({
+    adapter: "run-openclaw",
+    model: `openclaw-${target}`,
+    transport: routeMode,
+    outcome: "blocked_guards_not_loaded",
+    exitCode: 2,
+    durationMs: Date.now() - startedAt,
+    issueIdentifier: brief?.issue?.identifier || brief?.issue?.id || null,
+    worker: `openclaw-${target}`,
+  });
+  if (!brief?.issue?.id) process.exit(2);
+  const reported = await reportRunResult(brief.issue, `[openclaw-${target}] ${refusal}`, "blocked", {
+    wakeReason: brief.wakeReason,
+    agentName: `openclaw-${target}`,
+    unblockAction: GUARDS_UNBLOCK_ACTION,
+  });
+  process.exit(reported ? 0 : 1);
+};
+const guardRefusal = openClawGuardRefusal(hasDpapiRoute
+  ? await execChecked({
+      executable: PYTHON_EXE,
+      args: ["-B", DPAPI_TASK_PY, "guards"],
+      env: baseChildEnv,
+      defaultTimeoutMs: 75_000,
+      allowEnvTimeoutOverride: false,
+      streamOutput: false,
+    })
+  : null);
+if (guardRefusal) await refuseForGuards(guardRefusal);
+
 // Before any reservation or send: a run that sat queued past its server budget is reported, not dispatched.
 const sendBudget = resolveOpenClawRunBudgets({ runStartedAtMs: brief?.runStartedAtMs });
 if (sendBudget.preExpired) {
@@ -1194,6 +1241,12 @@ if (issueId) {
 }
 
 const sendOut = parseLastJsonLine(res.stdout);
+// A guard dropped out between the check above and the send. The helper sent nothing, so this run's own reservation
+// must not fence the task once the guards are back.
+if (routeMode === "dpapi" && sendOut?.ok === false && sendOut.notSent === true && sendOut.guardsOk !== true) {
+  if (reservationFile && readRunRecord(reservationFile)?.token === runToken) rmSync(reservationFile, { force: true });
+  await refuseForGuards(openClawGuardRefusal(res));
+}
 const sendKind = classifyRewait(res);
 if (reservationFile && routeMode === "dpapi" && sendOut?.runToken && sendOut.runToken !== runToken) {
   await reconcile("the gateway returned a different run token");
