@@ -4,7 +4,7 @@ import { textHasValidProof } from './paperclip-ops-common.mjs';
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { evaluateJobs, formatOverview, parseDirectory, parseDocKeys, runAutomationCheck, loadRegister, staleIssueTitle,
-  CANCELLED_ALERT_PAUSE_MS, COMPLETE_CHECK_MAX_AGE_MS, DEFAULT_DOC_KEYS, completeCheckOverdue, ensureHubOpen, readDirectory, resolveRegister, UNREADABLE_ALERT_MS } from './paperclip-automation-checker.mjs';
+  CANCELLED_ALERT_PAUSE_MS, CLOSED_STALE_PAUSE_MS, COMPLETE_CHECK_MAX_AGE_MS, DEFAULT_DOC_KEYS, completeCheckOverdue, ensureHubOpen, readDirectory, resolveRegister, UNREADABLE_ALERT_MS } from './paperclip-automation-checker.mjs';
 import { sweepOnce } from './paperclip-sweeper.mjs';
 
 const NOW = Date.parse('2026-12-19T03:00:00Z');
@@ -238,7 +238,7 @@ test('Atlas waits for its first evidence deadline and keeps existing alerts open
   const atlas = { ...reg.jobs.find((j) => j.id === id), status: 'active' };
   const due = Date.parse(atlas.firstEvidenceDueAt);
   assert.equal(due, Date.parse('2026-12-22T00:00:00Z'));
-  const monitored = { jobs: [atlas, job('fresh')] };
+  const monitored = { jobs: [atlas, job('fresh', { maxGapMinutes: 1e6 })] };
   const directory = (last) => [
     '| Source and ID | Job | Schedule | State and evidence | Last | Next |',
     '|---|---|---|---|---|---|',
@@ -255,7 +255,15 @@ test('Atlas waits for its first evidence deadline and keeps existing alerts open
   assert.match(pending.overview, /codex-weekly-atlas-review.*first evidence due/);
   assert.deepEqual([...pending.created, ...pending.updated, ...pending.closed], []);
   const overdue = await check(due, '—', []);
-  assert.deepEqual([overdue.neverReported, overdue.created.includes(id)], [[id], false], 'a missed first deadline is listed, not alerted');
+  assert.deepEqual([overdue.neverReported, overdue.created], [[], [id]], 'a missed first deadline is alerted');
+  const written = fakePaperclip({ directory: directory('—') });
+  const pass = (issues, call) => runAutomationCheck({ ...args({ call, issues }), nowMs: due, register: monitored, dryRun: false });
+  await pass([], written.call);
+  const { description } = written.calls.find((c) => c.method === 'POST').body;
+  const repeat = fakePaperclip({ directory: directory('—') });
+  const kept = await pass([{ ...open[0], description }], repeat.call);
+  assert.deepEqual([kept.stale, kept.created, kept.updated, kept.closed], [[id], [], [], []], 'one open task, kept and not repeated');
+  assert.ok(!repeat.calls.some((c) => c.method === 'PATCH' || c.method === 'POST'));
   const fresh = await check(due, '2026-12-21 08:01', open);
   assert.ok(fresh.closed.includes(id));
   const later = await check(due + 8 * 24 * 60 * 60 * 1000, '2026-12-21 08:01', []);
@@ -524,18 +532,33 @@ test('a closed record that is not one of our alerts never blocks a new alert', a
   assert.deepEqual(r.created.sort(), ['never', 'old']);
 });
 
-test('an alert closed while the job is still late is never raised again until the job reports and stops again', async () => {
+test('an alert closed while the job is still late comes back after seven days, or sooner if the job reports and stops again', async () => {
   const body = (last) => `Automation \`old\` has no fresh evidence.\n\n- Last evidence: ${last}\n`;
   const run = async (prior, directory = dirText, extra = {}) => {
     const f = fakePaperclip({ directory });
     return { f, r: await runAutomationCheck(args({ call: f.call, issues: [prior], dryRun: false, ...extra })) };
   };
-  const longAgo = 30 * 24 * 60 * 60_000;
+  const longAgo = CLOSED_STALE_PAUSE_MS - 60 * 60_000;
+  const until = new Date(NOW + 60 * 60_000).toISOString();
   for (const status of ['done', 'cancelled']) {
     const { f, r } = await run(cancelledAlert(longAgo, { status, description: body(iso(300)) }));
-    assert.deepEqual([r.stale, r.created, r.updated, r.paused], [['old'], [], [], [{ id: 'old', until: null }]], status);
+    assert.deepEqual([r.stale, r.created, r.updated, r.paused], [['old'], [], [], [{ id: 'old', until }]], status);
     assert.equal(r.complete, true);
-    assert.match(f.calls.find((c) => c.method === 'PUT').body.body, /- `old`: no new alert until it reports again and then stops/);
+    assert.match(f.calls.find((c) => c.method === 'PUT').body.body, /- `old`: a new alert is raised after/);
+    // Seven days on and still dead: exactly one task, reopened when it was finished, new when it was cancelled.
+    const week = await run(cancelledAlert(CLOSED_STALE_PAUSE_MS, { status, description: body(iso(300)) }));
+    assert.deepEqual([week.r.created, week.r.updated, week.r.paused], [...(status === 'done' ? [[], ['old']] : [['old'], []]), []], status);
+    assert.equal(week.f.calls.filter((c) => c.method === 'POST' || (c.method === 'PATCH' && c.body.status === 'todo')).length, 1);
+    // The date it was closed counts, not a later edit, and an unreadable date never silences it.
+    const key = status === 'done' ? 'completedAt' : 'cancelledAt';
+    for (const dates of [{ [key]: iso(CLOSED_STALE_PAUSE_MS / 60_000) }, { updatedAt: undefined }]) {
+      assert.deepEqual((await run(cancelledAlert(0, { status, description: body(iso(300)), ...dates }))).r.paused, []);
+    }
+  }
+  // The same for a job with its own check that finds nothing.
+  for (const [age, paused] of [[longAgo, [{ id: 'old', until }]], [CLOSED_STALE_PAUSE_MS, []]]) {
+    const own = await run(cancelledAlert(age, { status: 'done', description: body('none recorded') }), `| fresh | ${iso(5)} |`, { selfEvidence: { old: undefined } });
+    assert.deepEqual([own.r.stale, own.r.paused, own.r.updated], [['old'], paused, paused.length ? [] : ['old']]);
   }
   // It reported after that alert (400 minutes ago), then stopped: a real new failure.
   assert.deepEqual((await run(cancelledAlert(longAgo, { description: body(iso(400)) }))).r.created, ['old']);

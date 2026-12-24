@@ -4,8 +4,9 @@
 // "Automation stale: <id>" issue per active job whose last evidence is older than its expected max gap,
 // auto-closes it when fresh again, and refreshes the separate JOSA-770 "Automation freshness" document.
 // A job whose last recorded run failed is reported as failed, never as fresh. A cancelled alert only pauses:
-// after CANCELLED_ALERT_PAUSE_MS a job that is still failing gets a new alert. A late one gets a new alert only
-// if it reported in between. A job that has never reported has nothing to be late against: it is listed, not alerted.
+// after CANCELLED_ALERT_PAUSE_MS a job that is still failing gets a new alert. An alert closed while the job is still
+// late comes back after CLOSED_STALE_PAUSE_MS, or sooner if the job reported and stopped again. A job that has never
+// reported and has no first-evidence deadline has nothing to be late against: it is listed, not alerted.
 // Called by paperclip-sweeper.mjs on its normal schedule. Dry run writes nothing. Node 24 ESM, zero deps.
 import fs from 'node:fs';
 import { CENSUS_JOB, CENSUS_KEY, censusEvidence, censusFindings, censusSection, parseCensus } from './paperclip-automation-census.mjs';
@@ -33,6 +34,8 @@ export const MAX_FUTURE_SKEW_MS = 5 * 60 * 1000;
 export const MAX_CREATES_PER_PASS = 5;
 // Cancelling an alert means "not now", not "never tell me again".
 export const CANCELLED_ALERT_PAUSE_MS = 3 * 24 * 60 * 60 * 1000;
+// Closing a late job's alert does not make the job run, so the alert comes back after this long.
+export const CLOSED_STALE_PAUSE_MS = 7 * 24 * 60 * 60 * 1000;
 // The outside watch is withheld when no complete check has finished for this long.
 export const COMPLETE_CHECK_MAX_AGE_MS = 3 * 60 * 60 * 1000;
 // The reviewed register on the default branch. Public, read without a key.
@@ -235,7 +238,8 @@ export function directoryEvidence(job, directory, nowMs) {
 
 /**
  * `selfEvidence` maps job ids to a timestamp or { lastRunAt, missingSettings }. A job named there has its own check,
- * so finding nothing is a fault. `reported` maps job ids to the last evidence seen on earlier passes.
+ * so finding nothing is a fault. So is finding nothing after `firstEvidenceDueAt`.
+ * `reported` maps job ids to the last evidence seen on earlier passes.
  */
 export function evaluateJobs(register, directory, nowMs, selfEvidence = {}, { ignoreDirectory = new Set(), failedRuns = new Map(), reported = {} } = {}) {
   const results = [];
@@ -259,7 +263,7 @@ export function evaluateJobs(register, directory, nowMs, selfEvidence = {}, { ig
       const due = Date.parse(job.firstEvidenceDueAt);
       const last = reported[job.id];
       const state = nowMs < due && !evidence?.stale ? 'awaiting-first-evidence'
-        : Number.isFinite(last) || Object.hasOwn(selfEvidence, job.id) ? 'stale' : 'never-reported';
+        : Number.isFinite(due) || Number.isFinite(last) || Object.hasOwn(selfEvidence, job.id) ? 'stale' : 'never-reported';
       results.push({ ...base, state, maxGapMinutes: gap, ageMinutes: null,
         lastEvidenceAt: Number.isFinite(last) ? new Date(last).toISOString() : null,
         ...(state === 'awaiting-first-evidence' ? { firstEvidenceDueAt: new Date(due).toISOString() } : {}) });
@@ -351,8 +355,7 @@ export function formatOverview(results, nowMs, { hub = 'JOSA-770', registerCheck
     ...failed.map((r) => `- \`${r.id}\` (${r.owner}, ${r.host}): failed run at ${r.lastEvidenceAt}`));
   if (unreadable.length) lines.push('', '## Could not check', '', ...unreadable.map((f) => `- \`${f.id}\`: ${f.reason}`));
   if (paused.length) lines.push('', '## Alert closed, still not healthy', '',
-    ...paused.map((p) => `- \`${p.id}\`: ${p.until ? `a new alert is raised after ${p.until} if it is still not healthy`
-      : 'no new alert until it reports again and then stops'}`));
+    ...paused.map((p) => `- \`${p.id}\`: a new alert is raised after ${p.until} if it is still not healthy`));
   const held = results.filter((r) => r.state === 'held');
   if (held.length) lines.push('', '## Held for planned sleep', '', ...held.map((r) => `- \`${r.id}\`: last ${r.lastEvidenceAt ?? 'never recorded'}`));
   const awaiting = results.filter((r) => r.state === 'awaiting-first-evidence');
@@ -591,14 +594,17 @@ export async function runAutomationCheck({ call, companyPath, issues, agentsById
       } else {
         const prior = previous.get(entry.id);
         const byChecker = prior?.description?.startsWith(checkerCancelled(entry.id));
-        // Closed while still late: closing did not fix it, and a second task would not either. The page keeps listing it.
-        if (prior && !byChecker && sameStaleness(entry, prior)) { report.paused.push({ id: entry.id, until: null }); continue; }
-        if (prior?.status === 'cancelled' && !byChecker) {
-          // Someone chose to stop this alert. Respect that for a while, then raise a new one instead of reopening theirs.
+        const cancelled = prior?.status === 'cancelled';
+        const sameLate = prior && sameStaleness(entry, prior);
+        if (prior && !byChecker && (cancelled || sameLate)) {
+          // Someone chose to stop this alert. Respect that for a while, then raise it again.
           // An unreadable date counts as expired: silence must never be the default.
-          const until = Date.parse(prior.cancelledAt ?? prior.updatedAt) + CANCELLED_ALERT_PAUSE_MS;
+          const until = Date.parse((cancelled ? prior.cancelledAt : prior.completedAt) ?? prior.updatedAt) +
+            (sameLate ? CLOSED_STALE_PAUSE_MS : CANCELLED_ALERT_PAUSE_MS);
           if (nowMs < until) { report.paused.push({ id: entry.id, until: new Date(until).toISOString() }); continue; }
-        } else if (prior?.projectId && alertOpenings(entry.id).some((opening) => prior.description?.startsWith(opening))) {
+        }
+        // A finished alert is reopened. A cancelled one stays as its closer left it, and a new one is raised.
+        if ((!cancelled || byChecker) && prior?.projectId && alertOpenings(entry.id).some((opening) => prior.description?.startsWith(opening))) {
           await write('updated', entry.id, async () => ok(await call('PATCH', `/api/issues/${encodeURIComponent(prior.id)}`,
             { status: 'todo', description: body })));
           continue;
