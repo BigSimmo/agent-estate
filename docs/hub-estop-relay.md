@@ -38,7 +38,10 @@ Either fresh endpoint can impose a global stop. A missing, malformed or corrupt 
 - Fail-closed defaults to **10 minutes**. The first failed poll starts the clock. The first failed poll at or after the threshold stops all VM jobs. The marker uses `by: "hub-relay"` and reason `hub-unreachable`, so a later fresh clear can release it when the configured reads agree and remaining individual pauses are accounted for. A local stop is never overwritten. An explicit `PAPERCLIP_HUB_ESTOP_FAIL_CLOSED_AFTER_MIN` controls existing overrides.
 - Only `https` on `edge.joshsimpson.me` or `hub.joshsimpson.me` is accepted. `PAPERCLIP_HUB_ESTOP_URL` changes the URL; `PAPERCLIP_HUB_ESTOP_ALLOW_HOST=<host>` allows one more host. Redirects are not followed.
 - A URL with a port other than 443 is refused. The public response is capped at 64 KiB. The authenticated response is capped at 256 KiB to fit the hub's list even with multibyte reasons. Both caps apply to `Content-Length` and the body read.
-- `--dry-run` prints the decision and writes nothing (including the failure-counter state file).
+- A marker the relay or `readEstop` can't open, or whose folder it can't reach, counts as a stop. Only a marker that is certainly missing is no stop. If the relay itself may not enter the folder or read the marker, a stop that is due fails with `write_failed` and exit code 1; it is never taken for somebody else's stop. So before installing, check that every service using `paperclip-ops-common.mjs` can reach its stop folder: `/var/lib/paperclip-control`, or the one in its own `PAPERCLIP_ESTOP_FILE`.
+- Every run that isn't a dry run leaves a note in `hub-estop-relay.health` beside the marker: when it finished, and since when a stop, or one agent's pause, has not landed here. A pause held back while the whole server is stopped doesn't count. A name that Paperclip has no agent for is noted apart (`unknown_agent`). While Paperclip can't be asked, a named agent that last read back as paused (`settled`) doesn't count either. The [alert job](alert-routes.md) reads the note. If it can't be written, the stop still works, and after 3 minutes the alert job asks the hub itself.
+- If the count of failed polls can't be saved, the 10-minute rule can't come due, so the run prints an `ERROR` line and exits 1.
+- `--dry-run` prints the decision and writes nothing (including the failure-counter state file and the health note).
 
 ## Limits you should know
 
@@ -47,7 +50,7 @@ Either fresh endpoint can impose a global stop. A missing, malformed or corrupt 
 - The read-then-write window is milliseconds; the re-check narrows it but is not an atomic lock.
 - Clock skew larger than the allowed window makes a live hub look unreachable. Fix the clocks, or raise `PAPERCLIP_HUB_ESTOP_MAX_SKEW_SEC` only if you understand the replay risk.
 
-Code: `vm/services/paperclip-hub-estop-relay.mjs` (`decideRelay` is the pure decision). Tests: `node --test vm/services/paperclip-hub-estop-relay.test.mjs`.
+Code: `vm/services/paperclip-hub-estop-relay.mjs` (`decideRelay` is the pure decision). Tests: `node --test vm/services/paperclip-hub-estop-relay.test.mjs`. `paperclip-hub-estop-contract.test.mjs` runs the relay and the readers on replies printed by the hub's own code (`fixtures/hub-estop-replies.json`). After a change to the hub's stop replies, print them again with `fixtures/make-hub-estop-replies.mjs`.
 
 ## Install on the VM
 

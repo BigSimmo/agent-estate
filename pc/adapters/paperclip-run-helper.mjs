@@ -334,6 +334,33 @@ export function cloudEstopExpired(file, nowMs = Date.now()) {
   }
 }
 
+/**
+ * False only when there is certainly no file: existsSync() also says "no file" for a broken link, or a folder that can't
+ * be reached. A folder that was never made is fine; one that is a broken link is not.
+ */
+function markerPresent(file) {
+  try {
+    lstatSync(file);
+    return true;
+  } catch (err) {
+    if (err?.code !== "ENOENT") return true;
+  }
+  for (let dir = path.dirname(path.resolve(file)); ; dir = path.dirname(dir)) {
+    try {
+      lstatSync(dir);
+    } catch (err) {
+      if (err?.code !== "ENOENT" || dir === path.dirname(dir)) return true;
+      continue;
+    }
+    try {
+      statSync(dir);
+      return false;
+    } catch {
+      return true;
+    }
+  }
+}
+
 export function checkFreezeMarker({ freezeDir = null, env = process.env, nowMs = Date.now() } = {}) {
   const envMap = env && typeof env === "object" ? env : {};
   const overrideDir = String(envMap.HERMES_FREEZE_DIR ?? "").trim();
@@ -352,13 +379,14 @@ export function checkFreezeMarker({ freezeDir = null, env = process.env, nowMs =
     const cloudEstop = String(envMap.PAPERCLIP_ESTOP_FILE ?? "").trim() || estopPath;
     // The hub relay moves the marker to "<file>.releasing" while it refreshes or lifts a stop. readEstop treats that
     // name as a stop, so this reader does too, whatever the marker says about expiry.
-    if (existsSync(`${cloudEstop}.releasing`)) {
+    if (markerPresent(`${cloudEstop}.releasing`)) {
       return { frozen: true, reason: "estop_freeze_active", detail: "cloud ESTOP marker being released" };
     }
     try {
-      if (existsSync(cloudEstop)) {
-        if (!cloudEstopExpired(cloudEstop, nowMs)) return { frozen: true, reason: "estop_freeze_active", detail: "cloud ESTOP marker present" };
-      } else if (existsSync(`${cloudEstop}.releasing`) || existsSync(cloudEstop)) {
+      if (markerPresent(cloudEstop)) {
+        // As readEstop: a link could show another file's end date, and reading a pipe would hang.
+        if (!lstatSync(cloudEstop).isFile() || !cloudEstopExpired(cloudEstop, nowMs)) return { frozen: true, reason: "estop_freeze_active", detail: "cloud ESTOP marker present" };
+      } else if (markerPresent(`${cloudEstop}.releasing`) || markerPresent(cloudEstop)) {
         // While the hub relay clears or replaces its stop, the marker is briefly there. Same rule as readEstop.
         return { frozen: true, reason: "estop_freeze_active", detail: "cloud ESTOP marker is being released" };
       }
@@ -367,7 +395,7 @@ export function checkFreezeMarker({ freezeDir = null, env = process.env, nowMs =
     }
     // The Hermes stop-all-agents hold, same rules as the PC: active holds block until expires_at; unreadable blocks.
     const holdPath = path.join(baseDir, "scripts", "state", "stop-all-agents.json");
-    if (existsSync(holdPath)) {
+    if (markerPresent(holdPath)) {
       try {
         const hold = JSON.parse(readFileSync(holdPath, "utf8"));
         if (hold && typeof hold === "object" && !Array.isArray(hold) && hold.active === true) {

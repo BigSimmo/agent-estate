@@ -3,7 +3,7 @@
 // - secret sanity checks (refuse to start on missing/placeholder secrets)
 // - per-agent worker keys with expiry (hashed at rest)
 import { createHash, timingSafeEqual } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync, renameSync } from 'node:fs';
+import { accessSync, constants, existsSync, lstatSync, mkdirSync, readFileSync, statSync, writeFileSync, renameSync } from 'node:fs';
 import path from 'node:path';
 
 export const DEFAULT_ESTOP_FILE = '/var/lib/paperclip-control/ESTOP';
@@ -65,17 +65,54 @@ export function parseStrictIsoTimestampMs(value) {
   return parsed;
 }
 
-/** Returns { active, reason, since } for the cloud ESTOP marker. Unreadable marker => active (fail closed). */
 export const releasingFile = (file) => `${file}.releasing`;
 
+/**
+ * False only when there is certainly no file. One that can't be reached, or a broken link, counts as there: existsSync()
+ * calls both "no file". A folder that was never made is fine; one that is a broken link is not.
+ */
+export function markerPresent(file) {
+  try {
+    lstatSync(file);
+    return true;
+  } catch (error) {
+    if (error?.code !== 'ENOENT') return true;
+  }
+  for (let dir = path.dirname(path.resolve(file)); ; dir = path.dirname(dir)) {
+    try {
+      lstatSync(dir);
+    } catch (error) {
+      if (error?.code !== 'ENOENT' || dir === path.dirname(dir)) return true;
+      continue;
+    }
+    try {
+      statSync(dir);
+      return false;
+    } catch {
+      return true;
+    }
+  }
+}
+
+/** True when this user is not allowed to see the marker or its folder. Services running as someone else may then see something different. */
+export function markerRefused(file) {
+  try { lstatSync(file); } catch (error) { return error?.code !== 'ENOENT'; }
+  try { accessSync(file, constants.R_OK); } catch (error) { return error?.code === 'EACCES' || error?.code === 'EPERM'; }
+  return false;
+}
+
+/** Returns { active, reason, since } for the cloud ESTOP marker. Unreadable or unreachable marker => active (fail closed). */
 export function readEstop(file = estopFile()) {
   try {
-    if (!existsSync(file)) {
+    if (!markerPresent(file)) {
       // The hub relay moves its marker here on the way to clearing it. Until it finishes, everyone is still stopped, also if
       // it dies half-way. The second look covers a marker being put back between the first two.
-      if (existsSync(releasingFile(file)) || existsSync(file)) return { active: true, reason: 'estop_releasing', since: null };
+      if (markerPresent(releasingFile(file)) || markerPresent(file)) return { active: true, reason: 'estop_releasing', since: null };
       return { active: false, reason: null, since: null };
     }
+    if (markerRefused(file)) return { active: true, reason: 'estop_unreachable', since: null };
+    // A link could show another file's end date, and reading a pipe would hang. Only a plain file can say that a stop has ended.
+    if (!lstatSync(file).isFile()) return { active: true, reason: 'estop_unreadable', since: null };
     let reason = 'estop';
     let since = null;
     let expiresMs = null;

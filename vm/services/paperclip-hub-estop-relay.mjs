@@ -5,14 +5,15 @@
 //  - Hub clear: remove ONLY a marker whose `by` is exactly "hub-relay" (renamed aside, evidence kept), and only after
 //    every individually stopped agent reads back as paused and the hub still says clear (see release()).
 //  - An unavailable read never authorises a clear. A corrupt authenticated listing stops everyone.
-//  - A hub stop that could not be written (permissions, full disk) logs an ERROR line and exits 1, so systemd shows a failure.
+//  - A stop that could not be written or checked (permissions, full disk) logs an ERROR line and exits 1, so systemd shows a failure.
 //  - After N consecutive failed polls (default 5) log one WARNING HUB_UNREACHABLE line; later failed polls stay quiet until a good answer.
-//  - After 10 minutes of consecutive hub unreachability, write ESTOP (fail closed).
+//  - After 10 minutes of consecutive hub unreachability, write ESTOP (fail closed). A count that can't be saved: ERROR line, exit 1.
+//  - Every finished run leaves a health note, which paperclip-alert-routes.mjs reads. It sends nothing itself.
 import { existsSync, linkSync, mkdirSync, readFileSync, renameSync, statSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { request } from 'node:http';
 import { fileURLToPath } from 'node:url';
-import { estopFile, parseStrictIsoTimestampMs, readEstop, releasingFile, writeEstop } from './paperclip-ops-common.mjs';
+import { estopFile, markerPresent, markerRefused, parseStrictIsoTimestampMs, readEstop, releasingFile, writeEstop } from './paperclip-ops-common.mjs';
 
 export const DEFAULT_HUB_ESTOP_URL = 'https://edge.joshsimpson.me/api/estop/state';
 const AGENT_STOP_URL = 'https://edge.joshsimpson.me/api/estop';
@@ -83,9 +84,10 @@ export function checkServerTime(serverTime, nowMs = Date.now(), maxSkewMs = DEFA
 /**
  * Reads the local marker. { exists, by, active, expiresMs } where by is null when absent, unreadable or unparsable,
  * and expiresMs is null for a permanent stop. An expired marker has active=false but still exists on disk.
+ * refused: this user can't look at it, so it proves nothing about what the other services see.
  */
 export function readMarker(file = estopFile()) {
-  if (!existsSync(file)) return { exists: false, by: null, active: false, expiresMs: null };
+  if (!markerPresent(file)) return { exists: false, by: null, active: false, expiresMs: null };
   let by = null;
   let expiresMs = null;
   try {
@@ -94,7 +96,35 @@ export function readMarker(file = estopFile()) {
     const e = parseStrictIsoTimestampMs(j?.expires_at); // as readEstop: a malformed date means no end
     if (Number.isFinite(e)) expiresMs = e;
   } catch { /* unreadable or unparsable: by stays null, so it is never cleared */ }
-  return { exists: true, by, active: readEstop(file).active, expiresMs };
+  return { exists: true, by, active: readEstop(file).active, expiresMs, ...(markerRefused(file) ? { refused: true } : {}) };
+}
+
+export const relayHealthFile = (file = estopFile()) => path.join(path.dirname(file), 'hub-estop-relay.health');
+
+/**
+ * { at, missed_since, unknown_agent?, settled? }: when a run last finished, since when a stop the hub asked for has not landed here, and
+ * whether the hub stops an agent that Paperclip has no entry for. A run that can't write this (dead timer, crash, no
+ * permission) lets the note go stale, which the reader treats as a fault too. A run that couldn't check the names
+ * (`unknownAgent` undefined) keeps the last answer.
+ * settled: the hub's names with nothing left to pause at the last good look at Paperclip. While Paperclip can't be asked
+ * (`unread`: the names it couldn't check), those are not a missed stop: Paperclip being down has not undone their pause.
+ */
+function noteHealth(file, { missed, missedAgent, unread, settled, unknownAgent }, nowMs) {
+  const target = relayHealthFile(file);
+  const at = new Date(nowMs).toISOString();
+  let last = null;
+  try { last = JSON.parse(readFileSync(target, 'utf8')); } catch { /* first note */ }
+  const known = settled ?? (Array.isArray(last?.settled) ? last.settled : []);
+  let since = null;
+  if (missed || (missedAgent && !unread?.every(name => known.includes(name)))) {
+    since = last?.missed_since;
+    if (!Number.isFinite(parseStrictIsoTimestampMs(since))) since = at;
+  }
+  try {
+    const tmp = `${target}.tmp-${process.pid}`;
+    writeFileSync(tmp, `${JSON.stringify({ at, missed_since: since, ...(unknownAgent ?? last?.unknown_agent === true ? { unknown_agent: true } : {}), ...(known.length ? { settled: known } : {}) })}\n`, { mode: 0o664 });
+    renameSync(tmp, target);
+  } catch { /* never holds up a stop */ }
 }
 
 const EMPTY_STATE = { consecutiveFailures: 0, unreachableSinceMs: null, alerted: false };
@@ -145,7 +175,8 @@ export function decideRelay({ hub, marker, nowMs = Date.now(), maxSkewMs = DEFAU
   if (stopped) {
     // Never overwrite an ACTIVE stop set by anyone else (writeEstop would relabel its `by`). An expired marker is inert
     // (readEstop treats it as inactive), so it must not block a new hub stop.
-    if (marker?.exists && marker.active && marker.by !== RELAY_BY) return { action: 'none', reason: 'local_stop_present' };
+    // One this user can't look at is nobody's stop: carry on, so that applyStop reports the failure.
+    if (marker?.exists && marker.active && marker.by !== RELAY_BY && !marker.refused) return { action: 'none', reason: 'local_stop_present' };
     const expMs = stopUntil(hub, nowMs);
     const expiresAt = Number.isFinite(expMs) ? new Date(expMs).toISOString() : null;
     if (marker?.exists && marker.active && marker.by === RELAY_BY) {
@@ -246,7 +277,7 @@ async function pauseAgents(agents, env, file, dryRun, fetchImpl = globalThis.fet
   const key = env.PAPERCLIP_API_KEY;
   const socket = env.PAPERCLIP_HUB_ESTOP_SOCKET;
   const company = env.PAPERCLIP_COMPANY_ID;
-  if ((!socket && !key) || !company || !/^[A-Za-z0-9_-]{1,128}$/.test(company)) return { error: 'agent_config_missing' };
+  if ((!socket && !key) || !company || !/^[A-Za-z0-9_-]{1,128}$/.test(company)) return { error: 'agent_config_missing', missed: true };
   const call = (method, route) => socket ? callGuardSocket(socket, method, route) : fetchImpl(`http://127.0.0.1:3101/api/${route}`, {
     method, redirect: 'error', headers: { authorization: `Bearer ${key}`, accept: 'application/json' },
     signal: AbortSignal.timeout(5_000),
@@ -259,18 +290,24 @@ async function pauseAgents(agents, env, file, dryRun, fetchImpl = globalThis.fet
       roster = Array.isArray(body) ? body : body?.agents;
     }
   } catch { /* don't log error text, headers or bodies */ }
-  if (!Array.isArray(roster)) return { error: 'agent_roster_unavailable' };
+  if (!Array.isArray(roster)) return { error: 'agent_roster_unavailable', missed: true, unread: [...agents] };
   const targets = new Set();
   let error;
+  let missed = false; // an agent that is here may still be working
+  let unknown = false; // the hub names an agent that has no entry here, so there is nothing to pause
+  const settled = [];
   for (const agent of agents) {
     const slug = rosterSlug(agent);
     const matches = roster.filter(a => a?.id === agent || rosterSlug(a?.name) === slug);
     const row = matches[0];
     if (matches.length !== 1 || typeof row.id !== 'string' || !/^[A-Za-z0-9_-]{1,128}$/.test(row.id)) {
       error = 'agent_unresolved';
+      if (matches.length) missed = true;
+      else { unknown = true; settled.push(agent); }
     } else if (row.status !== 'paused') targets.add(row.id);
+    else settled.push(agent);
   }
-  if (dryRun) return { planned: targets.size, error };
+  if (dryRun) return { planned: targets.size, error, missed, unknown, settled };
   let paused = 0;
   await Promise.all([...targets].map(async id => {
     // The private guard socket accepts a pause during a stop. The HTTP guard does not (423).
@@ -280,9 +317,10 @@ async function pauseAgents(agents, env, file, dryRun, fetchImpl = globalThis.fet
       status = res.status;
       if (status >= 200 && status < 300) { paused++; return; }
     } catch { /* reconcile against the next roster */ }
+    missed = true;
     error = status === 423 ? 'agent_pause_held_by_estop' : 'agent_pause_failed';
   }));
-  return { paused, error };
+  return { paused, error, missed, unknown, settled };
 }
 
 async function readHub(url, env, fetchImpl, clock, maxSkewMs) {
@@ -394,6 +432,7 @@ function finishRelease({ file, startMarker, clock, rename, keep }) {
 // Never renames over ESTOP: a stop someone else writes at this very moment must keep its own name, or a later resume
 // would lift it. An older marker is moved to the .releasing name first, which every reader treats as a stop.
 function applyStop(file, reason, expiresAt) {
+  if (markerRefused(file)) throw new Error('not allowed to look at the stop file');
   // Nothing to replace, so no lock: a new stop never waits. A half-finished release counts as a stop and is put back first.
   if (!readMarker(file).exists && !existsSync(releasingFile(file))) {
     const draft = `${file}.new-${process.pid}`;
@@ -431,7 +470,7 @@ function applyStop(file, reason, expiresAt) {
 }
 
 function failClosedDecision(marker) {
-  if (marker?.exists && marker.active && marker.by !== RELAY_BY) return { action: 'none', reason: 'local_stop_present' };
+  if (marker?.exists && marker.active && marker.by !== RELAY_BY && !marker.refused) return { action: 'none', reason: 'local_stop_present' };
   // Only a permanent relay stop is already fail-closed. A temporary hub-mirrored stop would expire during the
   // outage and let VM work resume, so upgrade it to a permanent stop (applyStop handles relay-owned markers).
   if (marker?.exists && marker.active && marker.by === RELAY_BY && marker.expiresMs == null) return { action: 'none', reason: 'already_mirrored' };
@@ -443,12 +482,22 @@ function persistFailure(stateFile, prev, nowMs, failAlertAfter) {
   const unreachableSinceMs = prev.unreachableSinceMs ?? nowMs;
   const shouldAlert = consecutiveFailures >= failAlertAfter && !prev.alerted;
   const next = { consecutiveFailures, unreachableSinceMs, alerted: prev.alerted || shouldAlert };
-  try { writeRelayState(stateFile, next); } catch { /* counter is best-effort */ }
-  return { ...next, alert: shouldAlert };
+  let uncounted = false;
+  try { writeRelayState(stateFile, next); } catch { uncounted = true; }
+  return { ...next, alert: shouldAlert, uncounted };
 }
 
 /** One relay run. Never throws for network or marker problems. */
-export async function relayOnce({ env = process.env, file = estopFile(), dryRun = false, nowMs = Date.now(), fetchImpl, stateFile, rename = renameSync, clearAfterStopMs = CLEAR_AFTER_STOP_MS, monotonic = () => performance.now() } = {}) {
+export async function relayOnce({ file = estopFile(), dryRun = false, nowMs = Date.now(), ...rest } = {}) {
+  const result = await relayRun({ ...rest, file, dryRun, nowMs });
+  // An unreachable hub is not a missed stop: applyGlobal stops the server for that after ten minutes.
+  if (!dryRun && result.reason !== 'hub_url_not_allowed') {
+    noteHealth(file, { ...result.names, missed: result.failed === true && result.reason === 'write_failed' }, nowMs);
+  }
+  return result;
+}
+
+async function relayRun({ env = process.env, file, dryRun, nowMs, fetchImpl, stateFile, rename = renameSync, clearAfterStopMs = CLEAR_AFTER_STOP_MS, monotonic = () => performance.now() }) {
   const settings = relaySettings(env);
   const statePath = stateFile || relayStateFile(file, env);
   const url = checkHubUrl(env.PAPERCLIP_HUB_ESTOP_URL || DEFAULT_HUB_ESTOP_URL, env);
@@ -475,8 +524,14 @@ export async function relayOnce({ env = process.env, file = estopFile(), dryRun 
   };
   const clear = () => release({ first, read, confirm, file, startMarker, elapsed, clock, maxSkewMs: settings.maxSkewMs, rename, clearAfterStopMs, env });
   const result = await applyGlobal({ settings, statePath, file, dryRun, nowMs, hub, error, hold: pauses.error, clear });
-  if (agent.agents || agent.error) result.agents = { ...pauses, error: pauses.error || agent.error };
+  const { missed, unknown, settled, unread, ...counts } = pauses;
+  if (agent.agents || agent.error) result.agents = { ...counts, error: pauses.error || agent.error };
   if (pauses.error || agent.error) result.failed = true;
+  // An agent josh stopped by name may still be working here. Not while the whole server is stopped: the guard refuses the
+  // pause then, and it lands once that stop is lifted.
+  const missedAgent = missed && !(readEstop(file).active && !markerRefused(file));
+  // For the health note only.
+  if (agent.agents && !publicStop) result.names = agent.agents.size ? { missedAgent, unread, settled, unknownAgent: unknown } : { settled: [], unknownAgent: false };
   return result;
 }
 
@@ -520,6 +575,12 @@ async function applyGlobal({ settings, statePath, file, dryRun, nowMs, hub, erro
     ? { consecutiveFailures: prev.consecutiveFailures + 1, unreachableSinceMs: prev.unreachableSinceMs ?? nowMs, alerted: prev.alerted, alert: false }
     : persistFailure(statePath, prev, nowMs, settings.failAlertAfter);
 
+  const result = applyOutage({ settings, tracked, file, dryRun, nowMs, decision });
+  // Without a saved count the ten-minute rule never comes due, so the run has to fail where systemd can see it.
+  return tracked.uncounted ? { ...result, failed: true, uncounted: true } : result;
+}
+
+function applyOutage({ settings, tracked, file, dryRun, nowMs, decision }) {
   const unreachableForMs = nowMs - (tracked.unreachableSinceMs ?? nowMs);
   const failClosedDue = settings.failClosedAfterMin > 0 && unreachableForMs >= settings.failClosedAfterMin * 60_000;
   if (failClosedDue) {
@@ -549,7 +610,8 @@ if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
     console.error(`hub-estop-relay WARNING HUB_UNREACHABLE consecutive=${r.consecutiveFailures ?? '?'} reason=${sanitiseReason(r.pollReason || r.reason, 200)}`);
   }
   if (r.failed) {
-    if (r.reason === 'write_failed') console.error('hub-estop-relay ERROR hub says stopped but the local ESTOP marker could not be written');
+    if (r.reason === 'write_failed') console.error('hub-estop-relay ERROR hub says stopped, or was lost for too long, but the local ESTOP marker could not be written or checked');
+    if (r.uncounted) console.error('hub-estop-relay ERROR the count of failed polls could not be saved, so a lost hub may never stop this server');
     if (r.agents?.error) console.error(`hub-estop-relay ERROR ${r.agents.error}`);
     process.exit(1);
   }

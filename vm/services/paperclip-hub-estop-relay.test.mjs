@@ -1,10 +1,10 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
+import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { DEFAULT_HUB_ESTOP_URL, checkHubUrl, checkServerTime, decideRelay, readMarker, readRelayState, relayOnce, relaySettings, relayStateFile, sanitiseReason } from './paperclip-hub-estop-relay.mjs';
+import { DEFAULT_HUB_ESTOP_URL, checkHubUrl, checkServerTime, decideRelay, readMarker, readRelayState, relayHealthFile, relayOnce, relaySettings, relayStateFile, sanitiseReason } from './paperclip-hub-estop-relay.mjs';
 import { readEstop } from './paperclip-ops-common.mjs';
 
 const NOW = Date.parse('2026-12-20T00:00:00Z');
@@ -568,4 +568,196 @@ test('agent stops: neither endpoint can shorten the other stop or clear with a m
   f.env.EDGE_HUB_TOKEN_FILE = '';
   assert.equal((await f.poll()).agents.error, 'agent_token_unavailable');
   assert.equal(readMarker(f.file).active, true);
+});
+
+test('a stop file that is there but cannot be opened is a stop; one that is certainly missing is not', async t => {
+  const { dir, file } = tmp(t);
+  assert.deepEqual([readEstop(file).active, readMarker(file).exists], [false, false]);
+  writeFileSync(join(dir, 'blocker'), '');
+  const loop = join(dir, 'loop');
+  symlinkSync(loop, loop);
+  symlinkSync(join(dir, 'gone'), join(dir, 'broken'));
+  mkdirSync(join(dir, 'folder'));
+  symlinkSync(join(dir, 'folder'), join(dir, 'works'));
+  for (const fine of [join(dir, 'works', 'ESTOP'), join(dir, 'works', 'not-made', 'ESTOP'), join(dir, 'not-made', 'ESTOP')]) assert.equal(readEstop(fine).active, false, fine);
+  for (const odd of [join(dir, 'blocker', 'ESTOP'), join(loop, 'ESTOP'), join(dir, 'broken', 'ESTOP'), join(dir, 'broken', 'not-made', 'ESTOP'), loop, join(dir, 'broken'), join(dir, 'folder')]) {
+    assert.equal(readEstop(odd).active, true, odd);
+    const m = readMarker(odd);
+    assert.deepEqual([m.exists, m.by, m.active], [true, null, true], odd);
+    assert.equal((await run(odd, jsonResponse(clearHub))).reason, 'marker_unreadable', 'never cleared by the relay');
+  }
+  symlinkSync(join(dir, 'gone'), `${file}.releasing`);
+  assert.equal(readEstop(file).active, true, 'the half-finished release too');
+});
+
+test('health note: written by every finished run, missed_since kept until the stop lands, never by a dry run', async t => {
+  const { file } = tmp(t);
+  const note = () => JSON.parse(readFileSync(relayHealthFile(file), 'utf8'));
+  const at = min => new Date(NOW + min * 60_000).toISOString();
+  const poll = (min, body) => run(file, jsonResponse({ ...body, server_time: at(min) }), { nowMs: NOW + min * 60_000 });
+  await run(file, jsonResponse(clearHub), { dryRun: true });
+  assert.equal(existsSync(relayHealthFile(file)), false);
+  await poll(0, clearHub);
+  assert.deepEqual(note(), { at: at(0), missed_since: null });
+  const obstacle = `${file}.new-${process.pid}.tmp-${process.pid}`;
+  mkdirSync(obstacle);
+  await poll(1, stoppedHub);
+  await poll(2, stoppedHub);
+  assert.deepEqual(note(), { at: at(2), missed_since: at(1) });
+  rmSync(obstacle, { recursive: true });
+  assert.equal((await poll(3, stoppedHub)).applied, true);
+  assert.deepEqual(note(), { at: at(3), missed_since: null });
+  await run(file, async () => { throw new Error('down'); }, { nowMs: NOW + 4 * 60_000 });
+  assert.deepEqual(note(), { at: at(4), missed_since: null }, 'an unreachable hub is handled by the ten-minute rule, not reported here');
+});
+
+test('health note: an agent stopped by name that is not paused here is a missed stop; a note that cannot be written changes nothing', async t => {
+  const f = agentFixture(t);
+  const note = () => JSON.parse(readFileSync(relayHealthFile(f.file), 'utf8')).missed_since;
+  f.pauseStatus = 502;
+  assert.equal((await f.poll()).failed, true);
+  assert.equal(note(), new Date(NOW).toISOString());
+  f.pauseStatus = 200;
+  await f.poll();
+  assert.equal(note(), null);
+  f.status = 503;
+  assert.equal((await f.poll()).failed, true);
+  assert.equal(note(), null, 'an unreadable list counts toward the ten-minute rule instead');
+  rmSync(relayHealthFile(f.file));
+  mkdirSync(relayHealthFile(f.file));
+  f.public = stoppedHub;
+  f.status = 200;
+  assert.deepEqual((r => [r.action, r.applied])(await f.poll()), ['stop', true], 'never holds up a stop');
+});
+
+test('a relay whose user may not enter the control folder, or read the stop file, reports a failure and never somebody else\'s stop', { skip: process.platform === 'win32' && 'needs folder modes' }, async t => {
+  const { spawnSync } = await import('node:child_process');
+  const { dir } = tmp(t);
+  // The script runs from a copy as a user without rights: nobody when this test is root, otherwise this user.
+  chmodSync(dir, 0o755);
+  for (const name of ['paperclip-hub-estop-relay.mjs', 'paperclip-ops-common.mjs']) copyFileSync(fileURLToPath(new URL(`./${name}`, import.meta.url)), join(dir, name));
+  const control = join(dir, 'control');
+  const file = join(control, 'ESTOP');
+  const state = join(dir, 'state');
+  mkdirSync(control);
+  const loader = join(dir, 'fake-fetch.mjs');
+  const poll = hub => {
+    writeFileSync(loader, `globalThis.fetch = async () => { ${hub ? `return { status: 200, text: async () => JSON.stringify({ ...${JSON.stringify(hub)}, server_time: new Date().toISOString() }) };` : "throw new Error('made-up outage');"} };\n`);
+    const res = spawnSync(process.execPath, ['--import', pathToFileURL(loader).href, join(dir, 'paperclip-hub-estop-relay.mjs')], {
+      cwd: dir, env: { PAPERCLIP_ESTOP_FILE: file, PAPERCLIP_HUB_ESTOP_STATE_FILE: state }, encoding: 'utf8', ...(process.getuid() === 0 ? { uid: 65534, gid: 65534 } : {}),
+    });
+    return [res.status, /reason=(\S+)/.exec(res.stdout)?.[1], /ERROR hub says stopped/.test(res.stderr)];
+  };
+  chmodSync(control, 0);
+  assert.deepEqual(poll(stoppedHub), [1, 'write_failed', true]);
+  assert.deepEqual(poll(clearHub), [0, 'marker_unreadable', false], 'nothing to stop, and nothing is cleared');
+  writeFileSync(state, JSON.stringify({ consecutive_failures: 20, unreachable_since: new Date(Date.now() - 11 * 60_000).toISOString(), alerted: true }));
+  chmodSync(state, 0o444);
+  assert.deepEqual(poll(null), [1, 'write_failed', true], 'the ten-minute rule too');
+  chmodSync(control, 0o777);
+  writeFileSync(file, JSON.stringify({ reason: 'made-up', expires_at: '2020-01-01T00:00:00Z' }));
+  chmodSync(file, 0);
+  assert.deepEqual(poll(stoppedHub), [1, 'write_failed', true], 'an ended stop it cannot read is no proof of a stop');
+  assert.equal(statSync(file).size > 0, true, 'and it is left alone');
+});
+
+test('health note: a pause held back while the server is stopped is not a missed stop, a name nobody has is noted apart', async t => {
+  const f = agentFixture(t);
+  const note = () => { const { at, settled, ...rest } = JSON.parse(readFileSync(relayHealthFile(f.file), 'utf8')); return rest; };
+  const since = new Date(NOW).toISOString();
+  f.pauseStatus = 423;
+  writeFileSync(f.file, JSON.stringify({ reason: 'made-up', by: 'pc-worker' }));
+  const held = await f.poll();
+  assert.deepEqual([held.agents.error, held.failed], ['agent_pause_held_by_estop', true]);
+  assert.deepEqual(note(), { missed_since: null });
+  rmSync(f.file);
+  await f.poll();
+  assert.deepEqual(note(), { missed_since: since }, 'once the server runs again it counts');
+  f.pauseStatus = 200;
+
+  f.full.agent_stops.agents = [{ agent: 'claude-ai' }];
+  const r = await f.poll();
+  assert.deepEqual([r.agents.error, r.failed], ['agent_unresolved', true]);
+  assert.deepEqual(note(), { missed_since: null, unknown_agent: true });
+  f.public = stoppedHub;
+  await f.poll();
+  assert.deepEqual(note(), { missed_since: null, unknown_agent: true }, 'kept while the names are not checked');
+  f.public = clearHub;
+  rmSync(f.file);
+  f.full.agent_stops.agents = [{ agent: 'claude-ai' }, { agent: 'alpha' }];
+  f.pauseStatus = 502;
+  await f.poll();
+  assert.deepEqual(note(), { missed_since: since, unknown_agent: true }, 'an unknown name never hides a real miss');
+  f.full.agent_stops.agents = [{ agent: 'alpha' }];
+  f.roster[1].name = 'Alpha';
+  await f.poll();
+  assert.deepEqual(note(), { missed_since: since }, 'two agents with one name: the one he meant may still be working');
+  f.full.agent_stops.agents = [];
+  await f.poll();
+  assert.deepEqual(note(), { missed_since: null });
+});
+
+test('Paperclip down is no missed stop for an agent that last read back as paused, and still is for any other', async t => {
+  const f = agentFixture(t);
+  const note = () => JSON.parse(readFileSync(relayHealthFile(f.file), 'utf8'));
+  const roster = f.roster;
+  const down = async () => { f.roster = null; const r = await f.poll(); f.roster = roster; return r; };
+  const since = new Date(NOW).toISOString();
+  await down();
+  assert.equal(note().missed_since, since, 'never seen paused');
+  roster[0].status = 'paused';
+  await f.poll();
+  assert.equal(note().missed_since, null);
+  assert.equal((await down()).failed, true, 'the run itself still fails');
+  assert.equal(note().missed_since, null);
+  assert.equal((await down(), note()).missed_since, null, 'the memory outlasts the first bad look');
+  f.full.agent_stops.agents = [{ agent: 'alpha' }, { agent: 'beta' }];
+  await down();
+  assert.equal(note().missed_since, since, 'a new name was never seen paused');
+  f.full.agent_stops.agents = [{ agent: 'alpha' }];
+  roster[0].status = 'running';
+  f.pauseStatus = 502;
+  await f.poll();
+  await down();
+  assert.equal(note().missed_since, since, 'seen running again since');
+  f.full.agent_stops.agents = [];
+  await f.poll();
+  assert.equal(note().settled, undefined);
+});
+
+test('a run that cannot save its count of failed polls exits 1 and says so', { skip: process.platform === 'win32' && 'needs folder modes' }, async t => {
+  const { spawnSync } = await import('node:child_process');
+  const { dir } = tmp(t);
+  chmodSync(dir, 0o755);
+  for (const name of ['paperclip-hub-estop-relay.mjs', 'paperclip-ops-common.mjs']) copyFileSync(fileURLToPath(new URL(`./${name}`, import.meta.url)), join(dir, name));
+  const control = join(dir, 'control');
+  mkdirSync(control);
+  const loader = join(dir, 'fake-fetch.mjs');
+  writeFileSync(loader, "globalThis.fetch = async () => { throw new Error('made-up outage'); };\n");
+  const poll = () => {
+    const res = spawnSync(process.execPath, ['--import', pathToFileURL(loader).href, join(dir, 'paperclip-hub-estop-relay.mjs')], {
+      cwd: dir, env: { PAPERCLIP_ESTOP_FILE: join(control, 'ESTOP') }, encoding: 'utf8', ...(process.getuid() === 0 ? { uid: 65534, gid: 65534 } : {}),
+    });
+    return [res.status, /ERROR the count of failed polls could not be saved/.test(res.stderr)];
+  };
+  for (const mode of [0, 0o555]) {
+    chmodSync(control, mode);
+    assert.deepEqual(poll(), [1, true]);
+  }
+  chmodSync(control, 0o777);
+  assert.deepEqual(poll(), [0, false]);
+});
+
+test('a stop that is a link or a pipe is a stop, whatever it points at, and is never opened', { skip: process.platform === 'win32' && 'needs links' }, async t => {
+  const { spawnSync } = await import('node:child_process');
+  const { dir, file } = tmp(t);
+  const ended = join(dir, 'ended');
+  writeFileSync(ended, JSON.stringify({ reason: 'made-up', expires_at: '2020-01-01T00:00:00Z' }));
+  symlinkSync(ended, file);
+  assert.equal(readEstop(file).active, true);
+  rmSync(file);
+  assert.equal(spawnSync('mkfifo', [file]).status, 0);
+  const common = new URL('./paperclip-ops-common.mjs', import.meta.url).href;
+  const res = spawnSync(process.execPath, ['--input-type=module', '-e', `import { readEstop } from ${JSON.stringify(common)}; console.log(readEstop(${JSON.stringify(file)}).active);`], { encoding: 'utf8', timeout: 5_000 });
+  assert.equal(res.stdout.trim(), 'true', 'it answers instead of waiting for the pipe');
 });

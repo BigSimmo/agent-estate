@@ -1,0 +1,234 @@
+{
+  "description": "Synthetic. Printed by make-hub-estop-replies.mjs. public = GET /api/estop/state, keyed = GET /api/estop.",
+  "hub_source": {
+    "src/index.ts": "0dbbfb2f1ea9393fc5056dac00c86877bfef53e661ae9fad9c0d45a02e6e6572",
+    "src/estop.ts": "bf45cb22da716328df93f5e4bc1a9ced7c63dc98a462eb58282d0bffe6b55fb4"
+  },
+  "replies": {
+    "clear": {
+      "public": {
+        "stopped": false,
+        "corrupt": false,
+        "effective_expiry": null,
+        "server_time": "2026-12-22T18:37:33.729Z"
+      },
+      "keyed": {
+        "ok": true,
+        "stopped": false,
+        "corrupt": false,
+        "expired": false,
+        "reason": null,
+        "effective_expiry": null,
+        "state": null,
+        "server_time": "2026-12-22T18:37:33.733Z",
+        "agent_stops": {
+          "ok": true,
+          "corrupt": false,
+          "agents": []
+        }
+      }
+    },
+    "stopped": {
+      "public": {
+        "stopped": true,
+        "corrupt": false,
+        "effective_expiry": null,
+        "server_time": "2026-12-22T18:37:33.750Z"
+      },
+      "keyed": {
+        "ok": true,
+        "stopped": true,
+        "corrupt": false,
+        "expired": false,
+        "reason": "made-up",
+        "effective_expiry": null,
+        "state": {
+          "schema_version": 2,
+          "active": true,
+          "mode": "until_cleared",
+          "stop_id": "estop-20261222-183733-27b41d",
+          "reason": "made-up",
+          "source": "edge-api",
+          "set_by": "fixture",
+          "created_at": "2026-12-22T18:37:33.734Z",
+          "expires_at": null,
+          "hard_max_at": "2026-12-29T18:37:33.734Z",
+          "reminder_interval_hours": 12,
+          "last_reminded_at": null,
+          "released_at": null,
+          "released_by": null,
+          "integrity": {
+            "alg": "sha256",
+            "value": "65d130ca3b5d43478e9ca8399fcfb37d9f1816ed44ede9811dd079b12cd2ef23"
+          }
+        },
+        "server_time": "2026-12-22T18:37:33.751Z",
+        "agent_stops": {
+          "ok": true,
+          "corrupt": false,
+          "agents": []
+        }
+      }
+    },
+    "stopped_timed": {
+      "public": {
+        "stopped": true,
+        "corrupt": false,
+        "effective_expiry": "2026-12-22T19:37:33.751Z",
+        "server_time": "2026-12-22T18:37:33.753Z"
+      },
+      "keyed": {
+        "ok": true,
+        "stopped": true,
+        "corrupt": false,
+        "expired": false,
+        "reason": "made-up",
+        "effective_expiry": "2026-12-22T19:37:33.751Z",
+        "state": {
+          "schema_version": 2,
+          "active": true,
+          "mode": "timed",
+          "stop_id": "estop-20261222-183733-3dc39b",
+          "reason": "made-up",
+          "source": "edge-api",
+          "set_by": "fixture",
+          "created_at": "2026-12-22T18:37:33.751Z",
+          "expires_at": "2026-12-22T19:37:33.751Z",
+          "hard_max_at": "2026-12-29T18:37:33.751Z",
+          "reminder_interval_hours": 12,
+          "last_reminded_at": null,
+          "released_at": null,
+          "released_by": null,
+          "integrity": {
+            "alg": "sha256",
+            "value": "1a1eefdf21eac59fb0ed606d0cc85c3e4a397c80f211629cb3e3a120257e9d02"
+          }
+        },
+        "server_time": "2026-12-22T18:37:33.753Z",
+        "agent_stops": {
+          "ok": true,
+          "corrupt": false,
+          "agents": []
+        }
+      }
+    },
+    "timed_ended": {
+      "public": {
+        "stopped": false,
+        "corrupt": false,
+        "effective_expiry": "2026-12-22T18:36:34.754Z",
+        "server_time": "2026-12-22T18:37:33.754Z"
+      },
+      "keyed": {
+        "ok": true,
+        "stopped": false,
+        "corrupt": false,
+        "expired": true,
+        "reason": "timed_expiry_reached",
+        "effective_expiry": "2026-12-22T18:36:34.754Z",
+        "state": {
+          "schema_version": 2,
+          "active": true,
+          "mode": "timed",
+          "stop_id": "estop-20261222-183633-decd5a",
+          "reason": "made-up",
+          "source": "edge-api",
+          "set_by": "fixture",
+          "created_at": "2026-12-22T18:36:33.754Z",
+          "expires_at": "2026-12-22T18:36:34.754Z",
+          "hard_max_at": "2026-12-29T18:36:33.754Z",
+          "reminder_interval_hours": 12,
+          "last_reminded_at": null,
+          "released_at": null,
+          "released_by": null,
+          "integrity": {
+            "alg": "sha256",
+            "value": "ca335e33ad049e3001457de8340ec0ac7c2613e6e4fc419e0ec0fd3b7bdd2f98"
+          }
+        },
+        "server_time": "2026-12-22T18:37:33.755Z",
+        "agent_stops": {
+          "ok": true,
+          "corrupt": false,
+          "agents": []
+        }
+      }
+    },
+    "agent_stopped": {
+      "public": {
+        "stopped": false,
+        "corrupt": false,
+        "effective_expiry": null,
+        "server_time": "2026-12-22T18:37:33.757Z"
+      },
+      "keyed": {
+        "ok": true,
+        "stopped": false,
+        "corrupt": false,
+        "expired": false,
+        "reason": null,
+        "effective_expiry": null,
+        "state": null,
+        "server_time": "2026-12-22T18:37:33.757Z",
+        "agent_stops": {
+          "ok": true,
+          "corrupt": false,
+          "agents": [
+            {
+              "agent": "alpha",
+              "reason": "made-up",
+              "set_by": "fixture",
+              "created_at": "2026-12-22T18:37:33.755Z"
+            }
+          ]
+        }
+      }
+    },
+    "damaged": {
+      "public": {
+        "stopped": true,
+        "corrupt": true,
+        "effective_expiry": null,
+        "server_time": "2026-12-22T18:37:33.757Z"
+      },
+      "keyed": {
+        "ok": false,
+        "stopped": true,
+        "corrupt": true,
+        "expired": false,
+        "reason": "corrupt_or_tampered_estop",
+        "effective_expiry": null,
+        "state": null,
+        "server_time": "2026-12-22T18:37:33.758Z",
+        "agent_stops": {
+          "ok": true,
+          "corrupt": false,
+          "agents": []
+        }
+      }
+    },
+    "store_unavailable": {
+      "public": {
+        "stopped": true,
+        "corrupt": true,
+        "effective_expiry": null,
+        "server_time": "2026-12-22T18:37:33.758Z"
+      },
+      "keyed": {
+        "ok": false,
+        "stopped": true,
+        "corrupt": true,
+        "expired": false,
+        "reason": "OAUTH_KV_READ_ERROR",
+        "effective_expiry": null,
+        "state": null,
+        "server_time": "2026-12-22T18:37:33.758Z",
+        "agent_stops": {
+          "ok": false,
+          "corrupt": true,
+          "agents": []
+        }
+      }
+    }
+  }
+}
