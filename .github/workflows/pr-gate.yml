@@ -45,3 +45,10 @@ jobs:
           PR_NUMBER: ${{ github.event.issue.number || github.event.workflow_run.pull_requests[0].number }}
           PR_GATE_MODE: ${{ inputs.mode || 'report' }}
         run: node tools/pr-gate/pr-gate.mjs ${{ (github.event_name == 'schedule' || (github.event_name == 'workflow_run' && !github.event.workflow_run.pull_requests[0])) && '--scan' || '' }}
+      # A formal GitHub review starts no workflow that is safe to trust, so guard-review would only see it at its own
+      # 6-hour scan. This half-hourly run looks for one too, without starting another job.
+      - name: Pick up formal reviews
+        if: ${{ !cancelled() && github.event_name == 'schedule' && github.repository == 'BigSimmo/agent-estate' }}
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: node tools/guard-review/guard-review.mjs --scan
