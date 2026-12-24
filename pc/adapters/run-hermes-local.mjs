@@ -15,6 +15,7 @@ import {
   recordBridgeTelemetry,
   resolvePaperclipTaskBrief,
 } from "./paperclip-run-helper.mjs";
+import { taskDeadlineNote } from "./run-budget.mjs";
 
 const HERMES_START_RETRY_DELAY_MS = Number(process.env.HERMES_START_RETRY_DELAY_MS ?? 20_000);
 
@@ -278,8 +279,8 @@ async function main() {
 
   const childEnv = route.routePresent ? { ...env, ...route.nextEnv } : env;
   const queryFile = path.join(os.tmpdir(), `paperclip-hermes-query-${process.pid}-${Date.now()}.txt`);
-  const receipt = brief.issue?.id ? `\n\nReport the whole assignment, not just a diagnostic. Use a standalone Status: blocked or Status: in_review if incomplete. Only for verified issue-wide success use Status: done and one truthful [PROOF] command=<actual verification> exit_code=0 scope=issue issue=${brief.issue.id} line.` : "";
-  writeFileSync(queryFile, prompt + receipt, "utf8");
+  const receipt = brief.issue?.id ? `\n\nReport the whole assignment, not just a diagnostic. Use a standalone Status: blocked or Status: in_review if incomplete. Only for verified issue-wide success use Status: done and, instead of the scope=assignment lines described above, exactly one truthful [PROOF] command=<actual verification> exit_code=0 scope=issue issue=${brief.issue.id} line.` : "";
+  writeFileSync(queryFile, prompt + receipt + taskDeadlineNote(brief, 3_540_000), "utf8");
   const activeRunId = (process.env.PAPERCLIP_RUN_ID || "").trim();
   const activeAgentId = (process.env.PAPERCLIP_AGENT_ID || "").trim();
   let activeRunFile = "";

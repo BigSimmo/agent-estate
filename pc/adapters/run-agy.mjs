@@ -15,6 +15,7 @@ import {
   recordBridgeTelemetry,
   resolvePaperclipTaskBrief,
 } from "./paperclip-run-helper.mjs";
+import { taskDeadlineNote } from "./run-budget.mjs";
 import { agySessionFromRun, readAgyLogText, reportRunUsage, snapshotAgyLog } from "./run-usage.mjs";
 
 const AGY_CANDIDATES = [
@@ -208,7 +209,7 @@ if (!isPaperclipMode) {
       ? path.resolve(brief.projectCwd || process.cwd(), userLogFile)
       : tempLogFile;
     const before = userLogFile ? snapshotAgyLog(logFile) : undefined;
-    const agyArgs = buildAgyArgs(prompt, forwardedArgs, tempLogFile || "");
+    const agyArgs = buildAgyArgs(prompt + taskDeadlineNote(brief, 1_740_000), forwardedArgs, tempLogFile || "");
     try {
       res = await execChecked({
         executable,

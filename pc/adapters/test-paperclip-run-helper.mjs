@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import http from "node:http";
+import { taskDeadlineNote } from "./run-budget.mjs";
 import { computeRemainingRunTimeoutMs, deadlineNote, ensureRunComment, execChecked, hasSensitiveContent, postRunComment, reportRunResult, resolvePaperclipMcpBypass, resolvePaperclipTaskBrief } from "./paperclip-run-helper.mjs";
 import * as cloud from "./run-hermes-cloud.mjs";
 
@@ -1640,6 +1641,21 @@ test("agents are told the real moment their run is stopped", () => {
   assert.match(deadlineNote(30 * 60_000, now), /stopped at 01:30 UTC, about 30 minutes from now\. If the work will not be finished by 01:25 UTC/);
   assert.match(deadlineNote(6 * 60_000, now), /stopped at 01:06 UTC, about 6 minutes from now\. If the work will not be finished by 01:04 UTC/);
   for (const none of [0, -1, NaN, undefined]) assert.equal(deadlineNote(none, now), "");
+});
+
+test("the other PC agents get the same warning, counted from the lease, and only for a task", () => {
+  const nowMs = Date.parse("2026-12-23T01:10:00Z");
+  const env = { PAPERCLIP_LEASE_STARTED_AT: "2026-12-23T01:00:00Z" };
+  const brief = { issue: { id: "job" } };
+  assert.match(taskDeadlineNote(brief, 1_740_000, { nowMs, env }), /stopped at 01:28 UTC, about 18 minutes/);
+  assert.equal(taskDeadlineNote({}, 1_740_000, { nowMs, env }), "");
+  assert.equal(taskDeadlineNote(brief, 1_740_000, { nowMs: nowMs + 60 * 60_000, env }), "", "no time left: nothing to promise");
+});
+
+test("the progress-note ask is off unless switched on", () => {
+  const now = Date.parse("2026-12-23T01:00:00Z");
+  assert.doesNotMatch(deadlineNote(30 * 60_000, now, {}), /where I'm up to/);
+  assert.match(deadlineNote(30 * 60_000, now, { PAPERCLIP_PROGRESS_NOTES: "on" }), /where I'm up to.*Skip the note for a quick job/);
 });
 
 const savingDocuments = (base, documents = new Map()) => (method, url, body) => {
