@@ -2121,5 +2121,28 @@ class HandoverRenewTests(unittest.TestCase):
         self.assertEqual(posted.get("profileId"), "p-isolated")
 
 
+class DoctorNetworkPolicyTests(unittest.TestCase):
+    def test_doctor_checks_the_policy_that_starts_send(self):
+        import bu_doctor
+
+        enforced = bu_session._resolve_network_policy_id()
+        good = {"id": enforced, "name": "sensitive-site-block", "defaultAction": "allow",
+                "block": {"domains": [f"d{i}.example" for i in range(20)]}, "version": 2}
+        retired = dict(good, id="11111111-2222-3333-4444-555555555555", name="josh-hard-lines-blocklist")
+
+        def check(items):
+            with mock.patch.dict(os.environ, {"BROWSER_USE_API_KEY": "bu_secret"}), \
+                    mock.patch.object(bu_doctor, "_api_get_json", return_value={"items": items}):
+                result = bu_doctor.check_network_policy()
+            self.assertNotIn("bu_secret", json.dumps(result))
+            return result
+
+        passed = check([retired, good])
+        self.assertEqual((passed["status"], passed["id"]), ("pass", enforced))
+        self.assertEqual(check([retired])["status"], "fail")
+        self.assertEqual(check([retired, dict(good, block={"domains": []})])["status"], "fail")
+        self.assertEqual(check([dict(good, defaultAction="deny")])["status"], "warn")
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -64,12 +64,22 @@ export function summarizeSpend(period, readings, fx, cap = spendCapAud()) {
   return { period, rows, total, forecast, fx, summary, cap };
 }
 
+// The stable machine-readable reading (read by tools/spend-meter/spend_reading.py). Unknown is null, never 0.
+function spendReadingLine(meter) {
+  const cents = value => money(value) ? Number(value.toFixed(2)) : null;
+  return `<!-- spend-reading ${JSON.stringify({
+    v: 1, month: meter.period.month, aud: cents(meter.total), cap_aud: cents(meter.cap ?? spendCapAud()),
+    complete: meter.rows.every(row => row.complete === true), as_of: new Date(meter.period.nowMs).toISOString(),
+  })} -->`;
+}
+
 export function spendDocument(meter) {
   const lines = [`# Spend meter · ${meter.period.date} Perth`, '', meter.summary, '',
     `Read at ${new Date(meter.period.nowMs).toISOString()}.`];
   if (meter.fx) lines.push(`RBA ${meter.fx.date} · 1 AUD = ${meter.fx.rate} USD. Conversion is indicative.`);
   lines.push(`<!-- spend-forecast-aud=${meter.forecast ?? 'unknown'} -->`,
-    `<!-- spend-cap-aud=${Number((meter.cap ?? spendCapAud()).toFixed(2))} -->`, '', ...meter.rows.map(row => `- **${row.service}** · ${money(row.spent) ? `${aud(row.spent)} counted. ` : ''}${row.note ?? ''}`));
+    `<!-- spend-cap-aud=${Number((meter.cap ?? spendCapAud()).toFixed(2))} -->`,
+    spendReadingLine(meter), '', ...meter.rows.map(row => `- **${row.service}** · ${money(row.spent) ? `${aud(row.spent)} counted. ` : ''}${row.note ?? ''}`));
   return lines.join('\n') + '\n';
 }
 

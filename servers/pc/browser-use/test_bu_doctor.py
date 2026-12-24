@@ -639,38 +639,6 @@ class AgentvaultRung4SpendHoldTests(unittest.TestCase):
         self.assertFalse(hasattr(bu_doctor, "check_spend_hold"))
         self.assertFalse(hasattr(bu_doctor, "_default_spend_hold_path"))
 
-    def test_check_network_policy_warn_pass_and_fail(self):
-        with tempfile.TemporaryDirectory() as td:
-            cp = pathlib.Path(td) / "np.json"
-            self.assertEqual(bu_doctor.check_network_policy(cache_path=cp)["status"], "warn")
-
-            cp.write_text(json.dumps({"id": "11111111-2222-3333-4444-555555555555"}), encoding="utf-8")
-            live = {
-                "items": [
-                    {
-                        "id": "11111111-2222-3333-4444-555555555555",
-                        "name": "josh-hard-lines-blocklist",
-                        "defaultAction": "allow",
-                        "block": {"domains": [f"d{i}.com" for i in range(20)]},
-                        "version": 1,
-                    }
-                ]
-            }
-            with (
-                mock.patch.dict(os.environ, {"BROWSER_USE_API_KEY": "bu_k"}, clear=True),
-                mock.patch.object(bu_doctor, "_api_get_json", return_value=live),
-            ):
-                ok_res = bu_doctor.check_network_policy(cache_path=cp)
-            self.assertEqual(ok_res["status"], "pass")
-            self.assertEqual(ok_res["blocked_domains_count"], 20)
-
-            with (
-                mock.patch.dict(os.environ, {"BROWSER_USE_API_KEY": "bu_k"}, clear=True),
-                mock.patch.object(bu_doctor, "_api_get_json", return_value={"items": []}),
-            ):
-                miss_res = bu_doctor.check_network_policy(cache_path=cp)
-            self.assertEqual(miss_res["status"], "fail")
-
 
 class RegistrationAndCliTests(unittest.TestCase):
     def test_register_doctor_command_and_bu_session_wiring(self):
