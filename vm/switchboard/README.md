@@ -1,6 +1,6 @@
 # Switchboard PC host
 
-From the repository root run `node --test vm/switchboard/*.test.mjs` `python -B vm/switchboard/test_hermes_answer.py` and `python -B vm/switchboard/test_hermes_cloud.py`. The tests use synthetic agents and transports.
+From the repository root run `node --test vm/switchboard/*.test.mjs`, `python -B vm/switchboard/test_hermes_answer.py` and `python -B vm/switchboard/test_hermes_cloud.py`. The tests use synthetic agents and transports.
 
 ## 9-agent PC host roster (fail-closed wake policy)
 

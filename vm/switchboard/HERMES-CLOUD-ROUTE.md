@@ -46,7 +46,7 @@ Hermes Cloud is hosted by its maker and runs the maker's image. Only `/opt/data`
 ## 3. PC recipe (code PR, after 1 and 2 are live)
 - Add a `hermes-cloud-answer.mjs` recipe. It sends `CF-Access-Client-Id` and `CF-Access-Client-Secret`, has a 90 s limit, and accepts only `{"text", "tools": []}`. A 503 maps to stopped, a 429 to limited (75), and a 401 or 403 to signed out (77).
 - Move `hermes-cloud` from `UNSAFE_WAKE_REASONS` to `SAFE_WAKE_RECIPES` and pin the new file in `switchboard-checks.ps1`.
-- Its replies need no label, because the answer is Hermes Cloud's own model and login.
+- Its login is its own, but the model is fixed by `hermes-answer.py`, so its replies carry a label.
 
 ## 4. Checks after each step
 - Fly machine: `curl -s 127.0.0.1:<port>/answer` without a JWT is refused. With the kill switch file removed, it's refused.
