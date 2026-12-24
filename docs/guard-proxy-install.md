@@ -8,7 +8,7 @@ Before restarting, check the staged copy loads: `node -e "import('/opt/paperclip
 On 20 December 2026 a new body check refused Claude's sign-in renewals and the web login. Nobody noticed until saved
 sign-ins ran out about three hours later. The sign-in check below shows that straight away.
 
-1. Merge the PR with checks green and an independent review of the exact head.
+1. Merge the PR with checks green, an independent review of the exact head and josh's exact words for that change (24 Dec 2026).
 2. On the VM, copy the live file to `<file>.bak-<change>-<date>`, then install the reviewed file with the same owner and mode.
 3. Restart: `sudo systemctl restart paperclip-guard-proxy`.
 4. Check sign-ins: `node check-signin-passes.mjs` (source: `vm/scripts/`). It sends made-up credentials. All lines must say `PASS`.
