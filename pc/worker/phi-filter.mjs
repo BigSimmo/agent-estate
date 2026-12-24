@@ -17,6 +17,7 @@
 import {
   checkObjectPatientData,
   checkPatientData,
+  cutDosesSpec,
   hasCoreNonPatientReason,
   PAPERCLIP_WRITE_TIER,
   PATIENT_MASK,
@@ -460,7 +461,7 @@ function item8WithProbes(text, offset) {
   }
 }
 
-const item8Redact = (text, offset) => redactPatientData(item8WithProbes(text, offset), { tier: 'paperclip_write', replacement: PATIENT_MASK })
+const item8Redact = (text, offset, spec) => redactPatientData(item8WithProbes(text, offset), { tier: 'paperclip_write', spec, replacement: PATIENT_MASK })
   .text.replace(ITEM8_PROBE_RE, '');
 
 // Every whole number in `text`, with spaces or hyphens between its digit groups ignored. A run starts and ends on a
@@ -495,7 +496,8 @@ function item8KnownNumbers(texts) {
     if (ITEM8_ID_KEY_RE.test(key)) runs.forEach(({ number }) => numbers.add(number));
     const all = count(runs);
     for (const offset of [0, ITEM8_PROBE_STEP / 2]) {
-      const left = count(item8DigitRuns(item8Redact(text, offset)));
+      // cutDosesSpec: a dose masked whole beside a number is not a hospital number, so the same dose elsewhere stays whole.
+      const left = count(item8DigitRuns(item8Redact(text, offset, cutDosesSpec())));
       for (const { number, length } of runs) {
         if (length >= 6 && (left.get(number) ?? 0) < all.get(number)) numbers.add(number);
       }
