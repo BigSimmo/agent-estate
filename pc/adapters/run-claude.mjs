@@ -4,6 +4,7 @@ import path from "node:path";
 import { runCliWrapper } from "./spawn-wrapper.mjs";
 import { switchboardModel } from "./model-switchboard.mjs";
 import { CLAUDE_QUOTA_EXIT, claudeQuotaNotice } from "./claude-quota.mjs";
+import { allowanceWait, cooldownLine, watchAllowance } from "./claude-allowance.mjs";
 import {
   checkAndAdvanceRoute,
   computeRemainingRunTimeoutMs,
@@ -269,6 +270,26 @@ if (!isPaperclipMode) {
     process.exit(2);
   }
 
+  // Item 7: only jobs Paperclip started wait for the allowance. A person's chat
+  // (their own CLI, or a Paperclip conversation) is never held or interrupted.
+  const backgroundJob = Boolean(process.env.PAPERCLIP_RUN_ID?.trim()) &&
+    !(brief.issue?.conversationAgentId && brief.issue?.conversationUserId);
+  const waitUntil = backgroundJob ? await allowanceWait({ executable: claudeExe }) : null;
+  if (waitUntil) {
+    recordBridgeTelemetry({
+      adapter: "run-claude",
+      model: modelLabel,
+      transport: "local_cli",
+      outcome: "allowance_wait",
+      exitCode: CLAUDE_QUOTA_EXIT,
+      durationMs: Date.now() - startedAt,
+      issueIdentifier: brief.issue?.identifier || brief.issue?.id || null,
+      worker: "claude-cli",
+    });
+    process.stdout.write(`\n${cooldownLine(waitUntil)}\n`);
+    process.exit(CLAUDE_QUOTA_EXIT);
+  }
+
   const forwardedArgs = brief.prompt ? parsed.extraArgs : [];
   const selectsSession = hasCliFlag(forwardedArgs, [
     "--session-id", "--resume", "-r", "--continue", "-c", "--fork-session", "--from-pr", "--teleport",
@@ -281,6 +302,9 @@ if (!isPaperclipMode) {
     defaultTimeoutMs: DEFAULT_WRAPPER_TIMEOUT_MS,
     runStartedAtMs: brief.runStartedAtMs,
   });
+  const allowance = backgroundJob && !timeoutBudget.preExpired
+    ? watchAllowance({ args: cliArgs, executable: claudeExe, env: childEnv, cwd: brief.projectCwd })
+    : { args: cliArgs, pausedUntil: () => null, stop: () => {} };
   const res = timeoutBudget.preExpired
     ? {
         exitCode: 124,
@@ -290,7 +314,7 @@ if (!isPaperclipMode) {
       }
     : await execChecked({
         executable: claudeExe,
-        args: buildClaudeArgs(brief.issue?.id ? prompt + deadlineNote(timeoutBudget.timeoutMs) : prompt, cliArgs),
+        args: buildClaudeArgs(brief.issue?.id ? prompt + deadlineNote(timeoutBudget.timeoutMs) : prompt, allowance.args),
         env: childEnv,
         cwd: brief.projectCwd,
         defaultTimeoutMs: timeoutBudget.timeoutMs,
@@ -305,6 +329,8 @@ if (!isPaperclipMode) {
     res.exitCode === 0 && !res.timedOut && !String(res.stdout || "").trim() && Boolean(String(res.stderr || "").trim());
   const effectiveExitCode = silentFailure ? 1 : res.exitCode;
   const quotaReset = claudeQuotaNotice({ ...res, exitCode: effectiveExitCode });
+  const pausedUntil = effectiveExitCode === 0 && !res.timedOut ? allowance.pausedUntil(res.stdout) : null;
+  allowance.stop();
 
   recordBridgeTelemetry({
     adapter: "run-claude",
@@ -320,7 +346,9 @@ if (!isPaperclipMode) {
 
   let reported = true;
   if (brief.issue?.id) {
-    let summary = effectiveExitCode === 0
+    let summary = pausedUntil
+      ? `[claude-cli] Paused for the Claude allowance until ${pausedUntil}:\n${res.stdout.trim()}`
+      : effectiveExitCode === 0
       ? `[claude-cli] Completed run:\n${(res.stdout || "(no stdout)").trim()}`
       : `[claude-cli] Run exited ${effectiveExitCode}:\n${(res.stderr || res.stdout || "(no output)").trim().slice(0, 1500)}`;
     if (hasSensitiveContent(summary).blocked) {
@@ -332,7 +360,7 @@ if (!isPaperclipMode) {
     reported = await reportRunResult(
       brief.issue,
       summary,
-      effectiveExitCode === 0 && !res.timedOut ? "done" : undefined,
+      effectiveExitCode === 0 && !res.timedOut && !pausedUntil ? "done" : undefined,
       { wakeReason: brief.wakeReason, needsStatedDone: true },
     );
   }
@@ -341,5 +369,6 @@ if (!isPaperclipMode) {
     // The PC worker forwards the tail of stdout through the remote-run shim.
     process.stdout.write(`\n[claude-cli cooldown] ${quotaReset || "unknown"}\n`);
   }
-  process.exitCode = quotaReset === null ? (effectiveExitCode || (reported ? 0 : 1)) : CLAUDE_QUOTA_EXIT;
+  if (pausedUntil) process.stdout.write(`\n${cooldownLine(pausedUntil)}\n`);
+  process.exitCode = pausedUntil || quotaReset !== null ? CLAUDE_QUOTA_EXIT : (effectiveExitCode || (reported ? 0 : 1));
 }

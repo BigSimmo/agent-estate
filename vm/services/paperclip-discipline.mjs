@@ -2,6 +2,7 @@
 // agent lounge (F16). Pure functions only. Every behaviour is off unless its env switch is set.
 // Text that reaches Paperclip goes through redactForStoreSend (PHI check) by the caller or here.
 import { redactForStoreSend } from './paperclip-phi.mjs';
+import { CLOUD_SEATS, PC_SEATS, pcOnlyJob, workingAgents, workingAgentsMode } from './paperclip-working-agents.mjs';
 
 const ON = new Set(['on', '1', 'true', 'yes']);
 const isOn = (v) => ON.has(String(v ?? '').trim().toLowerCase());
@@ -227,6 +228,16 @@ export function selfAssignMax(options = {}, env = process.env) {
   const n = Number(options.selfAssignMax ?? env?.PAPERCLIP_SELF_ASSIGN_MAX);
   return Number.isInteger(n) && n >= 0 && n <= 20 ? n : SELF_ASSIGN_DEFAULT_MAX;
 }
+// Work that costs money: labelled paid=true (or paid), or given to an agent named in PAPERCLIP_PAID_AGENTS (default none).
+export function paidAgentNames(options = {}, env = process.env) {
+  const raw = options.paidAgents ?? env?.PAPERCLIP_PAID_AGENTS ?? '';
+  return new Set((Array.isArray(raw) ? raw : String(raw).split(',')).map((n) => String(n).trim().toLowerCase()).filter(Boolean));
+}
+export function isPaidTask(issue, agent = null, paidNames = new Set()) {
+  return ['true', 'yes', '1', 'on'].includes(String(kvOf(issue).paid ?? '').trim().toLowerCase()) ||
+    labelNamesOf(issue).some((l) => /^paid(\s*[:=]\s*(true|yes|1))?$/.test(l)) ||
+    Boolean(agent && (paidNames.has(String(agent.name ?? '').trim().toLowerCase()) || paidNames.has(String(agent.id ?? '').toLowerCase())));
+}
 // Why a task may NOT be self-assigned, or null. Order is the report order.
 export function selfAssignExclusion(issue) {
   if (typeof issue?.projectId !== 'string' || !issue.projectId.trim()) return 'no_project';
@@ -247,8 +258,11 @@ export function agentMaxConcurrent(agent) {
 // agents: already vetted by the caller (live role, not NO_REWAKE). activeByAgent: Map agentId -> active run/lease count.
 // pcUnavailable: true when the PC route is down (the caller's own pcRouteState). PC agents are skipped when the
 // PC is at its job cap or unavailable, so work goes to cloud agents. Returns { picks, skipped }.
+// workingMode (PAPERCLIP_WORKING_AGENTS): on = only agents that can work now, cloud seats first; report = picks as before,
+// plus `notWorking`, the picks that would have been refused. exclude(issue) returns a reason to leave a task out, or null.
 export function planSelfAssign({ issues, agents, activeByAgent = new Map(), max = SELF_ASSIGN_DEFAULT_MAX, pcUnavailable = false,
-  pcCap = PC_JOB_CAP, nowMs = Date.now(), nightShift = null, allAgents = null } = {}) {
+  pcCap = PC_JOB_CAP, nowMs = Date.now(), nightShift = null, allAgents = null,
+  workingMode = workingAgentsMode(), pcState = pcUnavailable ? 'down' : 'unknown', exclude = null } = {}) {
   const picks = [];
   const skipped = [];
   const used = new Set();
@@ -262,7 +276,7 @@ export function planSelfAssign({ issues, agents, activeByAgent = new Map(), max 
     // backlog is parked on purpose: self-assign only picks up ready (todo) work.
     if (!['todo'].includes(String(issue.status ?? '').toLowerCase())) continue;
     const ident = issue.identifier || issue.id;
-    const why = selfAssignExclusion(issue);
+    const why = selfAssignExclusion(issue) ?? exclude?.(issue) ?? null;
     if (why) { skipped.push({ identifier: ident, reason: why }); continue; }
     if (!requiredSkills(issue).length) continue; // nothing to match on: not self-assignable, not worth reporting
     const gate = nightShift ? nightShiftGate(issue, nowMs, nightShift.window) : { night: false, hold: false, priority: false };
@@ -272,17 +286,28 @@ export function planSelfAssign({ issues, agents, activeByAgent = new Map(), max 
   const urgent = (i) => (String(i.priority ?? '').toLowerCase() === 'urgent' ? 0 : 1);
   candidates.sort((a, b) => Number(b.gate.priority) - Number(a.gate.priority) || urgent(a.issue) - urgent(b.issue)
     || (Date.parse(a.issue.createdAt) || 0) - (Date.parse(b.issue.createdAt) || 0) || String(a.issue.id).localeCompare(String(b.issue.id)));
+  const seat = (a) => String(a.name ?? '').toLowerCase();
+  const working = workingMode === 'off' ? [] : workingAgents(agents || [], { nowMs, pcState, allAgents: allAgents || agents || [] });
+  const notWorking = [];
   for (const { issue } of candidates) {
     if (picks.length >= max) { skipped.push({ identifier: issue.identifier || issue.id, reason: 'sweep_cap_reached' }); continue; }
-    const pool = (agents || []).filter((a) => a?.id && !used.has(a.id) && String(a.status ?? '').toLowerCase() === 'idle'
+    const pool = (workingMode === 'on' ? working : agents || []).filter((a) => a?.id && !used.has(a.id) && String(a.status ?? '').toLowerCase() === 'idle'
       && (activeByAgent.get(a.id) || 0) === 0 && (activeByAgent.get(a.id) || 0) < agentMaxConcurrent(a)
       && !(pcOverloaded && PC_AGENT_NAMES.has(String(a.name ?? '').toLowerCase())));
-    const pick = pickAgentBySkill(issue, pool);
+    let pick;
+    if (workingMode === 'on') {
+      // Work that needs the PC never goes to a cloud seat, and OpenClaw Cloud only gets short jobs (its long answers can be lost).
+      const cloud = pcOnlyJob(issue) ? [] : pool.filter((a) => CLOUD_SEATS.has(seat(a)) &&
+        (seat(a) !== 'openclaw-cloud' || String(kvOf(issue).size ?? '').toLowerCase() === 'small'));
+      const rest = pool.filter((a) => !CLOUD_SEATS.has(seat(a)) && !(PC_SEATS.has(seat(a)) && pcOverloaded));
+      pick = pickAgentBySkill(issue, cloud) ?? pickAgentBySkill(issue, rest);
+    } else pick = pickAgentBySkill(issue, pool);
     if (!pick) { skipped.push({ identifier: issue.identifier || issue.id, reason: 'no_idle_agent_with_skills' }); continue; }
     used.add(pick.agent.id);
     picks.push({ issue, agent: pick.agent, reason: skillReasonLine(`self-assign ${pick.reason}`) });
+    if (workingMode === 'report' && !working.includes(pick.agent)) notWorking.push({ identifier: issue.identifier || issue.id, agentId: pick.agent.id });
   }
-  return { picks, skipped, pcOverloaded };
+  return { picks, skipped, pcOverloaded, ...(workingMode === 'report' ? { notWorking } : {}) };
 }
 
 // F111 self-check after repair. A repair is recorded when made; on a later sweep it is proven or marked unproven.

@@ -3585,6 +3585,16 @@ test('F91: PAPERCLIP_SELF_ASSIGN=on assigns a skill-matched task to an idle agen
   assert.deepEqual(mock.writes().map(([m, u]) => `${m} ${u}`), ['PATCH /api/issues/sa-1', 'POST /api/issues/sa-1/comments']);
 });
 
+test('at the spend cap self-assign leaves unowned paid work alone', async (t) => {
+  const mock = await reassignSweep(t, { issues: [saTask(1, { kvLabels: { paid: 'true' } }), saTask(2)], agents: SA_AGENTS_LIVE });
+  const nowMs = at('06:00:00');
+  const state = { escalations: {}, rewakes: {}, paidPause: { checkedAt: nowMs, month: new Date(nowMs).toISOString().slice(0, 7), total: 9999, alerted: null } };
+  const report = await sweepOnce({ ...mock.options, nowMs, pcHealth: null, selfAssign: 'on', paidPause: 'on', state });
+  assert.equal(report.paidPause.atCap, true);
+  assert.equal(mock.current['sa-1'].assigneeAgentId, null);
+  assert.equal(mock.current['sa-2'].assigneeAgentId, 'ag-codex');
+});
+
 test('F91: dry run plans but writes nothing; busy agent and max-per-sweep are respected', async (t) => {
   const mock = await reassignSweep(t, { issues: [saTask(1), saTask(2)], agents: SA_AGENTS_LIVE,
     runs: [{ id: 'r1', issueId: 'other', agentId: 'ag-codex', status: 'running' }] });

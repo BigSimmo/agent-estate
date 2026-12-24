@@ -5,21 +5,22 @@
 // handover also uses, and the freshness pass's `handoff_reassigned` label is read and set too.
 // Only jobs marked read-only move (label `read-only`, or read_only=true): a run that went quiet may still have done
 // something, and repeating a read is harmless where repeating a write is not.
-import { readEstop } from './paperclip-ops-common.mjs';
+// PAPERCLIP_WORKING_AGENTS=on (off by default) adds one more: a job that never started, whose agent is not working.
+import { readEstop, takenFromOwner } from './paperclip-ops-common.mjs';
+import { isNightTask } from './paperclip-discipline.mjs';
 import { agentRunnable } from './paperclip-freshness.mjs';
 import { moveLimit, usesReviewHandover } from './paperclip-review-handover.mjs';
 import { fullList, handsOff, isLive, isLocked, kvOf, labelNames, lower, runIdOf } from './paperclip-recovery-guards.mjs';
+import { CLOUD_SEATS, PC_SEATS, pcOnlyJob, workingAgents, workingAgentsMode } from './paperclip-working-agents.mjs';
+
+export { CLOUD_SEATS, PC_SEATS, pcOnlyJob };
 
 export const MAX_MOVES = 1;
 const PC_DOWN_AFTER_MS = 2 * 3600_000;
-// Same lists as the lease service (a test compares them); claude-desktop also lives on the PC.
-export const PC_SEATS = new Set(['codex', 'claude-cli', 'antigravity', 'grokbot', 'hermes-local', 'openclaw-local', 'claude-desktop']);
-export const CLOUD_SEATS = new Set(['hermes-cloud', 'openclaw-cloud']);
-const PC_WORK = /\brequires=pc\b|\bPC[- ]only\b|\bJosh['’]?s PC\b|\bon (?:the|his) PC\b|\bPC worker\b|\b[A-Z]:[\\/]|\bpowershell\b|\.ps1\b|\bWindows\b/i;
+// Polls on its own timetable, so an old heartbeat says nothing about it.
+const SELF_POLLING = new Set(['claude-duet']);
 
 export const readOnlyJob = (issue) => lower(kvOf(issue).read_only) === 'true' || labelNames(issue).includes('read-only');
-export const pcOnlyJob = (issue) => lower(kvOf(issue).requires) === 'pc' || lower(kvOf(issue).pc) === 'only' ||
-  PC_WORK.test(`${issue?.title ?? ''}\n${issue?.description ?? ''}`);
 
 /** Moves this task has had from any mover. A count that cannot be read counts as used up. */
 export function movesSoFar(issue, state = {}) {
@@ -41,14 +42,37 @@ export function stayPut(issue, nowMs) {
     (/\[[a-z-]+-only\]/i.test(`${issue.title ?? ''} ${issue.description ?? ''}`) ? 'limited_to_one_agent' : null);
 }
 
+/** True when the task's agent is known and cannot work: paused, in error, silent for hours, or on a PC that is down. */
+export function ownerNotWorking(owner, { nowMs, pcState }) {
+  if (!owner || SELF_POLLING.has(lower(owner.name))) return false;
+  return !agentRunnable(owner, nowMs) || (pcState === 'down' && PC_SEATS.has(lower(owner.name)));
+}
+
+const pinned = (issue) => labelNames(issue).some((l) => /(^|[^a-z])pin(ned)?([^a-z]|$)/.test(l)) ||
+  Object.entries(kvOf(issue)).some(([key, value]) => /(^|[^a-z])pin(ned)?([^a-z]|$)/i.test(key) && !/^(|false|no|0)$/i.test(String(value ?? '').trim()));
+
+/**
+ * Why a task may not be handed over as it stands, or null. A read-only job may always go. Any other job may go only with
+ * the switch on, while it looks never started and its agent is not working; cancelOldClaim({ neverStarted: true }) then
+ * proves that before the move. Pass the task without its queued claim (withoutLock), or the claim counts as a lock.
+ */
+export function moveHold(issue, { owner, nowMs, pcState, mode = workingAgentsMode() } = {}) {
+  if (readOnlyJob(issue)) return null;
+  if (mode === 'off' || issue.status !== 'todo' || issue.startedAt || isLocked(issue) || pinned(issue) || stayPut(issue, nowMs) ||
+      !ownerNotWorking(owner, { nowMs, pcState })) return 'not_marked_read_only';
+  return mode === 'on' ? null : 'never_started_report_only';
+}
+
 /** Turns "nobody on the PC took it" into a move, and a move that has already been used into an alert. */
-export function recoverDecision(decision, { issue, owner, lastRun, pcState, state, nowMs, enabled = true }) {
+export function recoverDecision(decision, { issue, owner, lastRun, pcState, state, nowMs, enabled = true, workingMode = workingAgentsMode() }) {
   const unclaimed = decision.action === 'escalate' && decision.reason === 'queue_unclaimed';
   // The unclaimed run belonged to the previous owner: it says nothing about the new one.
   if (unclaimed && state.reassignments?.[issue.id] && lastRun?.agentId && lastRun.agentId !== issue.assigneeAgentId) return { action: null };
   if (!enabled) return decision;
   const used = movesSoFar(issue, state) >= MAX_MOVES;
   if (decision.action === 'reassign') return used ? { action: 'escalate', reason: 'already_moved_once' } : decision;
+  if (workingMode === 'on' && !used && decision.action === 'rewake' && issue.status === 'todo' && issue.visibility !== 'private' &&
+      !isNightTask(issue) && ownerNotWorking(owner, { nowMs })) return { action: 'reassign', reason: 'owner_not_working' };
   if (used || !['todo', 'in_progress'].includes(issue.status) || issue.visibility === 'private' || !PC_SEATS.has(lower(owner?.name))) return decision;
   if (unclaimed) return { action: 'reassign', reason: 'queue_unclaimed' };
   const waiting = decision.action === 'rewake' || decision.reason === 'no_progress_after_3_rewakes';
@@ -62,12 +86,15 @@ export function recoverDecision(decision, { issue, owner, lastRun, pcState, stat
  * The agent to take over, or null. `select(agentsById)` is the sweeper's own choice by skill and role.
  * Cloud first when the PC is down or left the job unclaimed; PC-only work never goes to a cloud agent.
  */
-export function chooseFallback({ issue, agentsById, pcState, seatUnclaimed = false, outOfUsage = () => false, nowMs, select }) {
-  const usable = [...agentsById.values()].filter((a) => a.id !== issue.assigneeAgentId && agentRunnable(a, nowMs) && !outOfUsage(a));
+export function chooseFallback({ issue, agentsById, pcState, seatUnclaimed = false, outOfUsage = () => false, nowMs, select, workingMode = workingAgentsMode() }) {
+  const strict = workingMode === 'on'; // cloud always first, and PC seats only while the PC is known to be up
+  const all = [...agentsById.values()];
+  const usable = (strict ? workingAgents(all, { nowMs, pcState }) : all.filter((a) => agentRunnable(a, nowMs)))
+    .filter((a) => a.id !== issue.assigneeAgentId && !outOfUsage(a));
   const cloud = pcOnlyJob(issue) ? [] : usable.filter((a) => CLOUD_SEATS.has(lower(a.name)));
   const pc = pcState === 'down' ? [] : usable.filter((a) => PC_SEATS.has(lower(a.name)));
   const owner = agentsById.get(issue.assigneeAgentId);
-  for (const group of pcState === 'down' || seatUnclaimed ? [cloud, pc] : [[...cloud, ...pc]]) {
+  for (const group of strict || pcState === 'down' || seatUnclaimed ? [cloud, pc] : [[...cloud, ...pc]]) {
     const pick = select(new Map([...(owner ? [owner] : []), ...group].map((a) => [a.id, a])));
     // OpenClaw Cloud suits short jobs only: its long answers can be lost.
     const claw = lower(kvOf(issue).size) === 'small' ? group.find((a) => lower(a.name) === 'openclaw-cloud' && a.status === 'idle') : null;
@@ -88,8 +115,22 @@ export function onlyQueuedClaim(issue, runs) {
 }
 export const withoutLock = (issue) => ({ ...issue, checkoutRunId: null, executionRunId: null, executionLockedAt: null, executionAgentId: null, checkedOutBy: null });
 
-/** End the old owner's never-started run and prove nothing holds the task. Returns why it may not move, or null. */
-export async function cancelOldClaim({ issue, call, readLeases, estopFile }) {
+/** Why this task may have been started, or was given to its agent by a person; null when neither. */
+function startedOrChosen(issue, runs, activity) {
+  if (issue.startedAt || runs.some((r) => r.startedAt !== null)) return 'has_started_before';
+  if (!activity) return 'activity_unavailable';
+  if (activity.some((e) => e.action === 'issue.checked_out')) return 'has_started_before';
+  const given = activity.filter((e) => e.action === 'issue.updated' && e.details?.changes?.assigneeAgentId?.to === issue.assigneeAgentId)
+    .sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt))[0];
+  const byPerson = given ? ['user', 'board'].includes(lower(given.actorType)) : Boolean(issue.createdByUserId && !issue.createdByAgentId);
+  return byPerson ? 'assigned_by_person' : takenFromOwner(issue, activity) ? 'josh_or_clinical' : null;
+}
+
+/**
+ * End the old owner's never-started run and prove nothing holds the task. Returns why it may not move, or null.
+ * neverStarted: also refuse a task that any run or checkout ever began, or that a person gave to its agent.
+ */
+export async function cancelOldClaim({ issue, call, readLeases, estopFile, neverStarted: mustBeUnstarted = false }) {
   const route = `/api/issues/${encodeURIComponent(issue.id)}`;
   const get = (path) => call('GET', path).catch(() => null);
   const leased = async () => {
@@ -98,6 +139,10 @@ export async function cancelOldClaim({ issue, call, readLeases, estopFile }) {
   };
   const runs = fullList(await get(`${route}/runs`), 'runs');
   if (!runs) return 'run_history_unavailable';
+  if (mustBeUnstarted) {
+    const why = startedOrChosen(issue, runs, fullList(await get(`${route}/activity`), 'activity'));
+    if (why) return why;
+  }
   const live = runs.filter(isLive);
   if (!live.length) return isLocked(issue) ? 'execution_locked' : leased();
   if (!onlyQueuedClaim(issue, runs)) return 'run_active_or_unknown';
