@@ -119,7 +119,7 @@ jobs:
         if: runner.os == 'Windows'
         run: node --test vm/services/paperclip-review-handover.test.mjs
       - name: Run the stuck-job and server install tests (synthetic, no network)
-        run: node --test vm/services/paperclip-credit-limit.test.mjs vm/services/paperclip-fallback-chooser.test.mjs vm/services/paperclip-repeat-block.test.mjs vm/services/paperclip-failed-run-notes.test.mjs vm/scripts/install-server-set.test.mjs
+        run: node --test vm/services/paperclip-credit-limit.test.mjs vm/services/paperclip-fallback-chooser.test.mjs vm/services/paperclip-repeat-block.test.mjs vm/services/paperclip-failed-run-notes.test.mjs vm/services/paperclip-hub-cleared-alerts.test.mjs vm/scripts/install-server-set.test.mjs
       - name: Run the alert routes tests (synthetic, no network)
         if: runner.os == 'Windows'
         run: node --test vm/services/paperclip-alert-routes.test.mjs
