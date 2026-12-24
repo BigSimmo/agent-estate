@@ -5,7 +5,7 @@ Only one heavy job runs on Josh's PC at a time, so the PC stays usable. Item 59 
 - A second heavy job waits its turn, for at most 2 hours, then runs anyway: a late backup is better than none.
 - The turn is a named pipe held open by the running job. Windows drops it if that job crashes, so nothing goes stale.
 - Heavy jobs run at below-normal priority. Each keeps its own time limit, counted from when it starts.
-- If the queue itself fails, the job runs as it did before.
+- If the turn can't be taken because of a fault, the job runs anyway. If its entry in `heavy-jobs.json` is missing, it doesn't run, the task shows a failure and the log says why.
 
 ## Install (PC, no administrator rights)
 
@@ -37,7 +37,7 @@ Agents can put any other heavy job behind the same queue with `run --name <label
 ## Switch off or undo
 
 - Pause the queue: create an empty file `%LOCALAPPDATA%\heavy-queue\heavy-queue.off`. Jobs then run at their usual times.
-- Undo: `install-heavy-queue.ps1 -Undo` puts every task back from its backup. A task changed by someone else since is left as it is.
+- Undo: `install-heavy-queue.ps1 -Undo` puts back each task's own command and time limit, and keeps any later change to its schedule. A task whose command was changed since is left as it is. The full backups stay in `task-backups`.
 - After changing a queued task's own command, undo first, then apply again. Its command is held in `heavy-jobs.json`.
 
 ## Limit

@@ -120,6 +120,7 @@ test('a scheduled job keeps its exact arguments, and the log never holds them', 
   assert.match(fs.readFileSync(r.events, 'utf8'), /end M \["two words","--key=made-up-value"\]/);
   assert.doesNotMatch(r.logText(), /made-up-value/);
   assert.equal((await r.go(['run', '--job', 'nope']).finished).code, 2);
+  assert.match(r.logText(), /not run: .*nope/);
 });
 
 test('options are checked', () => {
@@ -136,6 +137,8 @@ test('Windows: a batch file and the hidden launcher pass exit codes back', { ski
   for (const f of ['heavy-queue.mjs', 'run-hidden.vbs']) fs.copyFileSync(path.join(HERE, f), path.join(r.dir, f));
   const w = spawnSync('wscript.exe', ['//B', '//Nologo', path.join(r.dir, 'run-hidden.vbs'), process.execPath, 'bat'], { env: r.env, timeout: 60_000 });
   assert.equal(w.status, 9);
+  const gone = spawnSync('wscript.exe', ['//B', '//Nologo', path.join(r.dir, 'run-hidden.vbs'), path.join(r.dir, 'no-node.exe'), 'bat'], { env: r.env, timeout: 60_000 });
+  assert.notEqual(gone.status ?? 0, 0, 'a failed launch must not look like success');
 });
 
 const shells = WIN ? ['powershell.exe', 'pwsh'] : ['pwsh'];
