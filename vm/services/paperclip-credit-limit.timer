@@ -1,0 +1,9 @@
+[Unit]
+Description=Check the ChatGPT credit balance every 10 minutes
+
+[Timer]
+OnCalendar=*:4/10
+AccuracySec=30s
+
+[Install]
+WantedBy=timers.target

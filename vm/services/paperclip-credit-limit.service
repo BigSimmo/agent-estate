@@ -1,0 +1,21 @@
+[Unit]
+Description=Hold the ChatGPT credit limit: pause the ChatGPT agents between jobs once the day's use is reached
+After=network-online.target paperclip-cloud-worker.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+# The worker's own user: it already holds the read access to OpenClaw's sign-in files.
+User=paperclip-worker
+Group=paperclip-worker
+EnvironmentFile=/etc/paperclip/paperclip.env
+EnvironmentFile=/etc/paperclip/cloud-worker.env
+ExecStart=/usr/bin/node /opt/paperclip/services/paperclip-credit-limit.mjs
+TimeoutStartSec=240
+StateDirectory=paperclip-credit
+StateDirectoryMode=0700
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ReadOnlyPaths=/run/paperclip-secrets /var/lib/paperclip-control

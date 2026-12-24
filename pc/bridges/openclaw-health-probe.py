@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
 """OpenClaw health probe: is the hosted OpenClaw actually able to answer?
 
-Sends one tiny prompt ("Reply with the single word OK.") over the PC operator route
-(openclaw_task.mjs, a fresh session agent:main:peer-health-probe-<UTC minute> each run). An answer still outstanding
-after two minutes is never a recovery: one is "slow" and changes nothing, two in a row count as a failure. On a change
-of state it:
+Each hour it signs in to the gateway over the PC operator route (openclaw_task.mjs) and reads back the last answer, which
+uses no model and costs nothing. Once a day, and whenever that read fails or the last check was failing or slow, it asks
+one tiny question ("Reply with the single word OK.", a fresh session agent:main:peer-health-probe-<UTC minute>), because
+every question makes OpenClaw read about 55,000 tokens. Only a question can raise or clear an alert. An answer still
+outstanding after two minutes is never a recovery: one is "slow" and changes nothing, two in a row count as a failure.
+On a change of state it:
 - writes one alert file to the Hermes alert route (Telegram): RED when it starts failing,
   INFO when it recovers. No repeat while the state is unchanged.
 - keeps one Paperclip issue "[health] OpenClaw cannot answer" (backlog, assigned to Josh,
@@ -22,7 +24,7 @@ import os
 import random
 import subprocess
 import sys
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -46,16 +48,41 @@ def classify(err: str) -> str:
     return "gateway/transport error"
 
 
-def probe(simulate: str | None) -> tuple[bool | None, str]:
+def question_due(prev: dict, now: datetime) -> bool:
+    """Ask a real question unless the last check was healthy and OpenClaw answered one in the last day."""
+    if prev.get("ok") is not True or prev.get("slow"):
+        return True
+    try:
+        age = now - datetime.fromisoformat(prev["answeredAt"])
+    except (KeyError, TypeError, ValueError):
+        return True
+    # Just under a day, so an hourly job that starts a little early still asks at the same hour. A date in the future asks too.
+    return not timedelta(0) <= age < timedelta(hours=23, minutes=30)
+
+
+def helper(*args: str) -> dict:
+    p = subprocess.run(["node", TASK_JS, *args], capture_output=True, text=True, timeout=180, encoding="utf-8", errors="replace")
+    out = (p.stdout or "").strip().splitlines()
+    return json.loads(out[-1]) if out else {}
+
+
+def readable(session: str | None) -> bool:
+    """Can OpenClaw read back the last answered question? The helper also says ok, with no messages, when the read itself failed."""
+    if not session:
+        return False
+    try:
+        d = helper("history", "--session", session, "--limit", "1")
+        return d.get("ok") is True and bool(d.get("messages"))
+    except Exception:
+        return False
+
+
+def probe(simulate: str | None, session: str) -> tuple[bool | None, str]:
     """True = answered, False = failed, None = accepted but no answer yet."""
     if simulate:
         return False, simulate
     try:
-        p = subprocess.run(["node", TASK_JS, "send", "Reply with the single word OK.", "--from", "health-probe",
-                            "--session", "health-probe-" + datetime.now(timezone.utc).strftime("%Y%m%d%H%M"), "--wait", "120"],
-                           capture_output=True, text=True, timeout=180, encoding="utf-8", errors="replace")
-        out = (p.stdout or "").strip().splitlines()
-        d = json.loads(out[-1]) if out else {}
+        d = helper("send", "Reply with the single word OK.", "--from", "health-probe", "--session", session, "--wait", "120")
     except Exception as exc:
         return False, f"probe could not run: {exc}"
     if d.get("ok") and "ok" in str(d.get("reply") or "").lower():
@@ -63,6 +90,10 @@ def probe(simulate: str | None) -> tuple[bool | None, str]:
     if d.get("pending"):
         return None, "accepted the test question but gave no answer in 120 seconds"
     return False, str(d.get("error") or d.get("reply") or "no reply")[:400]
+
+
+def new_session() -> str:
+    return "health-probe-" + datetime.now(timezone.utc).strftime("%Y%m%d%H%M")
 
 
 def write_alert(sev: str, body: str, dry: bool) -> None:
@@ -86,7 +117,7 @@ def board_status(failing: bool, detail: str, dry: bool) -> str:
     if failing and not open_ones:
         r = sync.paperclip_request(u, k, "POST", f"/companies/{c}/issues", {
             "title": ISSUE_TITLE, "status": "backlog", "assigneeUserId": JOSH_USER_ID,
-            "description": f"Hosted OpenClaw is not answering prompts, so tasks for openclaw-cloud/openclaw-local will fail.\n\nCause: {detail}\n\nThis issue is opened and cancelled automatically by openclaw-health-probe.py (hourly). Do not assign OpenClaw work until it clears."})
+            "description": f"Hosted OpenClaw is not answering prompts, so tasks for openclaw-cloud/openclaw-local will fail.\n\nCause: {detail}\n\nThis issue is opened and cancelled automatically by openclaw-health-probe.py (hourly; it asks a real question while this is open). Do not assign OpenClaw work until it clears."})
         return f"opened {r.get('identifier')}"
     if not failing and open_ones:
         for i in open_ones:
@@ -101,14 +132,20 @@ def main() -> int:
     ap.add_argument("--dry-run", action="store_true")
     ap.add_argument("--simulate-fail", default=None)
     a = ap.parse_args()
-    ok, detail = probe(a.simulate_fail)
     prev = {}
     if STATE.exists():
         try:
             prev = json.loads(STATE.read_text(encoding="utf-8"))
         except Exception:
             prev = {}
+    if not isinstance(prev, dict):
+        prev = {}
+    # Anything short of a clean read back is settled by a real question, so the cheap check never raises or clears an alert itself.
+    ask = bool(a.simulate_fail) or question_due(prev, datetime.now(timezone.utc)) or not readable(prev.get("session"))
+    session = new_session()
+    ok, detail = probe(a.simulate_fail, session) if ask else (True, "read back the last answer (no question asked)")
     was_ok = prev.get("ok", True)
+    answered = ask and ok is True
     slow = prev.get("slow", 0) + 1 if ok is None else 0
     if ok is None:
         ok = was_ok and slow < 2
@@ -132,14 +169,15 @@ def main() -> int:
     if not a.dry_run:
         STATE.parent.mkdir(parents=True, exist_ok=True)
         STATE.write_text(json.dumps({"ok": ok, "slow": slow, "cause": cause, "detail": detail[:400], "checkedAt": now,
-                                     "changedAt": now if changed else prev.get("changedAt")}), encoding="utf-8")
+                                     "answeredAt": now if answered else prev.get("answeredAt"),
+                                     "session": session if answered else prev.get("session"), "changedAt": now if changed else prev.get("changedAt")}), encoding="utf-8")
     try:  # alerts held overnight; this hourly job is the one that hands them on
         spec = importlib.util.spec_from_file_location("held_alerts", str(HERE / "held-alerts-digest.py"))
         held = importlib.util.module_from_spec(spec); spec.loader.exec_module(held)  # type: ignore[union-attr]
         actions.append(held.deliver(ALERTS_NEW.parent, dry_run=a.dry_run))
     except Exception as exc:
         actions.append(f"held alerts not delivered: {type(exc).__name__}")
-    print(json.dumps({"ok": ok, "slow": slow, "cause": cause, "detail": detail[:300], "changed": changed, "actions": actions, "ts": now}))
+    print(json.dumps({"ok": ok, "slow": slow, "cause": cause, "detail": detail[:300], "asked": ask, "changed": changed, "actions": actions, "ts": now}))
     return 0
 
 
