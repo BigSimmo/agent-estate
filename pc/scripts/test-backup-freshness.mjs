@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { monitorBackups, proofSources, verdictNotes } from './backup-freshness.mjs';
+import { exitCodeFor, monitorBackups, proofSources, skipNotes, verdictNotes } from './backup-freshness.mjs';
 
 const now = Date.parse('2026-12-20T00:00:00Z');
 const issueRepo = 'BigSimmo/agent-estate';
@@ -226,4 +226,25 @@ test('verdict notes keep the age verdict when only the issue write fails', async
     '::notice title=backup-verdict::hermes-r2 stale newest=2026-12-18T00:00:00.000Z',
     '::notice title=backup-verdict::x skipped: no token newest=none',
   ]);
+});
+
+test('the run is red for a stale, failed or wholly unchecked result, and an unchecked source is named', async () => {
+  const fresh = { source: 'a', status: 'fresh', verdict: 'fresh' };
+  const skipped = { source: 'b', status: 'skipped: no token' };
+  const retired = { source: 'c', status: 'retired', verdict: 'retired' };
+  assert.equal(exitCodeFor([fresh, skipped, retired]), 0);
+  assert.equal(exitCodeFor([retired]), 0);
+  assert.equal(exitCodeFor([skipped, retired]), 1);
+  assert.equal(exitCodeFor([fresh, { source: 'd', status: 'error' }]), 1);
+  assert.deepEqual(skipNotes([fresh, skipped]), ['::warning title=backup-not-checked::b was not checked (skipped: no token). Its age is unknown.']);
+
+  // The 24 Dec 2026 run: 29 hours old against a 26-hour limit, issue opened, yet the run was green.
+  const results = await monitorBackups({
+    sources: [{ ...r2Source, maxAgeHours: 26 }], issueRepo, issueToken: 'mock-issues-token', now, env: r2Env,
+    fetch: async (url, options) => url.startsWith(r2Origin) ? listing(['2026-12-18T19:00:00Z'])
+      : Response.json(options?.method === 'POST' ? { number: 9 } : []),
+  });
+  assert.equal(results[0].status, 'stale');
+  assert.equal(results[0].issue, 9);
+  assert.equal(exitCodeFor(results), 1);
 });
