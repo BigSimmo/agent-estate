@@ -333,6 +333,7 @@ Credentials and renewals are shown as counts only.
 | purge-teaching-audit-events | - | not checked |
 | worker-auto-toggle-by-backlog | - | not checked |
 | purge-rag-answer-feedback-notes | - | not checked |
+| Weekly shared memory check | - | not checked |
 
 ## connections
 
