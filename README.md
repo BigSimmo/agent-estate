@@ -11,6 +11,7 @@ This repository is the reviewable source snapshot. Merging a pull request update
 | `pc/adapters/run-agy.mjs` | `C:\Users\joshs\.paperclip\adapters\run-agy.mjs` |
 | `pc/adapters/run-claude-desktop.mjs` | `C:\Users\joshs\.paperclip\adapters\run-claude-desktop.mjs` |
 | `pc/adapters/run-claude.mjs` | `C:\Users\joshs\.paperclip\adapters\run-claude.mjs` |
+| `pc/adapters/agents-browser.mjs` | `C:\Users\joshs\.paperclip\adapters\agents-browser.mjs` (imported by `run-claude.mjs`; install both together) |
 | `pc/adapters/claude-allowance.mjs` | `C:\Users\joshs\.paperclip\adapters\claude-allowance.mjs` (imported by `run-claude.mjs`; install it first; does nothing until `PAPERCLIP_CLAUDE_ALLOWANCE=on`) |
 | `pc/adapters/run-codex.mjs` | `C:\Users\joshs\.paperclip\adapters\run-codex.mjs` |
 | `pc/adapters/codex-sandbox.mjs` | `C:\Users\joshs\.paperclip\adapters\codex-sandbox.mjs` (imported by `run-codex.mjs`; install it with it. Default is unchanged: full access. `PAPERCLIP_CODEX_SANDBOX=auto` turns the sandbox on, removing it turns it off) |

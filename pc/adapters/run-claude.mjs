@@ -3,6 +3,9 @@ import { existsSync, readdirSync } from "node:fs";
 import path from "node:path";
 import { runCliWrapper } from "./spawn-wrapper.mjs";
 import { switchboardModel } from "./model-switchboard.mjs";
+import {
+  AGENTS_BROWSER_OFF_ACTION, AGENTS_BROWSER_OFF_NOTICE, agentsBrowserPreamble, agentsBrowserRequest, agentsBrowserRun,
+} from "./agents-browser.mjs";
 import { CLAUDE_QUOTA_EXIT, claudeQuotaNotice } from "./claude-quota.mjs";
 import { allowanceWait, cooldownLine, watchAllowance } from "./claude-allowance.mjs";
 import {
@@ -200,6 +203,15 @@ if (!isPaperclipMode) {
     process.stdout.write('{"ok":true,"wrapper":"run-claude","skipped":"issue_not_owned"}\n');
     process.exit(0);
   }
+  const browser = agentsBrowserRequest(brief.issue);
+  const browserJob = browser.requested && !reviewWake && ownsActiveIssue(brief.issue);
+  const useBrowser = browserJob && browser.enabled;
+  if (browserJob && !browser.enabled) {
+    const recorded = await reportRunResult(brief.issue, AGENTS_BROWSER_OFF_NOTICE, "blocked",
+      { wakeReason: brief.wakeReason, unblockAction: AGENTS_BROWSER_OFF_ACTION });
+    process.exit(recorded ? 0 : 1);
+  }
+  if (useBrowser) prompt = `${agentsBrowserPreamble(browser.deviceId)}\n\n${prompt}`;
   if (reviewWake) prompt = `${reviewerPreamble(brief.issue)}\n\n${prompt}`;
   const lightRun = reviewWake || ["ask", "planning"].includes(String(brief.issue?.workMode || ""));
   if (lightRun && !process.env.PAPERCLIP_CLAUDE_MODEL?.trim()) {
@@ -290,7 +302,10 @@ if (!isPaperclipMode) {
     process.exit(CLAUDE_QUOTA_EXIT);
   }
 
-  const forwardedArgs = brief.prompt ? parsed.extraArgs : [];
+  // Only a marked job gets the browser: drop any other way of turning it on.
+  const browserRun = useBrowser ? agentsBrowserRun(browser.deviceId) : null;
+  const extraArgs = (brief.prompt ? parsed.extraArgs : []).filter((arg) => !/^--(?:no-)?chrome(?:=|$)/.test(arg));
+  const forwardedArgs = [...extraArgs, ...(browserRun?.args ?? [])];
   const selectsSession = hasCliFlag(forwardedArgs, [
     "--session-id", "--resume", "-r", "--continue", "-c", "--fork-session", "--from-pr", "--teleport",
   ]);
@@ -298,6 +313,7 @@ if (!isPaperclipMode) {
   const sessionId = selectsSession ? claudeSessionFromArgs(forwardedArgs) : randomUUID();
   const cliArgs = selectsSession ? forwardedArgs : ["--session-id", sessionId, ...forwardedArgs];
   const childEnv = { ...process.env, ...(route.routePresent ? route.nextEnv : {}), CLAUDE_CODE_SUBAGENT_MODEL: process.env.CLAUDE_CODE_SUBAGENT_MODEL || SUBAGENT_CLAUDE_MODEL };
+  delete childEnv.CLAUDE_CODE_ENABLE_CFC;
   const timeoutBudget = computeRemainingRunTimeoutMs({
     defaultTimeoutMs: DEFAULT_WRAPPER_TIMEOUT_MS,
     runStartedAtMs: brief.runStartedAtMs,
@@ -320,6 +336,8 @@ if (!isPaperclipMode) {
         defaultTimeoutMs: timeoutBudget.timeoutMs,
         allowEnvTimeoutOverride: false,
       });
+
+  browserRun?.cleanUp();
 
   // B12: report the launched session's token use, with a 5 s timeout on posting.
   await reportRunUsage({ kind: "claude", startedAtMs: startedAt, post: paperclipFetch, env: childEnv,
