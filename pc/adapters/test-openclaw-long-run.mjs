@@ -240,3 +240,17 @@ test("an unfinished reply that must stand is reported as blocked, not left open"
     assert.match(said, /may mean something stopped it on purpose/);
   }
 });
+
+test("an unfinished reply is reported as blocked when a later wake collects it, or a stop or new label holds the follow-up", opts, async (t) => {
+  for (const [name, wakes] of Object.entries({
+    "collected later": [{ script: [null] }, { script: [null, EARLY] }],
+    "emergency stop": [{ script: [`ESTOP ${EARLY}`, FINISHED] }],
+    "made clinical": [{ script: ["Status: incomplete\nNothing is in the way.", FINISHED], relabel: { lane: "clinical" }, setting: "2" }],
+  })) {
+    const s = await setup(t);
+    let out = "";
+    for (const [i, options] of wakes.entries()) out += await s.wake(`run-${i + 1}`, options);
+    assert.equal(s.calls().filter((c) => c.mode === "send").length, 1, `${name}: ${out}`);
+    assert.match(JSON.stringify(s.patches.at(-1) ?? {}), /"status":"blocked"/, `${name}: ${out}`);
+  }
+});

@@ -326,16 +326,14 @@ export async function resolveEarlyStop({ res, evaluate, target, issueId, rerun, 
     if (issueId && evaluated.outcome !== "incomplete") clearEarlyStopState(target, issueId, env);
     return { res, evaluated, action: "none" };
   }
-  if (!mayContinue()) {
-    evaluated = {
-      ...evaluated,
-      disposition: "blocked",
-      outcome: "blocked",
-      unblockAction: EARLY_STOP_STANDS_ACTION,
-      summary: `[openclaw-${target}] Stopped before finishing, and not continued automatically.\n${evaluated.summary}`,
-    };
-    return { res, evaluated, action: "stands" };
-  }
+  const stands = () => ({ res, action: "stands", evaluated: {
+    ...evaluated,
+    disposition: "blocked",
+    outcome: "blocked",
+    unblockAction: EARLY_STOP_STANDS_ACTION,
+    summary: `[openclaw-${target}] Stopped before finishing, and not continued automatically.\n${evaluated.summary}`,
+  } });
+  if (!mayContinue()) return stands();
   let state = readEarlyStopState(target, issueId, env);
   let action = planEarlyStop(state, cap);
   if (action === "continue") {
@@ -343,9 +341,9 @@ export async function resolveEarlyStop({ res, evaluate, target, issueId, rerun, 
     writeEarlyStopState(target, issueId, state, env);
     const next = await rerun();
     if (!next) {
-      // Nothing was sent (emergency stop, or no time left), so this continuation is still available to a later wake.
+      // Nothing was sent (emergency stop, no time left, or the task changed), so this continuation is not used up.
       writeEarlyStopState(target, issueId, { ...state, continuations: state.continuations - 1 }, env);
-      return { res, evaluated, action: "none" };
+      return stands();
     }
     res = next;
     evaluated = evaluate(res);
@@ -1189,7 +1187,9 @@ if (pendingRun) {
     }
     if (kind === "final") {
       recordTelemetry(waitRes, out?.model ? String(out.model) : `openclaw-${target}`);
-      const reported = await reportFinal(waitRes);
+      // A collected answer is never followed up here, so an unfinished one goes to someone as blocked.
+      const collected = await resolveEarlyStop({ res: waitRes, evaluate: evaluateRes, target, issueId, mayContinue: () => false });
+      const reported = await reportFinal(waitRes, "", collected.evaluated);
       if (reported && !waitRes.dryRun) {
         // The shared reporter can return true for a stale no-op. Only retire the
         // pending copy if the original generation remains or completion is read back.
