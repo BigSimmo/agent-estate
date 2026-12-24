@@ -3486,6 +3486,18 @@ test('retry cap: an issue reassigned since the listing is held', async (t) => {
   assert.deepEqual(mock.writes().filter(([m]) => m === 'PATCH'), []);
 });
 
+test('lounge: an old weekly task that is clinical is left for Josh, a plain one is cancelled', async (t) => {
+  for (const [kvLabels, cancelled] of [[{}, 1], [{ lane: 'clinical' }, 0]]) {
+    const old = { id: 'lo-old', identifier: 'JOSA-1', title: 'Agent lounge 2026-W01', description: '<!-- agent-lounge -->\nold', status: 'todo', kvLabels,
+      createdByUserId: 'board', createdAt: '2026-12-01T00:00:00Z', updatedAt: '2026-12-01T00:00:00Z', projectId: 'proj-ops', project: { name: 'Agent operations' } };
+    const mock = await mockSweep(t, { '/api/companies/company/issues': () => [old], '/api/issues/lo-old': () => old, '/api/issues/lo-old/activity': [] });
+    const report = await sweepOnce({ ...mock.options, writerKey: 'synthetic', agentLounge: 'on', agentOpsProjectId: 'proj-ops',
+      automationCheck: false, taskHygieneCheck: false, staleLockRelease: 'off', notify: async () => ({ sent: true }) });
+    assert.equal(mock.writes().filter(([m, , body]) => m === 'PATCH' && body.status === 'cancelled').length, cancelled);
+    assert.deepEqual(report.lounge.failures, cancelled ? [] : [{ issueId: 'lo-old', reason: 'owner_closes_only' }]);
+  }
+});
+
 test('lounge: ESTOP active blocks lounge create and cancel writes; without ESTOP they proceed', async (t) => {
   const old = { id: 'lo-old', identifier: 'JOSA-1', title: 'Agent lounge 2026-W01', description: '<!-- agent-lounge -->\nold', status: 'todo', projectId: 'proj-ops',
     createdAt: '2026-12-01T00:00:00Z', updatedAt: '2026-12-01T00:00:00Z' };

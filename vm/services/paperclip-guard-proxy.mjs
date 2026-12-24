@@ -141,6 +141,30 @@ function issueAfterChange(issue, tail, body) {
   return touched ? after : null;
 }
 
+// Fields that can carry the same mark. Text is apart, so a long description is read three times at most.
+const TEXT_FIELDS = ['title', 'description'];
+const MARK_FIELDS = ['labelIds', 'labels', 'metadata', 'kvLabels', 'set', 'unset', 'unsetLabels'];
+
+/**
+ * True when every mark on the task survives the change. Which fields Paperclip acts on is not known, so a mark must
+ * survive any mix of them: one that repeats a mark cannot cover for others that drop it.
+ */
+function keepsMarks(issue, tail, body) {
+  const wordless = { ...issue, title: '', description: '' };
+  const survives = (from, fields) => {
+    const present = fields.filter((key) => Object.hasOwn(body, key));
+    const marks = ownerMarks(from);
+    for (let mix = 1; marks.length && mix < 2 ** present.length; mix += 1) {
+      const after = issueAfterChange(from, tail, Object.fromEntries(present.filter((_, i) => mix & (2 ** i)).map((key) => [key, body[key]])));
+      if (!after) continue;
+      const left = ownerMarks(after);
+      if (!marks.every((mark) => left.includes(mark))) return false;
+    }
+    return true;
+  };
+  return survives(issue, TEXT_FIELDS) && survives(wordless, MARK_FIELDS) && survives(wordless, ['needsJosh']) && survives(wordless, ['projectId']);
+}
+
 // Operator door (josh, 20 Dec 2026): named agents may cancel a heartbeat run or pause an agent, nothing else.
 // Resume is never offered: ai-rules hard lines say agent resume never relays, and a resume could undo a pause
 // Josh chose (budget, quota or his own). Core makes these board-only, so the proxy re-sends just that call with the sweeper's existing
@@ -1093,10 +1117,7 @@ export function createGuardProxyServer(userOptions = {}) {
     }
     // A move out of a project that cannot be read could be a move out of the private one.
     if (!ctx.issue || (Object.hasOwn(body, 'projectId') && ctx.issue.projectId && !ctx.issue.project?.name && body.projectId !== ctx.issue.projectId)) return LOOKUP_REFUSAL;
-    // The whole change, and each field on its own: which one Paperclip acts on is not known, so one that repeats a mark cannot cover for one that drops it.
-    const kept = [body, ...Object.entries(body).map(([key, value]) => ({ [key]: value }))]
-      .map((change) => issueAfterChange(ctx.issue, tail, change)).filter(Boolean).map(ownerMarks);
-    return ownerMarks(ctx.issue).every((mark) => kept.every((marks) => marks.includes(mark))) ? null : MARK_REFUSAL;
+    return keepsMarks(ctx.issue, tail, body) ? null : MARK_REFUSAL;
   }
 
   async function inspectIssueMutation(method, rawPath, bodyObj, caller, reqHeaders) {

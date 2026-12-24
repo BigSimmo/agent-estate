@@ -1667,6 +1667,8 @@ test('no agent or connector finishes, cancels or unmarks a clinical task or one 
     [{ title: 'Review quetiapine doses', description: 'Start 50 mg nightly' }, { title: 'Tidy', description: 'Tidy' }],
     [{ metadata: { lane: 'clinical' }, kvLabels: { lane: 'clinical' } }, { metadata: {}, kvLabels: { lane: null } }],
     [{ metadata: { lane: 'clinical' }, kvLabels: { lane: 'clinical' } }, { metadata: {}, unset: ['lane'] }],
+    [{ metadata: { lane: 'clinical' }, kvLabels: { lane: 'clinical' } }, { metadata: {}, kvLabels: null, set: { lane: 'clinical' } }],
+    [{ metadata: { lane: 'clinical' }, kvLabels: { lane: 'clinical' } }, { metadata: {}, kvLabels: null, labels: { lane: 'clinical' } }],
   ]) {
     issue = { ...base, ...mark };
     assert.equal(await send('PATCH', '/api/issues/x', change), 'owner_mark_removal', JSON.stringify(change));
