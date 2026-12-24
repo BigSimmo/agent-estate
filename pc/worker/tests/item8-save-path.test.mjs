@@ -177,3 +177,10 @@ test("masking a whole dose never leaves part of a spaced hospital number after i
     }
   }
 });
+
+test("the same holds when the name is only in the task the write is read beside", () => {
+  const res = applyItem8RoutePolicy({ comment: "MRN 5778425 5-10 mg. 577 8425 reviewed" }, auth(Date.now() + 60_000),
+    { context: { issueTitle: "Test Person", description: "", leaseDescription: "" } });
+  assert.equal(res.outcome, "masked_own_agent");
+  assert.doesNotMatch(res.value.comment, /577|8425/);
+});

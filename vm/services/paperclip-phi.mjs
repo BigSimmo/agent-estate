@@ -781,14 +781,12 @@ function item8Safest(now, earlier) {
 // So each field is also masked with doses left as they fall, and that version is used where the first shows anything it
 // hides. A payload that version cannot clear is withheld, as before.
 function item8MaskWrite(payload, masked, originals) {
-  const now = () => maskItem8Payload(masked.changed ? masked.value : payload, originals);
-  if (!masked.changed) return now();
   const spec = cutDosesSpec();
   const before = redactObjectPatientData(payload, { maskCore: false, spec });
   const earlier = maskItem8Payload(before.changed ? before.value : payload, originals, spec);
   let latest;
   try {
-    latest = now();
+    latest = maskItem8Payload(masked.changed ? masked.value : payload, originals);
   } catch {
     return earlier;
   }
