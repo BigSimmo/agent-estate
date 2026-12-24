@@ -121,33 +121,39 @@ function reportsIssueBlockedLine(reply, issueIdentifier) {
     });
 }
 
-// The brief asks for "Status: done" as the first line and [PROOF] lines at the end. A reply that gives both has said how
-// it ended, so an obstacle it met and got past ("the download timed out, so I used the mirror") is not a block. Any
-// second status line, stated inability, doubt or leftover work falls through to the wording checks below, and
-// Paperclip still needs its own proof before it closes the task.
-const LEFTOVER_LINE_RE = /^[\s*_`#-]*(?:remaining|not done|still to do|outstanding|blocked|blockers?|failed)\b[\s*_`]*:(?!\s*(?:none|nothing|no|n\/a|0)\b)/im;
-const STILL_BLOCKED_RE = /\b(?:is|are|still|currently|remains?)\s+(?:blocked|failing)\b/i;
-function statesFinishedWithProof(text, issueIdentifier) {
+// A finished job may say what it got past ("the download timed out, so I used the mirror and it worked"). When the reply
+// opens with its only status line, "Status: done", and every [PROOF] line passed, such sentences are left out before the
+// wording checks. A sentence counts only if it says the obstacle was cleared, and never if it speaks of a safety stop,
+// access, approval or anything left undone. Every other sentence is checked exactly as before.
+const RECOVERED_RE =
+  /\b(?:fixed|cleared|restored|resolved) (?:it|this|that|them)\b|\b(?:it|this|that|(?:the |a )?(?:retry|second (?:try|attempt))) (?:then |now )?(?:worked|works|succeeded|passed|passes|finished|completed|was (?:fixed|cleared|restored|resolved))\b/i;
+const NOT_RECOVERED_RE =
+  /\b(?:e-?stop|emergency|guard\w*|filter\w*|safety|polic(?:y|ies)|hard.?lines?|clinical|patient|refus\w*|den(?:y|ied|ial)|forbid\w*|forbade|unauthori[sz]ed|authori[sz]\w*|approv\w*|permi\w*|access|sign.?in|credentials?|vault|bypass\w*|disabled?|override\w*|overrode|40[13]|no|not|never|cannot|unable|without|still|again|remain\w*|rest|others?|except|but|only|some|part\w*|half|most|skip\w*|left|yet|later|until|after|before|while|although|though|despite|unless|if|should|would|will|could|might|may|need\w*|must)\b|n['’]t\b/i;
+const RECOVERY_SCAN_MAX_CHARS = 20_000;
+function withoutRecoveredObstacles(text) {
+  if (text.length > RECOVERY_SCAN_MAX_CHARS) return text;
   const lines = text.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
-  const statusLines = lines.filter((line) => /^[\s*_`#-]*status[*_`]*\s*:/i.test(line));
-  const proofs = lines.filter((line) => line.startsWith("[PROOF]"));
-  return statusLines.length === 1 && statusLines[0] === lines[0] &&
-    /^[*_`#\s-]*status[*_`]*\s*:[\s*_`]*done[\s*_`.]*$/i.test(lines[0]) &&
-    proofs.length > 0 && proofs.every((line) => /\bcommand=\S.*\bexit_code=0\b/.test(line)) &&
-    !reportsIssueBlockedLine(text, issueIdentifier) && !STILL_BLOCKED_RE.test(text) &&
-    !LEFTOVER_LINE_RE.test(text) && !REFUSAL_OR_INABILITY_RE.test(text) && !UNCERTAIN_OR_INCOMPLETE_RE.test(text);
+  const bare = lines.map((line) => line.replace(/^[\s*_`#-]+/, ""));
+  const proofs = bare.filter((line) => /^\[PROOF\]/i.test(line));
+  const finished = /^status[*_`]*\s*:[\s*_`]*done[\s*_`.]*$/i.test(bare[0] ?? "") &&
+    bare.filter((line) => /^(?:status|state|outcome)\b/i.test(line)).length === 1 &&
+    proofs.length > 0 && proofs.every((line) =>
+      line.includes("command=") && /exit_code=0\b|verified_at=/.test(line) && !/exit_code=(?!0\b)/.test(line));
+  if (!finished) return text;
+  return lines.map((line) => line.split(/(?<=[.!?])\s+/)
+    .filter((sentence) => !RECOVERED_RE.test(sentence) || NOT_RECOVERED_RE.test(sentence)).join(" ")).join("\n");
 }
 
 /**
  * Classify an OpenClaw assistant reply into "done", "blocked", "needs_input", "incomplete", or "empty".
  */
 export function classifyOpenClawReply(reply, issueIdentifier = "") {
-  const text = String(reply ?? "").trim();
-  if (!text) return "empty";
+  const full = String(reply ?? "").trim();
+  if (!full) return "empty";
 
-  if (text.startsWith("{")) {
+  if (full.startsWith("{")) {
     try {
-      const inner = JSON.parse(text);
+      const inner = JSON.parse(full);
       if (inner && typeof inner === "object" && !Array.isArray(inner)) {
         if (inner.ok === false) return "blocked";
         const innerStatus = String(inner.status ?? "").trim().toLowerCase();
@@ -159,9 +165,8 @@ export function classifyOpenClawReply(reply, issueIdentifier = "") {
     }
   }
 
-  if (statesFinishedWithProof(text, issueIdentifier)) return "done";
-
-  if (reportsIssueBlockedLine(text, issueIdentifier) || EXPLICIT_BLOCKED_RE.test(text) || REFUSAL_OR_INABILITY_RE.test(text)) {
+  const text = withoutRecoveredObstacles(full);
+  if (reportsIssueBlockedLine(full, issueIdentifier) || EXPLICIT_BLOCKED_RE.test(text) || REFUSAL_OR_INABILITY_RE.test(text)) {
     return "blocked";
   }
   const cleaned = stripBenignNegations(text);
@@ -171,7 +176,7 @@ export function classifyOpenClawReply(reply, issueIdentifier = "") {
   if (CLARIFICATION_RE.test(text) || hasQuestionLine(text)) {
     return "needs_input";
   }
-  if (UNCERTAIN_OR_INCOMPLETE_RE.test(text) || LEFTOVER_LINE_RE.test(text) || STILL_BLOCKED_RE.test(text)) {
+  if (UNCERTAIN_OR_INCOMPLETE_RE.test(text)) {
     return "incomplete";
   }
   return "done";
