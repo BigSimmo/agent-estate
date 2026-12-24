@@ -2,7 +2,7 @@
 # Installs the alert routes job on the Paperclip server. Run as root: bash -s <check|install|verify|block-telegram|unblock-telegram|undo>
 # Holds no secrets. Telegram must already be set up. Pushover and Healthchecks are optional (see docs/alert-routes.md).
 set -euo pipefail
-SHA=7923c16cf46bd7cd5c40378ee3286c2b4a19c82a
+SHA=8d7841e38111a1d65a95c5045fe017276df2f7d5
 RAW="${RAW:-https://raw.githubusercontent.com/BigSimmo/agent-estate/$SHA/vm/services}"
 R="${ROOT:-}"                       # test prefix only
 SVC=$R/opt/paperclip/services; UNIT=$R/etc/systemd/system; ENVD=$R/etc/paperclip
