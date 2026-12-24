@@ -219,7 +219,7 @@ try {
     'release1\vm\switchboard\host.mjs'=@{Source='D:\Worktrees\switchboard-host-7d630568\vm\switchboard\host.mjs';Hash='7861778A25055A70B87EF5C7B42FF040EE4E00CCEA47E1ECD92D4B5A6666AC55'}
     'release1\vm\switchboard\openclaw-answer.mjs'=@{Source='D:\Worktrees\switchboard-host-7d630568\vm\switchboard\openclaw-answer.mjs';Hash='CDE6DC471A07F33BEF566F9E1F1CF052C374D5E9CBE34DB15FEF4AEA34D7C98D'}
     'release1\vm\switchboard\hermes-answer.py'=@{Source='D:\Worktrees\switchboard-host-7d630568\vm\switchboard\hermes-answer.py';Hash='2566AFCB4D5E73E5D5D46D49921A3AC439098A32F509D8F8283ACF944DAADD2C'}
-    'release1\vm\switchboard\api-answer.mjs'=@{Source='D:\Worktrees\switchboard-host-7d630568\vm\switchboard\api-answer.mjs';Hash='B657AEBFB8BBF242FDAFB8BB7B9A71907190818713E5BA8443EB2DAA67F43C98'}
+    'release1\vm\switchboard\api-answer.mjs'=@{Source='D:\Worktrees\switchboard-host-7d630568\vm\switchboard\api-answer.mjs';Hash='07099F7C8AD55418B1C9BE3E56478041FCA3FE2593B7D34A5064F3991044A742'}
     'release1\vm\switchboard\pc-send.mjs'=@{Source='D:\Worktrees\switchboard-host-7d630568\vm\switchboard\pc-send.mjs';Hash='C8E9AB00535F3709289F37D930DC97F64C9B162364C3CA06ECB9E6CE265E3205'}
     'release1\vm\switchboard\trial-sender.mjs'=@{Source='D:\Worktrees\switchboard-host-7d630568\vm\switchboard\trial-sender.mjs';Hash='2555934C25ED1F04556A5145227FE952AB561F9FD7E76D6C8CBB2AEB5E3DBE4B'}
     'release1\vm\switchboard\trial.mjs'=@{Source='D:\Worktrees\switchboard-host-7d630568\vm\switchboard\trial.mjs';Hash=$trialPin}

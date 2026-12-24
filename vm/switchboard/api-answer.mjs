@@ -24,9 +24,10 @@ const INSTRUCTIONS = [
 export const PROVIDERS = Object.freeze({
   gemini: Object.freeze({ model: 'gemini-3.8-flash', monthlyCalls: 500 }),
   xai: Object.freeze({ model: 'grok-4.3', monthlyCalls: 800 }),
-  // Sonnet 5.6 at US$2/US$10 per million tokens (claude.com/pricing, 24 Dec 2026). Extended thinking
-  // is never requested, so there are no hidden reasoning tokens: about US$0.013 a worst-case call.
-  anthropic: Object.freeze({ model: 'claude-sonnet-5-6', monthlyCalls: 700 }),
+  // Sonnet 5.6 at US$2/US$10 per million tokens (claude.com/pricing, 24 Dec 2026). Its thinking can't
+  // be turned off, so effort is set to low and thinking shares the 1,000-token output limit. Worst case
+  // is 4,096 input tokens plus 1,000 output tokens, about US$0.0182 a call, so 540 calls stay under US$10.
+  anthropic: Object.freeze({ model: 'claude-sonnet-5-6', monthlyCalls: 540 }),
 })
 
 export class Exit extends Error {
@@ -55,6 +56,7 @@ function request(provider, key, text) {
         system: INSTRUCTIONS,
         messages: [{ role: 'user', content: text }],
         max_tokens: MAX_OUTPUT_TOKENS,
+        output_config: { effort: 'low' },
         stream: false,
       },
     }
@@ -81,12 +83,14 @@ function extract(provider, data) {
     return parts.filter(p => !p.thought).map(p => p.text).join('')
   }
   if (provider === 'anthropic') {
+    // Thinking blocks (empty by default) are skipped. Any other non-text block, a tool use or a refusal fails.
     const blocks = data?.content
-    if (data?.type !== 'message' || data?.stop_reason === 'tool_use' || !Array.isArray(blocks) || !blocks.length
-      || blocks.some(b => !b || b.type !== 'text' || typeof b.text !== 'string')) {
+    const thinking = b => b?.type === 'thinking' || b?.type === 'redacted_thinking'
+    if (data?.type !== 'message' || data?.stop_reason === 'tool_use' || data?.stop_reason === 'refusal' || !Array.isArray(blocks)
+      || blocks.some(b => !thinking(b) && (!b || b.type !== 'text' || typeof b.text !== 'string'))) {
       throw new Exit(1, 'unexpected reply')
     }
-    return blocks.map(b => b.text).join('')
+    return blocks.filter(b => !thinking(b)).map(b => b.text).join('')
   }
   const message = data?.choices?.[0]?.message
   if (!message || typeof message.content !== 'string' || !(message.tool_calls == null || (Array.isArray(message.tool_calls) && message.tool_calls.length === 0)) || message.function_call != null) {
