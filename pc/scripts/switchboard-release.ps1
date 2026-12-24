@@ -10,7 +10,9 @@ function Get-SessionReleasePaths([hashtable]$Manifest) {
         'release1\vm\switchboard\pc-send.mjs','release1\vm\switchboard\trial-sender.mjs',
         'release1\vm\switchboard\trial.mjs','release1\guards\hardstops.mjs',
         'release1\guards\protect-ward-flow.mjs','release1\guards\save-before-delete.mjs',
-        'release1\pc\worker\vendor\patient-filter.mjs')
+        'release1\pc\worker\vendor\patient-filter.mjs',
+        # The filter reads its rules from beside itself. Without them the host refuses every question.
+        'release1\pc\worker\vendor\sensitive-patterns.json')
     $optional = 'release1\guards\sender-paths.txt'
     foreach ($name in $required) {
         if ($name -cnotin $Manifest.Keys) { throw 'Incomplete release manifest' }

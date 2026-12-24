@@ -3,10 +3,10 @@
 param([Parameter(Mandatory)][long]$PairStartMs)
 $ErrorActionPreference='Stop'
 if ($PairStartMs -le 0 -or $PairStartMs % 1000) { throw 'Use the same whole-second start as the administrator window' }
-$scripts='D:\Worktrees\switchboard-host-7d630568\pc\scripts'
+$scripts=$PSScriptRoot
 $pins=[ordered]@{
     'switchboard-isolation.ps1'='4240943160D4833D86B6C359BDAEFA29376E28A659677C5F798ED87573F7BA6F'
-    'switchboard-release.ps1'='3A9028B03D48947C7EB7600B4DF644389FF6E2AC7545194A6C2AE60724A10B86'
+    'switchboard-release.ps1'='F21751127CADB3BA90C2B3BD39A8D0CD7665BC82EACCA650D225FBC77463F6CC'
     'switchboard-desktop-trial.ps1'='D0FEEEF3C88B25AE8D049A03C76E7CBF93EFBC0847BF02678C631D0478F086FC'
 }
 $held=@()
