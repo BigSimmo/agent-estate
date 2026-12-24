@@ -1353,7 +1353,8 @@ test('a test expiry ignores older and manual stops, and is unverified when the f
         row = { ...row, status: body.status };
         return row;
       },
-      [`${route}/activity`]: readable ? [event] : { statusCode: 503 },
+      // Readable for the check before the write, then not for the check after it.
+      [`${route}/activity`]: () => (readable ? [event] : row.status === 'cancelled' ? { statusCode: 503 } : []),
     });
     const report = await sweepOnce({ ...options, writerKey: 'synthetic' });
     if (readable) {
@@ -1523,6 +1524,36 @@ test('auto-closes "Agent in error" alerts only after the agent is non-error for 
   assert.deepEqual((await sweepOnce({ ...input, nowMs: nowMs + 31 * 60 * 1000 })).alertAutoClosed, ['ok']);
   assert.deepEqual(writes().map(([method, url, body]) => [method, url, body.status, /non|not error/.test(body.comment)]),
     [['PATCH', '/api/issues/ok', 'done', true]]);
+});
+
+test('no clean-up pass closes a clinical task or one held by a person, whatever its title says', async (t) => {
+  const old = '2026-12-11T05:20:00Z';
+  const his = { kvLabels: { lane: 'clinical' } };
+  for (const [label, title, extra, activity, reason] of [
+    ['a marked task renamed as a test', '[test] fixture', his, [], 'owner_closes_only'],
+    ['a marked task renamed as an alert', 'Agent in error: codex', his, [], 'owner_closes_only'],
+    ['a task a person holds', '[test] fixture', { assigneeUserId: 'josh' }, [], 'owner_closes_only'],
+    ['a task in the private project', '[test] fixture', { projectId: 'p', project: { name: 'My private tasks' } }, [], 'owner_closes_only'],
+    ['a task whose project cannot be read', '[test] fixture', { projectId: 'p' }, [], 'project_unavailable'],
+    ['a task whose activity cannot be read', 'Agent in error: codex', {}, { statusCode: 503 }, 'activity_unavailable'],
+    ['a task an agent took off a person', '[test] fixture', { assigneeAgentId: 'a' }, [{ action: 'issue.updated', actorType: 'agent',
+      createdAt: old, details: { changes: { assigneeUserId: { from: 'josh', to: null }, assigneeAgentId: { from: null, to: 'a' } } } }], 'owner_closes_only'],
+  ]) await t.test(label, async (t) => {
+    const issue = { id: 'x', title, status: 'todo', createdAt: old, ...extra };
+    const patches = [];
+    const { options } = await mockSweep(t, {
+      '/api/companies/company/issues': [issue],
+      '/api/companies/company/agents': [{ id: 'codex-id', name: 'codex', status: 'idle' }],
+      '/api/issues/x': ({ method }, body) => { if (method === 'PATCH') patches.push(body); return issue; },
+      '/api/issues/x/activity': activity,
+    });
+    // Two sweeps, because an alert must stay clear for 30 minutes before it closes.
+    const input = { ...options, writerKey: 'synthetic', notify: async () => ({ sent: true }) };
+    await sweepOnce({ ...input, nowMs: at('05:20:00') });
+    const report = await sweepOnce({ ...input, nowMs: at('05:51:00') });
+    assert.deepEqual(patches.filter((body) => body.status), []);
+    assert.deepEqual([...report.testExpiryFailures, ...report.alertAutoCloseFailures], [{ id: 'x', reason }]);
+  });
 });
 
 test('test expiry never cancels a tracking-only issue', async (t) => {

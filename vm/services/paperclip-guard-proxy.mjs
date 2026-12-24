@@ -1093,8 +1093,9 @@ export function createGuardProxyServer(userOptions = {}) {
     }
     // A move out of a project that cannot be read could be a move out of the private one.
     if (!ctx.issue || (Object.hasOwn(body, 'projectId') && ctx.issue.projectId && !ctx.issue.project?.name && body.projectId !== ctx.issue.projectId)) return LOOKUP_REFUSAL;
-    // Each field on its own: which one Paperclip acts on is not known, so one that repeats a mark cannot cover for one that drops it.
-    const kept = Object.entries(body).map(([key, value]) => issueAfterChange(ctx.issue, tail, { [key]: value })).filter(Boolean).map(ownerMarks);
+    // The whole change, and each field on its own: which one Paperclip acts on is not known, so one that repeats a mark cannot cover for one that drops it.
+    const kept = [body, ...Object.entries(body).map(([key, value]) => ({ [key]: value }))]
+      .map((change) => issueAfterChange(ctx.issue, tail, change)).filter(Boolean).map(ownerMarks);
     return ownerMarks(ctx.issue).every((mark) => kept.every((marks) => marks.includes(mark))) ? null : MARK_REFUSAL;
   }
 

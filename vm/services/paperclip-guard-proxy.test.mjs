@@ -1662,6 +1662,18 @@ test('no agent or connector finishes, cancels or unmarks a clinical task or one 
     assert.equal(await tool('paperclip_update_task', { taskId: 'x', changes: change }, owner), 'owner_mark_removal', JSON.stringify(change));
     assert.equal(await send('PATCH', '/api/issues/x', change, owner), 200);
   }
+  // Nor can one change drop the same mark from two fields at once.
+  for (const [mark, change] of [
+    [{ title: 'Review quetiapine doses', description: 'Start 50 mg nightly' }, { title: 'Tidy', description: 'Tidy' }],
+    [{ metadata: { lane: 'clinical' }, kvLabels: { lane: 'clinical' } }, { metadata: {}, kvLabels: { lane: null } }],
+    [{ metadata: { lane: 'clinical' }, kvLabels: { lane: 'clinical' } }, { metadata: {}, unset: ['lane'] }],
+  ]) {
+    issue = { ...base, ...mark };
+    assert.equal(await send('PATCH', '/api/issues/x', change), 'owner_mark_removal', JSON.stringify(change));
+    assert.equal(await tool('paperclip_update_task', { taskId: 'x', changes: change }), 'owner_mark_removal', JSON.stringify(change));
+    assert.equal(await send('PATCH', '/api/issues/x', change, owner), 200);
+  }
+  issue = marked;
   assert.equal(await send('PATCH', '/api/issues/x', { labelIds: ['l1', 'l2', 'l3'], labels: marked.labels, kvLabels: { tier: 'b' } }), 200);
   issue = { ...base };
   for (const change of [{ labelIds: null }, { labels: [] }, { kvLabels: null }, { metadata: { lane: 'code' } }]) assert.equal(await send('PATCH', '/api/issues/x', change), 200);
