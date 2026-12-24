@@ -51,6 +51,8 @@ async function setup(t) {
   };
   const patches = [];
   const posts = [];
+  const log = path.join(dir, "calls.jsonl");
+  let relabelAfterSend = null;
   const server = http.createServer((req, res) => {
     let text = "";
     req.on("data", (d) => { text += d; });
@@ -68,19 +70,19 @@ async function setup(t) {
         }
         return send(issue);
       }
-      if (/\/issues\/issue-1$/.test(req.url)) return send(issue);
+      if (/\/issues\/issue-1$/.test(req.url)) { if (relabelAfterSend && existsSync(log)) issue.kvLabels = relabelAfterSend; return send(issue); }
       return send({});
     });
   });
   await new Promise((r) => server.listen(0, "127.0.0.1", r));
   t.after(() => { server.close(); rmSync(dir, { recursive: true, force: true }); });
-  const log = path.join(dir, "calls.jsonl");
   const calls = () => (existsSync(log) ? readFileSync(log, "utf8").trim().split("\n").map((l) => JSON.parse(l)) : []);
   // Each wake is a new Paperclip run, which holds the task while it works.
   // When a monitor fires, Paperclip keeps its note and marks it triggered (seen on a real parked task, 23 Dec 2026).
-  const wake = async (runId, { ready = false, agent = "agent", change, script = [] } = {}) => {
+  const wake = async (runId, { ready = false, agent = "agent", change, script = [], relabel } = {}) => {
     if (issue.executionState) issue.executionState.monitor.status = "triggered";
     change?.(issue);
+    relabelAfterSend = relabel;
     Object.assign(issue, { executionRunId: runId, checkoutRunId: runId });
     const child = spawn(process.execPath, [path.join(adapters, "run-openclaw.mjs"), "--target", "cloud"], {
       env: {
@@ -206,4 +208,10 @@ test("with the step off, an early stop is continued exactly as before", opts, as
   const out = await s.wake("run-1", { script: [EARLY, FINISHED] });
   assert.equal(s.calls().length, 2, out);
   assert.match(s.calls()[1].text, /^Your previous run ended before a final result\. [^\n]*$/);
+});
+
+test("a task made clinical while it runs is not sent back", opts, async (t) => {
+  const s = await allowed(t);
+  const out = await s.wake("run-1", { script: [BLOCKED, FINISHED], relabel: { keep_going: "2", lane: "clinical" } });
+  assert.equal(s.calls().length, 1, out);
 });

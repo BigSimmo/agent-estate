@@ -52,7 +52,7 @@ export const hermesKeepGoingEnv = (env = process.env) => ({ ...env, PAPERCLIP_OP
  * Off by default. Sends a job that Hermes says stopped on a plain fault back to it, in a new chat that carries the task
  * and the last reply. `send(text, timeoutMs)` runs Hermes once. Returns the last run and a note for the report.
  */
-export async function keepHermesGoing({ res, brief, task, send, env = process.env, now = Date.now,
+export async function keepHermesGoing({ res, brief, task, send, startedAt = null, env = process.env, now = Date.now,
   frozen = () => checkFreezeMarker({ env }).frozen, readIssue = (id) => paperclipFetch(`/issues/${encodeURIComponent(id)}`) }) {
   const issue = brief.issue;
   const settings = hermesKeepGoingEnv(env);
@@ -66,9 +66,9 @@ export async function keepHermesGoing({ res, brief, task, send, env = process.en
     const read = await readIssue(issue.id);
     const current = read?.body?.issue ?? read?.body;
     // The task must be exactly as this run received it, and still held by this run.
-    if (!read?.ok || current?.id !== issue.id || !ownsActiveIssue(current) ||
-        current.statusVersion !== issue.statusVersion) return null;
-    const { timeoutMs } = computeRemainingRunTimeoutMs({ defaultTimeoutMs: HERMES_TIMEOUT_MS, runStartedAtMs: brief.runStartedAtMs, env, nowMs: now() });
+    if (!read?.ok || current?.id !== issue.id || !ownsActiveIssue(current) || current.statusVersion !== issue.statusVersion ||
+        current.title !== issue.title || current.description !== issue.description || !keepGoingLimit(current, settings)) return null;
+    const { timeoutMs } = computeRemainingRunTimeoutMs({ defaultTimeoutMs: HERMES_TIMEOUT_MS, runStartedAtMs: brief.runStartedAtMs ?? startedAt, env, nowMs: now() });
     if (timeoutMs < MIN_FOLLOW_UP_MS || frozen()) return null;
     last = await send(text, timeoutMs);
     return wrap(last);
@@ -367,7 +367,7 @@ async function main() {
       await new Promise((resolve) => setTimeout(resolve, HERMES_START_RETRY_DELAY_MS));
       res = await runHermes();
     }
-    ({ res, note: keepGoingNote } = await keepHermesGoing({ res, brief, task, send: (text, timeoutMs) => {
+    ({ res, note: keepGoingNote } = await keepHermesGoing({ res, brief, task, startedAt, send: (text, timeoutMs) => {
       writeFileSync(queryFile, text + taskDeadlineNote(brief, HERMES_TIMEOUT_MS), "utf8");
       return runHermes({ defaultTimeoutMs: timeoutMs, allowEnvTimeoutOverride: false });
     } }));

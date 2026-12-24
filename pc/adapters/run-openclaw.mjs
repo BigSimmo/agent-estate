@@ -432,8 +432,10 @@ export async function resolveKeepGoing({ res, evaluated, evaluate, target, issue
     }
     if (used >= limit) break;
     // Counted before it is sent, so a crash cannot buy an extra try.
-    mkdirSync(path.dirname(file), { recursive: true });
-    writeFileSync(file, JSON.stringify({ sent: used + 1 }));
+    try {
+      mkdirSync(path.dirname(file), { recursive: true });
+      writeFileSync(file, JSON.stringify({ sent: used + 1 }));
+    } catch { break; } // a count that cannot be saved means no more tries; the blocked reply is still reported
     const next = await rerun(text);
     if (!next) break; // nothing was sent: the blocked reply stands
     sent += 1;
@@ -1411,6 +1413,11 @@ const sendFollowUp = async (instruction) => {
   // Extra pushes need the safety guards confirmed, even though the job itself runs without them.
   if (keepGoingOn && guardAlert) return null;
   await requireCurrentOrigin();
+  // Labels can change without a new status version: a task made clinical, owner-only or keep_going=0 meanwhile stands.
+  if (keepGoingOn) {
+    const current = await readCurrentIssue();
+    if (!current.ok || !keepGoingLimit(current.body)) return null;
+  }
   // Last: the emergency stop may have been set since the first send.
   const budget = keepGoingOn ? resolveOpenClawRunBudgets({ runStartedAtMs: brief?.runStartedAtMs ?? startedAt }) : null;
   if (budget?.preExpired || checkFreezeMarker().frozen) return null;

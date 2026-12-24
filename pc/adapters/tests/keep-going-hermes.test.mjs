@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { mkdtempSync } from "node:fs";
+import { mkdtempSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { keepHermesGoing } from "../run-hermes-local.mjs";
@@ -11,12 +11,12 @@ const FAULT = "Status: blocked\nThe download failed.\nBlocker: fault";
 const DONE = "Status: done\nUsed the mirror.";
 const run = (stdout) => ({ exitCode: 0, timedOut: false, stdout });
 
-const drive = async (replies, { on = { PAPERCLIP_HERMES_KEEP_GOING: "3" }, now = issue, read = { ok: true }, wakeReason, frozen = false, minutesUsed = 0 } = {}) => {
+const drive = async (replies, { on = { PAPERCLIP_HERMES_KEEP_GOING: "3" }, now = issue, read = { ok: true }, wakeReason, frozen = false, minutesUsed = 0, startedAt, task = "Read two files.", dir = mkdtempSync(path.join(os.tmpdir(), "hermes-keep-")) } = {}) => {
   const sent = [];
   const [first, ...rest] = replies;
   const out = await keepHermesGoing({
-    res: run(first), brief: { issue, wakeReason, runStartedAtMs: Date.now() - minutesUsed * 60_000 }, task: "Read two files.",
-    env: { PAPERCLIP_OPENCLAW_PENDING_DIR: mkdtempSync(path.join(os.tmpdir(), "hermes-keep-")), ...on },
+    res: run(first), brief: { issue, wakeReason, runStartedAtMs: startedAt ? null : Date.now() - minutesUsed * 60_000 }, startedAt, task,
+    env: { PAPERCLIP_OPENCLAW_PENDING_DIR: dir, ...on },
     frozen: () => frozen, readIssue: async () => ({ ...read, body: now }),
     send: async (text, timeoutMs) => { sent.push({ text, timeoutMs }); return typeof rest[0] === "string" ? run(rest.shift()) : rest.shift(); },
   });
@@ -52,6 +52,13 @@ test("nothing is sent for a refusal, a stop, a changed or lost task, a mention, 
   await none("task changed", FAULT, { now: { ...issue, statusVersion: 5 } });
   await none("another run holds it", FAULT, { now: { ...issue, checkoutRunId: "other" } });
   await none("given to someone else", FAULT, { now: { ...issue, assigneeAgentId: "you" } });
+  for (const kvLabels of [{ lane: "clinical" }, { owner_only: "true" }, { keep_going: "0" }]) await none(JSON.stringify(kvLabels), FAULT, { now: { ...issue, kvLabels } });
+  await none("new instructions", FAULT, { now: { ...issue, description: "Something else." } });
+  await none("private details", FAULT, { task: "File for UMRN A1234567, Medicare 2123 45670 1." });
+  await none("too little time, start only known here", FAULT, { startedAt: Date.now() - 55 * 60_000 });
+  const file = path.join(mkdtempSync(path.join(os.tmpdir(), "hermes-keep-")), "not-a-folder");
+  writeFileSync(file, "");
+  await none("count cannot be saved", FAULT, { dir: file });
   await none("task unreadable", FAULT, { read: { ok: false } });
   await none("mention", FAULT, { wakeReason: "issue_comment_mentioned" });
   await none("too little time", FAULT, { minutesUsed: 55 });
