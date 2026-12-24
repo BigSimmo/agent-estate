@@ -29,6 +29,13 @@ test('a new test is found by its name, with no list to update', t => {
   assert.match(out, /2 test files run, 0 failed/);
 });
 
+test('a C# or PowerShell test cannot be left out unnoticed', t => {
+  const { code, out } = repo(t, { 'a/test-thing.cs': '', 'a/test-thing.ps1': '' }, [], true);
+  assert.equal(code, 1, out);
+  assert.match(out, /PROBLEM a\/test-thing\.cs/);
+  assert.match(out, /PROBLEM a\/test-thing\.ps1/);
+});
+
 test('a deliberate break turns the run red', t => {
   const { code, out } = repo(t, { 'a/new.test.mjs': FAIL });
   assert.equal(code, 1, out);

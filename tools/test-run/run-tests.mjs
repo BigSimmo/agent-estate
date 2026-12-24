@@ -11,7 +11,7 @@ const root = path.resolve(args.includes('--root') ? args[args.indexOf('--root') 
 const TIMEOUT_MS = Number(process.env.TEST_RUN_TIMEOUT_MS) || 180_000;
 const PYTHON = process.env.PYTHON || (process.platform === 'win32' ? 'python' : 'python3');
 
-const CODE = /\.(mjs|js|cjs|ts|py|sh|ps1)$/i;
+const CODE = /\.(mjs|js|cjs|ts|py|sh|ps1|cs)$/i;
 // Anything that looks like a test by its name or folder. Wider than what can be run, on purpose.
 const looksLikeTest = file => CODE.test(file) &&
   (/(^|[-_.])(tests?|e2e|spec)([-_.]|$)/i.test(path.posix.basename(file)) || /(^|\/)(tests?|__tests__)\//i.test(file));

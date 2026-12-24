@@ -46,6 +46,9 @@ jobs:
           git init --quiet "$RUNNER_TEMP/ai-rules"
           git -C "$RUNNER_TEMP/ai-rules" fetch --quiet --depth 1 https://github.com/BigSimmo/ai-rules.git f33002d382a1fd3abdd6cb6c3673e0452ee2a896
           git -C "$RUNNER_TEMP/ai-rules" checkout --quiet FETCH_HEAD
+      - name: Install age (the attachment encryption test makes throwaway keys)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq age && age-keygen --version
       - name: Run every test found by name, and fail on any test that is neither run nor listed
         if: runner.os == 'Linux'
         shell: bash
