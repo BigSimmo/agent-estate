@@ -1,10 +1,14 @@
 #!/usr/bin/env python3
-"""Print the ChatGPT account's credit balance, as OpenClaw Cloud sees it: {"credits": 123.4}. Reads only; starts no model run."""
+"""Write the ChatGPT account's credit balance, as OpenClaw Cloud sees it, to the file given: {"credits": 123.4, "at": "..."}.
+
+Reads only; starts no model run. Runs as the worker's user, which holds OpenClaw's sign-in, so the job that can pause agents never sees it."""
 import json
 import math
+import os
 import pathlib
 import sys
 import time
+from datetime import datetime, timezone
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 
@@ -18,7 +22,10 @@ def credits_from(payload):
     return found[0]
 
 
-def main():
+KNOWN = {"no single credit balance", "gateway refused the sign-in", "usage.status refused"}
+
+
+def read():
     import watchdog_gw
     gw = None
     try:
@@ -28,18 +35,23 @@ def main():
         reply = gw.call("usage.status", {}, time.monotonic() + 45)
         if not reply.get("ok"):
             raise ValueError("usage.status refused")
-        print(json.dumps({"credits": credits_from(reply.get("payload") or {})}))
-        return 0
+        return {"credits": credits_from(reply.get("payload") or {})}
     except Exception as exc:
         # Our own wording only: a library error could carry the address or the token.
-        print(json.dumps({"error": str(exc) if type(exc) is ValueError and str(exc) in KNOWN else type(exc).__name__}))
-        return 1
+        return {"error": str(exc) if str(exc) in KNOWN else type(exc).__name__}
     finally:
         if gw is not None:
             gw.close()
 
 
-KNOWN = {"no single credit balance", "gateway refused the sign-in", "usage.status refused"}
+def main():
+    out = {**read(), "at": datetime.now(timezone.utc).isoformat(timespec="seconds")}
+    target = pathlib.Path(sys.argv[1])
+    tmp = target.with_suffix(".tmp")
+    tmp.write_text(json.dumps(out), encoding="utf-8")
+    os.replace(tmp, target)
+    return 1 if "error" in out else 0
+
 
 if __name__ == "__main__":
     sys.exit(main())

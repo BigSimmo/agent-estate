@@ -1,0 +1,21 @@
+[Unit]
+Description=Read the ChatGPT credit balance through OpenClaw Cloud (no model run)
+After=network-online.target paperclip-cloud-worker.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+# The worker's own user: it already holds OpenClaw's sign-in. It gets none of Paperclip's own keys.
+User=paperclip-worker
+Group=paperclip-worker
+EnvironmentFile=/etc/paperclip/cloud-worker.env
+ExecStart=/usr/bin/python3 -B /opt/paperclip/worker/adapters/openclaw-credit-balance.py /var/lib/paperclip-credit/balance.json
+TimeoutStartSec=120
+StateDirectory=paperclip-credit
+StateDirectoryMode=0755
+UMask=0022
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ReadOnlyPaths=/run/paperclip-secrets

@@ -4,15 +4,15 @@ import { mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
-import { creditConfig, loadState, runOnce } from './paperclip-credit-limit.mjs';
+import { creditConfig, loadState, readBalance, runOnce } from './paperclip-credit-limit.mjs';
 
 const MIDDAY = Date.parse('2026-12-25T04:00:00Z'); // noon in Perth
 const NEXT_DAY = Date.parse('2026-12-25T16:05:00Z'); // 00:05 in Perth
 const env = { PAPERCLIP_CREDIT_LIMIT: 'on', PAPERCLIP_SWEEPER_WRITER_KEY: 'k', PAPERCLIP_COMPANY_ID: 'c', PAPERCLIP_AGENT_OPS_PROJECT_ID: 'p' };
 
 /** A made-up Paperclip with three agents, and one state file across passes. */
-function bench({ runs = [], mode = 'on', estop = false, losePauseReply = false } = {}) {
-  const b = { runs, mode, estop, writes: [], pauses: 0,
+function bench({ runs = [], recent = [], mode = 'on', estop = false, losePauseReply = false, loseResumeReply = false } = {}) {
+  const b = { runs, recent, mode, estop, writes: [], pauses: 0,
     agents: ['codex', 'openclaw-cloud', 'antigravity'].map((name) => ({ id: `id-${name}`, name, status: 'idle', pausedAt: null })) };
   const stateFile = join(mkdtempSync(join(tmpdir(), 'credit-')), 'state.json');
   b.stateFile = stateFile;
@@ -23,16 +23,21 @@ function bench({ runs = [], mode = 'on', estop = false, losePauseReply = false }
     if (method === 'POST') b.writes.push(path.replace('/api/', ''));
     if (path.endsWith('/agents')) return reply(structuredClone(b.agents));
     if (path.includes('/live-runs')) return reply(b.runs);
+    if (path.includes('/heartbeat-runs')) return reply(b.recent);
     if (path.endsWith('/issues')) { b.issue = JSON.parse(body); return reply({ id: 'i' }, 201); }
     const agent = b.agents.find((a) => path.includes(`/${a.id}/`));
     if (path.endsWith('/pause')) {
-      Object.assign(agent, { status: 'paused', pausedAt: `t${b.pauses += 1}` });
+      Object.assign(agent, { status: 'paused', pausedAt: new Date(b.now + (b.pauses += 1)).toISOString() });
       if (losePauseReply) throw new Error('timeout');
-    } else Object.assign(agent, { status: 'idle', pausedAt: null });
+    } else {
+      Object.assign(agent, { status: 'idle', pausedAt: null });
+      if (loseResumeReply) throw new Error('timeout');
+    }
     return reply(agent);
   };
-  b.pass = (balance, nowMs = MIDDAY) => runOnce({ env: { ...env, PAPERCLIP_CREDIT_LIMIT: b.mode }, fetcher, nowMs, stateFile,
-    estop: () => ({ active: b.estop }), balance: async () => { if (balance === null) throw new Error('made up'); return balance; } });
+  b.pass = (balance, nowMs = MIDDAY) => runOnce({ // b.now is set by the balance read, before any write
+    env: { ...env, PAPERCLIP_CREDIT_LIMIT: b.mode }, fetcher, nowMs, stateFile,
+    estop: () => ({ active: b.estop }), balance: () => { b.now = nowMs; if (balance === null) throw new Error('made up'); return balance; } });
   return b;
 }
 
@@ -60,11 +65,12 @@ test('pauses only the ChatGPT agents at the pause point and resumes them the nex
 
 test('never pauses an agent that has a job, and pauses it once the job is over', async () => {
   for (const status of ['running', 'queued', 'scheduled_retry']) {
-    const b = bench({ runs: [{ agentId: 'id-codex', status }] });
+    const list = status === 'scheduled_retry' ? 'recent' : 'runs'; // a waiting retry is not in the live list
+    const b = bench({ [list]: [{ agentId: 'id-codex', status }] });
     await b.pass(15000);
     await b.pass(13800);
     assert.deepEqual(b.writes, ['agents/id-openclaw-cloud/pause'], status);
-    b.runs = [];
+    b[list] = [];
     await b.pass(13800);
     assert.equal(b.agent('codex').status, 'paused');
   }
@@ -116,6 +122,39 @@ test('a pause that never reached Paperclip is tried again, not mistaken for a ha
   await b.pass(13800);
   await b.pass(13800);
   assert.equal(b.agent('codex').status, 'paused');
+});
+
+test('a resume whose reply was lost does not count as a hand resume', async () => {
+  const b = bench({ loseResumeReply: true });
+  await b.pass(15000);
+  await b.pass(13800);
+  await b.pass(13800, NEXT_DAY);
+  await b.pass(12600, NEXT_DAY + 600_000);
+  await b.pass(12600, NEXT_DAY + 1_200_000);
+  assert.equal(b.agent('codex').status, 'paused');
+});
+
+test('a balance that stays unreadable raises one task a day and lifts nothing', async () => {
+  const b = bench();
+  await b.pass(15000);
+  await b.pass(13800);
+  await b.pass(null);
+  assert.equal(b.issue, undefined);
+  assert.equal((await b.pass(null, MIDDAY + 3_600_000)).unreadAlert, 'sent');
+  assert.match(b.issue.description, /2 Paperclip agents are paused.*release/s);
+  assert.equal((await b.pass(null, MIDDAY + 7_200_000)).unreadAlert, undefined);
+  assert.equal(b.agent('codex').status, 'paused');
+  await b.pass(13800, MIDDAY + 7_800_000);
+  assert.equal((await b.pass(null, NEXT_DAY)).unreadAlert, undefined, 'the hour starts again after a good reading');
+});
+
+test('only a fresh, whole balance is used', () => {
+  const file = join(mkdtempSync(join(tmpdir(), 'credit-')), 'balance.json');
+  const at = (ms, more = { credits: 5 }) => { writeFileSync(file, JSON.stringify({ ...more, at: new Date(ms).toISOString() })); return () => readBalance(MIDDAY, file); };
+  assert.equal(at(MIDDAY - 60_000)(), 5);
+  assert.throws(at(MIDDAY - 600_000), /too old/);
+  assert.throws(at(MIDDAY, { error: 'usage.status refused' }), /usage.status refused/);
+  assert.throws(at(MIDDAY, { credits: null }), /unreadable/);
 });
 
 test('an unreadable balance changes nothing, even after midnight', async () => {

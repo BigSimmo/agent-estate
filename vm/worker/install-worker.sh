@@ -14,7 +14,7 @@ run chown -R paperclip-worker:paperclip-worker /var/lib/paperclip-worker /var/lo
 
 run install -m 0644 "$ROOT/vm/worker/paperclip-cloud-worker.mjs" "$ROOT/vm/worker/hub-checkin.mjs" "$W/"
 run install -m 0755 "$ROOT/vm/worker/fetch-cloud-secrets.sh" "$ROOT/vm/worker/start-gate.sh" "$W/"
-run install -m 0644 "$ROOT/vm/worker/adapters/dispatch-cloud.mjs" "$ROOT/vm/worker/adapters/watchdog_gw.py" "$W/adapters/"
+run install -m 0644 "$ROOT/vm/worker/adapters/dispatch-cloud.mjs" "$ROOT/vm/worker/adapters/watchdog_gw.py" "$ROOT/vm/worker/adapters/openclaw-credit-balance.py" "$W/adapters/"
 # The shared PC adapters run unchanged on Linux (platform branches inside them).
 for f in paperclip-run-helper.mjs run-budget.mjs codex-api-lane.mjs run-hermes-cloud.mjs hermes-cloud-evidence.mjs cloud-dispatch-journal.mjs dispatch-guard-retry.mjs run-openclaw.mjs openclaw-rewake.mjs owner-approval.mjs openclaw-dpapi-task.py; do
   run install -m 0644 "$ROOT/pc/adapters/$f" "$W/adapters/"

@@ -4,21 +4,22 @@
 // Every few minutes this reads the account's credit balance and adds up how far it has fallen since midnight in Perth. The fall covers
 // everything on the account, not only Paperclip. At PAPERCLIP_CREDIT_PAUSE_AT the named agents are paused in Paperclip, each only when it has
 // nothing running or queued, because a pause cancels runs. They are resumed when the next day starts. If the account reaches the full limit
-// anyway, one task is raised for Josh. It never buys credits, and it only ever resumes an agent that it paused itself.
+// anyway, or the balance can't be read for an hour, one task is raised for Josh. It never buys credits, and it only ever resumes an agent that it paused itself.
 //
 // PAPERCLIP_CREDIT_LIMIT: off | report (default: says what it would do) | on | release (resumes every agent it paused, pauses none).
 // Undo: set it to release until nothing is listed under `paused`, then disable paperclip-credit-limit.timer.
-import { execFile } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { readFileSync } from 'node:fs';
 import { readEstop } from './paperclip-ops-common.mjs';
 import { saveState } from './paperclip-runaway-stop.mjs';
 
-export const DEFAULT_STATE_FILE = '/var/lib/paperclip-credit/state.json';
-const READER = '/opt/paperclip/worker/adapters/openclaw-credit-balance.py';
+export const DEFAULT_STATE_FILE = '/var/lib/paperclip-credit-limit/state.json';
+const BALANCE_FILE = '/var/lib/paperclip-credit/balance.json'; // written by paperclip-credit-balance.service just before each pass
+const MINUTE = 60_000;
 const MODES = ['off', 'report', 'on', 'release'];
 const LIVE = new Set(['queued', 'running', 'claimed', 'scheduled_retry']);
 const positive = (raw, fallback) => (Number(raw) > 0 && Number.isFinite(Number(raw)) ? Number(raw) : fallback);
+const rows = (v) => (Array.isArray(v) ? v : v?.runs);
 const round = (n) => Math.round(n * 100) / 100;
 
 export function creditConfig(env = process.env) {
@@ -56,14 +57,13 @@ export function loadState(file) {
   return { ...state, paused: { ...state.paused } };
 }
 
-const readBalance = () => new Promise((resolve, reject) => {
-  execFile('/usr/bin/python3', ['-B', READER], { timeout: 90_000, maxBuffer: 65_536 }, (error, stdout) => {
-    let out = null;
-    try { out = JSON.parse(stdout); } catch { /* reported below */ }
-    if (typeof out?.credits === 'number' && Number.isFinite(out.credits) && out.credits >= 0) resolve(out.credits);
-    else reject(new Error(String(out?.error ?? error?.code ?? 'balance unreadable').slice(0, 80)));
-  });
-});
+/** The balance the reader has just written. An old one is refused, so a broken reader is noticed rather than read as a quiet day. */
+export function readBalance(nowMs, file = BALANCE_FILE) {
+  const out = JSON.parse(readFileSync(file, 'utf8'));
+  if (typeof out.credits !== 'number' || !Number.isFinite(out.credits) || out.credits < 0) throw new Error(String(out.error ?? 'balance unreadable').slice(0, 80));
+  if (!(Math.abs(nowMs - Date.parse(out.at)) <= 5 * MINUTE)) throw new Error('balance too old');
+  return out.credits;
+}
 
 export async function runOnce({ env = process.env, fetcher = fetch, nowMs = Date.now(), estop = () => readEstop(), balance = readBalance,
   stateFile = env.PAPERCLIP_CREDIT_STATE ?? DEFAULT_STATE_FILE } = {}) {
@@ -83,18 +83,30 @@ export async function runOnce({ env = process.env, fetcher = fetch, nowMs = Date
   const companyPath = `/api/companies/${encodeURIComponent(company)}`;
   const state = loadState(stateFile);
   const out = { ran: true, mode: cfg.mode, limit: cfg.limit, pauseAt: cfg.pauseAt, actions: [] };
-  try { takeBalance(state, await balance(), nowMs); } catch (error) { out.problem = error.message; }
+  try {
+    takeBalance(state, balance(nowMs), nowMs);
+    delete state.unreadSince;
+  } catch (error) {
+    out.problem = String(error.message).slice(0, 80);
+    state.unreadSince ??= nowMs;
+  }
   // Saved before anything is changed, so a crash later in the pass never loses the day's use.
   saveState(stateFile, state);
-  const known = state.day !== undefined;
   // With no reading today, yesterday's total can't be used: nothing is paused on it, and nothing is resumed either.
-  const today = known && state.day === perthDay(nowMs);
+  const today = state.day === perthDay(nowMs);
   Object.assign(out, { day: state.day, used: state.used, balance: state.balance });
 
   const wantPause = cfg.mode !== 'release' && today && state.used >= cfg.pauseAt;
   const wantResume = cfg.mode === 'release' || (today && state.used < cfg.pauseAt);
   const write = cfg.mode === 'on' || cfg.mode === 'release';
   const stopped = () => estop().active !== false;
+
+  const raise = async (title, description) => {
+    if (!write || stopped()) return write ? 'estop_hold' : 'would_alert';
+    await call('POST', `${companyPath}/issues`, { title, description, status: 'todo', projectId, assigneeAgentId: null, assigneeUserId: null,
+      kvLabels: { needs: 'josh', alert: 'credit-limit' } });
+    return 'sent';
+  };
 
   if (wantPause || (wantResume && Object.keys(state.paused).length)) {
     const agents = await call('GET', `${companyPath}/agents`);
@@ -106,16 +118,24 @@ export async function runOnce({ env = process.env, fetcher = fetch, nowMs = Date
       const note = (action) => out.actions.push({ agent: name, action });
       try {
         // Ours only while the pause on the agent is the very one this job made; anything else is someone's own decision.
-        if (ours && (agent.status !== 'paused' || (ours.pausedAt && ours.pausedAt !== agent.pausedAt))) {
-          note(ours.pausedAt ? 'changed_by_someone' : 'pause_did_not_land');
+        // A pause or resume whose reply was lost is settled here from what Paperclip shows.
+        if (ours && !ours.pausedAt && agent.status === 'paused' && Math.abs(Date.parse(agent.pausedAt) - Date.parse(ours.at)) < 5 * MINUTE) {
+          ours.pausedAt = agent.pausedAt;
+          saveState(stateFile, state);
+        }
+        if (ours && (agent.status !== 'paused' || ours.pausedAt !== agent.pausedAt)) {
+          const theirs = ours.pausedAt && !ours.resuming;
+          note(theirs ? 'changed_by_someone' : 'settled');
           delete state.paused[agent.id];
-          if (ours.pausedAt) state.leftAlone = { ...(state.leftAlone?.day === state.day ? state.leftAlone : {}), day: state.day, [agent.id]: true };
+          if (theirs) state.leftAlone = { ...(state.leftAlone?.day === perthDay(nowMs) ? state.leftAlone : {}), day: perthDay(nowMs), [agent.id]: true };
           saveState(stateFile, state);
           continue;
         }
         if (wantResume && ours) {
           if (!write) { note('would_resume'); continue; }
           if (stopped()) { note('estop_hold'); continue; }
+          ours.resuming = true;
+          saveState(stateFile, state);
           await call('POST', `${path}/resume`);
           delete state.paused[agent.id];
           saveState(stateFile, state);
@@ -125,14 +145,16 @@ export async function runOnce({ env = process.env, fetcher = fetch, nowMs = Date
           if (state.leftAlone?.day === state.day && state.leftAlone[agent.id]) { note('left_alone_today'); continue; }
           if (!write) { note('would_pause'); continue; }
           if (stopped()) { note('estop_hold'); continue; }
-          const runs = await call('GET', `${companyPath}/live-runs?limit=200`);
-          if (!Array.isArray(runs)) { note('runs_unreadable'); continue; }
-          if (runs.length >= 200 || runs.some((r) => r.agentId === agent.id && LIVE.has(r.status))) { note('waiting_for_its_job'); continue; }
+          // Two lists: the first has every live run, the second also shows a failed run waiting to be tried again, which a pause would cancel.
+          const live = rows(await call('GET', `${companyPath}/live-runs?limit=200`));
+          const recent = rows(await call('GET', `${companyPath}/heartbeat-runs?agentId=${encodeURIComponent(agent.id)}&limit=200`));
+          if (!Array.isArray(live) || !Array.isArray(recent) || live.length >= 200) { note('runs_unreadable'); continue; }
+          if ([...live, ...recent].some((r) => r.agentId === agent.id && LIVE.has(r.status))) { note('waiting_for_its_job'); continue; }
           // Recorded first: if the reply is lost, the next pass still knows this pause is ours.
           state.paused[agent.id] = { at: new Date(nowMs).toISOString() };
           saveState(stateFile, state);
           const after = await call('POST', `${path}/pause`);
-          state.paused[agent.id].pausedAt = after?.pausedAt ?? null;
+          state.paused[agent.id].pausedAt = after?.pausedAt;
           saveState(stateFile, state);
           note('paused');
         }
@@ -141,16 +163,16 @@ export async function runOnce({ env = process.env, fetcher = fetch, nowMs = Date
   }
 
   if (today && state.used >= cfg.limit && state.alertedDay !== state.day) {
-    if (!write || stopped()) out.alert = write ? 'estop_hold' : 'would_alert';
-    else {
-      await call('POST', `${companyPath}/issues`, { title: `ChatGPT credits: over the daily limit of ${cfg.limit} on ${state.day}`, status: 'todo', projectId,
-        assigneeAgentId: null, assigneeUserId: null, kvLabels: { needs: 'josh', alert: 'credit-limit' },
-        description: `The account has used about ${Math.round(state.used)} credits today and has about ${Math.round(state.balance)} left. Paperclip's ChatGPT agents are paused until midnight, so the rest is being used outside Paperclip. Nothing was bought by this job.` });
-      state.alertedDay = state.day;
-      saveState(stateFile, state);
-      out.alert = 'sent';
-    }
+    out.alert = await raise(`ChatGPT credits: over the daily limit of ${cfg.limit} on ${state.day}`,
+      `The account has used about ${Math.round(state.used)} credits today and has about ${Math.round(state.balance)} left. ${Object.keys(state.paused).length} Paperclip agents are paused until midnight. The rest is being used by jobs still finishing or by work outside Paperclip. This job never buys credits.`);
+    if (out.alert === 'sent') state.alertedDay = state.day;
   }
+  if (nowMs - (state.unreadSince ?? nowMs) >= 60 * MINUTE && state.unreadAlertDay !== perthDay(nowMs)) {
+    out.unreadAlert = await raise('ChatGPT credits: the balance can\'t be read, so the daily limit isn\'t working',
+      `No reading for an hour or more (${out.problem}). ${Object.keys(state.paused).length} Paperclip agents are paused by the limit and stay paused until it can be read. To give them back, set PAPERCLIP_CREDIT_LIMIT=release. An agent can fix this: start with paperclip-credit-balance.service.`);
+    if (out.unreadAlert === 'sent') state.unreadAlertDay = perthDay(nowMs);
+  }
+  saveState(stateFile, state);
   out.paused = Object.keys(state.paused).length;
   return out;
 }
