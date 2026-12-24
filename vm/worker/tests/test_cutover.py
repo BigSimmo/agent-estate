@@ -17,6 +17,7 @@ ORIGINAL = (
     b"private_key=fixture-key\n"
     b"EXTRA_SECRET=fixture-secret\n"
     + FLAG + b"=1\r\n"
+    b"PAPERCLIP_SIDECAR_STATE_FILE=/nonexistent/fixture-state.json\n"
     b"END=keep trailing spaces  "
 )
 
@@ -152,7 +153,7 @@ class CutoverTests(unittest.TestCase):
                          "restart paperclip-lease-sidecar\nstop paperclip-cloud-worker\nrestart paperclip-lease-sidecar\n")
 
     def test_flip_adds_unset_flag(self):
-        unset = b"SETTING=value\n"
+        unset = b"SETTING=value\nPAPERCLIP_SIDECAR_STATE_FILE=/nonexistent/fixture-state.json\n"
         self.env_file.write_bytes(unset)
         self.assertIn("=unset", self.run_cutover("status").stdout)
         self.drill()
@@ -203,7 +204,7 @@ class CutoverTests(unittest.TestCase):
     def test_flip_refuses_ambiguous_assignments(self):
         for data in (
             ORIGINAL + b"\n" + FLAG + b"=1\n",
-            b'EXTRA_SECRET="first line\n' + FLAG + b'=1\nlast line"\n',
+            b'EXTRA_SECRET="first line\n' + FLAG + b'=1\nlast line"\nPAPERCLIP_SIDECAR_STATE_FILE=/nonexistent/fixture-state.json\n',
         ):
             with self.subTest(data=data):
                 self.env_file.write_bytes(data)
@@ -259,6 +260,24 @@ class CutoverTests(unittest.TestCase):
         self.assertIn("start", self.run_cutover("flip", "--drain-ok", success=False).stderr)
         self.assertEqual(self.env_file.read_bytes(), ORIGINAL)
         self.assertFalse(self.restart_log.exists())
+
+    def test_missing_state_file_setting_fails_drill_and_flip_without_changes(self):
+        missing = ORIGINAL.replace(b"PAPERCLIP_SIDECAR_STATE_FILE=/nonexistent/fixture-state.json\n", b"")
+        for data in (missing, missing + b"\nPAPERCLIP_SIDECAR_STATE_FILE=\n"):
+            with self.subTest(data=data[-40:]):
+                self.env_file.write_bytes(data)
+                before = sorted(os.listdir(self.env_file.parent))
+                result = self.run_cutover("drill", success=False)
+                self.assertIn("PAPERCLIP_SIDECAR_STATE_FILE", result.stderr)
+                self.assertEqual(sorted(os.listdir(self.env_file.parent)), before)
+                # A drill backup left by the older script must not let flip through.
+                Path(str(self.env_file) + ".drill.old").write_bytes(data)
+                result = self.run_cutover("flip", "--drain-ok", success=False)
+                self.assertIn("PAPERCLIP_SIDECAR_STATE_FILE", result.stderr)
+                self.assertEqual(self.env_file.read_bytes(), data)
+                self.assertFalse(self.restart_log.exists())
+                self.assertFalse(self.preflip().exists())
+                Path(str(self.env_file) + ".drill.old").unlink()
 
     # Review fixes (Antigravity JOSA-1233, Duet JOSA-1172).
     def preflip(self):
@@ -424,9 +443,9 @@ class CutoverTests(unittest.TestCase):
         self.assertFalse(self.preflip().exists())
 
     # Duet JOSA-1252 follow-ups.
-    def test_drill_reports_state_backup_and_warns_without_state_file(self):
+    def test_drill_reports_state_backup_and_warns_before_the_state_file_exists(self):
         result = self.run_cutover("drill")
-        self.assertIn("PAPERCLIP_SIDECAR_STATE_FILE is not set", result.stderr)
+        self.assertIn("state file does not exist yet", result.stderr)
         self.assertRegex(result.stderr, r"state backup: .*\.drillstate\..*\.tar sha256=[0-9a-f]{64}")
 
     def test_undo_records_drain_state_first(self):

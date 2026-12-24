@@ -130,7 +130,7 @@ test("a receipt for the wrong plan keeps the original dispatch pending even with
     const pendingDispatch = { runId: RUN, planId: PLAN, statusVersion: ISSUE.statusVersion };
     const result = await reportCloudResult({ issue: ISSUE }, {
       useApi: true, acceptedRunId: RUN, planId: PLAN, pendingDispatch, res: { exitCode: 0 },
-      receipt: { ok: true, run_id: RUN, plan_id: "WRONG-PLAN", status: "completed", reply: `Verified.\n${PROOF}` },
+      receipt: { ok: true, run_id: RUN, plan_id: "WRONG-PLAN", status: "completed", reply: `Status: done\nVerified.\n${PROOF}` },
     });
     assert.equal(result.exitCode, 0);
     assert.deepEqual(writes.map(({ method, body }) => [method, body.status]), [["PATCH", "blocked"]]);
@@ -144,7 +144,7 @@ test("collecting proof from an earlier issue version blocks for comparison, neve
     const result = await reportCloudResult({ issue: ISSUE }, {
       useApi: true, acceptedRunId: RUN, planId: PLAN, res: { exitCode: 0 },
       pendingDispatch: { runId: RUN, planId: PLAN, statusVersion: 7 },
-      receipt: { ok: true, run_id: RUN, plan_id: PLAN, status: "completed", reply: `Verified.\n${PROOF}` },
+      receipt: { ok: true, run_id: RUN, plan_id: PLAN, status: "completed", reply: `Status: done\nVerified.\n${PROOF}` },
     });
     assert.equal(result.exitCode, 0);
     assert.deepEqual(writes.map(({ method, body }) => [method, body.status]), [["PATCH", "blocked"]]);
@@ -188,7 +188,7 @@ test("a run still going is parked on a monitor, not blocked, and its later proof
     await reportCloudResult({ issue: ISSUE, wakeReason: "issue_monitor_due" }, {
       useApi: true, acceptedRunId: RUN, planId: PLAN, pendingDispatch, res: { exitCode: 0 },
       recentComments: [c(writes[0].body.comment)],
-      receipt: { ok: true, run_id: RUN, plan_id: PLAN, status: "completed", reply: `Verified.\n${PROOF}` },
+      receipt: { ok: true, run_id: RUN, plan_id: PLAN, status: "completed", reply: `Status: done\nVerified.\n${PROOF}` },
     });
     const closing = writes.slice(1).filter(({ method }) => method === "PATCH");
     assert.equal(closing.length, 1);
@@ -271,7 +271,7 @@ test("a mention wake or a task without a version never writes a monitor", async 
 
 // JOSA-1684: every finished run leaves the task with an outcome Paperclip can keep. The board fixture lists no
 // blockers, so verified work reaches in_review here; test-paperclip-run-helper.mjs covers the move to done.
-const DONE_REPLY = { ok: true, run_id: RUN, plan_id: PLAN, status: "completed", reply: `Verified.\n${PROOF}` };
+const DONE_REPLY = { ok: true, run_id: RUN, plan_id: PLAN, status: "completed", reply: `Status: done\nVerified.\n${PROOF}` };
 const FIRST = { ...ISSUE, title: "Review change 325", description: "Review change 325 only." };
 const EDITED = { ...FIRST, title: "Review change 326", description: "Review change 326 only." };
 const statusesOf = (writes) => writes.map(({ method, body }) => [method, body.status]);

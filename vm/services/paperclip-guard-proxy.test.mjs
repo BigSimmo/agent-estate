@@ -16,7 +16,7 @@ import {
 
 const vendorStaged = existsSync(new URL('./vendor/patient-filter.mjs', import.meta.url));
 
-test('private ESTOP socket confines the relay to company roster and pause, including during an ESTOP race', { skip: !vendorStaged }, async t => {
+test('private ESTOP socket confines the relay to company roster and pause, also during an ESTOP', { skip: !vendorStaged }, async t => {
   const { createEstopRelayServer } = await import('./paperclip-guard-proxy.mjs');
   const { relayOnce } = await import('./paperclip-hub-estop-relay.mjs');
   const dir = mkdtempSync(join(tmpdir(), 'guard-relay-'));
@@ -25,15 +25,17 @@ test('private ESTOP socket confines the relay to company roster and pause, inclu
   const key = 'w'.repeat(32);
   const writes = [];
   let stopDuringLookup = false;
+  let status = 'idle';
   const upstream = createServer(async (req, res) => {
     if (req.headers.authorization !== 'Bearer ' + key) return res.writeHead(401).end();
     if (req.method === 'GET' && req.url === '/api/companies/company/agents') {
       if (stopDuringLookup) writeFileSync(file, '{"by":"owner"}');
-      return res.end(JSON.stringify([{ id: 'a1', name: 'Codex Cloud', status: 'idle', privateField: 'omit' }]));
+      return res.end(JSON.stringify([{ id: 'a1', name: 'Codex Cloud', status, privateField: 'omit' }]));
     }
     const chunks = [];
     for await (const chunk of req) chunks.push(chunk);
     writes.push([req.method, req.url, Buffer.concat(chunks).toString(), req.headers['x-evil']]);
+    if (writes.length > 3) status = 'paused';
     res.end('{"privateField":"omit"}');
   });
   await new Promise(resolve => upstream.listen(0, '127.0.0.1', resolve));
@@ -72,10 +74,33 @@ test('private ESTOP socket confines the relay to company roster and pause, inclu
   assert.deepEqual(writes, [['POST', pause, '{}', undefined]]);
   const missing = { ...env, PAPERCLIP_API_KEY: 'synthetic', PAPERCLIP_HUB_ESTOP_SOCKET: socketPath + '-missing' };
   assert.equal((await relayOnce({ env: missing, file, fetchImpl })).agents.error, 'agent_roster_unavailable');
+  // Someone else's stop, landing during the lookup, already on, or with no readable owner, refuses the pause.
   stopDuringLookup = true;
   assert.equal((await call('POST', pause))[0], 423);
-  assert.equal((await call('POST', pause))[0], 423);
+  stopDuringLookup = false;
+  for (const marker of ['{"by":"owner"}', '{"by":"hub-relay "}', '{"reason":"x"}', 'not json', '']) {
+    writeFileSync(file, marker);
+    assert.equal((await call('POST', pause))[0], 423, marker);
+  }
   assert.equal(writes.length, 1);
+  // The relay's own stop allows the pause and still nothing else.
+  writeFileSync(file, '{"by":"hub-relay"}');
+  assert.equal((await call('POST', pause))[0], 200);
+  assert.equal((await call('POST', pause))[0], 200);
+  for (const route of ['/api/agents/a1/resume', '/api/heartbeat-runs/r/cancel', '/api/agents/other/pause', pause + '?x=1']) {
+    assert.equal((await call('POST', route))[0], 403);
+  }
+  assert.equal((await call('POST', pause, '{}'))[0], 403);
+  assert.equal((await fetch(`http://127.0.0.1:${tcp.address().port}${pause}`, { method: 'POST' })).status, 403);
+  assert.deepEqual(writes, Array(3).fill(['POST', pause, '{}', undefined]));
+
+  // End to end: the relay pauses the listed agent over the socket during its own stop, then lifts it.
+  writeFileSync(file, '{"by":"hub-relay"}');
+  status = 'idle';
+  const released = await relayOnce({ env, file, fetchImpl, clearAfterStopMs: -Infinity });
+  assert.deepEqual([released.action, released.applied, released.agents.paused], ['clear', true, 1]);
+  assert.equal(existsSync(file), false);
+  assert.equal(writes.length, 4);
 });
 
 test('export preserves the guard validator decisions', () => {
@@ -256,7 +281,7 @@ test('guard accepts status-only automation closure only with stored assignment-s
   activity = null;
   const unavailable = await close();
   assert.equal(unavailable.status, 422);
-  assert.equal((await unavailable.json()).error, 'issue_activity_unavailable');
+  assert.equal((await unavailable.json()).error, 'issue_lookup_failed');
   activity = [{ action: 'issue.checked_out', createdAt: '2026-12-12T04:30:00Z' }];
   comments = [evidence, stall];
   issueReads = [issue, issue];
@@ -366,8 +391,9 @@ test('guard refuses agent status changes on cancelled/done issues and lets the b
   assert.equal((await unverified.json()).reason, 'issue_status_unverified');
   // Ordinary agent status changes are unaffected.
   activity = [];
-  assert.equal((await send('agent-key', { status: 'blocked' })).status, 200);
-  assert.deepEqual(writes.map((w) => w.body), [{ comment: 'note' }, { status: 'todo' }, { status: 'blocked' }]);
+  const plain = { status: 'blocked', comment: 'Waiting on the build.' };
+  assert.equal((await send('agent-key', plain)).status, 200);
+  assert.deepEqual(writes.map((w) => w.body), [{ comment: 'note' }, { status: 'todo' }, plain]);
 });
 
 test('unset and empty board user ID warn and preserve authenticated board access', { skip: !vendorStaged }, async (t) => {
@@ -1202,6 +1228,18 @@ test('only the configured owner web session can close without proof, and open ch
   assert.deepEqual(writes, [{ method: 'PATCH', path: '/api/issues/issue' }]);
   assert.equal((await send(done, undefined, undefined, owner)).status, 200);
   assert.equal(writes.length, 2);
+
+  // A clinical task, or one that waits on Josh: an agent's good proof is refused, by either route; he can still close it.
+  for (const mark of [{ labels: [{ name: 'Clinical' }] }, { kvLabels: { lane: 'clinical' } }, { kvLabels: { needs: 'josh' } }, { kvLabels: { owner_only: 'true' } }]) {
+    Object.assign(issue, { labels: [], kvLabels: {} }, mark);
+    for (const refused of [await send(close), await send({ outcome: 'resolved', proof: close.proof }, resolve, 'POST')]) {
+      assert.equal(refused.status, 422);
+      assert.equal((await refused.json()).error, 'owner_closes_only');
+    }
+  }
+  assert.equal(writes.length, 2);
+  assert.equal((await send({ status: 'in_review' })).status, 200);
+  assert.equal((await send(done, undefined, undefined, owner)).status, 200);
 });
 
 test('G31: an agent may reopen a cancelled/done issue with a reason; closing still needs proof; off-switch restores board-only', {
@@ -1486,6 +1524,361 @@ test('G32: PDF text extractor decodes UTF-16BE strings and #xx filter names (kep
   assert.equal(extractPdfText(Buffer.from('%PDF-1.4\n<< /Filter 5 0 R >>\nstream\nx\nendstream')).reason, 'pdf_unsupported_stream_filter');
 });
 
+test('no agent or connector finishes, cancels or unmarks a clinical task or one waiting on Josh, by any route', {
+  skip: vendorStaged ? false : 'vendor patient filter not staged',
+}, async (t) => {
+  const { createGuardProxyServer } = await import('./paperclip-guard-proxy.mjs');
+  const operatorKey = 'w'.repeat(32);
+  const base = { id: 'x', companyId: 'company', status: 'in_progress', title: 'Fix the build', assigneeAgentId: 'agent', labels: [], kvLabels: {} };
+  let issue = base;
+  let project = null;
+  let children = [];
+  let stored = [];
+  const writes = [];
+  const upstream = createServer(async (req, res) => {
+    const path = new URL(req.url, 'http://127.0.0.1').pathname;
+    const auth = req.headers.authorization;
+    if (!['GET', 'HEAD'].includes(req.method)) {
+      const chunks = [];
+      for await (const chunk of req) chunks.push(chunk);
+      writes.push(`${req.method} ${req.url}`);
+      return res.end('{}');
+    }
+    const user = req.headers.cookie === 'owner' ? { user: { id: 'owner' } } : null;
+    // As upstream: a connector (OAuth) token reads nothing on /api.
+    const reader = user || ['Bearer agent-key', `Bearer ${operatorKey}`].includes(auth);
+    const found = path === '/api/auth/get-session' ? user : path === '/api/agents/me' ? auth === 'Bearer agent-key' && { id: 'agent' }
+      : !reader ? null : path === '/api/issues/x' ? issue : path === '/api/issues/x/comments' ? stored
+        : path === '/api/issues/x/activity' ? [] : path === '/api/projects/p' ? project
+          : path === '/api/companies/company/issues' ? children : null;
+    if (!found) res.statusCode = 404;
+    res.end(JSON.stringify(found || {}));
+  });
+  await new Promise((resolve) => upstream.listen(0, '127.0.0.1', resolve));
+  t.after(() => upstream.close());
+  const proxy = createGuardProxyServer({
+    upstreamPort: upstream.address().port, boardUserId: 'owner', boardKey: '', operatorKey, automationKey: '', estopFile: null,
+  });
+  await new Promise((resolve) => proxy.listen(0, '127.0.0.1', resolve));
+  t.after(() => proxy.close());
+  t.mock.method(console, 'warn', () => {});
+  const agent = { authorization: 'Bearer agent-key' };
+  const owner = { cookie: 'owner' };
+  const chat = { authorization: 'Bearer connector-token' };
+  const send = async (method, path, body, headers = agent, type = 'application/json') => {
+    const before = writes.length;
+    const data = typeof body === 'string' ? body : JSON.stringify(body);
+    const res = await new Promise((resolve, reject) => {
+      const req = request({ hostname: '127.0.0.1', port: proxy.address().port, method, path,
+        headers: { 'content-type': type, 'content-length': Buffer.byteLength(data), ...headers } }, async (r) => {
+        const chunks = [];
+        for await (const chunk of r) chunks.push(chunk);
+        resolve({ status: r.statusCode, error: JSON.parse(Buffer.concat(chunks)).error });
+      });
+      req.on('error', reject);
+      req.end(data);
+    });
+    assert.equal(writes.length - before, res.status === 200 ? 1 : 0);
+    return res.error || res.status;
+  };
+  const tool = (name, args, headers = chat) => send('POST', '/mcp/paperclip', { jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } }, headers);
+  const proof = '[PROOF] command=node --test exit_code=0';
+  const done = { status: 'done', proof };
+  const approve = { body: `## Review: APPROVED\n${proof}` };
+  const marked = { ...base, status: 'in_review', labels: [{ id: 'l1', name: 'Clinical' }, { id: 'l2', name: 'code' }], kvLabels: { needs: 'josh' } };
+  const closes = [
+    ['PATCH', '/api/issues/x', done], ['PATCH', '/api/issues/x', { status: 'cancelled' }],
+    ['PATCH', '/api/issues/x', { comment: 'CLOSE-REQUEST: done' }],
+    ['POST', '/api/issues/x/comments', approve], ['POST', '/api/issues/x/comments', { body: 'CLOSE-REQUEST: cancelled' }],
+    ['POST', '/api/issues/x/comments', { text: 'CLOSE-REQUEST: done' }],
+    ['POST', '/api/issues/x/recovery-actions/resolve', { outcome: 'resolved', proof }],
+    ['POST', '/api/issues/x/recovery-actions/resolve', { outcome: 'resolved', sourceIssueStatus: 'cancelled' }],
+    ['POST', '/api/issues/x/recovery-actions/r/resolve', { outcome: 'false_positive', sourceIssueStatus: 'cancelled' }],
+    ['POST', '/api/issues/x/claim/complete', { message: proof }], ['POST', '/api/issues/x/cancel', {}],
+    ['POST', '/api/issues/x/stalled-review-decision', { action: 'approve' }],
+    ['POST', '/api/issues/x/tree-holds', { mode: 'cancel' }],
+  ];
+  const spellings = [(p) => p, (p) => `${p}/`, (p) => `${p}/?a=1`, (p) => p.toUpperCase().replace('/X', '/x'), (p) => p.replace('/x', '/%78'),
+    (p) => p.replace('/issues', '//issues'), (p) => `${p}//`, (p) => p.replace('issues', '%69ssues'), (p) => `/${p}/`, (p) => `http://h${p}/`];
+
+  issue = marked;
+  for (const [method, path, body] of closes) {
+    for (const spell of spellings) {
+      assert.equal(await send(method, spell(path), body), 'owner_closes_only', `${method} ${spell(path)}`);
+      if (!path.endsWith('cancel') && body.mode !== 'cancel') {
+        assert.equal(await tool('paperclipApiRequest', { method, path: spell(path), body }), 'owner_closes_only', `connector ${method} ${spell(path)}`);
+      }
+    }
+  }
+  // Connector tools: refused whatever the role, straight or wrapped.
+  const calls = [
+    ['paperclip_finish_task', { taskId: 'x' }], ['paperclip_cancel_task', { companyId: 'company', taskId: 'x', requestId: 'r', recordTaskId: 'y' }], ['paperclip_update_task', { taskId: 'x', changes: { status: 'done' } }],
+    ['paperclip_update_task', { taskId: 'x', changes: { status: 'cancelled' } }], ['paperclip_add_comment', { taskId: 'x', ...approve }],
+    ['paperclip_add_comment', { taskId: 'x', body: 'CLOSE-REQUEST: done' }], ['paperclipUpdateIssue', { issueId: 'x', ...done }],
+    ['paperclipApiRequest', { method: 'PATCH', path: '/issues/x', jsonBody: JSON.stringify(done) }],
+  ];
+  for (const [name, args] of calls) {
+    for (const headers of [chat, agent, owner]) {
+      assert.equal(await tool(name, args, headers), 'owner_closes_only', name);
+      assert.equal(await tool('paperclip_call_api', { operationId: name, arguments: args }, headers), 'owner_closes_only', name);
+    }
+  }
+  const raw = { operationId: 'PATCH /api/issues/{id}', pathParams: { id: 'x' }, body: done };
+  assert.equal(await tool('paperclip_call_api', raw), 'owner_closes_only');
+  assert.equal(await tool('paperclip_dot_tool', { assignmentId: 'a', name: 'paperclip_call_api', arguments: raw }), 'owner_closes_only');
+
+  issue = { ...base };
+  assert.equal(await tool('paperclip_cancel_task', { companyId: 'company', taskId: 'x', requestId: 'r', recordTaskId: 'y' }), 200);
+  issue = marked;
+
+  // Marks stay; other edits do not suffer.
+  for (const change of [{ labelIds: ['l2'] }, { labelIds: [] }, { kvLabels: { needs: null } }, { kvLabels: { needs: 'review' } }]) {
+    assert.equal(await send('PATCH', '/api/issues/x/', change), 'owner_mark_removal', JSON.stringify(change));
+    assert.equal(await tool('paperclip_update_task', { taskId: 'x', changes: change }), 'owner_mark_removal', JSON.stringify(change));
+    assert.equal(await send('PATCH', '/api/issues/x', change, owner), 200);
+  }
+  assert.equal(await send('PATCH', '/api/issues/x/kv-labels', { unset: ['needs'] }), 'owner_mark_removal');
+  assert.equal(await send('POST', '/api/issues/x/claim/release', { unsetLabels: ['needs'] }), 'owner_mark_removal');
+  assert.equal(await send('POST', '/api/issues/x/handoff', { labels: { needs: 'review' } }), 'owner_mark_removal');
+  for (const method of ['DELETE', 'PATCH']) {
+    assert.equal(await send(method, '/api/labels/l1/', { name: 'Other' }), 'forbidden_non_board_route');
+    // Nor by a connector call that carries a board login.
+    assert.equal(await tool('paperclipApiRequest', { method, path: '/api/labels/l1', body: { name: 'Other' } }, owner), 'forbidden_non_board_route');
+    assert.equal(await tool('paperclip_call_api', { operationId: `${method} /api/labels/{id}`, pathParams: { id: 'l1' }, body: { name: 'Other' } }, owner), 'forbidden_non_board_route');
+    assert.equal(await send(method, '/api/labels/l1', { name: 'Other' }, owner), 200);
+  }
+  assert.equal(await tool('paperclipApiRequest', { method: 'DELETE', path: '/api/issues/x' }, owner), 'forbidden_non_board_route');
+  for (const [mark, change] of [[{ metadata: { lane: 'clinical' } }, { metadata: { lane: 'code' } }], [{ needsJosh: true }, { needsJosh: false }],
+    [{ labels: marked.labels }, { labels: [] }]]) {
+    issue = { ...base, ...mark };
+    assert.equal(await send('PATCH', '/api/issues/x', change), 'owner_mark_removal', JSON.stringify(change));
+  }
+  issue = marked;
+  // Repeating a mark in one field does not cover dropping it in another, and an emptied field counts as dropped.
+  for (const change of [{ labelIds: [], labels: marked.labels }, { labels: marked.labels, labelIds: ['l2'] }, { kvLabels: { needs: null }, labels: { needs: 'josh' } },
+    { set: { needs: 'josh' }, kvLabels: { needs: 'review' } }, { kvLabels: { needs: 'josh' }, unset: ['needs'] }, { labelIds: null }, { labels: null }, { kvLabels: null }]) {
+    assert.equal(await send('PATCH', '/api/issues/x', change), 'owner_mark_removal', JSON.stringify(change));
+    assert.equal(await tool('paperclip_update_task', { taskId: 'x', changes: change }), 'owner_mark_removal', JSON.stringify(change));
+    assert.equal(await tool('paperclip_update_task', { taskId: 'x', changes: change }, owner), 'owner_mark_removal', JSON.stringify(change));
+    assert.equal(await send('PATCH', '/api/issues/x', change, owner), 200);
+  }
+  assert.equal(await send('PATCH', '/api/issues/x', { labelIds: ['l1', 'l2', 'l3'], labels: marked.labels, kvLabels: { tier: 'b' } }), 200);
+  issue = { ...base };
+  for (const change of [{ labelIds: null }, { labels: [] }, { kvLabels: null }, { metadata: { lane: 'code' } }]) assert.equal(await send('PATCH', '/api/issues/x', change), 200);
+  issue = marked;
+  assert.equal(await send('PATCH', '/api/issues/x', { labelIds: ['l1'], kvLabels: { tier: 'a' }, title: 'New title' }), 200);
+  assert.equal(await send('PATCH', '/api/issues/x', { status: 'in_review' }), 200);
+  issue = { ...base, title: 'Review quetiapine doses', projectId: 'p', project: { name: 'My private tasks' } };
+  assert.equal(await send('PATCH', '/api/issues/x', { title: 'Fix the build' }), 'owner_mark_removal');
+  assert.equal(await send('PUT', '/api/issues/x/title', { title: 'Fix the build' }), 'owner_mark_removal');
+  assert.equal(await send('PATCH', '/api/issues/x', { projectId: 'other' }), 'owner_mark_removal');
+
+  // Board users still can, and the private project is found by name when the task does not carry it.
+  assert.equal(await send('PATCH', '/api/issues/x', { status: 'done' }, owner), 200);
+  assert.equal(await send('PATCH', '/api/issues/x', { status: 'cancelled' }, owner), 200);
+  issue = { ...base, projectId: 'p', project: null };
+  project = { name: 'My private tasks' };
+  assert.equal(await send('PATCH', '/api/issues/x', done), 'owner_closes_only');
+  project = null;
+  assert.equal(await send('PATCH', '/api/issues/x', done), 'issue_lookup_failed');
+  project = { name: 'My private tasks' };
+  assert.equal(await send('PATCH', '/api/projects/p/', { name: 'Old' }), 'owner_mark_removal');
+  assert.equal(await tool('paperclip_update_project', { projectId: 'p', changes: { name: 'Old' } }), 'owner_mark_removal');
+  project = { name: 'PsychSift V2' };
+  assert.equal(await send('PATCH', '/api/projects/p', { name: 'PsychSift' }), 200);
+  assert.equal(await send('PATCH', '/api/issues/x', done), 200);
+
+  // A task that cannot be read is not closed, by any tool.
+  issue = null;
+  assert.equal(await send('PATCH', '/api/issues/x', done), 'issue_lookup_failed');
+  assert.equal(await send('PATCH', '/api/issues/x', { status: 'cancelled' }), 'issue_lookup_failed');
+  assert.equal(await tool('paperclip_finish_task', { taskId: 'x' }), 'issue_lookup_failed');
+
+  // Ordinary tasks still close; connector closes need proof and no open subtasks.
+  issue = base;
+  assert.equal(await send('PATCH', '/api/issues/x', done), 200);
+  assert.equal(await send('PATCH', '/api/issues/x', { status: 'cancelled' }), 200);
+  assert.equal(await tool('paperclip_finish_task', { taskId: 'x' }), 'missing_issue_wide_proof');
+  assert.equal(await tool('paperclip_finish_task', { taskId: 'x' }, owner), 'missing_issue_wide_proof');
+  assert.equal(await tool('paperclip_add_comment', { taskId: 'x', body: 'CLOSE-REQUEST: done' }), 'missing_issue_wide_proof');
+  stored = [{ body: proof }];
+  assert.equal(await tool('paperclip_finish_task', { taskId: 'x' }), 200);
+  assert.equal(await tool('paperclip_update_task', { taskId: 'x', changes: { status: 'done' } }), 200);
+  children = [{ id: 'c', status: 'todo' }];
+  assert.equal(await tool('paperclip_finish_task', { taskId: 'x' }), 'open_child_issues');
+  assert.equal(await tool('paperclip_call_api', raw), 'open_child_issues');
+
+  // The server would read these bytes differently from the guard.
+  const utf7 = '{"status":"+AGQAbwBuAGU-"}';
+  for (const type of ['application/json; charset=utf-7', 'application/json;charset="UTF-7"', 'application/json; charset=utf-16']) {
+    assert.equal(await send('PATCH', '/api/issues/x', utf7, agent, type), 'json_required');
+  }
+  assert.equal(await send('PATCH', '/api/issues/x', { priority: 'low' }, agent, 'application/json; charset=UTF-8'), 200);
+});
+
+test('owner marks: clinical, waiting on Josh, private or his own; ordinary work is not caught', async () => {
+  const { ownerClosesOnly } = await import('./paperclip-ops-common.mjs');
+  const label = (name) => ({ labels: [{ name }] });
+  for (const issue of [
+    label('needs:josh'), label('lane: clinical'), label('clinical content'), label('Clinical'), label('Waiting on owner'), label('on hold'),
+    { labels: ['needs_josh'] }, { kvLabels: { clinical: 'true' } }, { kvLabels: { lane: 'Clinical content' } }, { kvLabels: { needs: 'Josh, review' } },
+    { kvLabels: { owner_only: true } }, { kvLabels: { hold: 'yes' } }, { kvLabels: { waiting_on: 'josh' } }, { needsJosh: true }, { metadata: { lane: 'clinical' } },
+    { project: { name: 'My private tasks' } }, { project: { name: 'Clinical library' } }, { project: { name: 'Home', personalOwnerUserId: 'josh' } },
+    { title: 'Check quetiapine wording' }, { title: 'ECT consent page' }, { title: 'Overdose card' }, { title: 'Clinical content for V2' }, { title: 'Risk assessment flowchart' },
+    { title: 'Update the card', description: 'Start clozapine at 12.5 mg.' },
+    { createdByUserId: 'josh' }, { createdByUserId: 'josh', assigneeUserId: 'josh' }, { createdByAgentId: 'a', assigneeUserId: 'josh' },
+  ]) assert.equal(ownerClosesOnly(issue), true, JSON.stringify(issue));
+  for (const issue of [
+    null, {}, label('non-clinical'), label('code'), { kvLabels: { clinical: 'false', needs: 'review', owner: 'hermes', hold: 'no' } },
+    { title: 'Fix patient filter regex' }, { title: 'Make flowchart of agents' }, { title: 'Select the project effect' },
+    { title: 'Fix login', project: { name: 'PsychSift V2' } }, { title: 'Fix login', description: 'Do not put patient details here. Never touch medication pages.' },
+    { createdByUserId: 'josh', assigneeAgentId: 'a' }, { createdByUserId: null, createdByAgentId: null },
+  ]) assert.equal(ownerClosesOnly(issue), false, JSON.stringify(issue));
+});
+
+test('Dot, Grok and native finish calls, tasks taken from Josh, and blocking without a reason', {
+  skip: vendorStaged ? false : 'vendor patient filter not staged',
+}, async (t) => {
+  const { createGuardProxyServer } = await import('./paperclip-guard-proxy.mjs');
+  const operatorKey = 'w'.repeat(32);
+  const base = { id: 'x', companyId: 'company', status: 'in_progress', title: 'Fix the build', assigneeAgentId: 'agent', labels: [], kvLabels: {} };
+  let issue = base;
+  let activity = [];
+  let comments = [];
+  let run = { id: 'run', nativeIssueId: 'x' };
+  const writes = [];
+  const upstream = createServer(async (req, res) => {
+    const auth = req.headers.authorization;
+    if (req.method !== 'GET') {
+      const chunks = [];
+      for await (const chunk of req) chunks.push(chunk);
+      const { params } = JSON.parse(Buffer.concat(chunks));
+      // As upstream: only the bot's own connection reads its assignment, and it names the run, not the task.
+      if (/_(?:dot|grok)_read$/.test(params?.name)) {
+        const known = req.url === '/mcp/runner' && auth === 'Bearer bot' && params.arguments.assignmentId === 'a1';
+        return res.end(JSON.stringify({ result: known ? { structuredContent: { result: { binding: { runId: 'run' } } } } : { isError: true } }));
+      }
+      writes.push(req.url);
+      return res.end('{}');
+    }
+    const found = req.url === '/api/agents/me' ? auth === 'Bearer agent-key' && { id: 'agent' }
+      : !['Bearer agent-key', `Bearer ${operatorKey}`].includes(auth) ? null
+        : { '/api/issues/x': issue, '/api/issues/x/comments': comments, '/api/issues/x/activity': activity,
+          '/api/heartbeat-runs/run': auth !== 'Bearer agent-key' && run, '/api/companies/company/issues': [] }[req.url.split('?')[0]];
+    if (!found) res.statusCode = 404;
+    res.end(JSON.stringify(found || {}));
+  });
+  await new Promise((resolve) => upstream.listen(0, '127.0.0.1', resolve));
+  t.after(() => upstream.close());
+  const proxy = createGuardProxyServer({
+    upstreamPort: upstream.address().port, boardUserId: 'owner', boardKey: '', operatorKey, automationKey: '', estopFile: null,
+  });
+  await new Promise((resolve) => proxy.listen(0, '127.0.0.1', resolve));
+  t.after(() => proxy.close());
+  t.mock.method(console, 'warn', () => {});
+  const send = async (method, path, body, token = 'agent-key') => {
+    const before = writes.length;
+    const res = await fetch(`http://127.0.0.1:${proxy.address().port}${path}`, {
+      method, headers: { 'content-type': 'application/json', authorization: `Bearer ${token}` }, body: JSON.stringify(body) });
+    const { error } = await res.json();
+    assert.equal(writes.length - before, res.status === 200 ? 1 : 0);
+    return error || res.status;
+  };
+  const tool = (path, name, args) => send('POST', path, { jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } }, 'bot');
+  const result = (reportedWorkDisposition) => ({ reportedWorkDisposition, summary: 'Synthetic.' });
+  const native = '/mcp/native-runs/run';
+  // Every way a run session finishes its task.
+  const finishes = (state) => [
+    ...['dot', 'grok'].flatMap((bot) => [
+      ['/mcp/runner', `paperclip_${bot}_finish`, { assignmentId: 'a1', requestId: 'r', result: result(state) }],
+      ['/mcp/runner', `paperclip_${bot}_tool`, { assignmentId: 'a1', requestId: 'r', name: 'paperclip_finish', arguments: result(state) }],
+    ]),
+    [native, 'paperclip_finish', result(state)], [native, ' paperclip_finish ', result(state)], [`${native}/`, 'paperclip_finish', result(state)],
+  ];
+  const accept = [[native, 'resolve_review', { decision: 'accept' }], [native, 'paperclip_resolve_review', { decision: 'accept' }],
+    ['/mcp/runner', 'paperclip_dot_tool', { assignmentId: 'a1', name: 'resolve_review', arguments: { decision: 'accept' } }]];
+
+  issue = { ...base, kvLabels: { needs: 'josh' } };
+  for (const state of ['done', 'completed', undefined]) {
+    for (const call of finishes(state)) assert.equal(await tool(...call), 'owner_closes_only', JSON.stringify(call));
+  }
+  for (const call of accept) assert.equal(await tool(...call), 'owner_closes_only', JSON.stringify(call));
+  const api = { operationId: 'PATCH /api/issues/{id}', pathParams: { id: 'x' }, body: { status: 'done' } };
+  assert.equal(await tool(native, 'paperclip_call_api ', api), 'owner_closes_only');
+  for (const state of ['needs_review', 'yielded']) {
+    for (const call of finishes(state)) assert.equal(await tool(...call), 200, JSON.stringify(call));
+  }
+  assert.equal(await tool(native, 'resolve_review', { decision: 'reject', reason: 'Synthetic.' }), 200);
+
+  issue = base;
+  for (const call of [...finishes('done'), ...accept]) assert.equal(await tool(...call), 200, JSON.stringify(call));
+  // A session whose task cannot be found does not finish it.
+  assert.equal(await tool('/mcp/runner', 'paperclip_dot_finish', { assignmentId: 'other', result: result('done') }), 'issue_lookup_failed');
+  run = null;
+  for (const call of finishes('done')) assert.equal(await tool(...call), 'issue_lookup_failed');
+  run = { id: 'run', nativeIssueId: 'x' };
+
+  // Made for Josh and taken by an agent: still his. Made for an agent through his login, or handed over by him: not.
+  const done = { status: 'done', proof: '[PROOF] command=node --test exit_code=0' };
+  const move = (actorType, createdAt, user, agent) => ({ action: 'issue.updated', actorType, createdAt,
+    details: { changes: { ...(user && { assigneeUserId: user }), ...(agent && { assigneeAgentId: agent }) } } });
+  const taken = move('agent', '2026-12-02T00:00:00Z', { from: 'josh', to: null }, { from: null, to: 'agent' });
+  const asked = move('agent', '2026-12-01T00:00:00Z', { from: null, to: 'josh' }, { from: 'agent', to: null });
+  // Whoever made it, and with no answer from him.
+  issue = { ...base, createdByAgentId: 'agent' };
+  for (const log of [[taken], [taken, asked]]) {
+    activity = log;
+    for (const status of ['done', 'cancelled']) {
+      assert.equal(await send('PATCH', '/api/issues/x', { ...done, status }), 'owner_closes_only');
+      // The same through the connector, with an agent's key or the connector's own token.
+      for (const token of ['agent-key', 'connector-token']) {
+        for (const params of [{ name: 'paperclipUpdateIssue', arguments: { issueId: 'x', ...done, status } },
+          { name: 'paperclipApiRequest', arguments: { method: 'PATCH', path: '/api/issues/x', body: { ...done, status } } },
+          { name: 'paperclip_call_api', arguments: { operationId: 'paperclip_cancel_task', arguments: { taskId: 'x' } } }]) {
+          assert.equal(await send('POST', '/mcp/paperclip', { jsonrpc: '2.0', id: 1, method: 'tools/call', params }, token), 'owner_closes_only', `${token} ${params.name}`);
+        }
+      }
+    }
+  }
+  issue = { ...base, createdByUserId: 'josh', createdByAgentId: null };
+  activity = [taken];
+  assert.equal(await send('PATCH', '/api/issues/x', done), 'owner_closes_only');
+  assert.equal(await tool(native, 'paperclip_finish', result('done')), 'owner_closes_only');
+  activity = null;
+  assert.equal(await send('PATCH', '/api/issues/x', done), 'issue_lookup_failed');
+  for (const ordinary of [
+    [],
+    [move('user', '2026-12-02T00:00:00Z', { from: 'josh', to: null }, { from: null, to: 'agent' })],
+    [move('user', '2026-12-03T00:00:00Z', null, { from: 'agent', to: 'other' }), taken],
+    // An agent asked him something, he answered, and it took its own task back.
+    [taken, { action: 'issue.comment_added', actorType: 'user', createdAt: '2026-12-01T12:00:00Z' }, asked],
+    [move('agent', '2026-12-02T00:00:00Z', null, { from: null, to: 'agent' })],
+  ]) {
+    activity = ordinary;
+    assert.equal(await send('PATCH', '/api/issues/x', done), 200, JSON.stringify(ordinary));
+  }
+  // Checkout takes a task off a person without recording it, so it has to be assigned first.
+  issue = { ...issue, status: 'todo', assigneeAgentId: null, assigneeUserId: 'josh' };
+  assert.equal(await send('POST', '/api/issues/x/checkout', { agentId: 'agent' }), 'assigned_to_person');
+  issue = { ...issue, assigneeUserId: null };
+  assert.equal(await send('POST', '/api/issues/x/checkout', { agentId: 'agent' }), 200);
+
+  // Blocking needs a written reason; Paperclip itself refuses one that names nothing to unblock it.
+  issue = base;
+  activity = [];
+  const blocked = { status: 'blocked', unblockDescriptor: { owner: { agentId: 'agent' }, action: 'Restart the build' } };
+  assert.equal(await send('PATCH', '/api/issues/x', blocked), 'blocked_reason_required');
+  assert.equal(await send('PATCH', '/api/issues/x', { ...blocked, comment: '  ' }), 'blocked_reason_required');
+  assert.equal(await tool(native, 'call_api', { ...api, body: blocked }), 'blocked_reason_required');
+  assert.equal(await send('PATCH', '/api/issues/x', { ...blocked, comment: 'The build server is down.' }), 200);
+  comments = [{ authorAgentId: 'agent', body: 'The build server is down.', createdAt: new Date().toISOString() }];
+  assert.equal(await send('PATCH', '/api/issues/x', blocked), 200);
+  comments = [{ ...comments[0], createdAt: '2026-12-01T00:00:00Z' }];
+  assert.equal(await send('PATCH', '/api/issues/x', blocked), 'blocked_reason_required');
+  issue = { ...base, status: 'blocked' };
+  assert.equal(await send('PATCH', '/api/issues/x', { status: 'blocked', priority: 'low' }), 200);
+});
+
 test('Item 8: active guard proxy REST and MCP routes mask verified allowlisted own-agent and block unverified callers', { skip: !vendorStaged }, async (t) => {
   const { createGuardProxyServer } = await import('./paperclip-guard-proxy.mjs');
   const forwarded = [];
@@ -1668,6 +2061,7 @@ test('all 403/422 refusal paths emit safe structured console.warn without leakin
       return res.end(JSON.stringify({ id: 'agent-1', slug: 'hermes-cloud' }));
     }
     if (req.method === 'GET' && url.pathname === '/api/issues/issue-1') return res.end(JSON.stringify(issue));
+    if (req.method === 'GET' && url.pathname === '/api/issues/issue-1/activity') return res.end('[]');
     if (req.method === 'GET' && url.pathname === '/api/issues/issue-1/comments') return res.end('[]');
     if (req.method === 'GET' && url.pathname === '/api/companies/company-1/issues') return res.end('[]');
     if (req.method === 'GET' && url.pathname === '/api/auth/get-session') return res.writeHead(401).end('{}');

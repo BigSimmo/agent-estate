@@ -13,6 +13,10 @@ Create one Paperclip task per review. The older router and the 24-hour cadence l
 - **Ask for this answer, at the first column, on the task:** `VERDICT <full commit>: APPROVE` or `VERDICT <full commit>: CHANGES`, with every must-fix listed in one go. A reviewer that cannot open the change writes `CANNOT-REVIEW: <why>` and the job moves straight away.
 - **Limits:** `only=<agent>` or `private=true` stops a job from ever moving. Text that mentions private code, patient information or PC-only work does the same. `pc=ok` lets the PC reviewer be chosen. `size=small` lets OpenClaw Cloud be chosen, because its long answers can be lost.
 
+## Reviews without the labels
+
+A review task without these labels is only ever closed, never moved: when its assigned agent posts a verdict at the start of a line for the exact commit named in the task. A clinical task, or one waiting on Josh, is always left for Josh.
+
 ## What it does
 
 | Seen | Action |

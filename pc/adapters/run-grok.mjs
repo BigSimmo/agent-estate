@@ -185,7 +185,7 @@ if (!isPaperclipMode) {
       brief.issue,
       summary,
       effectiveExitCode === 0 && !res.timedOut ? "done" : undefined,
-      { wakeReason: brief.wakeReason },
+      { wakeReason: brief.wakeReason, needsStatedDone: true },
     );
   }
 

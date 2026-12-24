@@ -176,7 +176,7 @@ const ownResult = (runId, plan, sent = SENT) => ({
   body: `[hermes-cloud] Cloud run ${runId} returned work evidence via ssh-api-8642 for plan ${plan}:\n${sent}E2E reply\n${PROOF}`,
 });
 const conflict = `echo '{"ok":false,"http":409,"error":"idempotency key reused with a different request"}'; exit 1`;
-const provedJson = `'${JSON.stringify({ ok: true, status: "completed", run_id: RUN_ID, plan_id: PLAN_ID, reply: `E2E reply\n${PROOF}` }).replace(/\n/g, "\\n")}'`;
+const provedJson = `'${JSON.stringify({ ok: true, status: "completed", run_id: RUN_ID, plan_id: PLAN_ID, reply: `Status: done\nE2E reply\n${PROOF}` }).replace(/\n/g, "\\n")}'`;
 const statusOf = `if grep -q '${RUN_ID}' "$IN"; then printf '%s\\n' ${provedJson}; else exit 255; fi`;
 
 test("HTTP 409 for an admitted plan reads that plan's run and records it, without sending again", linuxOnly, async () => {

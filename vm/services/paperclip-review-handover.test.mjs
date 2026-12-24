@@ -35,6 +35,7 @@ function board(t, { issue = job(), runs = [], comments = [], agents = allAgents(
     }
     if (route.endsWith('/runs')) return ok(b.runs);
     if (route.endsWith('/comments')) return ok(b.comments);
+    if (route.endsWith('/activity')) return ok(b.activity ?? []);
     if (method === 'PATCH') { const { comment, ...rest } = body; b.issue = { ...b.issue, ...rest }; }
     return ok(b.issue);
   };
@@ -284,6 +285,70 @@ test('review jobs that did not opt in are listed, not touched', async (t) => {
   assert.equal(usesReviewHandover(b.issue), false);
 });
 
+const HEAD2 = 'b'.repeat(40);
+const plain = (extra = {}) => job({ handover: undefined, kind: undefined, author: undefined, head: undefined },
+  { description: `Please review commit ${HEAD} of the example repository.`, ...extra });
+
+test('a review task without the labels closes on its own reviewer\'s verdict for the commit it names', async (t) => {
+  const b = board(t, { issue: plain(), comments: [note(`REVIEW: APPROVE ${HEAD}`)] });
+  assert.deepEqual((await b.sweep(10, {})).verdicts.map((v) => v.verdict), ['approve']);
+  assert.deepEqual(b.writes, [], 'report mode writes nothing');
+  await b.sweep(10);
+  assert.equal(b.issue.status, 'done');
+  assert.equal(b.issue.kvLabels.verdict_head, HEAD);
+  assert.match(b.writes.at(-1)[2].comment, /^\[PROOF\]/m);
+  // Reopened on the same commit: that verdict has been used.
+  b.issue.status = 'todo';
+  assert.deepEqual((await b.sweep(20)).held, [{ id: 'JOSA-1', reason: 'verdict_already_recorded' }]);
+  assert.equal(b.writes.length, 1);
+});
+
+test('without the labels, nothing closes on a loose, foreign or ambiguous verdict', async (t) => {
+  for (const [issue, comments, reason] of [
+    [plain(), [note(`> REVIEW: APPROVE ${HEAD}`)]],
+    [plain(), [note(`I say REVIEW: APPROVE ${HEAD}`)]],
+    [plain(), [note(`REVIEW: APPROVE ${HEAD2}`)]],
+    [plain(), [note(`REVIEW: APPROVE ${HEAD}`, { authorAgentId: 'id-codex' })]],
+    [plain({ title: 'Fix the review comments' }), [note(`REVIEW: APPROVE ${HEAD}`)]],
+    [plain({ description: 'Review the change' }), [note(`REVIEW: APPROVE ${HEAD}`)]],
+    [plain({ description: `Review ${HEAD}, not ${HEAD2}` }), [note(`REVIEW: APPROVE ${HEAD}`)], 'several_commits_named'],
+    [plain({ createdByAgentId: 'id-hermes-cloud' }), [note(`REVIEW: APPROVE ${HEAD}`)], 'reviewer_is_author'],
+    [plain({ description: `AUTHOR-AGENT: hermes-cloud\nReview ${HEAD}` }), [note(`REVIEW: APPROVE ${HEAD}`)], 'reviewer_is_author'],
+    [plain({ executionPolicy: { stages: [{ type: 'review', participants: [{ type: 'agent', agentId: 'id-codex' }] }] } }), [note(`REVIEW: APPROVE ${HEAD}`)], 'review_stage_decides'],
+    [plain({ executionRunId: 'r1' }), [note(`REVIEW: APPROVE ${HEAD}`)], 'still_locked'],
+    [plain({ visibility: 'private' }), [note(`REVIEW: APPROVE ${HEAD}`)], 'private'],
+    [plain({ kvLabels: { 'tracking-only': 'true' } }), [note(`REVIEW: APPROVE ${HEAD}`)], 'tracking_only'],
+    [plain({ kvLabels: { revisit: '2099-01-01' } }), [note(`REVIEW: APPROVE ${HEAD}`)], 'parked_until_later'],
+  ]) {
+    const b = board(t, { issue, comments });
+    const out = await b.sweep(10);
+    assert.deepEqual(b.writes, []);
+    assert.deepEqual(out.held.map((h) => h.reason), reason ? [reason] : []);
+  }
+  const busy = board(t, { issue: plain(), comments: [note(`REVIEW: APPROVE ${HEAD}`)], runs: [run('running', 1)] });
+  assert.equal((await busy.sweep(10)).held[0].reason, 'verdict_given_run_finishing');
+  const stopped = board(t, { issue: plain(), comments: [note(`REVIEW: APPROVE ${HEAD}`)] });
+  fs.writeFileSync(stopped.estop, '{}');
+  assert.equal((await stopped.sweep(10)).failures[0].reason, 'estop_active');
+  assert.deepEqual([...busy.writes, ...stopped.writes], []);
+});
+
+test("a verdict never closes a clinical task or one of Josh's, with or without the labels", async (t) => {
+  for (const mark of [{ title: 'Review the clinical wording' }, { labels: ['clinical'] }, { project: { name: 'Clinical library' } }]) {
+    for (const issue of [job({}, mark), plain(mark)]) {
+      const b = board(t, { issue, comments: [note(`REVIEW: APPROVE ${HEAD}`)] });
+      const out = await b.sweep(10);
+      assert.deepEqual(out.held, [{ id: 'JOSA-1', reason: 'josh_or_clinical' }]);
+      assert.deepEqual([out.verdicts, b.writes], [[], []]);
+    }
+  }
+  // Marked between the list and the write.
+  const late = board(t, { comments: [note(`REVIEW: APPROVE ${HEAD}`)],
+    onCall: (m, r, body, b) => (m === 'GET' && r.endsWith('/i1') ? { statusCode: 200, json: { ...b.issue, labels: ['clinical'] } } : null) });
+  assert.equal((await late.sweep(10)).held[0].reason, 'josh_or_clinical');
+  assert.deepEqual(late.writes, []);
+});
+
 /** Starts a retry by the old reviewer at the moment the job is taken off it, after every earlier check has passed. */
 const retryAtPark = (status = 'running') => (m, r, body, x) => {
   if (m === 'PATCH' && body.assigneeAgentId === null) x.runs = [...x.runs, run(status, 31, { id: 'r9' })];
@@ -374,4 +439,18 @@ test('a run of the replaced reviewer that would not stop is tried again on the n
   refuse = false;
   await b.sweep(41);
   assert.equal(b.runs[0].status, 'cancelled');
+});
+
+test('a verdict never closes a task an agent took from Josh, or one whose project cannot be read', async (t) => {
+  const comments = [note(`VERDICT ${HEAD}: APPROVE`)];
+  const taken = [{ action: 'issue.updated', actorType: 'agent', createdAt: iso(T0 - MIN),
+    details: { changes: { assigneeUserId: { from: 'josh', to: null }, assigneeAgentId: { from: null, to: 'id-hermes-cloud' } } } }];
+  const ordinary = board(t, { comments, runs: [run('succeeded', 1)] });
+  assert.equal((await ordinary.sweep(10)).verdicts.length, 1);
+  for (const [extra, activity, reason] of [[{}, taken, 'josh_or_clinical'], [{ projectId: 'p' }, [], 'project_unavailable']]) {
+    const b = board(t, { issue: job({}, extra), comments, runs: [run('succeeded', 1)] });
+    b.activity = activity;
+    assert.equal((await b.sweep(10)).held[0].reason, reason);
+    assert.equal(b.issue.status, 'todo');
+  }
 });

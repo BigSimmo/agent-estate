@@ -8,10 +8,12 @@ import {
   checkAndAdvanceRoute,
   checkFreezeMarker,
   completionProof,
+  ensureRunComment,
   execChecked,
   hasSensitiveContent,
   isAckOnlyIssue,
   isMentionWakeReason,
+  isNonFinalEvidence,
   ownsActiveIssue,
   isOwnReviewWake,
   reviewerPreamble,
@@ -348,6 +350,39 @@ export async function noticeOutcome(told, waitMs) {
   finally { clearTimeout(timer); }
 }
 
+// The outcome Hermes Cloud states on its first line, whatever markup surrounds it. Only a bare "done" is done. Other
+// wording, or anything below that says the task is not done, is "unclear": it changes nothing and never closes a task.
+const STATUS_LABEL = /^[^a-z]*(?:(?:final|task|overall|current)\s+)*status\s*(?:\([^)]*\))?[^\p{L}\p{N}]*?[:\uff1a=|\u2013\u2014-](.*)$/u;
+const NOT_DONE = "(?:blocked|not (?:yet )?(?:done|finished|complete)|incomplete|in[\\s_-]*review|in[\\s_-]*progress|waiting|pending|failed|partial(?:ly)?|needs? review|awaiting|on hold)(?![\\p{L}\\p{N}])";
+const SAYS_NOT_DONE = new RegExp(`^[^a-z]*(?:(?:final|task|overall|current)\\s+)*(?:status|state|outcome)(?![\\p{L}\\p{N}])[^\\p{L}\\p{N}]*(?:(?:update|final|now|is)[^\\p{L}\\p{N}]+)?(?:still )?${NOT_DONE}`, "u");
+// "Failed tests now pass" and "Blocked: none" are good news, so the word must stand alone or say on what, by whom or for what.
+const NOTHING = "(?!\\s*[:\uff1a=|-]\\s*(?:none|no|nil|n/a|nothing|0)(?![\\p{L}\\p{N}]))";
+const OPENS_NOT_DONE = new RegExp(`^[^a-z]*${NOT_DONE}${NOTHING}(?=\\s*(?:$|[^\\p{L}\\p{N}\\s]|(?:on|by|for)(?![\\p{L}\\p{N}])))`, "u");
+const BARE_HEADING = /^[^a-z]*(?:status|state|outcome)[^a-z]*$/;
+const SAYS_BLOCKED = new RegExp(`^[^a-z]*blocked${NOTHING}\\s*[:\uff1a]`, "u");
+const CROSSED_OUT = /~~|<(?:s|del|strike)>|[\u274c\u2717\u2718\u26a0\u26d4\u{1f6ab}\u{1f534}\u{1f7e0}\u{1f7e1}]/iu;
+const plainLine = (line) => line.replace(/<[^>]*>/g, " ").replace(/[\u200b-\u200f\u2060-\u2069\ufeff*_`~]/g, " ").toLowerCase();
+function statusLineValue(line) {
+  const value = plainLine(line).match(STATUS_LABEL)?.[1];
+  if (value === undefined) return undefined;
+  const words = value.replace(/[^\p{L}\p{N}?]+/gu, " ").trim();
+  if (words === "done") return CROSSED_OUT.test(line) ? "unclear" : "done";
+  return words.match(/^(blocked|in review|in progress)(?!\S)/)?.[1].replace(" ", "_") ?? "unclear";
+}
+export function statedOutcome(reply) {
+  const lines = String(reply ?? "").split(/\r?\n/).filter((line) => line.trim() && !/^\s*(?:```|~~~)/.test(line));
+  if (!lines.length) return undefined;
+  const first = statusLineValue(lines[0]);
+  if (["blocked", "in_review", "in_progress"].includes(first)) {
+    const other = lines.slice(1).map(statusLineValue).some((value) => value && value !== "unclear" && value !== first);
+    return other ? "unclear" : first;
+  }
+  const notDone = OPENS_NOT_DONE.test(plainLine(lines[0])) ||
+    lines.some((line, i) => SAYS_NOT_DONE.test(plainLine(line)) || SAYS_BLOCKED.test(plainLine(line)) ||
+      (BARE_HEADING.test(plainLine(line)) && OPENS_NOT_DONE.test(plainLine(lines[i + 1] ?? ""))));
+  return notDone || isNonFinalEvidence(String(reply)) ? "unclear" : first;
+}
+
 // A successful launcher/receipt only says Cloud returned. Only a reply from the
 // accepted API run can carry work proof; a fallback text receipt cannot.
 export async function reportCloudResult(brief, {
@@ -369,8 +404,15 @@ export async function reportCloudResult(brief, {
   const reply = (useApi ? String(receipt?.reply || "") : String(res?.stdout || "")).trim();
   const received = verifiedCloudResult(res, receipt, useApi);
   const correlated = useApi && matchesCloudDispatch(receipt, runId, originalPlan);
-  const evidence = received && correlated && !stale && brief.issue &&
+  const outcomeLine = useApi ? statedOutcome(reply) : undefined;
+  // Proof closes a task only when the same reply plainly says Status: done.
+  const evidence = received && correlated && !stale && brief.issue && outcomeLine === "done" &&
     !isAckOnlyIssue(brief.issue) && !hasSensitiveContent(reply).blocked && completionProof(reply, brief.issue);
+  // A finished run that is not done must say so, or the task stays open and is woken again. Mentions and
+  // acknowledgements never change the task.
+  const stated = received && correlated && !stale && brief.issue && !isAckOnlyIssue(brief.issue) &&
+    !isMentionWakeReason(brief.wakeReason) && !hasSensitiveContent(reply).blocked &&
+    ["blocked", "in_review"].includes(outcomeLine) ? outcomeLine : undefined;
   const reference = runId ? `Cloud run ${runId}` : `Plan ${planId}`;
   // The plan a result belongs to, so a later HTTP 409 for the same plan key can find this run (JOSA-306).
   const forPlan = runId && /^[A-Za-z0-9-]+$/.test(originalPlan || "") ? ` for plan ${originalPlan}` : "";
@@ -411,9 +453,11 @@ export async function reportCloudResult(brief, {
     : received
     ? `[hermes-cloud] ${reference} returned ${evidence ? "work evidence" : "a diagnostic receipt (not task completion)"} via ${transport}${forPlan}` +
       `${relayed ? ` (${relayed} approval(s) relayed from Josh's chat)` : ""}:\n${assignmentLine}` +
+      // Above the reply, because a long reply is cut from the end.
+      (untold ? `${UNTOLD}\n\n` : "") +
       (evidence ? reply :
         (stale ? "Collected from an earlier or unknown version of this assignment; not completion evidence for this wake.\n" : "") +
-        withoutCompletionProof(reply).slice(0, 3000))
+        withoutCompletionProof(reply))
     : `[hermes-cloud] ${reference} did not return a verified result via ${transport}${diagnostic}${diagnostic.endsWith(".") ? "" : "."} ` +
       "Check the existing run or inbox receipt before dispatching again.";
   // A missing dispatch script is retried on the next poll. It does not block the issue.
@@ -423,16 +467,17 @@ export async function reportCloudResult(brief, {
   // reportRunResult decides that from the task as it is now, because it can be edited while the run works.
   const settled = received && !pending;
   const disposition = scriptMissing ? undefined : settled
-    ? (evidence ? "done" : brief.issue ? "blocked" : undefined)
+    ? (evidence ? "done" : stated ?? (brief.issue ? "blocked" : undefined))
     : (pending || res || inboxStale) ? "blocked" : undefined;
   const unblockAction = waiting ? "Obtain Josh's decision on " + runId + " and collect that same run without resending."
     : settled && stale ? `${reference} answered ${textUnknown && !versionMoved ? "an unknown" : "an earlier"} version of this assignment. Its reply is posted. ` +
       "Compare it with the current assignment, then resume the task only if the current version still needs a run."
+    : stated === "blocked" ? "Clear the blocker Hermes Cloud named in its last comment, then resume."
     : settled ? `${reference} finished and its reply is posted, without accepted completion proof. Check the reply against ` +
       "the assignment: close the task if it is satisfied, or say what is missing before resuming."
     : undefined;
   const published = (scriptMissing ? `${note} The next poll will recheck the dispatch script.` : note) +
-    (untold ? `\n\n${UNTOLD}` : "");
+    (untold && !note.includes(UNTOLD) ? `\n\n${UNTOLD}` : "");
   const comment = envelope ? `${envelope}\n${published}` : published;
   // The deadline note is already on the task. Only a task that someone resumed since then is still active here, and it is
   // blocked again rather than left with nothing watching the run.
@@ -458,8 +503,11 @@ export async function reportCloudResult(brief, {
     inlineProofOnly: true,
     suppressFallbackComment: true,
     // Nothing on the task names a first-time result yet. A recovered run already has a note that does.
-    ...(settled && !evidence ? { finishedDiagnostic: true, recordIfRefused: !recovered } : {}),
+    ...(settled && !evidence ? { finishedDiagnostic: true, recordIfRefused: !recovered && !stated } : {}),
   }));
+  // If Paperclip refuses the stated status, or its answer is lost, the reply must still be on the task, once. The run
+  // still fails, because the task is not settled.
+  if (!reported && stated) await ensureRunComment(brief.issue, comment);
   const exitCode = scriptMissing ? (reported ? 0 : 1) : (received && !pending && (!brief.issue || reported)) ||
     (brief.issue && reported && (pending || disposition === "blocked")) ? 0 : 1;
   const outcome = scriptMissing ? "recheck_next_poll" : brief.issue && !reported ? "report_failed" : received && !pending ? "result_received" :

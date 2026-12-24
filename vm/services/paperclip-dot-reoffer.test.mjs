@@ -44,6 +44,7 @@ test('third re-offer then exhausted note once', async () => {
   assert.equal(f.writes[0].method, 'PATCH');
   assert.equal(f.writes[0].path, '/api/issues/i1');
   assert.equal(f.writes[0].body.status, 'blocked');
+  assert.equal(f.writes[0].body.unblockDescriptor?.owner, 'board'); // Paperclip refuses a park that names nobody
   assert.match(f.writes[0].body.comment, /\[dot-reoffer exhausted\]/);
   f = fake({ runs: [missed('r1', 'i1')], issues: { i1: openIssue() }, comments: { i1: [...markers(3), { body: '[dot-reoffer exhausted]' }] } });
   await run(f);

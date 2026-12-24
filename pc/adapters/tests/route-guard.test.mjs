@@ -172,6 +172,13 @@ test("checkFreezeMarker blocks on ESTOP and active stop-all-agents.json and igno
     assert.equal(blockedEstop.reason, "estop_freeze_active");
     rmSync(estop);
 
+    if (process.platform !== "win32") {
+      writeFileSync(`${estop}.releasing`, "manual stop", "utf8"); // the relay is part-way through clearing it
+      assert.equal(checkFreezeMarker({ freezeDir: dir, env: {} }).frozen, true);
+      rmSync(`${estop}.releasing`);
+      assert.equal(checkFreezeMarker({ freezeDir: dir, env: {} }).frozen, false);
+    }
+
     const stateDir = path.join(dir, "scripts", "state");
     mkdirSync(stateDir, { recursive: true });
     const stateFile = path.join(stateDir, "stop-all-agents.json");

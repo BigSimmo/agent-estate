@@ -5,14 +5,17 @@
 // normally opened as their own task, assigned straight to the reviewer, so the router never saw them. This pass
 // handles exactly those jobs, and only when the task opts in with labels (docs/review-handover.md):
 //   kind=review  handover=auto  author=<agent>  head=<full 40-character commit>
-// Everything else is left alone; review jobs that did not opt in are only counted, so they are visible.
+// A review task without those labels is never moved. It is only closed, when the agent it is assigned to posts a verdict
+// for the one commit the task names. Everything else is left alone and counted, so it is visible.
 //
 // Safety: the old run is cancelled and confirmed ended, and its worker lease gone. The job is then taken off the old
 // reviewer, and all of that is checked again with nobody assigned, before anyone else gets it: a retry that slips in
 // between is caught, never left running beside the replacement.
 // A verdict counts only when the agent currently assigned wrote it, for the exact commit.
+// A verdict never closes a clinical task or one of Josh's: that is held, with the reason in the report.
 // It never posts to GitHub, approves, merges, or moves a job marked for one agent or mentioning private material.
-import { readEstop } from './paperclip-ops-common.mjs';
+import { ownerClosesOnly, readEstop, takenFromOwner } from './paperclip-ops-common.mjs';
+import { handsOff } from './paperclip-recovery-guards.mjs';
 
 const MIN = 60_000;
 export const ENDED_GRACE_MS = 10 * MIN; // Paperclip may still continue or retry a run that has just ended
@@ -94,6 +97,26 @@ export function findVerdict(comments, { reviewerId, head, since = 0 }) {
     if (!best || at >= best.at) best = { verdict: found.includes('changes') ? 'changes' : 'approve', at, commentId: c.id };
   }
   return best;
+}
+
+// "Review the change", "[hermes-cloud-only] Second review of …"; not "Fix the review comments".
+const REVIEW_TITLE = /^\s*(?:\[[^\]]*\]\s*)*(?:(?:code|security|independent|second|short|final|pr|peer)\s+)*re-?view\b/i;
+
+/** For a review task without the labels: { head } when one verdict could settle it, { reason } to hold it, or null. */
+export function unlabelledReview(issue, reviewer, nowMs) {
+  const kv = labelsOf(issue);
+  if (usesReviewHandover(issue) || !issue.assigneeAgentId || !(kv.kind ? lower(kv.kind) === 'review' : REVIEW_TITLE.test(issue.title ?? ''))) return null;
+  const text = `${issue.title ?? ''}\n${issue.description ?? ''}`;
+  const heads = new Set([...`${text}\n${kv.head ?? ''}`.toLowerCase().matchAll(/\b[a-f0-9]{40}\b/g)].map((m) => m[0]));
+  if (!heads.size) return null;
+  const [head] = heads;
+  const author = lower(kv.author || /^AUTHOR-AGENT:\s*([\w-]+)/im.exec(text)?.[1]);
+  const reason = handsOff(issue, nowMs) ?? (humanReviewOnly(issue) ? 'owner_only' : null) ??
+    (heads.size > 1 ? 'several_commits_named' : null) ??
+    (!reviewer ? 'reviewer_unknown' : issue.createdByAgentId === reviewer.id || lower(reviewer.name) === author ? 'reviewer_is_author' : null) ??
+    ((issue.executionPolicy?.stages || []).some((st) => st?.type === 'review') ? 'review_stage_decides' : null) ??
+    (lower(kv.verdict_head) === head ? 'verdict_already_recorded' : null);
+  return reason ? { reason } : { head };
 }
 
 const CANNOT = /^(?:\[[\w-]+\] )?CANNOT-REVIEW:/im;
@@ -190,9 +213,13 @@ export async function runReviewHandoverPass({ report, issues, call, readLeases, 
   };
   /** Write the verdict on the task and close it. Returns why not, or null. */
   const record = async ({ issue, route, head, verdict, by, extra = '' }) => {
+    if (ownerClosesOnly(issue)) return 'josh_or_clinical';
     if (write) {
       const fresh = await read(route, 'issue');
+      if (ownerClosesOnly(fresh)) return 'josh_or_clinical';
       if (!sameJob(issue, fresh)) return 'changed';
+      if (fresh.projectId && !fresh.project?.name) return 'project_unavailable';
+      if (takenFromOwner(fresh, await read(`${route}/activity`, 'activity'))) return 'josh_or_clinical';
       await send('PATCH', route, { status: 'done', kvLabels: { ...labelsOf(fresh), verdict: verdict.verdict, verdict_head: head },
         comment: `Review verdict recorded: ${verdict.verdict} for ${head}, by ${by} (comment ${verdict.commentId}).${extra}\n` +
           `[PROOF] command=review-handover-verdict-check verified_at=${new Date(nowMs).toISOString()}` });
@@ -353,7 +380,8 @@ export async function runReviewHandoverPass({ report, issues, call, readLeases, 
       if (locked(fresh)) { hold('still_locked'); continue; }
       const labels = { ...labelsOf(fresh), handovers: String(used + 1), earlier_reviewer: reviewer.id };
       for (const key of ['for', 'reviewer']) if (labels[key]) labels[key] = lower(next.name);
-      const parked = { assigneeAgentId: null, assigneeUserId: null, status: 'blocked', kvLabels: labels };
+      const parked = { assigneeAgentId: null, assigneeUserId: null, status: 'blocked', kvLabels: labels,
+        unblockDescriptor: { owner: 'board', action: `Assign the next reviewer (${lower(next.name)}).` } };
       await send('PATCH', route, parked);
       const entry = attempts[issue.id] = { agentId: null, head, at: nowMs, from: attempt.at, due };
       const reason = await assign({ issue: { ...fresh, ...parked }, route, head, next, entry, due });
@@ -361,7 +389,30 @@ export async function runReviewHandoverPass({ report, issues, call, readLeases, 
     } catch (error) {
       const reason = String(error?.message ?? error).slice(0, 80);
       out.failures.push({ id, reason });
-      if (reason === 'estop_active' || /^HTTP 40[13]$/.test(reason)) break;
+      if (reason === 'estop_active' || /^HTTP 40[13]$/.test(reason)) return;
+    }
+  }
+
+  // Review tasks without the labels: close on a verdict, nothing else. Newest activity first, so a new verdict is seen soon.
+  const plainReviews = open.map((issue) => ({ issue, found: unlabelledReview(issue, agentsById.get(issue.assigneeAgentId), nowMs) }))
+    .filter(({ found }) => found).sort((a, b) => (time(b.issue.updatedAt) || 0) - (time(a.issue.updatedAt) || 0)).slice(0, MAX_JOBS_PER_SWEEP);
+  for (const { issue, found: { head, reason: why } } of plainReviews) {
+    const id = issue.identifier ?? issue.id;
+    const route = `/api/issues/${encodeURIComponent(issue.id)}`;
+    if (why) { out.held.push({ id, reason: why }); continue; }
+    try {
+      const verdict = findVerdict(await read(`${route}/comments`, 'comments'), { reviewerId: issue.assigneeAgentId, head });
+      if (!verdict) continue;
+      const live = (await read(`${route}/runs`, 'runs')).some((r) => !ENDED.has(r.status));
+      const fresh = await read(route, 'issue');
+      const now = unlabelledReview(fresh, agentsById.get(fresh.assigneeAgentId), nowMs);
+      const reason = live ? 'verdict_given_run_finishing' : locked(fresh) ? 'still_locked' : now?.reason ?? (now?.head !== head ? 'changed' : null) ??
+        await record({ issue, route, head, verdict, by: agentsById.get(issue.assigneeAgentId).name });
+      if (reason) out.held.push({ id, reason });
+    } catch (error) {
+      const reason = String(error?.message ?? error).slice(0, 80);
+      out.failures.push({ id, reason });
+      if (reason === 'estop_active' || /^HTTP 40[13]$/.test(reason)) return;
     }
   }
 }
