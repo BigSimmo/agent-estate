@@ -27,6 +27,15 @@ const pcRow = (over = {}) => issue({ status: 'blocked',
 
 const pcBlock = (over = {}) => pcRow({ blockedBy: [], ...over });
 
+test('a paid hold and a job sent to josh after two failed checks are not resumed by closed blockers or a working PC', () => {
+  const marks = [{ paid_pause_prev: 'todo', paid_pause_month: '2026-12' }, { second_check: 'failed', needs: 'josh' }];
+  for (const extra of [{ blockedBy: [{ id: 'gone' }] }, { blockedBy: [], requires: true }]) {
+    const pc = extra.requires ? { requires: 'pc' } : {};
+    assert.equal(plan([issue({ status: 'blocked', blockedBy: extra.blockedBy, kvLabels: pc })]).length, 1);
+    for (const kv of marks) assert.deepEqual(plan([issue({ status: 'blocked', blockedBy: extra.blockedBy, kvLabels: { ...pc, ...kv } })]), []);
+  }
+});
+
 test('off switch', () => {
   assert.equal(freshnessEnabled({ PAPERCLIP_FRESHNESS: 'off' }), false);
   assert.equal(freshnessEnabled({}), true);
