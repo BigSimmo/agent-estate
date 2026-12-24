@@ -322,6 +322,8 @@ export function planFreshness({ issues, agents, nowMs, state = {}, pcHealth = nu
     }
 
     if (issue.status === 'blocked') {
+      // Held for spend, or sent to josh after two failed checks: closed blockers or a working PC do not settle either.
+      if (kv.paid_pause_prev || (kv.second_check === 'failed' && kv.needs === 'josh')) continue;
       // 3. Dependencies: the applier confirms each blocker is explicitly done/cancelled. A PC-waiting task
       // also needs the PC route healthy, so it is left to the PC branch below.
       const deps = resumeDependencies(issue, true);

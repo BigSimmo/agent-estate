@@ -1,3 +1,5 @@
+import { WorkerKeyStore } from './paperclip-ops-common.mjs';
+import { keyExpiryWarnings, noProofComment, openclawGuardNotice } from './paperclip-sweeper.mjs';
 import { DEFAULT_CONTINUATION_WINDOW_MS, DEFAULT_MAX_CONTINUATIONS_PER_ISSUE, resolveMaxContinuationsPerIssue, countRecentIssueRuns } from './paperclip-sweeper.mjs';
 import { runBoardCadence } from './paperclip-sweeper.mjs';
 
@@ -3583,6 +3585,16 @@ test('F91: PAPERCLIP_SELF_ASSIGN=on assigns a skill-matched task to an idle agen
   assert.deepEqual(mock.writes().map(([m, u]) => `${m} ${u}`), ['PATCH /api/issues/sa-1', 'POST /api/issues/sa-1/comments']);
 });
 
+test('at the spend cap self-assign leaves unowned paid work alone', async (t) => {
+  const mock = await reassignSweep(t, { issues: [saTask(1, { kvLabels: { paid: 'true' } }), saTask(2)], agents: SA_AGENTS_LIVE });
+  const nowMs = at('06:00:00');
+  const state = { escalations: {}, rewakes: {}, paidPause: { checkedAt: nowMs, month: new Date(nowMs).toISOString().slice(0, 7), total: 9999, alerted: null } };
+  const report = await sweepOnce({ ...mock.options, nowMs, pcHealth: null, selfAssign: 'on', paidPause: 'on', state });
+  assert.equal(report.paidPause.atCap, true);
+  assert.equal(mock.current['sa-1'].assigneeAgentId, null);
+  assert.equal(mock.current['sa-2'].assigneeAgentId, 'ag-codex');
+});
+
 test('F91: dry run plans but writes nothing; busy agent and max-per-sweep are respected', async (t) => {
   const mock = await reassignSweep(t, { issues: [saTask(1), saTask(2)], agents: SA_AGENTS_LIVE,
     runs: [{ id: 'r1', issueId: 'other', agentId: 'ag-codex', status: 'running' }] });
@@ -3695,6 +3707,8 @@ const crIssue = { id: 'C1', identifier: 'JOSA-C1', title: 'Synthetic', status: '
   createdAt: '2026-12-12T03:00:00Z', updatedAt: '2026-12-12T05:00:00Z' };
 const crNote = (body, extra = {}) => ({ id: 'cr1', authorUserId: 'u1', authorAgentId: null, body, createdAt: '2026-12-12T05:10:00Z', ...extra });
 
+const PROOF = '[PROOF] command=synthetic-check exit_code=0';
+
 async function closeSweep(t, { issue = crIssue, comments = [crNote('CLOSE-REQUEST: cancelled\nduplicate of another task')], patch, runs = [], cancel, activity = [] } = {}) {
   let current = { ...issue };
   const routes = {
@@ -3735,7 +3749,7 @@ test('close request: parses only allowed authors, first line, and a later keep w
   assert.equal(latestCloseRequest([crNote('Cancelling this: CLOSE-REQUEST: done')]), null);
 });
 
-test('close request: an agent cannot close a clinical task or one that waits on Josh; a board login still can', async (t) => {
+test('close request: an agent cannot close a clinical task or one that waits on Josh, nor can a request from a shared board login', async (t) => {
   for (const mark of [{ labels: [{ name: 'Clinical' }] }, { kvLabels: { needs: 'josh' } }, { kvLabels: { owner_only: 'true' } },
     { projectId: 'p', project: { name: 'My private tasks' } }, { title: 'Check quetiapine doses' }]) {
     const issue = { ...crIssue, ...mark };
@@ -3743,8 +3757,11 @@ test('close request: an agent cannot close a clinical task or one that waits on 
     const held = await sweepOnce({ ...byAgent.options, closeRequestAgentIds: 'a2' });
     assert.deepEqual(held.closeRequests.held, [{ issueId: 'C1', reason: 'owner_closes_only' }]);
     assert.deepEqual(byAgent.crWrites(), []);
-    const byBoard = await closeSweep(t, { issue, comments: [crNote('CLOSE-REQUEST: done')] });
-    assert.equal((await sweepOnce(byBoard.options)).closeRequests.closed.length, 1);
+    for (const word of ['done', 'cancelled']) {
+      const byBoard = await closeSweep(t, { issue, comments: [crNote(`CLOSE-REQUEST: ${word}\n${PROOF}`)] });
+      assert.deepEqual((await sweepOnce(byBoard.options)).closeRequests.held, [{ issueId: 'C1', reason: 'owner_closes_only' }]);
+      assert.deepEqual(byBoard.crWrites(), []);
+    }
   }
   const unread = await closeSweep(t, { issue: { ...crIssue, projectId: 'p', project: null }, comments: [crNote('CLOSE-REQUEST: done', { authorUserId: null, authorAgentId: 'a2' })] });
   assert.deepEqual((await sweepOnce({ ...unread.options, closeRequestAgentIds: 'a2' })).closeRequests.held, [{ issueId: 'C1', reason: 'project_unavailable' }]);
@@ -3752,8 +3769,36 @@ test('close request: an agent cannot close a clinical task or one that waits on 
     activity: [{ action: 'issue.updated', actorType: 'agent', createdAt: '2026-12-12T04:00:00Z',
       details: { changes: { assigneeUserId: { from: 'josh', to: null }, assigneeAgentId: { from: null, to: 'a1' } } } }] });
   assert.deepEqual((await sweepOnce({ ...taken.options, closeRequestAgentIds: 'a2' })).closeRequests.held, [{ issueId: 'C1', reason: 'owner_closes_only' }]);
-  const plain = await closeSweep(t, { comments: [crNote('CLOSE-REQUEST: done', { authorUserId: null, authorAgentId: 'a2' })] });
+  const plain = await closeSweep(t, { comments: [crNote(`CLOSE-REQUEST: done\n${PROOF}`, { authorUserId: null, authorAgentId: 'a2' })] });
   assert.equal((await sweepOnce({ ...plain.options, closeRequestAgentIds: 'a2' })).closeRequests.closed.length, 1);
+});
+
+test('close request: done needs a real proof line on the task, not the one the sweeper writes', async (t) => {
+  const held = [{ issueId: 'C1', reason: 'proof_missing' }];
+  const old = '2026-12-12T04:00:00Z';
+  const closeNote = { ...crNote(`Closed as done by the sweeper on a close request (comment x, y).\n\n${PROOF}`), id: 'c0', createdAt: old };
+  for (const comments of [
+    [crNote('CLOSE-REQUEST: done')],
+    [crNote('CLOSE-REQUEST: done\n[PROOF] looks fine')],
+    [closeNote, crNote('CLOSE-REQUEST: done')],
+    [{ ...crNote(PROOF), id: 'p0', createdAt: '2026-12-12T03:00:00Z' }, closeNote, crNote('CLOSE-REQUEST: done')],
+    [{ ...crNote(PROOF), id: 'p1', deletedAt: old }, crNote('CLOSE-REQUEST: done')],
+    [crNote(`CLOSE-REQUEST: done\nI could not give a ${PROOF} line`)],
+    // Notes the automation writes itself are not proof, and an automatic close makes older proof stale.
+    [{ ...crNote(noProofComment({ id: 'C1', identifier: 'JOSA-1' })), id: 'n1', createdAt: old }, crNote('CLOSE-REQUEST: done')],
+    [{ ...crNote(PROOF), id: 'p3', createdAt: '2026-12-12T03:00:00Z' },
+      { ...crNote(`Closed by the sweeper: the agent recovered.\n${PROOF}`), id: 'n2', createdAt: old }, crNote('CLOSE-REQUEST: done')],
+    [{ ...crNote(`Closed by the automation checker: fresh again.\n${PROOF}`), id: 'n3', createdAt: old }, crNote('CLOSE-REQUEST: done')],
+    [{ ...crNote(`Review verdict recorded: APPROVE.\n${PROOF}`), id: 'n4', createdAt: old }, crNote('CLOSE-REQUEST: done')],
+  ]) {
+    const m = await closeSweep(t, { comments });
+    assert.deepEqual((await sweepOnce(m.options)).closeRequests.held, held);
+    assert.deepEqual(m.crWrites(), []);
+  }
+  for (const comments of [[crNote(`CLOSE-REQUEST: done\n${PROOF}`)], [{ ...crNote(PROOF), id: 'p2', authorUserId: null, authorAgentId: 'a1' }, crNote('CLOSE-REQUEST: done')]]) {
+    const m = await closeSweep(t, { comments });
+    assert.equal((await sweepOnce(m.options)).closeRequests.closed.length, 1);
+  }
 });
 
 test('close request: sets the requested status with a note and verifies it saved', async (t) => {
@@ -3769,7 +3814,7 @@ test('close request: sets the requested status with a note and verifies it saved
 });
 
 test('close request: board-authored done appends valid single-line [PROOF] while cancelled and agent-authored stay unchanged', async (t) => {
-  const boardDone = await closeSweep(t, { comments: [crNote('CLOSE-REQUEST: done - PR merged')] });
+  const boardDone = await closeSweep(t, { comments: [crNote(`CLOSE-REQUEST: done - PR merged\n${PROOF}`)] });
   const rDone = await sweepOnce(boardDone.options);
   assert.deepEqual(rDone.closeRequests.closed, [{ issueId: 'C1', status: 'done', cancelledRuns: [] }]);
   const donePatch = boardDone.crWrites();
@@ -3784,7 +3829,7 @@ test('close request: board-authored done appends valid single-line [PROOF] while
     `[PROOF] command=paperclip-sweeper-close-request comment=cr1 verified_at=${new Date(boardDone.options.nowMs).toISOString()}`,
   ]);
 
-  const weirdId = await closeSweep(t, { comments: [crNote('CLOSE-REQUEST: done', { id: 'cr 1\nnext' })] });
+  const weirdId = await closeSweep(t, { comments: [crNote(`CLOSE-REQUEST: done\n${PROOF}`, { id: 'cr 1\nnext' })] });
   await sweepOnce(weirdId.options);
   const weirdComment = weirdId.crWrites()[0][2].comment;
   assert.deepEqual(textHasValidProof(weirdComment), { valid: true, forgedWebhookProof: false });
@@ -3792,7 +3837,7 @@ test('close request: board-authored done appends valid single-line [PROOF] while
     `[PROOF] command=paperclip-sweeper-close-request comment=cr_1_next verified_at=${new Date(weirdId.options.nowMs).toISOString()}`,
   ]);
 
-  const nullId = await closeSweep(t, { comments: [crNote('CLOSE-REQUEST: done', { id: null })] });
+  const nullId = await closeSweep(t, { comments: [crNote(`CLOSE-REQUEST: done\n${PROOF}`, { id: null })] });
   await sweepOnce(nullId.options);
   const nullComment = nullId.crWrites()[0][2].comment;
   assert.deepEqual(textHasValidProof(nullComment), { valid: true, forgedWebhookProof: false });
@@ -3800,7 +3845,7 @@ test('close request: board-authored done appends valid single-line [PROOF] while
     `[PROOF] command=paperclip-sweeper-close-request comment=unknown verified_at=${new Date(nullId.options.nowMs).toISOString()}`,
   ]);
 
-  const agentDone = await closeSweep(t, { comments: [crNote('CLOSE-REQUEST: done', { authorUserId: null, authorAgentId: 'a2' })] });
+  const agentDone = await closeSweep(t, { comments: [crNote(`CLOSE-REQUEST: done\n${PROOF}`, { authorUserId: null, authorAgentId: 'a2' })] });
   const rAgent = await sweepOnce({ ...agentDone.options, closeRequestAgentIds: 'a2' });
   assert.deepEqual(rAgent.closeRequests.closed, [{ issueId: 'C1', status: 'done', cancelledRuns: [] }]);
   assert.equal(agentDone.crWrites()[0][2].comment.includes('[PROOF]'), false);
@@ -3846,7 +3891,7 @@ test('close request: off switch, dry run, ESTOP, missing key and tracking-only m
 });
 
 test('close request: an agent comment does not count unless that agent is listed; old issues are not read', async (t) => {
-  const agentNote = [crNote('CLOSE-REQUEST: done', { authorUserId: null, authorAgentId: 'a2' })];
+  const agentNote = [crNote(`CLOSE-REQUEST: done\n${PROOF}`, { authorUserId: null, authorAgentId: 'a2' })];
   const plain = await closeSweep(t, { comments: agentNote });
   const r1 = await sweepOnce(plain.options);
   assert.deepEqual(r1.closeRequests.requested, []);
@@ -4690,4 +4735,176 @@ test('review handover: the sweeper moves an opted-in job, and the older router l
   assert.equal(later.reviewHandover.moved[0].to, 'openclaw-cloud');
   assert.equal(m.issue().assigneeAgentId, 'id-openclaw-cloud');
   assert.equal(m.reviewerName(), 'openclaw-cloud');
+});
+
+test('worker keys: warned at 14, 7, 3 and 1 days and once when run out, without showing key details', async (t) => {
+  const { options } = await mockSweep(t, { '/api/companies/company/issues': [] });
+  const DAY = 86_400_000;
+  const start = options.nowMs;
+  const file = join(mkdtempSync(join(tmpdir(), 'keys-')), 'worker-keys.json');
+  const sha = 'a'.repeat(64);
+  const save = async (keys) => writeFileSync(file, JSON.stringify({ keys }));
+  const key = (days, over = {}) => ({ id: 'synthetic-id', sha256: sha, agent: '*', expiresAt: new Date(start + days * DAY).toISOString(), ...over });
+  const sent = [];
+  let works = true;
+  const sweep = async (days, extra = {}) => {
+    sent.length = 0;
+    const report = await sweepOnce({ ...options, automationCheck: false, taskHygieneCheck: false, keyWarning: 'on',
+      workerKeys: new WorkerKeyStore(file), nowMs: start + days * DAY,
+      notify: (text) => { if (text.startsWith('🔑')) sent.push(text); return { sent: works }; }, ...extra });
+    return report.keyWarnings;
+  };
+  await save([key(20), key(1, { revoked: true, agent: 'gone' })]);
+  assert.deepEqual(await sweep(0), { read: true, lines: [] });
+  works = false; // not sent: tried again on the next sweep
+  await sweep(7);
+  works = true;
+  await sweep(7);
+  assert.equal(sent.length, 1);
+  assert.match(sent[0], /PC worker key runs out at 2027-01-01 13:20 Perth, in 13 day/);
+  assert.doesNotMatch(sent[0], /synthetic-id|aaaa/);
+  await sweep(8);
+  assert.equal(sent.length, 0);
+  for (const day of [13, 17, 19, 20]) {
+    await sweep(day);
+    assert.equal(sent.length, 1, `day ${day}`);
+    await sweep(day);
+    assert.equal(sent.length, 0, `day ${day} again`);
+  }
+  // Quiet hours hold the message; a dry run and the off switch send nothing.
+  await save([key(30, { agent: 'cloud-seat', profile: 'cloud' })]);
+  await sweep(20 + 9 / 24);
+  assert.equal(sent.length, 0);
+  assert.equal((await sweep(21, { dryRun: true })).lines.length, 1);
+  assert.equal(await sweep(21, { keyWarning: 'off' }), undefined);
+  assert.equal(sent.length, 0);
+  await sweep(21);
+  assert.match(sent[0], /cloud worker \(cloud-seat\) key/);
+  // An unreadable list is said once, and again only after it has been readable.
+  writeFileSync(file, '{broken');
+  await sweep(22);
+  assert.match(sent[0], /can no longer be read/);
+  await sweep(22);
+  assert.equal(sent.length, 0);
+  await save([key(90)]);
+  await sweep(22);
+  writeFileSync(file, '{broken');
+  await sweep(22);
+  assert.equal(sent.length, 1);
+});
+
+test('worker keys: the printed report says whether the key list was read', () => {
+  const source = readFileSync(new URL('./paperclip-sweeper.mjs', import.meta.url), 'utf8');
+  assert.match(source, /console\.log\(`\[paperclip-sweeper\] \$\{JSON\.stringify\(\{ dryRun[^\n]*keyWarnings: r\.keyWarnings/);
+});
+
+test('worker keys: a replaced key is quiet once it has run out, and a key with no date is said once', () => {
+  const now = Date.parse('2027-01-10T06:00:00Z');
+  const store = (keys) => ({ keys, loadError: null, hasKeys: () => keys.length > 0 });
+  const old = { agent: '*', expiresAt: '2027-01-10T05:00:00Z' };
+  const renewed = { agent: '*', expiresAt: '2027-04-10T05:00:00Z' };
+  assert.equal(keyExpiryWarnings(store([old]), {}, now).lines.length, 1);
+  assert.deepEqual(keyExpiryWarnings(store([old, renewed]), {}, now).lines, []);
+  assert.equal(keyExpiryWarnings(store([old, { ...renewed, profile: 'cloud' }]), {}, now).lines.length, 1);
+  assert.equal(keyExpiryWarnings(store([old, renewed]), {}, now - 2 * 86_400_000).lines.length, 1);
+  const undated = keyExpiryWarnings(store([{ agent: '*' }]), {}, now);
+  assert.equal(undated.lines.length, 1);
+  assert.deepEqual(keyExpiryWarnings(store([{ agent: '*' }]), undated.next, now).lines, []);
+  assert.deepEqual(keyExpiryWarnings(store([]), {}, now), { lines: [], next: { seen: false, sent: {}, unreadable: false } });
+});
+
+test('OpenClaw guards: one message per outage, one when it clears, and the next outage is told again', async (t) => {
+  const { options } = await mockSweep(t, { '/api/companies/company/issues': [] });
+  const MIN = 60_000;
+  const noon = Date.parse('2026-12-24T04:00:00Z'); // 12:00 Perth
+  const iso = (min) => new Date(noon + min * MIN).toISOString();
+  const file = join(mkdtempSync(join(tmpdir(), 'guards-')), 'openclaw-guards.json');
+  const missing = (...names) => `OpenClaw is running without its safety guard(s): ${names.join(', ')}.`;
+  const unsure = "Could not confirm that OpenClaw's safety guards are loaded.";
+  const save = (alert, since, at) => writeFileSync(file, JSON.stringify({ alert, since: iso(since), at: iso(at) }));
+  const sent = [];
+  let works = true;
+  const sweep = async (min, extra = {}) => {
+    sent.length = 0;
+    const report = await sweepOnce({ ...options, automationCheck: false, taskHygieneCheck: false, keyWarning: 'off', openclawGuardsFile: file,
+      nowMs: noon + min * MIN, notify: (text) => { if (text.startsWith('🛡️')) sent.push(text); return { sent: works }; }, ...extra });
+    return report.openclawGuards;
+  };
+  assert.deepEqual(await sweep(0), { read: false, reason: 'ENOENT' });
+  save(null, 0, 0);
+  assert.deepEqual(await sweep(1), { read: true, state: 'ok', checkedAt: iso(0) });
+  assert.equal(sent.length, 0);
+
+  save(missing('vital-path-guard'), 5, 5);
+  assert.equal((await sweep(10, { dryRun: true })).state, 'vital-path-guard');
+  assert.equal(await sweep(10, { openclawGuardAlert: 'off' }), undefined);
+  assert.equal(sent.length, 0);
+  works = false; // not sent: tried again on the next sweep
+  await sweep(10);
+  works = true;
+  await sweep(10);
+  assert.deepEqual(sent, ['🛡️ OpenClaw is running without a safety guard (vital-path-guard) since 12:05 pm Perth. Jobs are still running. Last checked 12:05 pm Perth.']);
+  // More jobs, a slow moment and a damaged file in the same outage stay quiet.
+  for (const [alert, since, at] of [[missing('vital-path-guard'), 5, 30], [unsure, 40, 60], [missing('vital-path-guard'), 65, 70]]) {
+    save(alert, since, at);
+    await sweep(at + 1);
+    assert.equal(sent.length, 0);
+  }
+  writeFileSync(file, '{broken');
+  assert.deepEqual(await sweep(75), { read: false, reason: 'damaged' });
+  assert.equal(sent.length, 0);
+  save(missing('vital-path-guard', 'shared-guard'), 80, 80); // a second guard drops out
+  await sweep(81);
+  assert.match(sent[0], /without safety guards \(vital-path-guard, shared-guard\) since 1:20 pm/);
+  save(null, 90, 90);
+  await sweep(91);
+  assert.deepEqual(sent, ["🛡️ OpenClaw's safety guards were all loaded at the last check, 1:30 pm Perth."]);
+  await sweep(95);
+  assert.equal(sent.length, 0);
+
+  save(missing('vital-path-guard'), 100, 100);
+  await sweep(101);
+  assert.match(sent[0], /since 1:40 pm Perth/);
+  save(null, 110, 110);
+  await sweep(10 * 60); // 22:00: quiet hours hold it
+  assert.equal(sent.length, 0);
+  await sweep(20 * 60); // 08:00 the next day
+  assert.match(sent[0], /all loaded at the last check, 1:50 pm on 2026-12-24 Perth/);
+});
+
+test('OpenClaw guards: a single slow check is quiet, a lasting one is told, and an old result is not called current', () => {
+  const file = join(mkdtempSync(join(tmpdir(), 'guards-')), 'openclaw-guards.json');
+  const noon = Date.parse('2026-12-24T04:00:00Z');
+  const at = (min) => new Date(noon + min * 60_000).toISOString();
+  const unsure = "Could not confirm that OpenClaw's safety guards are loaded.";
+  const look = (saved, prev, min) => {
+    writeFileSync(file, JSON.stringify(saved));
+    return openclawGuardNotice(file, prev, noon + min * 60_000);
+  };
+  // One slow check, however often it is read, and two jobs in the same slow moment.
+  let seen = look({ alert: unsure, since: at(0), at: at(0) }, {}, 1);
+  assert.equal(seen.text, null);
+  seen = look({ alert: unsure, since: at(0), at: at(0) }, seen.next, 60);
+  assert.equal(seen.text, null);
+  assert.equal(look({ alert: unsure, since: at(0), at: at(0.1) }, {}, 1).text, null);
+  // A later check agrees, or checks 15 minutes apart agree.
+  const told = look({ alert: unsure, since: at(0), at: at(5) }, seen.next, 61);
+  assert.match(told.text, /^Could not confirm .* since 12:00 pm Perth\. OpenClaw may be slow or unreachable\. Jobs are still running/);
+  assert.match(look({ alert: unsure, since: at(0), at: at(15) }, {}, 16).text, /^Could not confirm/);
+  assert.equal(look({ alert: unsure, since: at(0), at: at(20) }, told.next, 62).text, null);
+  // A guard then named as missing is new. A good check in between starts the wait again.
+  const missing = 'OpenClaw is running without its safety guard(s): shared-guard, Not Safe!.';
+  assert.match(look({ alert: missing, since: at(30), at: at(30) }, told.next, 62).text, /a safety guard \(shared-guard\)/);
+  assert.equal(look({ alert: unsure, since: at(40), at: at(40) }, seen.next, 41).text, null);
+  const stale = look({ alert: missing, since: at(30), at: at(30) }, {}, 26 * 60).text;
+  assert.match(stale, /^OpenClaw was running without .* from 12:30 pm on 2026-12-24 Perth\. No job has checked since/);
+  assert.doesNotMatch(stale, /still running/);
+  for (const bad of [null, [], { alert: 5, since: at(0), at: at(0) }, { alert: missing, since: 'x', at: at(0) }]) {
+    assert.deepEqual(look(bad, told.next, 1), { report: { read: false, reason: 'damaged' }, text: null, next: told.next });
+  }
+});
+
+test('OpenClaw guards: the printed report says whether the saved check was read', () => {
+  const source = readFileSync(new URL('./paperclip-sweeper.mjs', import.meta.url), 'utf8');
+  assert.match(source, /console\.log\(`\[paperclip-sweeper\] \$\{JSON\.stringify\(\{ dryRun[^\n]*openclawGuards: r\.openclawGuards/);
 });

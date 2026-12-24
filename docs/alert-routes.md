@@ -59,3 +59,15 @@ Do these at a time Josh has chosen, because each one makes a sound.
 1. Loud test: run the script with `loud-test`. Josh taps the Pushover alert.
 2. Telegram blocked: run the script with `block-telegram`, between 07:00 and 21:00. Pushover should arrive within 15 minutes. Run it with `unblock-telegram` and one "fixed" message should follow. This affects only this job, not other Telegram alerts.
 3. Watcher: stop the timer for 25 minutes. Healthchecks.io should alert on both routes. Start it again.
+
+## Worker key warning in the sweeper
+
+Until this job is installed, the sweeper itself warns by Telegram before a Paperclip worker key runs out: at 14, 7, 3 and 1 days, and once when it has run out. It reads `/etc/paperclip/worker-keys.json` (seat names and end dates only) and uses the Telegram settings it already has, so it needs no new secret, job or restart. It respects quiet hours, and it says so once if a list it used to read can't be read.
+
+Limits: it stops while the emergency stop is on, and it does not see the older shared worker token. Turn it off with `PAPERCLIP_KEY_WARNING=off`, for example once this job is installed, or both will warn.
+
+## OpenClaw safety guard alert in the sweeper
+
+Each new OpenClaw job checks that OpenClaw's safety guards are loaded and saves the result, then runs whatever the answer. The sweeper reads that file and sends one Telegram message when a guard is missing and one when all are loaded again. "Could not confirm" (OpenClaw slow or unreachable) is sent only if it lasts for a second check or 15 minutes. Messages wait for quiet hours to end.
+
+The file is `/var/lib/paperclip-worker/openclaw-guards.json`. To move it, set `PAPERCLIP_OPENCLAW_GUARDS_FILE` to the same path for the cloud worker and the sweeper; the sweeper's account must be able to read it. If it can't, the sweeper's log line says so under `openclawGuards`. Turn the alert off with `PAPERCLIP_OPENCLAW_GUARD_ALERT=off`.

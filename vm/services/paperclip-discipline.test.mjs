@@ -301,3 +301,25 @@ test('recordRepair stores one entry per issue and kind; unprovenRepairComment is
   assert.match(c, /lock release repair .* unproven/);
   assert.ok(c.length <= 400);
 });
+
+test('PAPERCLIP_WORKING_AGENTS: self-assign gives nothing to a sleeping agent and tries cloud seats first', () => {
+  const nowMs = Date.parse('2026-12-22T02:00:00Z');
+  const one = (name, minutes = 1) => ({ id: name, name, status: 'idle', capabilities: ['research'], lastHeartbeatAt: new Date(nowMs - minutes * 60_000).toISOString() });
+  const issue = (extra = {}) => ({ id: 'i', projectId: 'p', status: 'todo', labels: ['skill:research'], ...extra });
+  const pick = (agents, workingMode, extra, more = {}) => planSelfAssign({ issues: [issue(extra)], agents, nowMs, workingMode, ...more });
+  const who = (...args) => pick(...args).picks[0]?.agent.id ?? null;
+  const asleep = [one('hermes-cloud', 7 * 60)];
+  assert.equal(who(asleep, 'on'), null);
+  assert.equal(who(asleep, 'off'), 'hermes-cloud');
+  assert.deepEqual(pick(asleep, 'report').notWorking, [{ identifier: 'i', agentId: 'hermes-cloud' }]);
+  assert.equal('notWorking' in pick(asleep, 'off'), false);
+  const both = [one('claude-cli'), one('hermes-local'), one('hermes-cloud')];
+  assert.equal(who(both, 'off'), 'claude-cli');
+  assert.equal(who(both, 'on'), 'hermes-cloud');
+  assert.equal(who(both, 'on', { kvLabels: { requires: 'pc' } }), 'claude-cli');
+  assert.equal(who([one('claude-cli')], 'on'), null); // no sign that the PC is up
+  assert.equal(who([one('claude-cli')], 'on', {}, { pcState: 'healthy' }), 'claude-cli');
+  assert.equal(who([one('openclaw-cloud')], 'on'), null);
+  assert.equal(who([one('openclaw-cloud')], 'on', { kvLabels: { size: 'small' } }), 'openclaw-cloud');
+  assert.deepEqual(pick(both, 'off', {}, { exclude: () => 'paid_paused' }).skipped, [{ identifier: 'i', reason: 'paid_paused' }]);
+});
