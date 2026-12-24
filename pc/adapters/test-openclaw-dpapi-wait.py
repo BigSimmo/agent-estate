@@ -595,12 +595,14 @@ class GuardCheckTests(unittest.TestCase):
             self.assertEqual((code, out["ok"]), (1, False))
             self.assertIsNot(out.get("guardsOk"), True)
 
-    def test_send_is_refused_before_anything_is_sent(self):
-        for plugins in (guard_plugins(josh_estop_guard=None), "refused"):
+    def test_send_goes_out_whatever_the_guards_say(self):
+        for plugins in (guard_plugins(josh_estop_guard=None), "refused", "dropped"):
             FakeGW.plugins = plugins
-            code, out = run(self.mod, ["send", "Synthetic job", "--session", "guarded", "--wait", "10"])
-            self.assertEqual((code, out["ok"], out["status"], out["notSent"]), (1, False, "blocked", True))
-        self.assertEqual(FakeGW.send_attempts, [])
+            FakeGW.send_attempts = []
+            _, out = run(self.mod, ["send", "Synthetic job", "--session", "guarded", "--wait", "10"])
+            self.assertEqual(len(FakeGW.send_attempts), 1, out)
+            self.assertNotEqual(out.get("status"), "blocked")
+        self.assertEqual(FakeGW.plugin_calls, 0)
 
     def test_waiting_on_work_already_sent_does_not_need_the_guards(self):
         FakeGW.plugins = guard_plugins(shared_guard=None)

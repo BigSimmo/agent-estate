@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { once } from "node:events";
-import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
@@ -177,6 +177,7 @@ async function run(wrapper, { child = success, brief = {}, patch = "verified", r
       PAPERCLIP_AGENT_ID: "agent", PAPERCLIP_COMPANY_ID: "company", PAPERCLIP_RUN_ID: "run",
       PAPERCLIP_SKIP_APPROVAL_NOTIFY: "1", PAPERCLIP_OPENCLAW_NO_REWAKE: "1",
       PAPERCLIP_OPENCLAW_NO_RETRY: scenario ? "0" : "1", PAPERCLIP_OPENCLAW_PENDING_DIR: dir,
+      PAPERCLIP_OPENCLAW_GUARDS_FILE: path.join(dir, "openclaw-guards.json"),
       // Linux route (JOSA-560): fixture-only key and token paths that the stubbed existsSync reports present.
       OPENCLAW_DEVICE_KEY_FILE: "C:\\fixture\\openclaw-device.key", OPENCLAW_CLOUD_TOKEN_FILE: "C:\\fixture\\openclaw-cloud.token",
       ...(tray ? { PAPERCLIP_OPENCLAW_ROUTE: "tray" } : {}),
@@ -345,74 +346,86 @@ for (const mode of ["no JSON/nonzero", "crash after admission", "tray ambiguous 
 }
 
 const notLoaded = (missing) => ({ ...success, exitCode: 1, stdout: JSON.stringify({ ok: false, guardsOk: missing.length ? false : null, guardsMissing: missing }) });
-for (const [name, guards, reason] of [
-  ["one guard is not loaded", notLoaded(["vital-path-guard"]), /without its safety guard\(s\): vital-path-guard/],
-  ["the guards cannot be confirmed", notLoaded([]), /Could not confirm/],
-  ["the check times out", { ...success, exitCode: 1, timedOut: true, stdout: "" }, /Could not confirm/],
+const proofOf = (text) => text.match(/^\[PROOF\] command=openclaw-gateway.*$/m)?.[0].replace(/ verified_at=\S+/, "");
+for (const [name, guards, warning] of [
+  ["one guard is not loaded", notLoaded(["vital-path-guard"]), /without its safety guard\(s\): vital-path-guard\./],
+  ["OpenClaw cannot list its guards", notLoaded([]), /Could not confirm/],
+  ["the check times out", { ...success, exitCode: 124, timedOut: true, stdout: "" }, /Could not confirm/],
+  ["the check crashes", { ...success, exitCode: 1, stdout: "{broken" }, /Could not confirm/],
   ["an older helper answers without guard details", { ...success, stdout: JSON.stringify({ ok: true }) }, /Could not confirm/],
 ]) {
   for (const tray of [false, true]) {
-    test(`OpenClaw sends nothing and blocks the task when ${name} (${tray ? "tray" : "direct"} route)`, async (t) => {
+    test(`OpenClaw still runs and finishes the job, with a warning, when ${name} (${tray ? "tray" : "direct"} route)`, async (t) => {
       const dir = mkdtempSync(path.join(os.tmpdir(), "openclaw-guards-"));
       t.after(() => rmSync(dir, { recursive: true, force: true }));
-      const refused = await run("openclaw", { guards, tray, context: { PAPERCLIP_OPENCLAW_PENDING_DIR: dir } });
-      assert.equal(refused.code, 0, refused.stderr);
-      assert.doesNotMatch(refused.stderr, /fixture: transport/);
-      assert.deepEqual(readdirSync(dir, { recursive: true }).filter((file) => file.endsWith(".json")), []);
-      assert.deepEqual(refused.writes.map(({ body }) => body.status), ["blocked"], refused.stderr);
-      const comment = JSON.stringify(refused.writes[0].body);
-      assert.match(comment, reason);
-      assert.match(comment, /get all three loaded/);
-      // Nothing was reserved, so the same task goes through once the guards are back.
-      const sent = await run("openclaw", { tray, child: finalReply, context: { PAPERCLIP_OPENCLAW_PENDING_DIR: dir } });
-      assert.match(sent.stderr, /guard check[^]*fixture: transport/);
-      assert.deepEqual(sent.writes.map(({ body }) => body.status), ["done"], sent.stderr);
+      const file = path.join(dir, "openclaw-guards.json");
+      const context = { PAPERCLIP_OPENCLAW_GUARDS_FILE: file };
+      const ran = await run("openclaw", { guards, tray, child: finalReply, context });
+      const clean = await run("openclaw", { tray, child: finalReply });
+      assert.equal(ran.code, 0, ran.stderr);
+      assert.match(ran.stderr, /guard check[^]*fixture: transport/);
+      const [write, ...more] = ran.writes.map(({ body }) => body);
+      assert.deepEqual([write.status, more], ["done", []], ran.stderr);
+      const lines = write.comment.split("\n");
+      assert.match(lines[0], /^\[openclaw-local\] Completed/);
+      assert.match(lines[1], /^> Safety alert: .*The job still ran\.$/);
+      assert.match(lines[1], warning);
+      // The same report without that line is what a run with every guard loaded sends.
+      assert.equal(proofOf(write.comment), proofOf(clean.writes[0].body.comment));
+      assert.equal([lines[0], ...lines.slice(3)].join("\n").replace(/ verified_at=\S+/g, ""), clean.writes[0].body.comment.replace(/ verified_at=\S+/g, ""));
+      const saved = JSON.parse(readFileSync(file, "utf8"));
+      assert.match(saved.alert, warning);
+      assert.deepEqual(Object.keys(saved), ["alert", "since", "at"]);
+      if (process.platform !== "win32") assert.equal(statSync(file).mode & 0o777, 0o644);
+      // The next job in the same outage keeps the start time; a good check clears the alert.
+      await run("openclaw", { guards, tray, child: finalReply, context });
+      const again = JSON.parse(readFileSync(file, "utf8"));
+      assert.deepEqual([again.alert, again.since], [saved.alert, saved.since]);
+      assert.ok(again.at > saved.at);
+      const good = await run("openclaw", { tray, child: finalReply, context });
+      assert.doesNotMatch(good.writes[0].body.comment, /Safety alert/);
+      assert.equal(JSON.parse(readFileSync(file, "utf8")).alert, null);
     });
   }
 }
 
-test("OpenClaw frees the task when a guard drops out just before the send", async (t) => {
+test("OpenClaw runs the job when the check result cannot be saved, and replaces a damaged file", async (t) => {
   const dir = mkdtempSync(path.join(os.tmpdir(), "openclaw-guards-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
-  const context = { PAPERCLIP_OPENCLAW_PENDING_DIR: dir };
-  const child = { ...success, exitCode: 1, stdout: JSON.stringify({ ok: false, status: "blocked", notSent: true, guardsOk: false, guardsMissing: ["shared-guard"] }) };
-  const refused = await run("openclaw", { child, context });
-  assert.deepEqual(refused.writes.map(({ body }) => body.status), ["blocked"], refused.stderr);
-  assert.match(JSON.stringify(refused.writes[0].body), /safety guard\(s\): shared-guard/);
-  assert.deepEqual(readdirSync(dir, { recursive: true }).filter((file) => file.endsWith(".json")), []);
-  const sent = await run("openclaw", { child: finalReply, context });
-  assert.deepEqual(sent.writes.map(({ body }) => body.status), ["done"], sent.stderr);
+  const file = path.join(dir, "openclaw-guards.json");
+  const context = { PAPERCLIP_OPENCLAW_GUARDS_FILE: file };
+  mkdirSync(file); // a folder in the way: the save fails whichever account runs the tests
+  const blocked = await run("openclaw", { child: finalReply, context });
+  assert.match(blocked.stderr, /guard state not saved/);
+  assert.deepEqual(blocked.writes.map(({ body }) => body.status), ["done"], blocked.stderr);
+  assert.deepEqual(readdirSync(dir), ["openclaw-guards.json"]);
+  rmSync(file, { recursive: true });
+  writeFileSync(file, "{broken");
+  await run("openclaw", { child: finalReply, context });
+  assert.equal(JSON.parse(readFileSync(file, "utf8")).alert, null);
+});
+
+test("OpenClaw jobs finishing together leave one whole result, and only known-safe guard names are kept", async (t) => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "openclaw-guards-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const file = path.join(dir, "openclaw-guards.json");
+  const guards = notLoaded(["shared-guard", "Bad name\nhere", "x".repeat(61)]);
+  const job = () => run("openclaw", { guards, child: finalReply, context: { PAPERCLIP_OPENCLAW_GUARDS_FILE: file } });
+  await job();
+  const { since } = JSON.parse(readFileSync(file, "utf8"));
+  await Promise.all(Array.from({ length: 4 }, job));
+  const saved = JSON.parse(readFileSync(file, "utf8"));
+  assert.deepEqual([saved.alert, saved.since], ["OpenClaw is running without its safety guard(s): shared-guard.", since]);
+  assert.deepEqual(readdirSync(dir), ["openclaw-guards.json"]);
 });
 
 const partial = { ...success, stdout: JSON.stringify({ ok: true, status: "partial", reply: "Working through step 2" }) };
-const helperRefusal = { ...success, exitCode: 1, stdout: JSON.stringify({ ok: false, status: "blocked", notSent: true, guardsOk: false, guardsMissing: ["shared-guard"] }) };
-const transports = (stderr) => stderr.match(/fixture: transport send/g)?.length ?? 0;
-
-for (const tray of [false, true]) {
-  test(`OpenClaw checks the guards again before asking a stopped run to continue (${tray ? "tray" : "direct"} route)`, async () => {
-    const refused = await run("openclaw", { tray, child: [partial, finalReply], guards: [guardsLoaded, notLoaded(["shared-guard"])] });
-    assert.equal(transports(refused.stderr), 1, refused.stderr);
-    assert.deepEqual(refused.writes.map(({ body }) => body.status), ["blocked"], refused.stderr);
-    assert.match(JSON.stringify(refused.writes[0].body), /safety guard\(s\): shared-guard\. OpenClaw stopped early and was not asked to continue/);
-    assert.match(JSON.stringify(refused.writes[0].body), /put the rest in a new task/);
-    const continued = await run("openclaw", { tray, child: [partial, finalReply] });
-    assert.equal(transports(continued.stderr), 2, continued.stderr);
-    assert.deepEqual(continued.writes.map(({ body }) => body.status), ["done"], continued.stderr);
-  });
-}
-
-test("OpenClaw blocks the task when the helper refuses the continuation", async () => {
-  const { stderr, writes } = await run("openclaw", { child: [partial, helperRefusal] });
-  assert.deepEqual(writes.map(({ body }) => body.status), ["blocked"], stderr);
-  assert.match(JSON.stringify(writes[0].body), /was not asked to continue/);
-});
-
-test("OpenClaw drops an unsent reservation even when the task changed hands during the send", async (t) => {
-  const dir = mkdtempSync(path.join(os.tmpdir(), "openclaw-guards-"));
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
-  const { stderr } = await run("openclaw", { child: helperRefusal, lateIssue: reassigned, context: { PAPERCLIP_OPENCLAW_PENDING_DIR: dir } });
-  assert.match(stderr, /fixture: transport send/);
-  assert.deepEqual(readdirSync(dir, { recursive: true }).filter((file) => file.endsWith(".json")), []);
+test("OpenClaw asks a stopped run to continue while a guard is missing, checking and warning once", async () => {
+  const { stderr, writes } = await run("openclaw", { child: [partial, finalReply], guards: notLoaded(["shared-guard"]) });
+  assert.equal(stderr.match(/fixture: transport send/g).length, 2, stderr);
+  assert.equal(stderr.match(/fixture: guard check/g).length, 1, stderr);
+  assert.deepEqual(writes.map(({ body }) => body.status), ["done"], stderr);
+  assert.equal(writes[0].body.comment.match(/Safety alert/g).length, 1);
 });
 
 test("OpenClaw reports a run that is out of time as out of time, not as a guard fault", async () => {
