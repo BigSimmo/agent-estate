@@ -44,7 +44,7 @@ jobs:
             curl --fail --silent --show-error --location "$raw/645c498e7688fa66c276915b9db1ad0fa745a19e/$name" --output "$RUNNER_TEMP/patient-filter/$name"
           done
           git init --quiet "$RUNNER_TEMP/ai-rules"
-          git -C "$RUNNER_TEMP/ai-rules" fetch --quiet --depth 1 https://github.com/BigSimmo/ai-rules.git f33002d382a1fd3abdd6cb6c3673e0452ee2a896
+          git -C "$RUNNER_TEMP/ai-rules" fetch --quiet --depth 1 https://github.com/BigSimmo/ai-rules.git 3575f13fd8a9d70173697f5b5ca7f701ab82a426
           git -C "$RUNNER_TEMP/ai-rules" checkout --quiet FETCH_HEAD
       - name: Install age (the attachment encryption test makes throwaway keys)
         if: runner.os == 'Linux'
