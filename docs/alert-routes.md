@@ -81,5 +81,5 @@ The file is `/var/lib/paperclip-worker/openclaw-guards.json`. To move it, set `P
 The hub may open a Paperclip task for an alert but not close it, because its key has no run. So the hub publishes a read-only list of cleared alerts at `/api/alerts/cleared`, and the sweeper closes those tasks (`vm/services/paperclip-hub-cleared-alerts.mjs`).
 
 - Off unless the sweeper has `EDGE_HUB_TOKEN_FILE`, the hub key the emergency stop relay already uses. `PAPERCLIP_HUB_CLEARED_ALERTS` is `report` (default, lists only), `on` or `off`.
-- It closes a task only if the list is under 15 minutes old, the alert has been clear for 20 minutes, the task carries the hub's own marks for that alert, nothing is running on it, and it isn't clinical, in review or waiting on Josh. At most 10 a pass. Any doubt leaves it open.
+- It covers silent or failed agents and watched services only, and closes a task only if the list is under 15 minutes old, the alert has been clear for 20 minutes, the task ends with the hub's own mark for that alert, nothing is running on it, no person has changed its status since, and it isn't clinical, in review or waiting on a person. At most 10 a pass. Any doubt leaves it open.
 - Undo: set `PAPERCLIP_HUB_CLEARED_ALERTS=off`. A task closed wrongly can be reopened.

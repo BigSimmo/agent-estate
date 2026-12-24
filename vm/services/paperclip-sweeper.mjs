@@ -453,7 +453,7 @@ function executionLocked(issue) {
     .some((field) => issue[field] != null);
 }
 
-function issueReplayHold(issue) {
+export function issueReplayHold(issue) {
   if (executionLocked(issue)) return 'issue_locked';
   if (issue.executionUncertain || issue.recoveryHold || issue.executionRecovery || issue.executionRecoveryAction ||
       issue.metadata?.executionRecovery || issue.metadata?.recoveryHold || issue.unblockDescriptor ||
@@ -613,7 +613,7 @@ function checkAssigneeProof(issue, activity, comments) {
     .every(comment => assignmentCompletionEvidence(comment.body, issue, lastCheckout, runId)) ? runId : false;
 }
 
-function completeProofList(response, endpoint) {
+export function completeProofList(response, endpoint) {
   if (response?.statusCode !== 200) return null;
   const body = response.json;
   if (Array.isArray(body)) return body;
@@ -841,7 +841,7 @@ const AGENT_ERROR_TITLE = /^\s*Agent in error:\s*(.+?)\s*$/i;
 // server/src/services/issues.ts TERMINAL_HEARTBEAT_RUN_STATUSES and heartbeatRunIsTerminalOrMissing.
 export const STALE_LOCK_MIN_AGE_MS = 30 * 60 * 1000;
 export const STALE_LOCK_MAX_RELEASES_PER_PASS = 10;
-const STALE_LOCK_TERMINAL = new Set(['succeeded', 'completed', 'interrupted', 'failed', 'cancelled', 'canceled', 'timed_out']);
+export const STALE_LOCK_TERMINAL = new Set(['succeeded', 'completed', 'interrupted', 'failed', 'cancelled', 'canceled', 'timed_out']);
 const LOCK_FIELDS = ['checkoutRunId', 'executionRunId', 'executionLockedAt', 'executionAgentId', 'checkedOutBy',
   'assigneeAgentId', 'assigneeUserId', 'status'];
 
@@ -2798,7 +2798,8 @@ export async function sweepOnce(options = {}) {
   await runRetryCapPass({ report, issues, call, dryRun, writerKey, estopFile: options.estopFile, nowMs, options, commentCache });
   await runCloseRequestPass({ report, issues, call, dryRun, writerKey, estopFile: options.estopFile, nowMs, options, commentCache });
   await runHubClearedAlertsPass({ report, issues, call, dryRun, writerKey, estopActive: () => readEstop(options.estopFile).active, nowMs, options,
-    openStatuses: OPEN_STATUSES, executionLocked, trackingOnly, ownerCloseHold, readLeases });
+    openStatuses: OPEN_STATUSES, replayHold: issueReplayHold, trackingOnly, ownerCloseHold, readLeases, completeList: completeProofList,
+    terminalRuns: STALE_LOCK_TERMINAL });
 
   const issuePath = (id) => `/api/issues/${encodeURIComponent(id)}`;
   const readIssueEvidence = (path) =>

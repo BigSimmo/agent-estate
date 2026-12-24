@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { completeProofList, issueReplayHold, STALE_LOCK_TERMINAL } from './paperclip-sweeper.mjs';
 import { CLEARED_ALERTS_URL, hubOpened, MAX_CLOSES, readList, runHubClearedAlertsPass } from './paperclip-hub-cleared-alerts.mjs';
 
 const NOW = Date.parse('2026-12-25T02:00:00Z');
@@ -11,22 +12,23 @@ const id = (n) => `00000000-0000-4000-8000-${String(n).padStart(12, '0')}`;
 const KEY = 'health:silent:made-up';
 const describe = (key = KEY) => `alert=${key}\nMade-up agent is quiet.\n\n_Raised by the hub._\n\nalertbridge-intent: ab_${id(99)}`;
 const task = (n, extra = {}) => ({ id: id(n), status: 'blocked', description: describe(), ...extra });
-const entry = (n, extra = {}) => ({ issueId: id(n), sourceKey: KEY, clearedAt: ago(30), ...extra });
+const entry = (n, extra = {}) => ({ issueId: id(n), sourceKey: KEY, intentId: `ab_${id(99)}`, clearedAt: ago(30), ...extra });
 const listOf = (alerts, extra = {}) => ({ version: 1, generatedAt: ago(1), alerts, ...extra });
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cleared-'));
 const tokenFile = path.join(dir, 'token');
 fs.writeFileSync(tokenFile, 'made-up-token\n');
 test.after(() => fs.rmSync(dir, { recursive: true, force: true }));
 
-async function pass({ tasks = [task(1)], list = listOf([entry(1)]), status = 200, mode = 'on', runs = [], leases = [], fresh = {}, patch = 200, ...over } = {}) {
+async function pass({ tasks = [task(1)], list = listOf([entry(1)]), status = 200, mode = 'on', runs = [], activity = [], again = list, leases = [], fresh = {}, patch = 200, ...over } = {}) {
   const report = {}, writes = [], asked = [];
   await runHubClearedAlertsPass({
     report, issues: tasks, nowMs: NOW, dryRun: false, writerKey: 'k', estopActive: () => false, env: {},
-    options: { hubClearedAlerts: mode, edgeHubTokenFile: tokenFile, hubFetch: async (url, init) => { asked.push([url, init]); return { status, text: async () => JSON.stringify(list) }; } },
-    openStatuses: ['todo', 'in_progress', 'in_review', 'blocked'], executionLocked: (i) => Boolean(i.executionRunId),
+    options: { hubClearedAlerts: mode, edgeHubTokenFile: tokenFile, hubFetch: async (url, init) => { asked.push([url, init]); if (asked.length > 1) list = again; return { status, text: async () => JSON.stringify(list) }; } },
+    openStatuses: ['todo', 'in_progress', 'in_review', 'blocked'], replayHold: issueReplayHold, completeList: completeProofList, terminalRuns: STALE_LOCK_TERMINAL,
     trackingOnly: (i) => Boolean(i.tracking), ownerCloseHold: async (i) => (i.his ? 'owner_closes_only' : null), readLeases: async () => leases,
     call: async (method, route, body) => {
       if (method === 'PATCH') { writes.push([route, body]); return { statusCode: patch, json: {} }; }
+      if (route.endsWith('/activity')) return { statusCode: 200, json: activity };
       if (route.endsWith('/runs')) return { statusCode: 200, json: runs };
       const found = tasks.find((t) => route.endsWith(t.id));
       return { statusCode: 200, json: { ...found, ...fresh } };
@@ -45,6 +47,13 @@ test('closes a cleared hub alert with a proof line, and sends the key only to th
   assert.doesNotMatch(JSON.stringify([out, writes]), /made-up-token/);
 });
 
+test('closes when a finished run left the task waiting on its agent, and an outage task with no alert line', async () => {
+  const fresh = { unblockDescriptor: { owner: { agentId: 'a1' }, action: 'x' } };
+  assert.equal((await pass({ fresh, runs: [{ status: 'succeeded' }] })).out.closed.length, 1);
+  const outage = task(1, { description: `Made-up service was down.\nalertbridge-intent: ab_${id(99)}` });
+  assert.equal((await pass({ tasks: [outage], list: listOf([entry(1, { sourceKey: 'monitor:made-up' })]) })).out.closed.length, 1);
+});
+
 test('report mode and dry runs list it but write nothing; off and no token file do not ask the hub', async () => {
   for (const over of [{ mode: 'report' }, { dryRun: true }]) {
     const { out, writes } = await pass(over);
@@ -61,10 +70,17 @@ test('leaves the task open whenever anything is in doubt', async () => {
     [{ fresh: { his: true } }, 'owner_closes_only'],
     [{ fresh: { tracking: true } }, 'tracking_only'],
     [{ fresh: { status: 'in_review' } }, 'in_review'],
-    [{ fresh: { executionRunId: 'r' } }, 'execution_locked'],
+    [{ fresh: { executionRunId: 'r' } }, 'issue_locked'],
     [{ fresh: { id: id(2) } }, 'issue_state_unavailable'],
     [{ runs: [{ status: 'scheduled_retry' }] }, 'run_active'],
     [{ runs: 'nonsense' }, 'runs_unavailable'],
+    [{ runs: [{ status: 'pending' }] }, 'run_active'], [{ runs: [{}] }, 'run_active'], [{ runs: { runs: [], hasMore: true } }, 'runs_unavailable'],
+    [{ fresh: { unblockDescriptor: { owner: 'board', action: 'josh to decide' } } }, 'execution_uncertain_or_held'],
+    [{ fresh: { unblockDescriptor: { owner: { userId: 'u' }, action: 'x' } } }, 'execution_uncertain_or_held'],
+    [{ fresh: { recoveryHold: true } }, 'execution_uncertain_or_held'], [{ fresh: { activeRecoveryAction: {} } }, 'execution_uncertain_or_held'],
+    [{ activity: { activity: [], hasMore: true } }, 'activity_unavailable'],
+    [{ activity: [{ action: 'issue.updated', actorType: 'user', createdAt: ago(5), details: { status: 'todo' } }] }, 'status_set_by_a_person'],
+    [{ again: listOf([]) }, 'no_longer_listed'], [{ again: listOf([entry(1, { clearedAt: ago(25) })]) }, 'no_longer_listed'], [{ again: 'x' }, 'no_longer_listed'],
     [{ leases: null }, 'lease_state_unavailable'],
     [{ leases: [{ issueId: id(1) }] }, 'lease_present'],
     [{ writerKey: '' }, 'writer_credential_required'],
@@ -85,6 +101,7 @@ test('does nothing with a list it cannot trust', async () => {
     [{ status: 401 }, 'http_401'], [{ status: 302 }, 'http_302'], [{ list: 'x' }, 'bad_shape'], [{ list: { alerts: [] } }, 'bad_shape'],
     [{ list: listOf([entry(1)], { generatedAt: ago(16) }) }, 'stale_list'], [{ list: listOf([entry(1)], { generatedAt: ago(-5) }) }, 'stale_list'],
     [{ list: listOf([entry(1)], { generatedAt: undefined }) }, 'stale_list'],
+    [{ list: listOf([], { generatedAt: { toString: 1, valueOf: 1 } }) }, 'stale_list'],
     [{ list: listOf([entry(1), entry(1)]) }, 'duplicate_entry'], [{ list: listOf(Array.from({ length: 51 }, (_, i) => entry(i + 1))) }, 'too_many_entries'],
   ];
   for (const [over, error] of cases) {
@@ -94,10 +111,11 @@ test('does nothing with a list it cannot trust', async () => {
 });
 
 test('skips entries that cleared too recently or are malformed', () => {
-  const bad = [entry(1, { clearedAt: ago(19) }), entry(2, { clearedAt: 'soon' }), entry(3, { issueId: '../x' }), entry(4, { sourceKey: 'a b' }), null];
+  const bad = [entry(1, { clearedAt: ago(19) }), entry(2, { clearedAt: 'soon' }), entry(3, { issueId: '../x' }), entry(4, { sourceKey: 'a b' }), null, entry(6, { issueId: [id(6)] }),
+    entry(7, { sourceKey: 'cost:made-up' }), entry(8, { intentId: undefined }), entry(9, { clearedAt: { toString: 1, valueOf: 1 } })];
   assert.deepEqual(readList(listOf(bad), NOW), { alerts: [] });
   assert.equal(readList(listOf([entry(5)]), NOW).alerts.length, 1);
-  assert.equal(hubOpened(task(1), KEY), true);
+  assert.equal(hubOpened(task(1), entry(1)), true);
 });
 
 test('stops at the cap', async () => {
