@@ -414,7 +414,7 @@ function keepGoingFile(target, issueId, env) {
 }
 
 /** Send a blocked reply back until it finishes, must stand, repeats itself, or the limit is reached. */
-export async function resolveKeepGoing({ res, evaluated, evaluate, target, issue, rerun, env = process.env }) {
+export async function resolveKeepGoing({ res, evaluated, evaluate, target, issue, rerun, env = process.env, label = `openclaw-${target}` }) {
   const limit = keepGoingLimit(issue, env);
   let sent = 0;
   let failed = "";
@@ -449,7 +449,7 @@ export async function resolveKeepGoing({ res, evaluated, evaluate, target, issue
     if (repeated) break;
   }
   const record = earlier.map((reply) => `\nEarlier reply:\n${reply.slice(0, 1500).replace(/^/gm, "> ")}`).join("");
-  if (sent) evaluated = { ...evaluated, summary: `${evaluated.summary}\n\n[openclaw-${target}] Asked to keep going ${sent} time(s).${failed}${record}` };
+  if (sent) evaluated = { ...evaluated, summary: `${evaluated.summary}\n\n[${label}] Asked to keep going ${sent} time(s).${failed}${record}` };
   return { res, evaluated, sent };
 }
 

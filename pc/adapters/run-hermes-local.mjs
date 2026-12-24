@@ -4,18 +4,22 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   checkAndAdvanceRoute,
+  checkFreezeMarker,
   cleanupStaleActiveRuns,
   execChecked,
   hasSensitiveContent,
   isMentionWakeReason,
   isIssueWideLocalProof,
   ownsActiveIssue,
+  paperclipFetch,
   parseWrapperArgs,
   reportRunResult,
   recordBridgeTelemetry,
   resolvePaperclipTaskBrief,
 } from "./paperclip-run-helper.mjs";
-import { taskDeadlineNote } from "./run-budget.mjs";
+import { neutraliseApprovalClaims } from "./owner-approval.mjs";
+import { computeRemainingRunTimeoutMs, taskDeadlineNote } from "./run-budget.mjs";
+import { BLOCKER_NOTE, followUpText, keepGoingLimit, resolveKeepGoing } from "./run-openclaw.mjs";
 
 const HERMES_START_RETRY_DELAY_MS = Number(process.env.HERMES_START_RETRY_DELAY_MS ?? 20_000);
 
@@ -36,6 +40,42 @@ export function localOutcome(output, issueId) {
   if (status.length !== 1 || !/^status:\s*done$/i.test(status[0]) || proof.length !== 1 ||
       lines.some(line => /^(remaining|not done):/i.test(line) && !/^(remaining|not done):\s*(none|nothing)\.?$/i.test(line))) return 'in_review';
   return isIssueWideLocalProof(proof[0], issueId) ? 'done' : 'in_review';
+}
+
+const HERMES_TIMEOUT_MS = 3_540_000; // 59 min: just under the 60-min Paperclip timeoutSec (16 Dec 2026)
+const MIN_FOLLOW_UP_MS = 5 * 60_000;
+
+/** The keep-going settings for Hermes: its own switch, so OpenClaw's never turns it on. The task label works for both. */
+export const hermesKeepGoingEnv = (env = process.env) => ({ ...env, PAPERCLIP_OPENCLAW_KEEP_GOING: env.PAPERCLIP_HERMES_KEEP_GOING });
+
+/**
+ * Off by default. Sends a job that Hermes says stopped on a plain fault back to it, in a new chat that carries the task
+ * and the last reply. `send(text, timeoutMs)` runs Hermes once. Returns the last run and a note for the report.
+ */
+export async function keepHermesGoing({ res, brief, task, send, env = process.env, now = Date.now,
+  frozen = () => checkFreezeMarker({ env }).frozen, readIssue = (id) => paperclipFetch(`/issues/${encodeURIComponent(id)}`) }) {
+  const issue = brief.issue;
+  const settings = hermesKeepGoingEnv(env);
+  if (!issue?.id || isMentionWakeReason(brief.wakeReason) || !keepGoingLimit(issue, settings)) return { res, note: "" };
+  const wrap = (r) => ({ ...r, raw: r, stdout: JSON.stringify({ ok: true, reply: String(r.stdout ?? "") }) });
+  const evaluate = (r) => ({ disposition: r.exitCode === 0 && !r.timedOut ? localOutcome(r.raw.stdout, issue.id) : undefined, summary: "" });
+  let last = res;
+  const rerun = async (instruction) => {
+    const text = followUpText(instruction, task, neutraliseApprovalClaims(String(last.stdout ?? "")));
+    if (hasSensitiveContent(text).blocked) return null;
+    const read = await readIssue(issue.id);
+    const current = read?.body?.issue ?? read?.body;
+    // The task must be exactly as this run received it, and still held by this run.
+    if (!read?.ok || current?.id !== issue.id || !ownsActiveIssue(current) ||
+        current.statusVersion !== issue.statusVersion) return null;
+    const { timeoutMs } = computeRemainingRunTimeoutMs({ defaultTimeoutMs: HERMES_TIMEOUT_MS, runStartedAtMs: brief.runStartedAtMs, env, nowMs: now() });
+    if (timeoutMs < MIN_FOLLOW_UP_MS || frozen()) return null;
+    last = await send(text, timeoutMs);
+    return wrap(last);
+  };
+  const first = wrap(res);
+  const out = await resolveKeepGoing({ res: first, evaluated: evaluate(first), evaluate, target: "hermes-local", label: "hermes-local", issue, rerun, env: settings });
+  return { res: out.res.raw, note: out.evaluated.summary };
 }
 
 const HERMES_EXE = "C:\\Users\\joshs\\AppData\\Local\\hermes\\bin\\hermes.exe";
@@ -280,7 +320,8 @@ async function main() {
   const childEnv = route.routePresent ? { ...env, ...route.nextEnv } : env;
   const queryFile = path.join(os.tmpdir(), `paperclip-hermes-query-${process.pid}-${Date.now()}.txt`);
   const receipt = brief.issue?.id ? `\n\nReport the whole assignment, not just a diagnostic. Use a standalone Status: blocked or Status: in_review if incomplete. Only for verified issue-wide success use Status: done and, instead of the scope=assignment lines described above, exactly one truthful [PROOF] command=<actual verification> exit_code=0 scope=issue issue=${brief.issue.id} line.` : "";
-  writeFileSync(queryFile, prompt + receipt + taskDeadlineNote(brief, 3_540_000), "utf8");
+  const task = prompt + receipt + (keepGoingLimit(brief.issue, hermesKeepGoingEnv()) > 0 ? `\n\n${BLOCKER_NOTE}` : "");
+  writeFileSync(queryFile, task + taskDeadlineNote(brief, HERMES_TIMEOUT_MS), "utf8");
   const activeRunId = (process.env.PAPERCLIP_RUN_ID || "").trim();
   const activeAgentId = (process.env.PAPERCLIP_AGENT_ID || "").trim();
   let activeRunFile = "";
@@ -311,13 +352,14 @@ async function main() {
     resolvedRoute,
   );
   let res;
+  let keepGoingNote = "";
   try {
-    const runHermes = () => execChecked({
+    const runHermes = (limits = { defaultTimeoutMs: HERMES_TIMEOUT_MS }) => execChecked({
       executable: HERMES_EXE,
       args: chatArgs,
       env: childEnv,
       cwd: brief.projectCwd,
-      defaultTimeoutMs: 3_540_000, // 59 min: just under the 60-min Paperclip timeoutSec (16 Dec 2026)
+      ...limits,
     });
     res = await runHermes();
     if (shouldRetryStartFailure(res, childEnv.PAPERCLIP_RUN_ID)) {
@@ -325,6 +367,10 @@ async function main() {
       await new Promise((resolve) => setTimeout(resolve, HERMES_START_RETRY_DELAY_MS));
       res = await runHermes();
     }
+    ({ res, note: keepGoingNote } = await keepHermesGoing({ res, brief, task, send: (text, timeoutMs) => {
+      writeFileSync(queryFile, text + taskDeadlineNote(brief, HERMES_TIMEOUT_MS), "utf8");
+      return runHermes({ defaultTimeoutMs: timeoutMs, allowEnvTimeoutOverride: false });
+    } }));
   } finally {
     try {
       if (existsSync(queryFile)) unlinkSync(queryFile);
@@ -361,6 +407,7 @@ async function main() {
     let summary = effectiveExitCode === 0
       ? `[hermes-local] ${disposition === 'done' ? 'Completed run' : 'Run result'}:\n${(res.stdout || "(no stdout)").trim()}`
       : `[hermes-local] Run exited ${effectiveExitCode}:\n${(res.stderr || res.stdout || "(no output)").trim().slice(0, 1500)}`;
+    summary += keepGoingNote;
     if (hasSensitiveContent(summary).blocked) {
       disposition = 'blocked';
       summary = "[hermes-local] Run outcome withheld (output redacted by secret/PHI guard).";
