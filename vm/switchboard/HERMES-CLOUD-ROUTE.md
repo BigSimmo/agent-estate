@@ -1,4 +1,17 @@
-# Build plan: a text-only route for hermes-cloud
+# A text-only route for hermes-cloud
+
+## Current route: SSH from the PC host
+
+Hermes Cloud is hosted by its maker and runs the maker's image. Only `/opt/data` survives, Josh has no Fly app to deploy, and a merge to our fork can't reach it. So the tunnel and image plan below can't be deployed, and it is kept only as a record.
+
+`hermes-cloud-ssh.mjs` uses the PC's existing `hermes-cloud` SSH login. Each question carries the pinned Python on stdin, runs once with the server's own `/opt/hermes` install and `/opt/data` login, and leaves nothing behind.
+
+- **Needs:** the PC awake, Tailscale up, and the `hermes-cloud` host key already in `known_hosts`.
+- **Stop:** the PC host refuses or ends a run on a global, `hermes` or `hermes-cloud` stop. It ends the SSH session at once. A model call already made on the server may still finish, for at most 65 seconds, and its answer is dropped.
+- **Breaks if:** an update to Hermes moves the imports in `hermes-cloud-answer.py`. The route then refuses with no answer.
+- **Undo:** revert the change that added this route, then reinstall the PC trial files.
+
+## Superseded: tunnel and image plan (not deployable)
 
 `hermes-cloud` stays blocked (`UNSAFE_WAKE_REASONS`) until every step below is done and checked. The PC model must never answer under its name. This plan changes nothing on the server by itself.
 
@@ -33,7 +46,7 @@
 ## 3. PC recipe (code PR, after 1 and 2 are live)
 - Add a `hermes-cloud-answer.mjs` recipe. It sends `CF-Access-Client-Id` and `CF-Access-Client-Secret`, has a 90 s limit, and accepts only `{"text", "tools": []}`. A 503 maps to stopped, a 429 to limited (75), and a 401 or 403 to signed out (77).
 - Move `hermes-cloud` from `UNSAFE_WAKE_REASONS` to `SAFE_WAKE_RECIPES` and pin the new file in `switchboard-checks.ps1`.
-- Its replies need no label, because the answer is Hermes Cloud's own model and login.
+- Its login is its own, but the model is fixed by `hermes-answer.py`, so its replies carry a label.
 
 ## 4. Checks after each step
 - Fly machine: `curl -s 127.0.0.1:<port>/answer` without a JWT is refused. With the kill switch file removed, it's refused.
