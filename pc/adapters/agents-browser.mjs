@@ -1,10 +1,11 @@
 // Lets another agent ask Claude to use the shared Agents browser (Josh, 22 Dec 2026 23:42 AWST).
 // A task whose title starts with "[agents-browser]" starts Claude with its browser add-on; no other task does.
-// Off until AGENTS_BROWSER_DEVICE_ID is set on the PC. Undo: remove that variable.
+// Off until the browser's id is saved in .paperclip/agents-browser-id.txt in Josh's user folder. It is read at each job, so
+// nothing needs a restart. Undo: delete that file.
 
 import { randomUUID } from "node:crypto";
 import { existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -24,9 +25,15 @@ export const OFF_LIMITS_SITES = [
   "outlook.live.com", "mail.yahoo.com", "icloud.com", "1password.com", "1password.eu", "my.1password.com",
 ];
 
-export function agentsBrowserRequest(issue, env = process.env) {
+export const DEVICE_ID_FILE = path.join(homedir(), ".paperclip", "agents-browser-id.txt");
+
+function savedDeviceId(file) {
+  try { return readFileSync(file, "utf8"); } catch { return ""; }
+}
+
+export function agentsBrowserRequest(issue, idFile = DEVICE_ID_FILE) {
   const requested = TITLE_MARKER.test(String(issue?.title || ""));
-  const id = String(env.AGENTS_BROWSER_DEVICE_ID || "").trim();
+  const id = requested ? savedDeviceId(idFile).trim() : "";
   const deviceId = DEVICE_ID.test(id) ? id.toLowerCase() : "";
   return { requested, enabled: requested && Boolean(deviceId), deviceId };
 }

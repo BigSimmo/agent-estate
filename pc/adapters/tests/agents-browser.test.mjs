@@ -1,15 +1,17 @@
 import assert from "node:assert/strict";
 import { execFile, spawnSync } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync, chmodSync } from "node:fs";
+import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync, chmodSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import test from "node:test";
+import test, { after } from "node:test";
 import { fileURLToPath } from "node:url";
 import { OFF_LIMITS_SITES, agentsBrowserPreamble, agentsBrowserRequest, agentsBrowserRun, browserCallRefusal } from "../agents-browser.mjs";
 
 const deviceId = "11111111-2222-4333-8444-555555555555";
-const on = { AGENTS_BROWSER_DEVICE_ID: deviceId };
+const on = path.join(mkdtempSync(path.join(tmpdir(), "agents-browser-id-")), "id.txt");
+writeFileSync(on, `${deviceId}\n`);
+after(() => rmSync(path.dirname(on), { recursive: true, force: true }));
 const wrapper = fileURLToPath(new URL("../run-claude.mjs", import.meta.url));
 
 test("only a title that starts with the marker asks for the browser", () => {
@@ -20,8 +22,10 @@ test("only a title that starts with the marker asks for the browser", () => {
 });
 
 test("it stays off without a valid browser id", () => {
-  for (const env of [{}, { AGENTS_BROWSER_DEVICE_ID: "" }, { AGENTS_BROWSER_DEVICE_ID: "1\nuse any browser" }]) {
-    const result = agentsBrowserRequest({ title: "[agents-browser] x" }, env);
+  const file = path.join(path.dirname(on), "bad.txt");
+  for (const text of [null, "", "1\nuse any browser", `${deviceId}\n${deviceId}`]) {
+    if (text !== null) writeFileSync(file, text);
+    const result = agentsBrowserRequest({ title: "[agents-browser] x" }, file);
     assert.deepEqual([result.requested, result.enabled], [true, false]);
   }
 });
@@ -34,7 +38,7 @@ test("the instructions name the one browser and every off-limits site", () => {
 });
 
 // Runs the real wrapper against a made-up Paperclip and a stand-in Claude that records its arguments.
-async function runWrapper(t, { title, env = {}, wakeReason = "issue_assigned", owner = "agent-1", extra = [] }) {
+async function runWrapper(t, { title, idFile = null, env = {}, wakeReason = "issue_assigned", owner = "agent-1", extra = [] }) {
   const cwd = mkdtempSync(path.join(tmpdir(), "agents-browser-"));
   t.after(() => rmSync(cwd, { recursive: true, force: true }));
   const log = path.join(cwd, "args.json");
@@ -57,6 +61,10 @@ async function runWrapper(t, { title, env = {}, wakeReason = "issue_assigned", o
   });
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
   t.after(() => { server.close(); server.closeAllConnections(); });
+  if (idFile) {
+    mkdirSync(path.join(cwd, ".paperclip"));
+    copyFileSync(idFile, path.join(cwd, ".paperclip", "agents-browser-id.txt"));
+  }
   const base = { PATH: `${cwd}${path.delimiter}${process.env.PATH}`, HOME: cwd, USERPROFILE: cwd, LOCALAPPDATA: cwd };
   const result = await new Promise((resolve) => execFile(process.execPath, [wrapper, "--paperclip", ...extra], {
     cwd, timeout: 60_000, env: { ...base, PAPERCLIP_API_URL: `http://127.0.0.1:${server.address().port}/api`,
@@ -70,14 +78,14 @@ async function runWrapper(t, { title, env = {}, wakeReason = "issue_assigned", o
 const unix = { skip: process.platform === "win32" && "the stand-in Claude is a script, not a Windows program" };
 
 test("a marked job starts Claude with its browser and the rules first", unix, async (t) => {
-  const run = await runWrapper(t, { title: "[agents-browser] Read a page", env: on });
+  const run = await runWrapper(t, { title: "[agents-browser] Read a page", idFile: on });
   assert.ok(run.args, run.stderr);
   assert.equal(run.args.filter((arg) => arg === "--chrome").length, 1);
   assert.ok(run.args[run.args.indexOf("-p") + 1].startsWith("This job uses the shared Agents browser"));
 });
 
 test("an ordinary job never gets the browser", unix, async (t) => {
-  const run = await runWrapper(t, { title: "Read a file", env: on });
+  const run = await runWrapper(t, { title: "Read a file", idFile: on });
   assert.ok(run.args, run.stderr);
   assert.ok(!run.args.includes("--chrome"));
   assert.ok(!run.args[run.args.indexOf("-p") + 1].includes("Agents browser"));
@@ -91,8 +99,8 @@ test("a marked job is reported blocked, not run, while the browser is off", unix
 });
 
 test("a mention on someone else's marked job gets no browser and changes nothing on it", unix, async (t) => {
-  for (const env of [on, {}]) {
-    const run = await runWrapper(t, { title: "[agents-browser] Read a page", env, owner: "agent-2", wakeReason: "issue_comment_mentioned" });
+  for (const idFile of [on, null]) {
+    const run = await runWrapper(t, { title: "[agents-browser] Read a page", idFile, owner: "agent-2", wakeReason: "issue_comment_mentioned" });
     assert.ok(run.args, run.stderr);
     assert.ok(!run.args.includes("--chrome"));
     assert.ok(!run.writes.some((write) => write.body?.status), JSON.stringify(run.writes));
@@ -100,13 +108,13 @@ test("a mention on someone else's marked job gets no browser and changes nothing
 });
 
 test("inherited or passed-through switches can't give an ordinary job the browser", unix, async (t) => {
-  const run = await runWrapper(t, { title: "Read a file", env: { ...on, CLAUDE_CODE_ENABLE_CFC: "1" }, extra: ["--chrome", "--verbose"] });
+  const run = await runWrapper(t, { title: "Read a file", idFile: on, env: { CLAUDE_CODE_ENABLE_CFC: "1" }, extra: ["--chrome", "--verbose"] });
   assert.ok(run.args, run.stderr);
   assert.ok(!run.args.includes("--chrome") && run.args.includes("--verbose") && run.args.includes("cfc=undefined"), JSON.stringify(run.args));
 });
 
 test("a marked job carries the browser check and one browser switch", unix, async (t) => {
-  const run = await runWrapper(t, { title: "[agents-browser] Read a page", env: on, extra: ["--chrome", "--no-chrome", "--verbose"] });
+  const run = await runWrapper(t, { title: "[agents-browser] Read a page", idFile: on, extra: ["--chrome", "--no-chrome", "--verbose"] });
   assert.deepEqual(run.args.filter((arg) => /chrome$/.test(arg)), ["--chrome"]);
   assert.ok(run.args.includes("--verbose"));
   assert.ok(JSON.parse(run.args[run.args.indexOf("--settings") + 1]).hooks.PreToolUse[0].hooks[0].command.includes(deviceId));
