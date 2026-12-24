@@ -163,3 +163,17 @@ test("a dose beside a hospital number is masked whole, and the same dose later s
     assert.match(ratio, /Continue 1:1000 12\.5 mL nocte\.$/);
   }
 });
+
+test("masking a whole dose never leaves part of a spaced hospital number after it", () => {
+  for (const apply of [applyItem8RoutePolicy, applyOnServer]) {
+    for (const text of [
+      "Test Person MRN 5778425 5-10 mg. 577 8425 reviewed",
+      "Test Person MRN 5778425 5-10 mg - 5 778425 reviewed",
+      "Test Person MRN 5778425 1:10,000 1 mL. 57 784 25 reviewed",
+    ]) {
+      const saved = apply({ text }, auth(Date.now() + 60_000)).value.text;
+      assert.doesNotMatch(saved, /577|778|784|8425|25/, saved);
+      assert.match(saved, /reviewed$/);
+    }
+  }
+});
