@@ -40,9 +40,10 @@ Write `unknown` rather than guessing. Jobs with an unknown `maxGapMinutes` are l
 
 The Paperclip VM sweeper calls `vm/services/paperclip-automation-checker.mjs` at most every 30 minutes. It reads the register and the JOSA-770 **Schedule directory** documents (read-only; default keys `agents`, `projects`, `windows-a-l`, `windows-m-z`, override with `PAPERCLIP_AUTOMATION_DOC_KEYS`), and for each `active` job compares the newest evidence time with `maxGapMinutes`:
 
-- **Stale:** creates or refreshes one issue `Automation stale: <id>` in Agent Ops, assigned to the owner agent. Never a second issue for the same job.
+- **Stale:** creates or refreshes one issue `Automation stale: <id>` in Agent Ops, assigned to the owner agent. Never a second issue for the same job. If someone closes it while the job is still late, no new one is raised until the job reports again and then stops; the page keeps listing it.
 - **Last run failed:** a job whose newest directory row is recorded as an error is listed under "Last run failed" and alerted like a stale one, never counted as fresh.
-- **Alert cancelled by someone:** pauses that job's alert for three days, and the page lists it. If the job is still not healthy after that, a new alert is raised.
+- **Never reported:** a job with no evidence at all, and no check of its own, is listed once under "Can't be monitored yet" on the page. It gets no alert, and an open one is cancelled. After its first report it is watched like any other job. The sweeper state keeps each job's last report under `automationReported`.
+- **Alert cancelled by someone:** pauses that job's alert for three days, and the page lists it. After that a failing job gets a new alert, and a late one only if it reported in between.
 - **JOSA-770 closed:** checking continues, and the hub goes back to the backlog at most once a day.
 - **No complete check for three hours:** the sweeper withholds its outside success ping (see "Sweeper outside watch" in `README.md`).
 - **Fresh again, paused, retired or removed:** the issue is closed with a comment.
@@ -50,7 +51,7 @@ The Paperclip VM sweeper calls `vm/services/paperclip-automation-checker.mjs` at
 
 Evidence comes from two places: rows in the Schedule directory documents, and sweeper state for the jobs the VM observes itself. A row is matched to a job by the register `id` or any of its `aliases`. In the live table shape (`| Source and ID | Job | Schedule | State and evidence | Last | Next |`) only the `Last` column counts, read as Perth time when it has no offset, plus `Last trigger <ISO>` text; `Next` and `ok as of` times never count. Tables without a `Last` column use the original `| id | ... ISO time ... |` shape, and a fenced `json` block `{"jobs":{"<id>":{"lastEvidenceAt":"<ISO>"}}}` is also read. For the Codex fleet register, the checker reads the Perth edition timestamp in the publisher's complete JOSA-770 **Overview**. A recent launch, partial edition, or document edit time cannot close its stale issue.
 
-A job with no recorded evidence counts as stale unless its fixed `firstEvidenceDueAt` is still in the future. While awaiting first evidence, the checker leaves any existing alert open and lists the deadline in **Automation freshness**.
+A job with its own check, or one that has reported before, counts as stale when no evidence is found, unless its fixed `firstEvidenceDueAt` is still in the future. While awaiting first evidence, the checker leaves any existing alert open and lists the deadline in **Automation freshness**.
 
 Refresh Local Chats runs every four hours. The checker uses the server timestamp of the scheduled receipt posted by the responsible account on JOSA-722. This measures run reporting. JOSA-722 tracks Work, ChatGPT and Dot outcomes. If Paperclip cannot read the receipts, the checker holds this job's alert state and continues checking the other jobs.
 

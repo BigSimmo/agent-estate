@@ -36,7 +36,7 @@ test('a clean census is fresh and supplies run evidence for listed jobs', async 
 
 test('a failed run in the census counts as failed, and an unknown result as no evidence', async () => {
   assert.equal((await check({ text: body(census([row('gha-r-a', { lastResult: 'failed' })])) })).state['gha-r-a'], 'failed');
-  assert.equal((await check({ text: body(census([row('gha-r-a', { lastResult: 'unknown' })])) })).state['gha-r-a'], 'stale');
+  assert.equal((await check({ text: body(census([row('gha-r-a', { lastResult: 'unknown' })])) })).state['gha-r-a'], 'never-reported');
 });
 
 test('a start never clears the failure of that same run, and its alert stays open', async () => {
