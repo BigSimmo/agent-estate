@@ -50,6 +50,7 @@ async function assertDisposition(t, { title, description, summary, comments = []
   const { requests, port } = await loopback(t, ({ method, path, body }) => {
     if (method === 'GET' && path === route) return board;
     if (method === 'GET' && path === `${route}/comments`) return comments;
+    if (method === 'GET' && path === `/api/companies/${issue.companyId}/issues`) return [];
     if (method === 'GET' && ['children', 'interactions', 'approvals'].some(p => path === `${route}/${p}`)) return [];
     if (method === 'PATCH' && path === route) {
       board = { ...board, status: body.status, statusVersion: board.statusVersion + 1,

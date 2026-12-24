@@ -41,6 +41,8 @@ for f in paperclip-sweeper.mjs paperclip-automation-checker.mjs paperclip-b10-ga
 done
 ```
 
+**Later versions need one more file.** This table is for the version named above. Since 23 December 2026 `paperclip-phi.mjs` also imports `filter-switches.mjs`: install that first, or the sweeper will not start. Take the current list from `README.md`.
+
 Compare each line with the table. Anything different, or `MISSING`, must be copied in the same step.
 
 ## Get a dry-run count (writes nothing)

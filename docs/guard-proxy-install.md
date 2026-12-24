@@ -1,6 +1,6 @@
 # Guard proxy: install, check, undo
 
-Use this for every change to `vm/services/paperclip-guard-proxy.mjs` or a file it imports (`paperclip-phi.mjs`,
+Use this for every change to `vm/services/paperclip-guard-proxy.mjs` or a file it imports (`paperclip-phi.mjs`, `filter-switches.mjs`,
 `paperclip-ops-common.mjs`, `paperclip-me-cache.mjs`, `paperclip-upload-scan.mjs`, `paperclip-pdf-parser.mjs`,
 `vendor/`). Install every imported file the change needs before the restart: the proxy will not start if one is missing.
 Before restarting, check the staged copy loads: `node -e "import('/opt/paperclip/services/paperclip-guard-proxy.mjs')"` must exit without an error.

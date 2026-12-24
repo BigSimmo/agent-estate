@@ -39,6 +39,7 @@ function board(t, issue) {
       let result;
       if (method === 'GET' && path === route) result = state;
       else if (method === 'GET' && ['/comments', '/children', '/approvals', '/interactions', '/activity'].some(tail => path === route + tail)) result = [];
+      else if (method === 'GET' && path === `/api/companies/${issue.companyId}/issues` && url.searchParams.get('parentIds') === issue.id) result = [];
       else if (method === 'PATCH' && path === route) {
         assert.equal(options.headers['X-Paperclip-Run-Id'], run);
         patches.push(payload.status);
