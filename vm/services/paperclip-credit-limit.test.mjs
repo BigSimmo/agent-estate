@@ -4,6 +4,7 @@ import { mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
+import { fileURLToPath } from 'node:url';
 import { creditConfig, loadState, readBalance, runOnce } from './paperclip-credit-limit.mjs';
 
 const MIDDAY = Date.parse('2026-12-25T04:00:00Z'); // noon in Perth
@@ -222,8 +223,8 @@ test('a damaged state file stops the job instead of starting the day again', asy
 });
 
 test('the balance reader takes one credit balance and refuses anything else', () => {
-  const file = new URL('../worker/adapters/openclaw-credit-balance.py', import.meta.url).pathname;
-  const read = (payload) => execFileSync('python3', ['-c', `import importlib.util as u, json, sys
+  const file = fileURLToPath(new URL('../worker/adapters/openclaw-credit-balance.py', import.meta.url));
+  const read = (payload) => execFileSync('python', ['-c', `import importlib.util as u, json, sys
 s = u.spec_from_file_location("r", sys.argv[1]); m = u.module_from_spec(s); s.loader.exec_module(m)
 try: print(m.credits_from(json.loads(sys.argv[2])))
 except ValueError: print("refused")`, file, JSON.stringify(payload)], { encoding: 'utf8' }).trim();
