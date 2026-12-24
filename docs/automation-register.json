@@ -691,6 +691,25 @@
       "status": "paused",
       "undo": "Timer not installed; once installed, disable paperclip-schedule-list.timer and set this record to paused",
       "source": "vm/services/paperclip-schedule-list.timer"
+    },
+    {
+      "id": "weekly-shared-memory-check",
+      "aliases": [
+        "claude-routine-trig_01krinf94kgjapztys6tzdbj"
+      ],
+      "owner": "claude",
+      "host": "claude-routine",
+      "schedule": {
+        "cron": "13 9 * * 1",
+        "tz": "Australia/Perth"
+      },
+      "purpose": "Read-only weekly recall check of shared memory rules through the Supermemory connector; no new cost; reports only on failure",
+      "maxGapMinutes": 11520,
+      "firstEvidenceDueAt": "2026-12-28T12:00:00+08:00",
+      "evidence": "Claude scheduled task last run read by the cloud schedule census; a passing run posts nothing",
+      "status": "active",
+      "undo": "Delete the Claude scheduled task, then set this record to retired",
+      "source": "ai-rules scripts/memory_recall_test.py"
     }
   ],
   "known": {
