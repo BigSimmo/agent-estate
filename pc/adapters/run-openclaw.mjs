@@ -121,6 +121,23 @@ function reportsIssueBlockedLine(reply, issueIdentifier) {
     });
 }
 
+// The brief asks for "Status: done" as the first line and [PROOF] lines at the end. A reply that gives both has said how
+// it ended, so an obstacle it met and got past ("the download timed out, so I used the mirror") is not a block. Any
+// second status line, stated inability, doubt or leftover work falls through to the wording checks below, and
+// Paperclip still needs its own proof before it closes the task.
+const LEFTOVER_LINE_RE = /^[\s*_`#-]*(?:remaining|not done|still to do|outstanding|blocked|blockers?|failed)\b[\s*_`]*:(?!\s*(?:none|nothing|no|n\/a|0)\b)/im;
+const STILL_BLOCKED_RE = /\b(?:is|are|still|currently|remains?)\s+(?:blocked|failing)\b/i;
+function statesFinishedWithProof(text, issueIdentifier) {
+  const lines = text.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
+  const statusLines = lines.filter((line) => /^[\s*_`#-]*status[*_`]*\s*:/i.test(line));
+  const proofs = lines.filter((line) => line.startsWith("[PROOF]"));
+  return statusLines.length === 1 && statusLines[0] === lines[0] &&
+    /^[*_`#\s-]*status[*_`]*\s*:[\s*_`]*done[\s*_`.]*$/i.test(lines[0]) &&
+    proofs.length > 0 && proofs.every((line) => /\bcommand=\S.*\bexit_code=0\b/.test(line)) &&
+    !reportsIssueBlockedLine(text, issueIdentifier) && !STILL_BLOCKED_RE.test(text) &&
+    !LEFTOVER_LINE_RE.test(text) && !REFUSAL_OR_INABILITY_RE.test(text) && !UNCERTAIN_OR_INCOMPLETE_RE.test(text);
+}
+
 /**
  * Classify an OpenClaw assistant reply into "done", "blocked", "needs_input", "incomplete", or "empty".
  */
@@ -142,6 +159,8 @@ export function classifyOpenClawReply(reply, issueIdentifier = "") {
     }
   }
 
+  if (statesFinishedWithProof(text, issueIdentifier)) return "done";
+
   if (reportsIssueBlockedLine(text, issueIdentifier) || EXPLICIT_BLOCKED_RE.test(text) || REFUSAL_OR_INABILITY_RE.test(text)) {
     return "blocked";
   }
@@ -152,7 +171,7 @@ export function classifyOpenClawReply(reply, issueIdentifier = "") {
   if (CLARIFICATION_RE.test(text) || hasQuestionLine(text)) {
     return "needs_input";
   }
-  if (UNCERTAIN_OR_INCOMPLETE_RE.test(text)) {
+  if (UNCERTAIN_OR_INCOMPLETE_RE.test(text) || LEFTOVER_LINE_RE.test(text) || STILL_BLOCKED_RE.test(text)) {
     return "incomplete";
   }
   return "done";
