@@ -66,9 +66,16 @@ export function parseStrictIsoTimestampMs(value) {
 }
 
 /** Returns { active, reason, since } for the cloud ESTOP marker. Unreadable marker => active (fail closed). */
+export const releasingFile = (file) => `${file}.releasing`;
+
 export function readEstop(file = estopFile()) {
   try {
-    if (!existsSync(file)) return { active: false, reason: null, since: null };
+    if (!existsSync(file)) {
+      // The hub relay moves its marker here on the way to clearing it. Until it finishes, everyone is still stopped, also if
+      // it dies half-way. The second look covers a marker being put back between the first two.
+      if (existsSync(releasingFile(file)) || existsSync(file)) return { active: true, reason: 'estop_releasing', since: null };
+      return { active: false, reason: null, since: null };
+    }
     let reason = 'estop';
     let since = null;
     let expiresMs = null;

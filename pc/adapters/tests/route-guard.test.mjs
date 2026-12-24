@@ -217,6 +217,21 @@ test("cloud checkFreezeMarker honours an expired JSON ESTOP marker and fails clo
 });
 
 // Cross-platform (runs on win32 too): strict ISO-8601 parsing prevents V8 Date.parse fail-open bugs.
+test("cloud checkFreezeMarker treats an ESTOP.releasing marker as a stop", { skip: process.platform === "win32" }, () => {
+  const dir = mkdtempSync(path.join(tmpdir(), "freeze-releasing-"));
+  try {
+    const estop = path.join(dir, "ESTOP");
+    const env = { PAPERCLIP_ESTOP_FILE: estop };
+    assert.equal(checkFreezeMarker({ freezeDir: dir, env }).frozen, false);
+    writeFileSync(`${estop}.releasing`, JSON.stringify({ by: "hub-relay" }));
+    assert.equal(checkFreezeMarker({ freezeDir: dir, env }).frozen, true, "mid-move marker => stop");
+    writeFileSync(`${estop}.releasing`, JSON.stringify({ by: "hub-relay", expires_at: "2000-01-01T00:00:00.000Z" }));
+    assert.equal(checkFreezeMarker({ freezeDir: dir, env }).frozen, true, "expiry on a releasing marker does not lift it");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test("parseStrictIsoTimestampMs, cloudEstopExpired, and cloudStopHoldExpired fail closed on non-ISO or invalid timestamps", () => {
   const now = Date.parse("2026-12-22T01:40:00Z");
   const badValues = [

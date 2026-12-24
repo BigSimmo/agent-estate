@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -127,7 +127,7 @@ test('run: a past expiry gives a permanent stop', async (t) => {
 test('run: hub clear moves a hub-relay marker aside and keeps the evidence', async (t) => {
   const { dir, file } = tmp(t);
   await run(file, jsonResponse(stoppedHub));
-  const r = await run(file, jsonResponse({ ...clearHub, server_time: new Date(NOW + 60_000).toISOString() }), { nowMs: NOW + 60_000 });
+  const r = await run(file, jsonResponse({ ...clearHub, server_time: new Date(NOW + 60_000).toISOString() }), { nowMs: NOW + 60_000, clearAfterStopMs: 0 });
   assert.deepEqual([r.action, r.applied], ['clear', true]);
   assert.equal(existsSync(file), false);
   const kept = readdirSync(dir).filter((n) => n.startsWith('ESTOP.cleared-'));
@@ -319,9 +319,10 @@ test('run: the default stops the VM at ten minutes and clears on a fresh healthy
   const stopped = await run(file, down, { nowMs: NOW + 600_000 });
   assert.deepEqual([stopped.action, stopped.reason, stopped.applied], ['stop', 'hub-unreachable', true]);
   assert.equal(readEstop(file).active, true);
+  utimesSync(file, new Date(NOW + 600_000), new Date(NOW + 600_000));
   const recoveredAt = NOW + 660_000;
   const healthy = { ...clearHub, server_time: new Date(recoveredAt).toISOString() };
-  assert.equal((await run(file, jsonResponse(healthy), { nowMs: recoveredAt })).action, 'clear');
+  assert.equal((await run(file, jsonResponse(healthy), { nowMs: recoveredAt, clearAfterStopMs: 0 })).action, 'clear');
   assert.equal(readEstop(file).active, false);
   assert.equal((await run(file, down, { nowMs: recoveredAt + 60_000 })).action, 'none');
 });
@@ -348,7 +349,8 @@ test('run: optional fail-closed writes ESTOP after N minutes and a later hub cle
   const marker = JSON.parse(readFileSync(file, 'utf8'));
   assert.equal(marker.by, 'hub-relay');
   assert.equal(marker.reason, 'hub-unreachable');
-  const cleared = await relayOnce({ env, file, nowMs: NOW + 6 * 60_000, fetchImpl: jsonResponse({ ...clearHub, server_time: new Date(NOW + 6 * 60_000).toISOString() }) });
+  utimesSync(file, new Date(NOW + 5 * 60_000), new Date(NOW + 5 * 60_000));
+  const cleared = await relayOnce({ env, file, nowMs: NOW + 6 * 60_000, clearAfterStopMs: 0, fetchImpl: jsonResponse({ ...clearHub, server_time: new Date(NOW + 6 * 60_000).toISOString() }) });
   assert.deepEqual([cleared.action, cleared.applied], ['clear', true]);
   assert.equal(existsSync(file), false);
   assert.equal(readdirSync(dir).some((n) => n.startsWith('ESTOP.cleared-')), true);
@@ -511,13 +513,32 @@ test('agent stops: either global stop wins, corrupt listings block everyone, loc
 test('agent stops: guard hold keeps the relay marker until all remaining targets are paused', async t => {
   const f = agentFixture(t);
   f.public = stoppedHub;
+  f.pauseStatus = 423;
   await f.poll();
-  f.public = clearHub;
-  assert.equal((await f.poll()).reason, 'agent_pause_held_by_estop');
+  f.public = { ...clearHub, server_time: new Date(NOW + 90_000).toISOString() };
+  f.full = { ...f.full, server_time: new Date(NOW + 90_000).toISOString() };
+  assert.equal((await f.poll({ nowMs: NOW + 90_000 })).reason, 'agent_pause_held_by_estop');
   assert.equal(readEstop(f.file).active, true);
-  assert.equal(f.calls.some(([method]) => method === 'POST'), false);
+  f.pauseStatus = 200;
   f.roster[0].status = 'paused';
-  assert.equal((await f.poll()).action, 'clear');
+  assert.equal((await f.poll({ nowMs: NOW + 90_000 })).action, 'clear');
+});
+
+test('release: holds clear until CLEAR_AFTER_STOP_MS elapses after last stop', async (t) => {
+  const { file } = tmp(t);
+  await run(file, jsonResponse(stoppedHub));
+  const early = await run(file, jsonResponse({ ...clearHub, server_time: new Date(NOW + 60_000).toISOString() }), { nowMs: NOW + 60_000 });
+  assert.deepEqual([early.action, early.reason, early.applied], ['none', 'clear_too_early', false]);
+  assert.equal(readEstop(file).active, true);
+  const ready = await run(file, jsonResponse({ ...clearHub, server_time: new Date(NOW + 90_000).toISOString() }), { nowMs: NOW + 90_000 });
+  assert.deepEqual([ready.action, ready.applied], ['clear', true]);
+  assert.equal(readEstop(file).active, false);
+});
+
+test('readEstop: treats an orphaned .releasing marker as active fail-closed', (t) => {
+  const { file } = tmp(t);
+  writeFileSync(`${file}.releasing`, JSON.stringify({ by: 'hub-relay', reason: 'hub-estop' }));
+  assert.deepEqual(readEstop(file), { active: true, reason: 'estop_releasing', since: null });
 });
 
 test('agent stops: private poll outages count toward the default ten minutes and stale data cannot clear', async t => {

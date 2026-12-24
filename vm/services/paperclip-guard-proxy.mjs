@@ -2,6 +2,7 @@
 // Paperclip State-Aware Guard Proxy (127.0.0.1:3101 -> 127.0.0.1:3100)
 // Node 24 ESM, zero external npm dependencies.
 
+import { readFileSync } from 'node:fs';
 import http from 'node:http';
 import { createHmac, timingSafeEqual } from 'node:crypto';
 import { pathToFileURL } from 'node:url';
@@ -584,6 +585,12 @@ function forwardToUpstream(req, rawBody, res, opts, onWritten) {
   upReq.end();
 }
 
+// True under an active stop that the hub relay does not own, or whose owner cannot be read.
+function stoppedByOther(file) {
+  if (!readEstop(file).active) return false;
+  try { return JSON.parse(readFileSync(file, 'utf8')).by !== 'hub-relay'; } catch { return readEstop(file).active; }
+}
+
 // Separate listener, never a role or header on the HTTP proxy. systemd owns the
 // socket and grants its group to the relay unit only. Never forward client input.
 export function createEstopRelayServer({
@@ -604,8 +611,10 @@ export function createEstopRelayServer({
     const rosterPath = `/api/companies/${company}/agents`;
     const read = req.method === 'GET' && req.url === rosterPath;
     const route = matchOperatorRoute(req.method, req.url);
+    // Pause is the one write here. During ESTOP it is allowed only under the relay's own stop, so the relay can
+    // finish individual stops before it lifts that one. Under any other stop it is refused.
     if (!read && route?.action !== 'pause_agent') return refuse(403, 'forbidden_relay_route');
-    if (!read && readEstop(file).active) return refuse(423);
+    if (!read && stoppedByOther(file)) return refuse(423);
     const signal = AbortSignal.timeout(4_500);
     const headers = { authorization: `Bearer ${key}` };
     try {
@@ -617,7 +626,7 @@ export function createEstopRelayServer({
       const matches = rows.filter(row => row?.id === route.targetId);
       if (matches.length !== 1) return refuse(403, 'unknown_relay_target');
       if (matches[0].status === 'paused') return sendJson(res, 200, { ok: true });
-      if (readEstop(file).active) return refuse(423);
+      if (stoppedByOther(file)) return refuse(423);
       const audit = `[paperclip-guard-proxy] operator pause_agent ${route.targetId} by hub-estop-relay`;
       console.log(`${audit}: sending`);
       const result = await upstreamRequest(DEFAULT_UPSTREAM_HOST, upstreamPort, 'POST', `/api/agents/${route.targetId}/pause`,

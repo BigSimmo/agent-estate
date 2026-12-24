@@ -349,6 +349,11 @@ export function checkFreezeMarker({ freezeDir = null, env = process.env, nowMs =
     // sidecar and guard already treat as over). Unreadable, unparsable or no/invalid expiry => stop (fail closed).
     // HERMES_FREEZE_DIR / PAPERCLIP_ESTOP_FILE point at it.
     const cloudEstop = String(envMap.PAPERCLIP_ESTOP_FILE ?? "").trim() || estopPath;
+    // The hub relay moves the marker to "<file>.releasing" while it refreshes or lifts a stop. readEstop treats that
+    // name as a stop, so this reader does too, whatever the marker says about expiry.
+    if (existsSync(`${cloudEstop}.releasing`)) {
+      return { frozen: true, reason: "estop_freeze_active", detail: "cloud ESTOP marker being released" };
+    }
     try {
       if (existsSync(cloudEstop) && !cloudEstopExpired(cloudEstop, nowMs)) {
         return { frozen: true, reason: "estop_freeze_active", detail: "cloud ESTOP marker present" };
