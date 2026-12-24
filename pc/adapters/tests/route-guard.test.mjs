@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import http from "node:http";
 import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import {
@@ -158,6 +158,51 @@ test("parseRouteEnvelope supports env, X-Hermes-* headers, and Paperclip-wrapped
   assert.equal(fromPrompt.correlationId, "corr_prm111122223333");
   assert.equal(fromPrompt.hops, 1);
   assert.deepEqual(fromPrompt.visited, ["hermes-cloud"]);
+});
+
+test("a stop file that can't be read is a stop, and only one that is certainly missing is not", { skip: process.platform === "win32" }, () => {
+  withTempFreezeDir((dir) => {
+    const look = (env = {}, freezeDir = dir) => checkFreezeMarker({ freezeDir, env });
+    const estop = path.join(dir, "ESTOP");
+    const stateDir = path.join(dir, "scripts", "state");
+    mkdirSync(stateDir, { recursive: true });
+    const hold = path.join(stateDir, "stop-all-agents.json");
+    assert.equal(look().frozen, false);
+    assert.equal(look({ PAPERCLIP_ESTOP_FILE: path.join(dir, "no-such-folder", "ESTOP") }).frozen, false);
+    for (const [file, reason] of [[estop, "estop_freeze_active"], [`${estop}.releasing`, "estop_freeze_active"], [hold, "stop_all_agents_freeze_active"]]) {
+      symlinkSync(path.join(dir, "gone"), file); // broken link
+      assert.deepEqual([look().frozen, look().reason], [true, reason], file);
+      rmSync(file);
+      symlinkSync(file, file); // a link to itself: there, but it can't be opened
+      assert.deepEqual([look().frozen, look().reason], [true, reason], file);
+      rmSync(file);
+    }
+    const ended = JSON.stringify({ reason: "made-up", expires_at: "2020-01-01T00:00:00Z" });
+    writeFileSync(estop, ended);
+    assert.equal(look().frozen, false); // a timed stop still ends
+    rmSync(estop);
+    writeFileSync(path.join(dir, "ended"), ended);
+    symlinkSync(path.join(dir, "ended"), estop);
+    assert.equal(look().frozen, true); // a link can't say that a stop has ended
+    rmSync(estop);
+    assert.equal(look().frozen, false);
+    writeFileSync(path.join(dir, "blocked"), ""); // a folder that can't be entered
+    assert.equal(look({ PAPERCLIP_ESTOP_FILE: path.join(dir, "blocked", "ESTOP") }).frozen, true);
+    rmSync(path.join(dir, "scripts"), { recursive: true });
+    writeFileSync(path.join(dir, "scripts"), "");
+    assert.equal(look().reason, "stop_all_agents_freeze_active");
+    rmSync(path.join(dir, "scripts"));
+    const link = path.join(dir, "link"); // the folder is a link: fine while it works, a stop once it is broken
+    symlinkSync(dir, link);
+    for (const inside of [["ESTOP"], ["not-made", "ESTOP"]]) {
+      assert.equal(look({ PAPERCLIP_ESTOP_FILE: path.join(link, ...inside) }).frozen, false);
+    }
+    rmSync(link);
+    symlinkSync(path.join(dir, "gone"), link);
+    for (const inside of [["ESTOP"], ["not-made", "ESTOP"]]) {
+      assert.equal(look({ PAPERCLIP_ESTOP_FILE: path.join(link, ...inside) }).frozen, true);
+    }
+  });
 });
 
 test("checkFreezeMarker blocks on ESTOP and active stop-all-agents.json and ignores expired hold", () => {
