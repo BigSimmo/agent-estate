@@ -75,3 +75,11 @@ Limits: it stops while the emergency stop is on, and it does not see the older s
 Each new OpenClaw job checks that OpenClaw's safety guards are loaded and saves the result, then runs whatever the answer. The sweeper reads that file and sends one Telegram message when a guard is missing and one when all are loaded again. "Could not confirm" (OpenClaw slow or unreachable) is sent only if it lasts for a second check or 15 minutes. Messages wait for quiet hours to end.
 
 The file is `/var/lib/paperclip-worker/openclaw-guards.json`. To move it, set `PAPERCLIP_OPENCLAW_GUARDS_FILE` to the same path for the cloud worker and the sweeper; the sweeper's account must be able to read it. If it can't, the sweeper's log line says so under `openclawGuards`. Turn the alert off with `PAPERCLIP_OPENCLAW_GUARD_ALERT=off`.
+
+## Closing alert tasks the hub opened
+
+The hub may open a Paperclip task for an alert but not close it, because its key has no run. So the hub publishes a read-only list of cleared alerts at `/api/alerts/cleared`, and the sweeper closes those tasks (`vm/services/paperclip-hub-cleared-alerts.mjs`).
+
+- Off unless the sweeper has `EDGE_HUB_TOKEN_FILE`, the hub key the emergency stop relay already uses. `PAPERCLIP_HUB_CLEARED_ALERTS` is `report` (default, lists only), `on` or `off`.
+- It covers silent or failed agents and watched services only, and closes a task only if the list is under 15 minutes old, the alert has been clear for 20 minutes, the task ends with the hub's own mark for that alert, nothing is running on it, no person has changed its status since, and it isn't clinical, in review or waiting on a person. At most 10 a pass. Any doubt leaves it open.
+- Undo: set `PAPERCLIP_HUB_CLEARED_ALERTS=off`. A task closed wrongly can be reopened.
