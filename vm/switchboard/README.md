@@ -1,6 +1,6 @@
 # Switchboard PC host
 
-From the repository root run `node --test vm/switchboard/*.test.mjs` and `python -B vm/switchboard/test_hermes_answer.py`. The tests use synthetic agents and transports.
+From the repository root run `node --test vm/switchboard/*.test.mjs` `python -B vm/switchboard/test_hermes_answer.py` and `python -B vm/switchboard/test_hermes_cloud.py`. The tests use synthetic agents and transports.
 
 ## 9-agent PC host roster (fail-closed wake policy)
 
@@ -15,7 +15,7 @@ Only agents with a verified, isolated, tool-free, stateless wake recipe are allo
 - `codex` — **SAFE (text only):** answers through the same stateless Codex transport as `hermes-local` (`hermes-answer.py`, `tools=[]`, `store=False`). It never runs the `codex` CLI, so it has no shell or exec tools. Needs one live check on the PC before the trial.
 - `dot` — **BLOCKED (fail closed):** no local Dot CLI or isolated wake transport on this account.
 - `grok-bot` — **SAFE (text only, needs a key):** a stateless xAI API call (`api-answer.mjs xai`), with the same limits as antigravity and the `xai.key` file. Replies are labelled `[Grok Bot, answered by the xAI Grok API, text only]`. It never runs `grok.exe`, which failed its PC test on 24 Dec 2026 because MCP servers and session saving can't be turned off.
-- `hermes-cloud` — **SAFE (text only):** answers on Hermes Cloud itself, with its own install and login, through the PC's existing SSH login over Tailscale (`hermes-cloud-ssh.mjs`). The PC sends the pinned `hermes-answer.py` and `hermes-cloud-answer.py` with each question. They run once in memory with `tools=[]` and `store=False`, and nothing is installed or written on the server. If the PC goes away mid-answer, the server ends the run within 65 seconds. No label is needed, because the model and login are its own. See [HERMES-CLOUD-ROUTE.md](HERMES-CLOUD-ROUTE.md).
+- `hermes-cloud` — **SAFE (text only):** answers on Hermes Cloud itself, with its own install and login, through the PC's existing SSH login over Tailscale (`hermes-cloud-ssh.mjs`). The PC sends the pinned `hermes-answer.py` and `hermes-cloud-answer.py` with each question. They run once in memory with `tools=[]` and `store=False`, and nothing is installed or written on the server. If the PC goes away mid-answer, the server ends the run within 65 seconds. The login is its own, but the model is fixed by `hermes-answer.py`, so replies are labelled `[Hermes Cloud, answered by gpt-6.2-sol on its own login, text only]`. Checked live from the PC on 24 Dec 2026. See [HERMES-CLOUD-ROUTE.md](HERMES-CLOUD-ROUTE.md).
 - `openclaw-local` — **SAFE (text only):** `openclaw.cmd` wraps the hosted OpenClaw Cloud gateway, so it answers through the `openclaw-cloud` recipe. Replies are labelled `[OpenClaw Local, answered by OpenClaw Cloud, text only]`, and a stop on `openclaw` or `openclaw-cloud` also stops it.
 
 PC tests for `codex` and the failed `claude-cli` CLI test: [PC-WAKE-TESTS.md](PC-WAKE-TESTS.md). The API spending caps are in `PROVIDERS` in `api-answer.mjs`. A crashed run can leave a `.lock` file in `%LOCALAPPDATA%\switchboard\spend`, which makes later calls refuse as limited until it is deleted.

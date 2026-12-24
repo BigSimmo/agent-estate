@@ -94,6 +94,8 @@ export function isAgentId(id) {
 
 // An agent answered by another agent's model says so in every reply, so codex never passes for the full Codex agent.
 export const ANSWER_LABELS = Object.freeze({
+  // Its own server and login, but always hermes-answer.py's model, whatever its full agent is set to use.
+  'hermes-cloud': '[Hermes Cloud, answered by gpt-6.2-sol on its own login, text only] ',
   codex: '[Codex, answered by the Hermes model, text only] ',
   'openclaw-local': '[OpenClaw Local, answered by OpenClaw Cloud, text only] ',
   antigravity: '[Antigravity, answered by the Gemini API, text only] ',

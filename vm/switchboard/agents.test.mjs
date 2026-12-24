@@ -226,7 +226,7 @@ test('claude-answer.mjs stays fail-closed by default and validates isolation fla
 test('codex uses the hermes recipe and is killed as a local process, never as a gateway run', () => {
   assert.equal(wakeRecipe('codex'), 'hermes')
   assert.equal(wakeRecipe('hermes-cloud'), 'hermes-cloud')
-  assert.equal(answerLabel('hermes-cloud'), '', 'its own model and login need no label')
+  assert.match(answerLabel('hermes-cloud'), /gpt-6\.2-sol on its own login, text only/)
   assert.equal(wakeRecipe('openclaw-local'), 'openclaw')
   assert.equal(wakeRecipe('antigravity'), 'gemini')
   assert.equal(wakeRecipe('grok-bot'), 'xai')
