@@ -105,7 +105,7 @@ def normalize_event(raw: Dict[str, Any], default_ts: float = 0.0) -> Dict[str, A
     if ts_selected is None:
         ts_f = _require_finite_number(default_ts, "default_ts")
     else:
-        ts_f = _require_finite_number(ts_selected, "timestamp")
+        ts_f = _require_finite_number(ts_selected, "timestamp", min_value=0.0)
 
     etype = str(raw.get("event_type") or raw.get("type") or "heartbeat").lower().strip()
     tin = _require_finite_number(raw["tokens_in"], "tokens_in", min_value=0.0) if ("tokens_in" in raw and raw["tokens_in"] is not None) else 0.0
@@ -292,7 +292,7 @@ def _windows_to_events(windows: Sequence[Dict[str, Any]], bucket_sec: float = 60
         if not isinstance(w, dict):
             raise ValueError("Trace window must be an object")
         if "t_sec" in w and w["t_sec"] is not None:
-            t_end = _require_finite_number(w["t_sec"], "window.t_sec")
+            t_end = _require_finite_number(w["t_sec"], "window.t_sec", min_value=0.0)
         else:
             t_end = float((idx + 1) * bucket_f)
         raw_calls = _require_nonneg_int(w.get("tool_calls"), "window.tool_calls")
@@ -428,7 +428,7 @@ def featurize_trace(trace: Dict[str, Any], tick_step_sec: float = 30.0) -> Tuple
 
     events.sort(key=lambda e: e["ts_sec"])
     if not events:
-        return ([0.0], [[0.0] * len(FEATURE_NAMES)])
+        raise ValueError("Trace 'events' or 'windows' list is empty")
     start = events[0]["ts_sec"]
     end = events[-1]["ts_sec"]
     ticks: List[float] = []

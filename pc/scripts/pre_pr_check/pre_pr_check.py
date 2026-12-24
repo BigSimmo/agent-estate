@@ -5,13 +5,15 @@ from functools import lru_cache
 import importlib.util
 import json
 import math
+import os
 from pathlib import Path
 import re
 import shlex
 import sys
 
 HERE = Path(__file__).resolve().parent
-RULES = Path(r"C:\Users\joshs\ai-rules")
+RULES = Path(os.environ.get("AI_RULES_DIR") or next(
+    (p for p in [HERE.parents[2].parent / "ai-rules"] if p.is_dir()), r"C:\Users\joshs\ai-rules"))
 CONFIG = HERE.parents[2] / "tools/guard-review/guard-review.config.json"
 DOC = re.compile(r"\.(md|mdx|rst|txt|adoc)$", re.I)
 TEST = re.compile(r"(^|/)test_[^/]+|[._-](test|spec|tests)\.[^/]+$", re.I)
@@ -76,10 +78,22 @@ def parse_diff(diff, supplied):
     hunks = defaultdict(list)
     block = None
     path = None
-    added = removed = 0
+    added = removed = old_left = new_left = 0
     lines = diff.splitlines()
     for index, line in enumerate(lines):
+        # Lines still owed to the current hunk are content, whatever they look like.
+        sign = line[:1] or " "
+        in_old, in_new = sign in ("-", " "), sign in ("+", " ")
+        if (in_old or in_new) and old_left >= in_old and new_left >= in_new:
+            old_left -= in_old
+            new_left -= in_new
+            if line:
+                block.append((sign, line[1:]))
+                added += sign == "+"
+                removed += sign == "-"
+            continue
         if line.startswith("diff --git "):
+            old_left = new_left = 0
             block = None
             path = None
             parts = shlex.split(line, posix=False)
@@ -95,6 +109,8 @@ def parse_diff(diff, supplied):
         elif line.startswith("@@ "):
             block = []
             hunks[path].append(block)
+            counts = re.match(r"@@ -\d+(?:,(\d+))? \+\d+(?:,(\d+))? @@", line)
+            old_left, new_left = (int(n or 1) for n in counts.groups()) if counts else (0, 0)
         elif (line.startswith("--- ") and index + 1 < len(lines) and lines[index + 1].startswith("+++ ")) or (
                 line.startswith("+++ ") and index > 0 and lines[index - 1].startswith("--- ")):
             block = None
@@ -158,7 +174,7 @@ def risk_for(path, repo):
              or has_word(low, config["ownerWordsWords"]))
     if owner:
         return "top"
-    if not explicit and (DOC.search(path) or TEST.search(path)
+    if not explicit and not low.startswith((".github/", ".githooks/")) and (DOC.search(path) or TEST.search(path)
                          or low.endswith(".json") and low.startswith(tuple(config["recordPrefixes"]))):
         return "low"
     if (low in config["topPaths"] or low.startswith(tuple(config["topPrefixes"]))

@@ -9,6 +9,10 @@ Offline pure-stdlib scorer using calibrated weights (`loop_guard_weights.json`, 
 3. `fuse_tight_error_retry_loop` (`PAUSE_CANDIDATE`) — rapid repeating identical failing tool calls.
 4. `fuse_silent_zombie_no_calls_no_wait` (`PAUSE_CANDIDATE`) — `0` tool calls, `0` edits/state changes, active token trickle, and **no** `wait_declared=True` for `>=4.5` min.
 
+## Input and output rules
+- A `trace_id` is shown as given only if it is `JOSA-<number>` or a UUID; any other text becomes a short stable hash (`id-…`).
+- Empty trace lists, empty `events`/`windows` and negative timestamps are invalid input (exit 2).
+
 ## Required `wait_declared=True` Contract (Silent Builds >4.5 min)
 Legitimate long silent waits (Colab GPU training, builds, CI waits) lasting `>4.5` min with `0` tool calls and a token trickle **must** emit either:
 - `wait_declared: true` (or `expected_wait: true`) on raw heartbeat events, **or**
