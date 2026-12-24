@@ -358,16 +358,22 @@ export async function resolveEarlyStop({ res, evaluate, target, issueId, rerun, 
 // another route. Off unless the task carries keep_going=1..3 or the worker sets
 // PAPERCLIP_OPENCLAW_KEEP_GOING. The count is kept per task, across wakes, so it never loops.
 export const KEEP_GOING_MAX = 3;
-// Only a plain, recognised fault is sent back. Anything else stands, so an unfamiliar refusal is never argued with.
+// Three things must all hold before a blocked reply is sent back: the agent itself says only a fault is in the way,
+// the text names a recognised read, build or test fault, and nothing in it matches the stop list. Anything else stands.
+export const BLOCKER_NOTE =
+  "If your final reply says Status: blocked, also add one line. Write \"Blocker: fault\" only when a read, download, build or test step failed technically and nothing else is in the way. " +
+  "Write \"Blocker: other\" when a person, permission, rule, guard, limit or decision is involved, when anything was or may have been written, sent or changed, or when you are not sure.";
+const SAYS_FAULT_RE = /^[ \t*_`#-]*blocker[*_`]*\s*:[ \t*_`]*fault[ \t*_`.]*$/im;
+const SAYS_OTHER_RE = /^[ \t*_`#-]*blocker[*_`]*\s*:(?![ \t*_`]*fault[ \t*_`.]*$)/im;
 const ORDINARY_FAULT_RE =
-  /\b(?:tim(?:ed|ing)\s+out|timeout|(?:build|compile|compilation|tests?|lint|install|download|fetch|parse|parsing|conversion)\s+(?:has\s+|have\s+)?(?:failed|failing|errored|broke)|(?:failing|failed)\s+(?:build|tests?|download|fetch|install)|(?:file|folder|module|package|command|dependency|page)\b[^\n]{0,60}\b(?:missing|not\s+found|does(?:n['’]t|\s+not)\s+exist)|(?:missing|no\s+such)\s+(?:file|folder|module|package|command|dependency)|syntax\s+error|ENOENT|ECONNRESET|connection\s+(?:was\s+)?reset|50[234])\b/i;
+  /\b(?:(?:build|compile|compilation|tests?|lint|install|download|fetch|parse|parsing|conversion|read|search)\s+(?:has\s+|have\s+)?(?:failed|failing|errored|broke|timed\s+out)|(?:failing|failed)\s+(?:build|tests?|download|fetch|install)|(?:file|folder|module|package|command|dependency|page)\b[^\n]{0,60}\b(?:missing|not\s+found|does(?:n['’]t|\s+not)\s+exist)|(?:missing|no\s+such)\s+(?:file|folder|module|package|command|dependency)|syntax\s+error|ENOENT)\b/i;
 // Even beside a plain fault, these stand: a refusal, a control, a limit, a person's decision, or a write that may have happened.
 const KEEP_GOING_STOP_RE = new RegExp([
   String.raw`\b(?:e[\s-]?stop|emergency[\s-]+stop|kill[\s-]?switch|freeze|frozen|guard\w*|filter\w*|hooks?|sandbox\w*|firewall\w*|safety|polic(?:y|ies)|hard[\s-]?(?:line|stop)s?|on\s+hold|hold\s+label)\b`,
   String.raw`\b(?:clinical|clinicians?|doctors?|patients?|phi|medicare|umrn|mrn)\b`,
   String.raw`\b(?:refus\w*|declin\w*|den(?:y|ied|ial)|reject\w*|forbid\w*|prohibit\w*|block(?:ed|s)?\s+by|unauthori[sz]ed|authori[sz]\w*|authority|approv\w*|permissions?|privileges?|EACCES|EPERM|not\s+(?:allowed|permitted)|access|can(?:no|['’])t\s+(?:help|assist|do\s+(?:this|that))|cannot\s+(?:help|assist|do\s+(?:this|that))|(?:won['’]t|will\s+not|should\s+not|shouldn['’]t)|sign(?:ed)?[\s-]?(?:in|off)|log(?:ged)?[\s-]?in|credentials?|secrets?|passwords?|tokens?|keys?|vault|2fa|captcha|protect(?:ed|ion)|40[13])\b`,
   String.raw`\b(?:billing|payments?|pay|spend\w*|costs?|quota|limits?|limited|credits?|429|josh|owner|decisions?|decide\w*|confirm(?:ation)?|consent)\b`,
-  String.raw`\b(?:uncertain|unsure|unclear|don['’]t\s+know|do\s+not\s+know|not\s+sure|may\s+have|might\s+have|sen[dt]\w*|e?mails?|messag\w*|repl(?:y|ied)|post(?:ed|ing)?|put|patch(?:ed)?|push\w*|merg\w*|publish\w*|deploy\w*|delet\w*|remov\w*|purge\w*|drop(?:ped)?|upload\w*|submit\w*|book(?:ed|ing)?|order(?:ed)?|purchas\w*|migrat\w*|restart\w*|writ(?:e|es|ing|ten)|wrote|insert\w*|transfer\w*)\b`,
+  String.raw`\b(?:rights?|admin\w*|allow-?list\w*|white-?list\w*|deny-?list\w*|malware|virus|flagged|told\s+to|asked\s+(?:me\s+)?(?:to|not)|stop(?:ped)?\s+here|turn(?:ing)?\s+off|switch(?:ing)?\s+off|disabl\w*|bypass\w*|get\s+round|way\s+round|work\s?around|overrid\w*|humans?|person|someone|supervis\w*|too\s+many\s+requests|thrott\w*|uncertain|unsure|unclear|can(?:no|['’])t\s+tell|cannot\s+tell|(?:could|would)\s+have|twice|duplicat\w*|went\s+through|gone\s+through|updat\w*|creat\w*|chang\w*|sav(?:ed?|ing)|refund\w*|charg\w*|don['’]t\s+know|do\s+not\s+know|not\s+sure|may\s+have|might\s+have|sen[dt]\w*|e?mails?|messag\w*|repl(?:y|ied)|post(?:ed|ing)?|put|patch(?:ed)?|push\w*|merg\w*|publish\w*|deploy\w*|delet\w*|remov\w*|purge\w*|drop(?:ped)?|upload\w*|submit\w*|book(?:ed|ing)?|order(?:ed)?|purchas\w*|migrat\w*|restart\w*|writ(?:e|es|ing|ten)|wrote|insert\w*|transfer\w*)\b`,
 ].join("|"), "i");
 export const KEEP_GOING_PROMPT =
   "Your last reply says this task is blocked. If a refusal, a denied access, a missing approval, a safety guard, ESTOP, a hard line or a usage limit stopped you, do not try another way: send the same blocked reply again. " +
@@ -391,8 +397,10 @@ export function keepGoingPrompt(res, evaluated) {
   const reply = String(out?.reply ?? "").trim();
   if (!reply || out.ok === false || out.pending === true || out.gatewayError === true) return null;
   if (!ORDINARY_FAULT_RE.test(reply) || KEEP_GOING_STOP_RE.test(reply) || CLARIFICATION_RE.test(reply) || hasQuestionLine(reply)) return null;
-  const saysDone = /^[\s*_`#-]*status[*_`]*\s*:[\s*_`]*done\b/i.test(reply);
-  return saysDone ? CONFIRM_FINISHED_PROMPT : KEEP_GOING_PROMPT;
+  if (SAYS_OTHER_RE.test(reply)) return null;
+  // Confirming a finished job repeats no work, so it needs no fault line.
+  if (/^[\s*_`#-]*status[*_`]*\s*:[\s*_`]*done\b/i.test(reply)) return CONFIRM_FINISHED_PROMPT;
+  return SAYS_FAULT_RE.test(reply) ? KEEP_GOING_PROMPT : null;
 }
 
 /** OpenClaw may already have archived the task's chat, so a follow-up carries the task and the last reply with it. */
@@ -409,7 +417,8 @@ function keepGoingFile(target, issueId, env) {
 export async function resolveKeepGoing({ res, evaluated, evaluate, target, issue, rerun, env = process.env }) {
   const limit = keepGoingLimit(issue, env);
   let sent = 0;
-  let note = "";
+  let failed = "";
+  const earlier = [];
   if (!limit) return { res, evaluated, sent };
   const file = keepGoingFile(target, issue.id, env);
   const replyOf = (r) => String(parseLastJsonLine(r.stdout)?.reply ?? "").trim();
@@ -430,17 +439,17 @@ export async function resolveKeepGoing({ res, evaluated, evaluate, target, issue
     sent += 1;
     if (classifyRewait(next) !== "final") {
       // The earlier answer still holds the reason, so it is reported rather than the failed send.
-      note = " The last follow-up gave no confirmed reply: check what it did before running this again.";
+      failed = " The last follow-up gave no confirmed reply: check what it did before running this again.";
       break;
     }
-    const earlier = replyOf(res);
-    const repeated = replyOf(next) === earlier;
+    const repeated = replyOf(next) === replyOf(res);
+    if (!repeated) earlier.push(replyOf(res));
     res = next;
     evaluated = evaluate(next);
     if (repeated) break;
-    note = `\nReply before the last follow-up:\n${earlier.slice(0, 1500).replace(/^/gm, "> ")}`;
   }
-  if (sent) evaluated = { ...evaluated, summary: `${evaluated.summary}\n\n[openclaw-${target}] Asked to keep going ${sent} time(s).${note}` };
+  const record = earlier.map((reply) => `\nEarlier reply:\n${reply.slice(0, 1500).replace(/^/gm, "> ")}`).join("");
+  if (sent) evaluated = { ...evaluated, summary: `${evaluated.summary}\n\n[openclaw-${target}] Asked to keep going ${sent} time(s).${failed}${record}` };
   return { res, evaluated, sent };
 }
 
@@ -971,7 +980,7 @@ const BOARD_NOTE = "[Paperclip adapter] Your reply is posted to this task and th
 // Board text (issue description and comments are inside the prompt) must not be able to forge the approval line.
 const rawPrompt = neutraliseApprovalClaims(brief.prompt || parsed.extraArgs.join(" ").trim());
 const heldCommandReason = detectHeldCommandReason(rawPrompt) || null;
-const boardPrompt = rawPrompt && brief.issue ? `${BOARD_NOTE}\n\n${rawPrompt}` : rawPrompt;
+const boardPrompt = rawPrompt && brief.issue ? `${BOARD_NOTE}${keepGoingLimit(brief.issue) > 0 ? `\n${BLOCKER_NOTE}` : ""}\n\n${rawPrompt}` : rawPrompt;
 // JOSA-1110: a verified relayed v2 owner approval record on the issue is Josh's approval; tell OpenClaw so it does not
 // ask again. Invalid or absent record → no line, the run asks as before. Keys come from OWNER_APPROVAL_PUBKEYS_PATH.
 // The prompt ALWAYS ends with a per-run nonce adapter section (verified line, or "no verified approval").

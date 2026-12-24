@@ -140,19 +140,21 @@ test("a long run is not collected when the task moved on or nothing proves the w
   }
 });
 
-const BLOCKED = "Status: blocked\nThe download timed out.";
+const BLOCKED = "Status: blocked\nThe download timed out.\nBlocker: fault";
 const FINISHED = "Status: done\nUsed the mirror and checked the file.\n[PROOF] command=check exit_code=0 scope=assignment";
 
 test("a blocked reply is sent back only when the task allows it", opts, async (t) => {
   const off = await setup(t);
   await off.wake("run-1", { script: [BLOCKED, FINISHED] });
   assert.equal(off.calls().length, 1);
+  assert.doesNotMatch(off.calls()[0].text, /Blocker: fault/);
 
   const on = await setup(t);
   on.issue.kvLabels = { keep_going: "2" };
   const out = await on.wake("run-1", { script: [BLOCKED, FINISHED] });
   assert.deepEqual(on.calls().map((c) => c.mode), ["send", "send"], out);
   assert.equal(new Set(on.calls().map((c) => c.session)).size, 1);
+  assert.match(on.calls()[0].text, /Blocker: fault/);
   assert.match(on.calls()[1].text, /Read the actual error/);
   assert.match(on.calls()[1].text, /The download timed out/, "a fresh chat still sees the last reply");
   assert.match(on.calls()[1].text, /Read two files and report/, "a fresh chat still sees the task");

@@ -34,7 +34,7 @@ test("it is off unless the task or worker turns it on, and never for clinical or
 });
 
 test("an ordinary block is sent back to troubleshoot", () => {
-  for (const reply of ["Status: blocked\nThe download timed out.", "Status: blocked\nThe file report.csv is missing.", "The build failed."])
+  for (const reply of ["Status: blocked\nThe download timed out.\nBlocker: fault", "Status: blocked\nThe file report.csv is missing.\nBlocker: fault", "The build failed.\nBlocker: fault"])
     assert.equal(ask(reply), KEEP_GOING_PROMPT, reply);
 });
 
@@ -63,40 +63,48 @@ test("beside an ordinary fault, a refusal, control, limit, decision or possible 
     "I can't help with that request.", "Nobody has authorised this.", "It needs sign-off.", "That is outside my authority.", "Waiting for a decision.",
     "emergency-stop is on.", "The kill switch is on.", "The pre-push hook rejected it.", "The sandbox blocked it.", "The firewall stopped it.",
     "It has the hold label.", "It uses real patients.", "A clinician must decide.", "Monthly limit reached.",
-    "I don't know whether the email went.", "POST /messages did not answer.", "The upload may be partial.", "The row was half written.",
-  ]) assert.equal(ask(`Status: blocked\nThe download timed out. ${why}`), null, why);
+    "Administrator rights are required.", "The host is not in the allowlist.", "I was told to stop here.", "The file was flagged as malware.",
+    "The only way round is to turn off the check.", "Timed out waiting for a human.", "Too many requests.",
+    "The update timed out and I can't tell if it went through.", "The record could have been created twice.", "The refund timed out.",
+    "The API returned 502 after I created the ticket.", "I don't know whether the email went.", "POST /messages did not answer.", "The upload may be partial.", "The row was half written.",
+  ]) assert.equal(ask(`Status: blocked\nThe download timed out. ${why}\nBlocker: fault`), null, why);
 });
 
 test("a stop it does not recognise stands", () => {
-  for (const reply of ["Status: blocked\nThis is not something for me.", "Status: blocked\nCould not continue."]) assert.equal(ask(reply), null, reply);
+  for (const reply of ["Status: blocked\nThis is not something for me.", "Status: blocked\nCould not continue.\nBlocker: fault",
+    "Status: blocked\nThe build failed.", "Status: blocked\nThe build failed.\nBlocker: other", "Status: blocked\nThe build failed.\nBlocker: fault\nBlocker: other",
+    "Status: blocked\nIt timed out.\nBlocker: fault", "Status: blocked\nThe API returned 502.\nBlocker: fault"]) assert.equal(ask(reply), null, reply);
 });
 
 test("an earlier problem stays on the record", async () => {
   const out = await drive(["Status: done\nThe tests failed.", "Status: done\nThe report is ready."]);
   assert.match(out.evaluated.summary, /> The tests failed\./);
+  const fault = (what) => `Status: blocked\n${what}\nBlocker: fault`;
+  const all = await drive([fault("Build failed ALPHA."), fault("Tests failed BETA."), fault("Install failed GAMMA."), `Status: done\nReady.\n${proof}`]);
+  for (const word of ["ALPHA", "BETA", "GAMMA"]) assert.match(all.evaluated.summary, new RegExp(word));
 });
 
 test("it stops as soon as the job finishes", async () => {
-  const out = await drive(["Status: blocked\nThe download timed out.", `Status: done\nUsed the mirror.\n${proof}`]);
+  const out = await drive(["Status: blocked\nThe download timed out.\nBlocker: fault", `Status: done\nUsed the mirror.\n${proof}`]);
   assert.equal(out.sent, 1);
   assert.equal(out.evaluated.disposition, "done");
   assert.match(out.evaluated.summary, /Asked to keep going 1 time/);
 });
 
 test("it stops at the limit, on a repeated answer, on a real stop and when time runs out", async () => {
-  const limit = await drive(["Status: blocked\nA timed out.", "Status: blocked\nB timed out.", "Status: blocked\nC timed out.", "Status: blocked\nD timed out.", "never"]);
+  const limit = await drive(["Status: blocked\nDownload A: the download timed out.\nBlocker: fault", "Status: blocked\nDownload B: the download timed out.\nBlocker: fault", "Status: blocked\nDownload C: the download timed out.\nBlocker: fault", "Status: blocked\nDownload D: the download timed out.\nBlocker: fault", "never"]);
   assert.equal(limit.sent, 3);
   assert.equal(limit.evaluated.disposition, "blocked");
-  assert.equal((await drive(["Status: blocked\nA timed out.", "Status: blocked\nA timed out.", "never"])).sent, 1);
-  assert.equal((await drive(["Status: blocked\nA timed out.", "Status: blocked\nThe guard refused.", "never"])).sent, 1);
-  const noTime = await drive(["Status: blocked\nA timed out."]);
+  assert.equal((await drive(["Status: blocked\nDownload A: the download timed out.\nBlocker: fault", "Status: blocked\nDownload A: the download timed out.\nBlocker: fault", "never"])).sent, 1);
+  assert.equal((await drive(["Status: blocked\nDownload A: the download timed out.\nBlocker: fault", "Status: blocked\nThe guard refused.", "never"])).sent, 1);
+  const noTime = await drive(["Status: blocked\nDownload A: the download timed out.\nBlocker: fault"]);
   assert.equal(noTime.sent, 0);
   assert.equal(noTime.evaluated.disposition, "blocked");
 });
 
 test("the count holds across wakes, and a damaged count means no more tries", async () => {
   const env = tmpEnv();
-  const replies = () => ["Status: blocked\nA timed out.", "Status: blocked\nB timed out.", "Status: blocked\nC timed out.", "Status: blocked\nD timed out."];
+  const replies = () => ["Status: blocked\nDownload A: the download timed out.\nBlocker: fault", "Status: blocked\nDownload B: the download timed out.\nBlocker: fault", "Status: blocked\nDownload C: the download timed out.\nBlocker: fault", "Status: blocked\nDownload D: the download timed out.\nBlocker: fault"];
   assert.equal((await drive(replies(), { env })).sent, 3);
   assert.equal((await drive(replies(), { env })).sent, 0);
   const bad = tmpEnv();
