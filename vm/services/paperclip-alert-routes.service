@@ -7,7 +7,8 @@ Wants=network-online.target
 Type=oneshot
 EnvironmentFile=/etc/paperclip/paperclip.env
 EnvironmentFile=/etc/paperclip/notify.env
-EnvironmentFile=/etc/paperclip/alert-routes.env
+# Optional: Pushover and the outside watcher. Without this file the job uses Telegram alone and says so.
+EnvironmentFile=-/etc/paperclip/alert-routes.env
 ExecStart=/usr/bin/node /opt/paperclip/services/paperclip-alert-routes.mjs
 TimeoutStartSec=4min
 User=paperclip-auto

@@ -116,7 +116,7 @@ test('an inactive record changes nothing', async (t) => {
 
 test('only a record that opts in takes run evidence from the listing', async (t) => {
   const listed = file(t, render(listing([row('server-timer-a.timer', { lastRunAt: iso(5), lastResult: 'worked' })])));
-  for (const [extra, expected] of [[{ evidenceFrom: 'listing' }, 'fresh'], [{}, 'stale']]) {
+  for (const [extra, expected] of [[{ evidenceFrom: 'listing' }, 'fresh'], [{}, 'never-reported']]) {
     const { report } = await check(listed, { jobs: [job(), job({ id: 'a', aliases: ['server-timer-a.timer'], ...extra })] });
     assert.equal(report.results.find((r) => r.id === 'a').state, expected);
   }

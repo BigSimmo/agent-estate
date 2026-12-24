@@ -237,12 +237,46 @@ test('a disk that fills part-way through a pass repeats a message at most once',
 });
 
 test('a missing or refused watcher address is raised, not ignored', async () => {
-  const missing = rig({ env: {} });
+  const missing = rig();
   await missing.pass(NOON);
+  missing.env = {};
+  await missing.pass(NOON + 5 * MIN);
   assert.deepEqual(missing.take().map((m) => m.text), [renderMessage('watcher:1')]);
+  const wrong = rig({ env: { HEALTHCHECKS_ALERT_ROUTES_PING_URL: 'https://example.com/a' } });
+  await wrong.pass(NOON);
+  assert.deepEqual(wrong.take().map((m) => m.text), [renderMessage('watcher:1')]);
   const refused = rig({ pingUp: false });
   for (let i = 0; i < 3; i++) await refused.pass(NOON + i * 5 * MIN);
   assert.deepEqual(refused.take().map((m) => m.text), [renderMessage('watcher:1')]);
+});
+
+test('Telegram alone is enough: it says what is missing, raises no fault for it, and still carries every alert once', async () => {
+  const lines = [];
+  const alone = { pushover: undefined, log: (line) => lines.push(line) };
+  const w = rig({ env: {} });
+  const report = await w.pass(NOON, alone);
+  assert.deepEqual([report.ok, report.up, report.pinged, w.pings], [true, { telegram: true, pushover: null }, null, []]);
+  assert.match(lines[0], /^Not set up: Pushover\. Alerts go by Telegram only/);
+  assert.match(lines[1], /^Not set up: the outside watcher/);
+  for (let i = 1; i <= 3; i++) await w.pass(NOON + i * 5 * MIN, alone);
+  assert.deepEqual(w.take(), []);
+  Object.assign(w, { stop: true, data: 0.9 });
+  for (let i = 4; i <= 6; i++) await w.pass(NOON + i * 5 * MIN, alone);
+  assert.deepEqual(w.take().map((m) => [m.name, m.text]), [['telegram', renderMessage('data-disk:2')], ['telegram', renderMessage('stop:1')]]);
+  assert.equal(JSON.parse(readFileSync(w.stateFile, 'utf8')).faults.stop.sentLevel, 1, 'one route is all there is, so it counts as delivered');
+  Object.assign(w, { stop: false, data: 9 });
+  for (let i = 7; i <= 9; i++) await w.pass(NOON + i * 5 * MIN, alone);
+  assert.deepEqual(new Set(w.take().map((m) => m.text)), new Set([FIXED.stop, FIXED['data-disk']]));
+});
+
+test('Pushover that was set up and then loses its settings is a fault, and half a pair is one from the start', async () => {
+  const w = rig();
+  await w.pass(NOON);
+  for (let i = 1; i <= 2; i++) await w.pass(NOON + i * 5 * MIN, { pushover: undefined });
+  assert.deepEqual(w.take(), [{ name: 'telegram', text: renderMessage('pushover:1'), level: 'amber' }]);
+  const half = rig({ env: { ...ENV, PUSHOVER_APP_TOKEN: 'synthetic' } });
+  for (let i = 0; i < 2; i++) await half.pass(NOON + i * 5 * MIN, { pushover: undefined });
+  assert.deepEqual(half.take().map((m) => m.text), [renderMessage('pushover:1')]);
 });
 
 test('a failed daily test counts as a broken route even when the quiet check passes', async () => {
@@ -326,6 +360,7 @@ test('the loud test uses both routes', async () => {
   const route = (name) => ({ send: async (text, level) => { seen.push([name, text, level]); return true; } });
   assert.deepEqual(await loudTest({ telegram: route('t'), pushover: route('p') }), { telegram: true, pushover: true });
   assert.deepEqual(seen, [['t', LOUD_TEST_TEXT, 'now'], ['p', LOUD_TEST_TEXT, 'now']]);
+  assert.deepEqual(await loudTest({ env: {}, telegram: route('t') }), { telegram: true, pushover: null });
 });
 
 test('a damaged state file starts clean', async () => {
@@ -340,7 +375,7 @@ test('the units run every five minutes, as the service account, with a private s
   const read = (name) => readFileSync(new URL(name, import.meta.url), 'utf8');
   assert.match(read('./paperclip-alert-routes.timer'), /^OnUnitActiveSec=5min$/m);
   const service = read('./paperclip-alert-routes.service');
-  for (const line of ['User=paperclip-auto', 'StateDirectory=paperclip-alert-routes', 'ProtectSystem=strict', 'EnvironmentFile=/etc/paperclip/notify.env', 'EnvironmentFile=/etc/paperclip/alert-routes.env']) {
+  for (const line of ['User=paperclip-auto', 'StateDirectory=paperclip-alert-routes', 'ProtectSystem=strict', 'EnvironmentFile=/etc/paperclip/notify.env', 'EnvironmentFile=-/etc/paperclip/alert-routes.env']) {
     assert.ok(service.split(/\r?\n/).includes(line), line);
   }
 });

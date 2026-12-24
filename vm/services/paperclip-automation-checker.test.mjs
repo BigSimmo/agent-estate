@@ -4,7 +4,7 @@ import { textHasValidProof } from './paperclip-ops-common.mjs';
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { evaluateJobs, formatOverview, parseDirectory, parseDocKeys, runAutomationCheck, loadRegister, staleIssueTitle,
-  CANCELLED_ALERT_PAUSE_MS, COMPLETE_CHECK_MAX_AGE_MS, DEFAULT_DOC_KEYS, completeCheckOverdue, ensureHubOpen, readDirectory, resolveRegister, UNREADABLE_ALERT_MS } from './paperclip-automation-checker.mjs';
+  CANCELLED_ALERT_PAUSE_MS, CLOSED_STALE_PAUSE_MS, COMPLETE_CHECK_MAX_AGE_MS, DEFAULT_DOC_KEYS, completeCheckOverdue, ensureHubOpen, readDirectory, resolveRegister, UNREADABLE_ALERT_MS } from './paperclip-automation-checker.mjs';
 import { sweepOnce } from './paperclip-sweeper.mjs';
 
 const NOW = Date.parse('2026-12-19T03:00:00Z');
@@ -66,7 +66,7 @@ test('parseDirectory reads table rows and JSON blocks, keeping the newest', () =
 test('evaluateJobs classifies fresh, stale, never-seen, paused, retired and unmonitored', () => {
   const dir = new Map([['fresh', NOW - 10 * 60000], ['old', NOW - 300 * 60000]]);
   const by = Object.fromEntries(evaluateJobs(register, dir, NOW).map((r) => [r.id, r.state]));
-  assert.deepEqual(by, { fresh: 'fresh', old: 'stale', never: 'stale', paused: 'paused', retired: 'retired', nogap: 'unmonitored' });
+  assert.deepEqual(by, { fresh: 'fresh', old: 'stale', never: 'never-reported', paused: 'paused', retired: 'retired', nogap: 'unmonitored' });
   assert.equal(evaluateJobs(register, new Map(), NOW, { never: NOW - 1000 }).find((r) => r.id === 'never').state, 'fresh');
 });
 
@@ -161,7 +161,7 @@ test('stale recurrence reuses newest closed record; multiple live matches are he
   const live = ['todo', 'blocked'].map((status, i) => ({ id: `live${i}`, status, title: staleIssueTitle('fresh') }));
   const report = await runAutomationCheck(args({ call: f.call, issues: [...rows, ...live], dryRun: false }));
   assert.ok(f.calls.some(x => x.route === '/api/issues/old1' && x.body.status === 'todo'));
-  assert.deepEqual(report.created, ['never']);
+  assert.deepEqual(report.created, []);
   assert.ok(!f.calls.some(x => x.route.includes('/live')));
   assert.ok(report.failures.some(x => x.id === 'fresh'));
 });
@@ -177,7 +177,7 @@ test('no project, no creation', async () => {
 test('creates one issue per stale job under Agent Ops for the owner, then dedupes', async () => {
   const f = fakePaperclip({ directory: dirText });
   const r = await runAutomationCheck({ ...args({ call: f.call, issues: [] }), dryRun: false });
-  assert.deepEqual(r.created.sort(), ['never', 'old']);
+  assert.deepEqual(r.created, ['old']);
   const post = f.calls.find((c) => c.method === 'POST' && c.body.title === staleIssueTitle('old'));
   assert.equal(post.body.projectId, 'ops');
   assert.equal(post.body.assigneeAgentId, 'a1');
@@ -238,7 +238,7 @@ test('Atlas waits for its first evidence deadline and keeps existing alerts open
   const atlas = { ...reg.jobs.find((j) => j.id === id), status: 'active' };
   const due = Date.parse(atlas.firstEvidenceDueAt);
   assert.equal(due, Date.parse('2026-12-22T00:00:00Z'));
-  const monitored = { jobs: [atlas, job('fresh')] };
+  const monitored = { jobs: [atlas, job('fresh', { maxGapMinutes: 1e6 })] };
   const directory = (last) => [
     '| Source and ID | Job | Schedule | State and evidence | Last | Next |',
     '|---|---|---|---|---|---|',
@@ -255,7 +255,15 @@ test('Atlas waits for its first evidence deadline and keeps existing alerts open
   assert.match(pending.overview, /codex-weekly-atlas-review.*first evidence due/);
   assert.deepEqual([...pending.created, ...pending.updated, ...pending.closed], []);
   const overdue = await check(due, '—', []);
-  assert.ok(overdue.created.includes(id));
+  assert.deepEqual([overdue.neverReported, overdue.created], [[], [id]], 'a missed first deadline is alerted');
+  const written = fakePaperclip({ directory: directory('—') });
+  const pass = (issues, call) => runAutomationCheck({ ...args({ call, issues }), nowMs: due, register: monitored, dryRun: false });
+  await pass([], written.call);
+  const { description } = written.calls.find((c) => c.method === 'POST').body;
+  const repeat = fakePaperclip({ directory: directory('—') });
+  const kept = await pass([{ ...open[0], description }], repeat.call);
+  assert.deepEqual([kept.stale, kept.created, kept.updated, kept.closed], [[id], [], [], []], 'one open task, kept and not repeated');
+  assert.ok(!repeat.calls.some((c) => c.method === 'PATCH' || c.method === 'POST'));
   const fresh = await check(due, '2026-12-21 08:01', open);
   assert.ok(fresh.closed.includes(id));
   const later = await check(due + 8 * 24 * 60 * 60 * 1000, '2026-12-21 08:01', []);
@@ -265,7 +273,7 @@ test('Atlas waits for its first evidence deadline and keeps existing alerts open
 test('dry run and missing writer credential write nothing', async () => {
   const f = fakePaperclip({ directory: dirText });
   const r = await runAutomationCheck({ ...args({ call: f.call, issues: [] }), dryRun: true });
-  assert.deepEqual(r.created.sort(), ['never', 'old']);
+  assert.deepEqual(r.created, ['old']);
   assert.ok(r.overview.includes('Automation Overview'));
   assert.equal(f.calls.filter((c) => c.method !== 'GET').length, 0);
   const g = fakePaperclip({ directory: dirText });
@@ -291,7 +299,8 @@ test('unreadable directory is reported, not treated as every job stale', async (
 
 test('overview lists stale and unmonitored jobs', () => {
   const t = formatOverview(evaluateJobs(register, new Map([['old', NOW - 300 * 60000], ['fresh', NOW - 60000]]), NOW), NOW);
-  assert.match(t, /stale 2/);
+  assert.match(t, /stale 1 .* can't be monitored yet 1/);
+  assert.match(t, /## Can't be monitored yet\n\n.*\n\n- `never` \(codex, codex-automation\)\n\n## Unmonitored/);
   assert.match(t, /`nogap`/);
 });
 
@@ -309,7 +318,7 @@ test('sweepOnce wires the check in as a dry run without writes', async () => {
   try {
     const report = await sweepOnce({ paperclipHost: '127.0.0.1', paperclipPort: server.address().port, sidecarPort: 1, companyId: 'c',
       dryRun: true, nowMs: NOW, state: { rewakes: {} }, automationRegister: register, notify: async () => ({ sent: false }) });
-    assert.deepEqual(report.automationCheck.created.sort(), ['never', 'old']);
+    assert.deepEqual(report.automationCheck.created, ['old']);
     assert.equal(seen.filter((s) => !s.startsWith('GET')).length, 0);
   } finally { server.close(); }
 });
@@ -323,7 +332,7 @@ test('empty or unparseable directory is skipped, not a burst of stale issues', a
 
 test('new stale issues are capped per pass', async () => {
   const many = { hubIssue: 'JOSA-770', jobs: Array.from({ length: 12 }, (_, i) => job(`j${i}`)) };
-  const f = fakePaperclip({ directory: `| j0 | ${iso(500)} |` });
+  const f = fakePaperclip({ directory: many.jobs.map((j) => `| ${j.id} | ${iso(500)} |`).join('\n') });
   const r = await runAutomationCheck({ ...args({ call: f.call, issues: [] }), register: many, dryRun: false });
   assert.equal(r.created.length, 5);
   assert.ok(r.failures.some((x) => x.reason === 'create cap reached'));
@@ -447,8 +456,8 @@ test('reads every split document and matches register ids or aliases case-insens
   const gets = f.calls.filter((c) => c.method === 'GET').map((c) => c.route.split('/documents/')[1]);
   for (const key of DEFAULT_DOC_KEYS) assert.ok(gets.includes(key), `read ${key}`);
   const by = Object.fromEntries(r.results.map((x) => [x.id, x.state]));
-  assert.deepEqual(by, { 'demo-register': 'fresh', 'demo-weekly': 'stale', 'demo-mirror': 'stale', 'demo-ledger': 'fresh',
-    'demo-merge': 'fresh', 'demo-task': 'stale' });
+  assert.deepEqual(by, { 'demo-register': 'fresh', 'demo-weekly': 'never-reported', 'demo-mirror': 'stale', 'demo-ledger': 'fresh',
+    'demo-merge': 'fresh', 'demo-task': 'never-reported' });
   assert.deepEqual(r.evidenceMatched.sort(), ['demo-ledger', 'demo-merge', 'demo-mirror', 'demo-register']);
   assert.equal(f.calls.filter((c) => c.method !== 'GET').length, 0);
 });
@@ -476,7 +485,7 @@ test('an alias cannot mask the directly observed Edge pulse, and future rows are
     request: async () => new Response(null, { status: 503 }) });
   const by = Object.fromEntries(r.results.map((x) => [x.id, x.state]));
   assert.equal(by['edge-hub-inbox-drain'], 'stale');
-  assert.equal(by['future-job'], 'stale');
+  assert.equal(by['future-job'], 'never-reported');
   assert.equal(by['demo-register'], 'fresh');
 });
 
@@ -501,16 +510,16 @@ test('a cancelled alert pauses the job, then a new alert is raised without reope
   const f = fakePaperclip({ directory: dirText });
   const paused = await runAutomationCheck(args({ call: f.call, issues: [cancelledAlert(CANCELLED_ALERT_PAUSE_MS - 60_000)], dryRun: false }));
   assert.deepEqual(paused.paused, [{ id: 'old', until: new Date(NOW + 60_000).toISOString() }]);
-  assert.deepEqual(paused.created, ['never']);
+  assert.deepEqual(paused.created, []);
   assert.deepEqual(paused.failures, []);
   const page = f.calls.find((c) => c.method === 'PUT').body.body;
-  assert.match(page, /## Alert cancelled, still not healthy\n\n- `old`: a new alert is raised after/);
+  assert.match(page, /## Alert closed, still not healthy\n\n- `old`: a new alert is raised after/);
 
   for (const old of [cancelledAlert(CANCELLED_ALERT_PAUSE_MS), cancelledAlert(0, { updatedAt: undefined }),
     cancelledAlert(0, { cancelledAt: new Date(NOW - CANCELLED_ALERT_PAUSE_MS).toISOString() })]) {
     const g = fakePaperclip({ directory: dirText });
     const again = await runAutomationCheck(args({ call: g.call, issues: [old], dryRun: false }));
-    assert.deepEqual(again.created.sort(), ['never', 'old']);
+    assert.deepEqual(again.created, ['old']);
     assert.ok(!g.calls.some((c) => c.route.includes('/c1')));
   }
 });
@@ -518,8 +527,77 @@ test('a cancelled alert pauses the job, then a new alert is raised without reope
 test('a closed record that is not one of our alerts never blocks a new alert', async () => {
   const f = fakePaperclip({ directory: dirText });
   const r = await runAutomationCheck(args({ call: f.call, dryRun: false,
-    issues: [cancelledAlert(0, { status: 'done', projectId: null }), cancelledAlert(0, { id: 'n', status: 'done', title: staleIssueTitle('never'), description: 'typed by hand' })] }));
+    reported: { never: NOW - 300 * 60_000 },
+    issues: [cancelledAlert(24 * 60 * 60_000, { status: 'done', projectId: null }), cancelledAlert(0, { id: 'n', status: 'done', title: staleIssueTitle('never'), description: 'typed by hand' })] }));
   assert.deepEqual(r.created.sort(), ['never', 'old']);
+});
+
+test('an alert closed while the job is still late comes back after seven days, or sooner if the job reports and stops again', async () => {
+  const body = (last) => `Automation \`old\` has no fresh evidence.\n\n- Last evidence: ${last}\n`;
+  const run = async (prior, directory = dirText, extra = {}) => {
+    const f = fakePaperclip({ directory });
+    return { f, r: await runAutomationCheck(args({ call: f.call, issues: [prior], dryRun: false, ...extra })) };
+  };
+  const longAgo = CLOSED_STALE_PAUSE_MS - 60 * 60_000;
+  const until = new Date(NOW + 60 * 60_000).toISOString();
+  for (const status of ['done', 'cancelled']) {
+    const { f, r } = await run(cancelledAlert(longAgo, { status, description: body(iso(300)) }));
+    assert.deepEqual([r.stale, r.created, r.updated, r.paused], [['old'], [], [], [{ id: 'old', until }]], status);
+    assert.equal(r.complete, true);
+    assert.match(f.calls.find((c) => c.method === 'PUT').body.body, /- `old`: a new alert is raised after/);
+    // Seven days on and still dead: exactly one task, reopened when it was finished, new when it was cancelled.
+    const week = await run(cancelledAlert(CLOSED_STALE_PAUSE_MS, { status, description: body(iso(300)) }));
+    assert.deepEqual([week.r.created, week.r.updated, week.r.paused], [...(status === 'done' ? [[], ['old']] : [['old'], []]), []], status);
+    assert.equal(week.f.calls.filter((c) => c.method === 'POST' || (c.method === 'PATCH' && c.body.status === 'todo')).length, 1);
+    // The date it was closed counts, not a later edit, and an unreadable date never silences it.
+    const key = status === 'done' ? 'completedAt' : 'cancelledAt';
+    for (const dates of [{ [key]: iso(CLOSED_STALE_PAUSE_MS / 60_000) }, { updatedAt: undefined }]) {
+      assert.deepEqual((await run(cancelledAlert(0, { status, description: body(iso(300)), ...dates }))).r.paused, []);
+    }
+  }
+  // The same for a job with its own check that finds nothing.
+  for (const [age, paused] of [[longAgo, [{ id: 'old', until }]], [CLOSED_STALE_PAUSE_MS, []]]) {
+    const own = await run(cancelledAlert(age, { status: 'done', description: body('none recorded') }), `| fresh | ${iso(5)} |`, { selfEvidence: { old: undefined } });
+    assert.deepEqual([own.r.stale, own.r.paused, own.r.updated], [['old'], paused, paused.length ? [] : ['old']]);
+  }
+  // It reported after that alert (400 minutes ago), then stopped: a real new failure.
+  assert.deepEqual((await run(cancelledAlert(longAgo, { description: body(iso(400)) }))).r.created, ['old']);
+  assert.deepEqual((await run(cancelledAlert(longAgo, { description: body('none recorded') }))).r.created, ['old']);
+  const again = (await run(cancelledAlert(longAgo, { status: 'done', description: body(iso(400)) }))).f;
+  assert.ok(again.calls.some((c) => c.method === 'PATCH' && c.route.endsWith('/c1') && c.body.status === 'todo'), 'a finished alert is reopened, not duplicated');
+  // A closed "late" alert says nothing about a failed run.
+  const failing = stateTable('observed · error', '2026-12-19 10:50').replace('| fresh |', '| old |');
+  assert.deepEqual((await run(cancelledAlert(longAgo, { description: body(iso(5)) }), failing)).r.created, ['old']);
+});
+
+test('a job that never reported is listed once, and its open alert is cancelled; one that reported before still alarms', async () => {
+  const open = [{ id: 'i-never', title: staleIssueTitle('never'), status: 'todo', description: 'Automation `never` has no fresh evidence.\n\n- Last evidence: none recorded\n' }];
+  const f = fakePaperclip({ directory: dirText });
+  const r = await runAutomationCheck(args({ call: f.call, issues: open, dryRun: false }));
+  assert.deepEqual([r.neverReported, r.closed, r.created], [['never'], ['never'], ['old']]);
+  const patch = f.calls.find((c) => c.route.endsWith('/i-never')).body;
+  assert.equal(patch.status, 'cancelled');
+  assert.match(patch.comment, /never reported a run/);
+
+  // The first report is remembered. When the row later disappears, that is a job that stopped.
+  const reported = {};
+  const pass = (directory, issues = []) => runAutomationCheck(args({ call: fakePaperclip({ directory }).call, issues, dryRun: false, reported }));
+  await pass(`${dirText}\n| never | ${iso(5)} |`);
+  assert.equal(reported.never, NOW - 5 * 60_000);
+  const gone = await pass(dirText);
+  assert.deepEqual([gone.neverReported, gone.created.sort()], [[], ['never', 'old']]);
+  assert.equal(gone.results.find((x) => x.id === 'never').lastEvidenceAt, iso(5));
+
+  // On the first pass after an upgrade, an earlier alert that names a last run is proof enough.
+  const known = await runAutomationCheck(args({ call: fakePaperclip({ directory: dirText }).call, dryRun: false,
+    issues: [{ ...open[0], description: open[0].description.replace('none recorded', iso(900)) }] }));
+  assert.deepEqual([known.neverReported, known.closed], [[], []]);
+});
+
+test('a dry run remembers nothing', async () => {
+  const reported = {};
+  await runAutomationCheck(args({ call: fakePaperclip({ directory: dirText }).call, issues: [], dryRun: true, reported }));
+  assert.deepEqual(reported, {});
 });
 
 const stateTable = (state, last) => ['| Source and ID | Job | Schedule | State and evidence | Last | Next |', '|---|---|---|---|---|---|',
@@ -626,7 +704,7 @@ test('sweepOnce: a check that is stopped or broken for three hours is reported a
     const closedHub = await sweep({});
     assert.equal(closedHub.automationCheck.skipped, null);
     assert.equal(closedHub.automationCheck.hub, 'hub issue is done');
-    assert.deepEqual(closedHub.automationCheck.created.sort(), ['never', 'old']);
+    assert.deepEqual(closedHub.automationCheck.created, ['old']);
     const old = { lastAutomationCompleteAt: NOW - COMPLETE_CHECK_MAX_AGE_MS };
     assert.equal((await sweep(old, { automationCheck: false })).automationCheckOverdue, true);
     assert.equal((await sweep(old, { automationRegister: undefined, automationRegisterPath: '/does/not/exist' })).automationCheckOverdue, true);
@@ -644,7 +722,7 @@ test('the fallback list never cancels alerts, and the checker cancelling one doe
   const cancel = g.calls.find((c) => c.route.endsWith('/i-gone')).body;
   assert.equal(cancel.status, 'cancelled');
   const back = { hubIssue: 'JOSA-770', jobs: [job('gone'), job('fresh')] };
-  const again = await runAutomationCheck(args({ call: fakePaperclip({ directory: dirText }).call, register: back, dryRun: false,
+  const again = await runAutomationCheck(args({ call: fakePaperclip({ directory: dirText }).call, register: back, dryRun: false, reported: { gone: NOW - 300 * 60_000 },
     issues: [{ id: 'i-gone', issueNumber: 1, title: staleIssueTitle('gone'), projectId: 'ops', updatedAt: iso(1), ...cancel }] }));
   assert.deepEqual([again.created, again.paused], [['gone'], []]);
 });

@@ -33,7 +33,8 @@ def api_client():
     opener = build_opener(NoRedirect())
 
     def request(method, path, body=None):
-        headers = {"Authorization": f"Bearer {token}", "Accept": "application/json"}
+        headers = {"Authorization": f"Bearer {token}", "Accept": "application/json",
+                   "User-Agent": "estate-registry"}  # Cloudflare refuses Python's default name (error 1010)
         data = None
         if body is not None:
             headers["Content-Type"] = "application/json"

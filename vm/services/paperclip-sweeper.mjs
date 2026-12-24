@@ -3799,6 +3799,7 @@ export async function sweepOnce(options = {}) {
       report.automationCheck = await runAutomationCheck({
         call, companyPath, issues: [...alerts.values()], agentsById, register, hubIssueId: hubId, projectId: alertProject, nowMs, dryRun,
         writerKey: Boolean(writerKey), registerCheck, unreadableSince: (state.automationUnreadableSince ??= {}),
+        reported: (state.automationReported ??= {}),
         directState: (state.automationDirect ??= {}), workerStatus,
         docKeys: options.automationDocKeys ?? parseDocKeys(process.env.PAPERCLIP_AUTOMATION_DOC_KEYS),
         selfEvidence: {
