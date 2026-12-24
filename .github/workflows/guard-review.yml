@@ -4,7 +4,7 @@ name: guard-review
 # Runs the script from the DEFAULT branch only; PR code is never checked out or executed.
 # Only triggers that run the DEFAULT-branch workflow file are used. `pull_request_review` is deliberately absent:
 # it runs the workflow from the PR head, so a PR could edit this file and post its own success. Formal APPROVED
-# reviews still count; they are picked up at the next comment/push/edit or the 6-hour scheduled scan.
+# reviews still count; they are picked up at the next comment/push/edit, or by pr-gate's half-hourly run.
 # PR body/title edits arrive through the "PR body edited" workflow (workflow_run), so RISK: high is seen at once.
 # workflow_run, issue_comment and schedule only take effect once this file is on the default branch.
 on:

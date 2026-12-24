@@ -18,7 +18,7 @@
 import { readFileSync, appendFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
-import { evaluate as evaluateReview, loadConfig as loadReviewConfig, compareHeads, dropChangedModes, citedShas, paged, TRUSTED_ASSOCIATIONS } from '../guard-review/guard-review.mjs';
+import { evaluate as evaluateReview, loadConfig as loadReviewConfig, cleanMergeHeads, compareHeads, dropChangedModes, citedShas, paged, TRUSTED_ASSOCIATIONS } from '../guard-review/guard-review.mjs';
 
 export const CONTEXT = 'pr-gate';
 const REVIEW_CONTEXT = 'guard-review';
@@ -258,7 +258,7 @@ async function unresolvedThreads(repo, number, token) {
   return null; // too many to count, so never shown as ready
 }
 
-export const github = { call, paged, unresolvedThreads };
+export const github = { call, paged, unresolvedThreads, cleanMerge: cleanMergeHeads };
 
 export async function gather({ repo, number, token, api, pr, reviewConfig }) {
   const head = pr.head.sha;
