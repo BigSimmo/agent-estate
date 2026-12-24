@@ -613,3 +613,19 @@ for (const wrapper of ["agy", "claude", "grok", "openclaw"]) {
     }
   });
 }
+
+test("OpenClaw's backup route sends no second message when the keep-going step is on", async (t) => {
+  for (const [on, reply, sends] of [
+    ["0", "Status: incomplete\nStill working on it.", 2],
+    ["2", "Status: incomplete\nStill working on it.", 1],
+    ["2", "Status: incomplete\nThe operator pressed pause.", 1],
+    ["2", "Status: incomplete\nNothing is in the way.", 1],
+    ["2", "", 1],
+  ]) {
+    const dir = mkdtempSync(path.join(os.tmpdir(), "openclaw-tray-"));
+    t.after(() => rmSync(dir, { recursive: true, force: true }));
+    const child = { ...success, stdout: JSON.stringify({ ok: true, stopReason: "stop", reply }) };
+    await run("openclaw", { tray: true, child, scenario: { dir }, context: { PAPERCLIP_OPENCLAW_KEEP_GOING: on } });
+    assert.equal(calls(dir).filter(({ mode }) => mode === "send").length, sends, `${on}: ${reply}`);
+  }
+});

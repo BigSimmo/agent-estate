@@ -266,6 +266,12 @@ class WaitModeTests(unittest.TestCase):
         self.assertEqual(out["status"], "blocked")
         self.assertNotIn("reply", out)
 
+    def test_a_reply_that_came_with_an_error_says_so(self):
+        for extra, expected in (({}, "stop"), ({"errorMessage": "refused by the provider"}, "error")):
+            FakeGW.history = [user("[run:abc123] task", 1), {**assistant("The build failed.", 1), **extra}]
+            _, out = run(self.mod, ["wait", "--session", "josa-1", "--token", "abc123", "--wait", "60"])
+            self.assertEqual(out["stopReason"], expected)
+
     def test_fast_path_checks_for_a_new_prompt_after_terminal_confirmation(self):
         FakeGW.wait_response = {"runId": self.mod.chat_run_id("agent:main:peer-josa-1", "abc123"),
                                 "status": "ok", "terminalReply": {"disposition": "visible", "text": "Finished."}}
