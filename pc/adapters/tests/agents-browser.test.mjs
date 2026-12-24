@@ -151,6 +151,12 @@ test("a call that names no tab needs a selection made moments ago", () => {
   const batch = (...inputs) => tool("browser_batch", { actions: inputs.map((input) => ({ name: "computer", input })) });
   assert.equal(browserCallRefusal(batch({ tabId: 7 }, { tabId: 7 }), deviceId, later), "");
   assert.ok(browserCallRefusal(batch({ tabId: 7 }, {}), deviceId, later));
+  assert.ok(browserCallRefusal(batch(), deviceId, later));
+  const notTabs = [null, "", "x", {}].map((tabId) => ["navigate", { url, tabId }]);
+  for (const [name, input] of [...notTabs, ["tabs_context_mcp", { tabId: 7 }], ["tabs_create_mcp", { tabId: 7 }]]) {
+    assert.ok(browserCallRefusal(tool(name, input), deviceId, later), JSON.stringify([name, input]));
+    assert.ok(browserCallRefusal(tool("browser_batch", { actions: [{ name, input }] }), deviceId, later), JSON.stringify([name, input]));
+  }
 });
 
 test("the command Claude Code runs keeps a confirmed selection, forgets a lost one and refuses on any fault", unix, () => {
@@ -182,6 +188,9 @@ test("the command Claude Code runs keeps a confirmed selection, forgets a lost o
   assert.ok(!canOpen());
   reselect();
   const past = Date.now() / 1000 - 60;
+  writeFileSync(stateFile, "lost");
+  assert.ok(!canOpen(), "only a file that says selected counts");
+  reselect();
   utimesSync(stateFile, past, past);
   assert.ok(canOpen());
   assert.equal(ask("PreToolUse", tool("tabs_create_mcp")), 2);

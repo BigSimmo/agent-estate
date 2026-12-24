@@ -71,9 +71,10 @@ function namesOffLimitsSite(value) {
 // If the selected window closes, Claude Code may pick another connected browser without saying so. A call for a tab from
 // the old window should fail there, but one that names no tab would work, so that needs a selection made moments ago.
 const FRESH_MS = 30_000;
+const OPENS_OR_LISTS_TABS = /tabs_(?:context|create)/i; // these ignore a tabId
 const namesItsTab = (tool, input) => tool === "browser_batch"
-  ? Array.isArray(input?.actions) && input.actions.length > 0 && input.actions.every((action) => action?.input?.tabId !== undefined)
-  : input?.tabId !== undefined;
+  ? Array.isArray(input?.actions) && input.actions.length > 0 && input.actions.every((action) => namesItsTab(String(action?.name), action?.input))
+  : Number.isInteger(input?.tabId) && !OPENS_OR_LISTS_TABS.test(tool);
 
 // Why this browser call must be refused, or "" to let it through. selectedAgo: milliseconds since the selection, or null.
 export function browserCallRefusal(call, deviceId, selectedAgo) {
@@ -117,6 +118,15 @@ export function agentsBrowserRun(deviceId) {
   return { args: ["--chrome", "--settings", JSON.stringify(settings)], cleanUp: () => rmSync(stateFile, { force: true }) };
 }
 
+function forgetSelection(stateFile) {
+  try { rmSync(stateFile, { force: true }); } catch { writeFileSync(stateFile, "lost"); } // a locked file may still be writable
+}
+
+function selectedSince(stateFile) {
+  const saved = statSync(stateFile, { throwIfNoEntry: false });
+  return saved && readFileSync(stateFile, "utf8") === "selected" ? saved.mtimeMs : undefined;
+}
+
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   // Exit code 2 refuses the call. Any fault here must refuse too, and forget the selection.
   const [deviceId, stateFile] = process.argv.slice(2);
@@ -124,19 +134,19 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
     if (!DEVICE_ID.test(deviceId || "") || !stateFile) throw new Error("bad set-up");
     const call = JSON.parse(readFileSync(0, "utf8"));
     const selecting = call.tool_name === `${TOOL_PREFIX}select_browser`;
-    const selectedAt = statSync(stateFile, { throwIfNoEntry: false })?.mtimeMs;
+    const selectedAt = selectedSince(stateFile);
     if (call.hook_event_name === "PreToolUse") {
       const refusal = browserCallRefusal(call, deviceId.toLowerCase(), selectedAt === undefined ? null : Date.now() - selectedAt);
       if (refusal) {
         process.stderr.write(refusal);
         process.exitCode = 2;
-      } else if (selecting) rmSync(stateFile, { force: true });
+      } else if (selecting) forgetSelection(stateFile);
     } else if (!["PostToolUse", "PostToolUseFailure"].includes(call.hook_event_name)) throw new Error("unexpected event");
-    else if (!selectionAfter(call, deviceId.toLowerCase(), selectedAt !== undefined)) rmSync(stateFile, { force: true });
+    else if (!selectionAfter(call, deviceId.toLowerCase(), selectedAt !== undefined)) forgetSelection(stateFile);
     else if (selecting) writeFileSync(stateFile, "selected");
   } catch (error) {
-    if (stateFile) rmSync(stateFile, { force: true });
     process.stderr.write(`Agents browser check failed, so the call was refused: ${error.message}`);
     process.exitCode = 2;
+    if (stateFile) forgetSelection(stateFile);
   }
 }
