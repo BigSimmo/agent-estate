@@ -1795,6 +1795,10 @@ test("the brief skips saved full replies, marks cut text and gives one three-way
     assert.equal(prompt.match(/Start your final reply with one standalone line/g).length, 1);
     assert.match(prompt, /Status: done\b[^\n]*\[PROOF\][^\n]*\n[^\n]*Status: blocked\b[^\n]*why[^\n]*who[^\n]*\n[^\n]*Status: in_review\b/);
     assert.match(prompt, /not sure/i);
+    // Hermes picks its model from the brief, so the brief's own wording must not read as a coding job.
+    const { resolveHermesLocalRoute } = await import("./run-hermes-local.mjs");
+    const digest = prompt.replace(/^[\s\S]*?(?=\n\nStart your final reply)/, "Status digest");
+    assert.equal(resolveHermesLocalRoute({ env: {}, brief: { issue: { title: "Status digest" } }, prompt: digest }).model, "gpt-6-luna");
   }));
   await withMockPaperclip(briefHandler(issue, []), () => withWakeEnv({ ...env, PAPERCLIP_WAKE_REASON: "issue_comment_mentioned" }, async () => {
     assert.doesNotMatch((await resolvePaperclipTaskBrief({ parsedArgs: {} })).prompt, /Status: done/);

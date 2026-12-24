@@ -58,6 +58,7 @@ async function setup(t) {
     req.on("data", (d) => { text += d; });
     req.on("end", () => {
       const send = (body) => { res.setHeader("content-type", "application/json"); res.end(JSON.stringify(body)); };
+      if (req.url.includes("/activity")) return send([]);
       if (req.url.includes("/comments")) { if (req.method === "POST") posts.push(JSON.parse(text)); return send([]); }
       if (req.method === "PATCH") {
         const body = JSON.parse(text);
@@ -225,5 +226,17 @@ test("with the step on for the worker, a task it does not cover gets no second m
     s.issue.kvLabels = kvLabels;
     const out = await s.wake("run-1", { script: [reply, FINISHED], setting });
     assert.equal(s.calls().length, sends, `${JSON.stringify(kvLabels)} ${setting}: ${out}`);
+  }
+});
+
+test("an unfinished reply that must stand is reported as blocked, not left open", opts, async (t) => {
+  for (const setting of ["0", "2"]) {
+    const s = await setup(t);
+    const out = await s.wake("run-1", { script: ["3 of 5 read, access logs parsed. Remaining steps: 2.", FINISHED], setting });
+    assert.equal(s.calls().length, 1, out);
+    const said = JSON.stringify([s.patches, s.posts]);
+    assert.match(said, /"status":"blocked"/, said);
+    assert.match(said, /3 of 5 read/);
+    assert.match(said, /may mean something stopped it on purpose/);
   }
 });
