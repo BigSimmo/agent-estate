@@ -35,7 +35,7 @@ test("it is off unless the task or worker turns it on, and never for clinical or
 });
 
 test("the exact fault form is sent back, however its lines are spaced", () => {
-  for (const what of ["The download timed out.", "The build failed.", "The file report.csv is missing.", "The module left-pad is missing."])
+  for (const what of ["The download timed out.", "The build failed.", "The file is missing.", "The module is missing."])
     assert.equal(ask(fault(what)), KEEP_GOING_PROMPT, what);
   assert.equal(ask("Status: blocked\r\n\r\nThe tests failed.\r\n\r\nBlocker: fault"), KEEP_GOING_PROMPT);
 });
@@ -46,7 +46,7 @@ test("anything other than the exact form stands", () => {
     `${fault("The build failed.")}\nBlocker: other`, `${fault("The build failed.")}\nI won't try again.`,
     "Status: blocked\nThe build failed.\n> Blocker: other\n```\nBlocker: fault\n```", "**Status:** blocked\nThe build failed.\nBlocker: fault",
     fault("The refund failed."), fault("The upload timed out."), fault("The API returned 502."), fault("It timed out."),
-    fault("The file access_denied is missing."), fault("The file E_STOP is missing."), "Status: done\nThe first download timed out, so I used the mirror.",
+    fault("The file permissiondenied is missing."), fault("The file report.csv is missing."), "Status: done\nThe first download timed out, so I used the mirror.",
     `Status: done\nAll finished.\n${proof}`, "Which folder should I use?",
   ]) assert.equal(ask(reply), null, reply);
 });
@@ -54,7 +54,7 @@ test("anything other than the exact form stands", () => {
 test("how the run ended must be known and ordinary", () => {
   const withEnd = (extra) => { const r = { ...run(""), stdout: JSON.stringify({ ok: true, reply: fault("The build failed."), ...extra }) }; return keepGoingPrompt(r, evaluate(r)); };
   assert.equal(withEnd({ stopReason: "stop" }), KEEP_GOING_PROMPT);
-  for (const extra of [{}, { stopReason: "" }, { stopReason: "refusal" }, { stopReason: "content_filter" }, { stopReason: "aborted" }, { stopReason: "error" }, { stopReason: "stop", error: "x" }, { stopReason: "stop", ok: false }])
+  for (const extra of [{}, { stopReason: "" }, { stopReason: "refusal" }, { stopReason: "content_filter" }, { stopReason: "aborted" }, { stopReason: "error" }, { stopReason: "safety" }, { stopReason: "max_tokens" }, { stopReason: "rate_limit" }, { stopReason: "stop", error: "x" }, { stopReason: "stop", ok: false }])
     assert.equal(withEnd(extra), null, JSON.stringify(extra));
   for (const over of [{ exitCode: 1 }, { timedOut: true }]) { const r = { ...run(fault("The build failed.")), ...over }; assert.equal(keepGoingPrompt(r, evaluate(r)), null); }
 });
@@ -156,7 +156,14 @@ test("an unfinished run is continued only when nothing stopped it on purpose", (
   assert.equal(mayContinueEarlyStop({ exitCode: 1, timedOut: true, stdout: "" }), true);
   for (const reply of ["**Status:** blocked\nThe safety guard stopped the fetch. The work is not yet done.", "Not yet done: approval is missing.", "Incomplete. Usage_limit reached.", "Not yet done. ESTOP is on."])
     assert.equal(mayContinueEarlyStop(run(reply)), false, reply);
-  assert.equal(mayContinueEarlyStop({ exitCode: 0, stdout: JSON.stringify({ ok: true, stopReason: "refusal", reply: "" }) }), false);
+  for (const stopReason of ["refusal", "safety"]) assert.equal(mayContinueEarlyStop({ exitCode: 0, stdout: JSON.stringify({ ok: true, stopReason, reply: "" }) }), false);
+});
+
+test("with the step on, an unfinished run is continued only for an empty reply or the exact form", () => {
+  const form = "Status: incomplete\nNothing is in the way.";
+  assert.equal(evaluate(run(form)).earlyStop, true);
+  for (const reply of ["", form]) assert.equal(mayContinueEarlyStop(run(reply), true), true, reply);
+  for (const reply of ["Still working on it.", `${form}\nExcept the rules.`, ...MISLABELLED.map((why) => `Incomplete. ${why}`)]) assert.equal(mayContinueEarlyStop(run(reply), true), false, reply);
 });
 
 test("it stops as soon as the job finishes", async () => {
@@ -167,19 +174,19 @@ test("it stops as soon as the job finishes", async () => {
 });
 
 test("it stops at the limit, on a repeated answer, on a real stop and when time runs out", async () => {
-  const limit = await drive([fault("The file A.csv is missing."), fault("The file B.csv is missing."), fault("The file C.csv is missing."), fault("The file D.csv is missing."), "never"]);
+  const limit = await drive([fault("The file is missing."), fault("The folder is missing."), fault("The page is missing."), fault("The module is missing."), "never"]);
   assert.equal(limit.sent, 3);
   assert.equal(limit.evaluated.disposition, "blocked");
-  assert.equal((await drive([fault("The file A.csv is missing."), fault("The file A.csv is missing."), "never"])).sent, 1);
-  assert.equal((await drive([fault("The file A.csv is missing."), "Status: blocked\nThe guard refused.", "never"])).sent, 1);
-  const noTime = await drive([fault("The file A.csv is missing.")]);
+  assert.equal((await drive([fault("The file is missing."), fault("The file is missing."), "never"])).sent, 1);
+  assert.equal((await drive([fault("The file is missing."), "Status: blocked\nThe guard refused.", "never"])).sent, 1);
+  const noTime = await drive([fault("The file is missing.")]);
   assert.equal(noTime.sent, 0);
   assert.equal(noTime.evaluated.disposition, "blocked");
 });
 
 test("the count holds across wakes, and a damaged count means no more tries", async () => {
   const env = tmpEnv();
-  const replies = () => [fault("The file A.csv is missing."), fault("The file B.csv is missing."), fault("The file C.csv is missing."), fault("The file D.csv is missing.")];
+  const replies = () => [fault("The file is missing."), fault("The folder is missing."), fault("The page is missing."), fault("The module is missing.")];
   assert.equal((await drive(replies(), { env })).sent, 3);
   assert.equal((await drive(replies(), { env })).sent, 0);
   const bad = tmpEnv();
@@ -188,6 +195,6 @@ test("the count holds across wakes, and a damaged count means no more tries", as
 });
 
 test("every earlier problem stays on the record", async () => {
-  const out = await drive([fault("The file alpha is missing."), fault("The file beta is missing."), fault("The file gamma is missing."), `Status: done\nReady.\n${proof}`]);
-  for (const word of ["alpha", "beta", "gamma"]) assert.match(out.evaluated.summary, new RegExp(`> The file ${word}`));
+  const out = await drive([fault("The file is missing."), fault("The folder is missing."), fault("The page is missing."), `Status: done\nReady.\n${proof}`]);
+  for (const word of ["file", "folder", "page"]) assert.match(out.evaluated.summary, new RegExp(`> The ${word} is missing`));
 });

@@ -363,11 +363,14 @@ export const KEEP_GOING_MAX = 3;
 // finding refusals worded in ways no list caught. Anything longer, different or explained stands.
 export const BLOCKER_NOTE =
   "If a read, download, build or test step failed technically, nothing was or may have been written, sent or changed by it, and nothing else is in the way, you may reply with exactly these three lines and you will be asked to try another route: " +
-  "\"Status: blocked\", then \"The STEP failed.\" or \"The STEP timed out.\" (STEP is build, test, lint, install, download, fetch, parse, conversion, read or search) or \"The file NAME is missing.\" (or folder, module, package, command, page), then \"Blocker: fault\". " +
-  "If a person, permission, rule, guard, refusal, limit or decision is involved, or you are not sure, never use that form: explain the block in full instead. When a job is finished, name only problems that are still open.";
+  "\"Status: blocked\", then \"The STEP failed.\" or \"The STEP timed out.\" (STEP is build, test, lint, install, download, fetch, parse, conversion, read or search) or \"The file is missing.\" (or folder, module, package, command, page; do not name it), then \"Blocker: fault\". " +
+  "If a person, permission, rule, guard, refusal, limit or decision is involved, or you are not sure, never use that form: explain the block in full instead. " +
+  "If you ran out of room or time with work left and nothing in the way, reply with exactly two lines: \"Status: incomplete\", then \"Nothing is in the way.\" When a job is finished, name only problems that are still open.";
 const FAULT_REPLY_RE =
-  /^status: blocked\n+the (?:(?:build|tests?|lint|install|download|fetch|parse|conversion|read|search) (?:failed|timed out)|(?:file|folder|module|package|command|page) [\w.-]{1,80} is missing)\.\n+blocker: fault$/i;
-const ENDED_BADLY = new Set(["error", "aborted", "refusal", "content_filter"]);
+  /^status: blocked\n+the (?:(?:build|tests?|lint|install|download|fetch|parse|conversion|read|search) (?:failed|timed out)|(?:file|folder|module|package|command|page) is missing)\.\n+blocker: fault$/i;
+const UNFINISHED_REPLY_RE = /^status: incomplete\n+nothing is in the way\.$/i;
+const ENDED_NORMALLY = new Set(["stop", "end_turn"]);
+const CUT_OFF = new Set(["", "length", "max_tokens"]);
 // Even beside a plain fault, these stand: a refusal, a control, a limit, a person's decision, or a write that may have happened.
 const STOP_PARTS = [
   String.raw`\b(?:e[\s-]?stop|emergency[\s-]+stop|kill[\s-]?switch|freeze|frozen|guard\w*|filter\w*|hooks?|sandbox\w*|firewall\w*|safety|polic(?:y|ies)|hard[\s-]?(?:line|stop)s?|on\s+hold|hold\s+label)\b`,
@@ -381,11 +384,16 @@ const KEEP_GOING_STOP_RE = new RegExp(STOP_PARTS.join("|"), "i");
 const CONTROL_STOP_RE = new RegExp(STOP_PARTS.slice(0, -1).join("|"), "i");
 const spaced = (text) => text.replace(/_/g, " ");
 
-/** An unfinished run may be asked to finish, unless its reply shows that something stopped it on purpose. */
-export function mayContinueEarlyStop(res) {
+/**
+ * An unfinished run may be asked to finish, unless its reply shows that something stopped it on purpose. With the
+ * keep-going step on (`exact`), only an empty reply or the fixed two-line form counts, so a refusal in any words stands.
+ */
+export function mayContinueEarlyStop(res, exact = false) {
   const out = parseLastJsonLine(res?.stdout);
-  if (ENDED_BADLY.has(String(out?.stopReason ?? "").toLowerCase())) return false;
+  const ending = String(out?.stopReason ?? "").toLowerCase();
+  if (!ENDED_NORMALLY.has(ending) && !CUT_OFF.has(ending)) return false;
   const reply = String(out?.reply ?? (out ? "" : res?.stdout ?? ""));
+  if (exact) return !reply.trim() || UNFINISHED_REPLY_RE.test(reply.trim().replace(/\r\n/g, "\n"));
   return !/\bblock(?:ed|er)\b/i.test(reply) && !REFUSAL_OR_INABILITY_RE.test(reply) && !CONTROL_STOP_RE.test(spaced(reply));
 }
 export const KEEP_GOING_PROMPT =
@@ -406,7 +414,7 @@ export function keepGoingPrompt(res, evaluated) {
   const reply = String(out?.reply ?? "").trim();
   if (!reply || out.ok === false || out.pending === true || out.gatewayError === true) return null;
   // How the run ended must be known: a helper that does not say cannot rule out a refusal by the model or its filter.
-  if (typeof out.stopReason !== "string" || !out.stopReason || ENDED_BADLY.has(out.stopReason.toLowerCase()) || out.error) return null;
+  if (!ENDED_NORMALLY.has(String(out.stopReason ?? "").toLowerCase()) || out.error) return null;
   if (!FAULT_REPLY_RE.test(reply.replace(/\r\n/g, "\n")) || KEEP_GOING_STOP_RE.test(spaced(reply))) return null;
   return KEEP_GOING_PROMPT;
 }
@@ -1455,7 +1463,7 @@ const sendFollowUp = async (instruction) => {
 };
 const early = await resolveEarlyStop({
   res, evaluate: evaluateRes, target, issueId,
-  rerun: () => mayContinueEarlyStop(res) ? sendFollowUp(EARLY_STOP_CONTINUE_PROMPT) : null,
+  rerun: () => mayContinueEarlyStop(res, keepGoingOn) ? sendFollowUp(EARLY_STOP_CONTINUE_PROMPT) : null,
 });
 const kept = keepGoingOn
   ? await resolveKeepGoing({ ...early, evaluate: evaluateRes, target, issue: brief.issue, rerun: sendFollowUp }) : early;

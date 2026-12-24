@@ -68,6 +68,6 @@ test("a failed follow-up keeps the first answer, and three is the limit", async 
   const failed = await drive([FAULT, { exitCode: 1, timedOut: false, stdout: "" }]);
   assert.equal(failed.res.stdout, FAULT);
   assert.match(failed.note, /no confirmed reply/);
-  const again = (n) => `Status: blocked\nThe file try${n} is missing.\nBlocker: fault`;
+  const again = (n) => `Status: blocked\nThe ${["file", "folder", "page", "module"][n - 1]} is missing.\nBlocker: fault`;
   assert.equal((await drive([FAULT, again(1), again(2), again(3), again(4)])).sent.length, 3);
 });
