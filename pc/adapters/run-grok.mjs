@@ -12,6 +12,7 @@ import {
   reportRunResult,
   resolvePaperclipTaskBrief,
 } from "./paperclip-run-helper.mjs";
+import { taskDeadlineNote } from "./run-budget.mjs";
 
 const GROK_EXE = "C:\\Users\\joshs\\.grok\\bin\\grok.exe";
 const DEFAULT_GROK_MODEL = switchboardModel("grok", "default");
@@ -148,7 +149,7 @@ if (!isPaperclipMode) {
   const childEnv = route.routePresent ? { ...process.env, ...route.nextEnv } : process.env;
   const res = await execChecked({
     executable: GROK_EXE,
-    args: buildGrokArgs(prompt, forwardedArgs),
+    args: buildGrokArgs(prompt + taskDeadlineNote(brief, 1_740_000), forwardedArgs),
     env: childEnv,
     cwd: brief.projectCwd,
     defaultTimeoutMs: 1_740_000, // 29 min: just under the 30-min Paperclip timeoutSec (13 Dec 2026)

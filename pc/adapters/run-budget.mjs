@@ -85,11 +85,23 @@ export function computeRemainingRunTimeoutMs({
 }
 
 // An agent that does not know when it will be cut off loses its unfinished work. Tell it the real moment.
-export function deadlineNote(timeoutMs, nowMs = Date.now()) {
+// PAPERCLIP_PROGRESS_NOTES=on also asks for a short note as a long job goes along, so a run cut off early can be resumed.
+export function deadlineNote(timeoutMs, nowMs = Date.now(), env = process.env) {
   if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) return "";
   const wrapUpMs = Math.min(5 * 60_000, Math.floor(timeoutMs / 3));
   const clock = (ms) => `${new Date(ms).toISOString().slice(11, 16)} UTC`;
   return `\n\nTime limit: this run is stopped at ${clock(nowMs + timeoutMs)}, about ${Math.max(1, Math.floor(timeoutMs / 60_000))} minutes from now. ` +
     `If the work will not be finished by ${clock(nowMs + timeoutMs - wrapUpMs)}, stop then and make your final reply a progress note: ` +
-    "what is done, where it is saved, what is left, and the next step. Do not call unfinished work done.";
+    "what is done, where it is saved, what is left, and the next step. Do not call unfinished work done." +
+    (env?.PAPERCLIP_PROGRESS_NOTES?.trim().toLowerCase() === "on" ? PROGRESS_NOTE_ASK : "");
+}
+
+const PROGRESS_NOTE_ASK = " If this job takes more than about 10 minutes, also save a short \"where I'm up to\" note with your work after each " +
+  "main step: what is done, where it is saved, and the next step. Skip the note for a quick job, and leave out patient details, passwords and keys.";
+
+// The same note for wrappers that let execChecked choose the timeout. It counts from the lease, so it never promises extra time.
+export function taskDeadlineNote(brief, defaultTimeoutMs, { nowMs = Date.now(), env = process.env } = {}) {
+  if (!brief?.issue?.id) return "";
+  const { timeoutMs } = computeRemainingRunTimeoutMs({ defaultTimeoutMs, runStartedAtMs: brief.runStartedAtMs, env, nowMs });
+  return deadlineNote(timeoutMs, nowMs, env);
 }
