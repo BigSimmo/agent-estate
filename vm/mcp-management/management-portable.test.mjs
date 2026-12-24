@@ -39,7 +39,7 @@ test('the overlay core runs from the patch without an upstream checkout', () => 
     for (const key of Object.keys(env)) {
       if (key.startsWith('NODE_TEST') || key === 'NODE_CHANNEL_FD') delete env[key];
     }
-    const run = spawnSync(process.execPath, ['--test', 'management.test.mjs'], {
+    const run = spawnSync(process.execPath, ['--test', '--test-reporter=tap', 'management.test.mjs'], {
       cwd: dir,
       encoding: 'utf8',
       env,

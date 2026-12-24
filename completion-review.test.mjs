@@ -61,6 +61,8 @@ function fakeBoard(t, issue, seedComments = []) {
       if (method === 'GET' && path === route) result = board;
       else if (method === 'GET' && ['/children', '/approvals', '/interactions', '/activity'].some(s => path === route + s)) result = [];
       else if (method === 'GET' && path === route + '/comments') result = commentRows;
+      else if (method === 'GET' && path === `/api/companies/${issue.companyId}/issues` && url.searchParams.get('parentIds') === issue.id) result = [];
+      else if (method === 'GET' && path === `/api/heartbeat-runs/${run}`) result = {};
       else if (method === 'POST' && path === route + '/comments') {
         assert.equal(runHeader, run);
         assert.deepEqual(Object.keys(payload), ['body']);

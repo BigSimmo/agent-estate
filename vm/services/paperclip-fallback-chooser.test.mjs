@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import test from 'node:test';
-import { cancelOldClaim, chooseFallback, CLOUD_SEATS, movedLabels, movesSoFar, PC_SEATS, pcOnlyJob, readOnlyJob, recoverDecision, stayPut } from './paperclip-fallback-chooser.mjs';
+import { cancelOldClaim, chooseFallback, CLOUD_SEATS, moveHold, movedLabels, movesSoFar, PC_SEATS, pcOnlyJob, readOnlyJob, recoverDecision, stayPut } from './paperclip-fallback-chooser.mjs';
 
 // Synthetic data only.
 const NOW = Date.parse('2026-12-22T02:00:00Z');
@@ -101,4 +101,55 @@ test('the old claim must be proved gone', async () => {
   assert.deepEqual(await attempt({ after: [run] }), ['old_run_not_ended', 1]);
   assert.deepEqual(await attempt({ after: [{ ...run, status: 'cancelled', startedAt: iso(0) }] }), ['old_run_had_started', 1]);
   assert.deepEqual(await attempt({ fresh: task({ assigneeAgentId: 'id-other' }) }), ['issue_changed', 1]);
+});
+
+// PAPERCLIP_WORKING_AGENTS
+test('switched on, cloud comes first and a sleeping agent or a PC that may be down gets nothing', () => {
+  const on = (issue, over, args) => choose(issue, over, { workingMode: 'on', ...args });
+  assert.equal(on(), 'hermes-cloud');
+  assert.equal(on({}, { 'hermes-cloud': { lastHeartbeatAt: iso(7) } }), 'claude-cli');
+  assert.equal(on({ kvLabels: { requires: 'pc' } }), 'claude-cli');
+  assert.equal(on({ kvLabels: { requires: 'pc' } }, { 'hermes-local': { lastHeartbeatAt: iso(1) } }, { pcState: 'unknown' }), null);
+  for (const workingMode of ['off', 'report']) assert.equal(choose({}, {}, { workingMode }), 'claude-cli');
+});
+
+test('a job that never started may leave an agent that is not working', () => {
+  const asleep = agent('hermes-cloud', { lastHeartbeatAt: iso(7) });
+  const hold = (extra = {}, args = {}) => moveHold(task(extra), { owner: asleep, nowMs: NOW, pcState: 'healthy', mode: 'on', ...args });
+  assert.equal(hold(), null);
+  assert.equal(hold({}, { owner: agent('codex'), pcState: 'down' }), null);
+  assert.equal(hold({}, { mode: 'off' }), 'not_marked_read_only');
+  assert.equal(hold({}, { mode: 'report' }), 'never_started_report_only');
+  assert.equal(hold({ labels: ['read-only'] }, { mode: 'off' }), null);
+  for (const [extra, args] of [[{}, { owner: agent('hermes-cloud') }], [{}, { owner: agent('claude-duet', { lastHeartbeatAt: iso(9) }) }], [{}, { owner: undefined }],
+    [{ status: 'in_progress' }], [{ startedAt: iso(1) }], [{ checkoutRunId: 'r' }], [{ kvLabels: { lane: 'clinical' } }], [{ assigneeUserId: 'josh' }],
+    [{ labels: ['pinned'] }], [{ kvLabels: { pin: 'true' } }], [{ kvLabels: { needs: 'josh' } }]]) assert.equal(hold(extra, args), 'not_marked_read_only', JSON.stringify(extra));
+  const wake = { action: 'rewake', reason: 'stale_agent_work' };
+  const go = (extra = {}, workingMode = 'on') => recoverDecision(wake, { issue: task(extra), owner: asleep, pcState: 'healthy', state: {}, nowMs: NOW, workingMode });
+  assert.equal(go().reason, 'owner_not_working');
+  assert.equal(go({ kvLabels: { handovers: '1' } }), wake);
+  assert.equal(go({}, 'off'), wake);
+  assert.equal(go({}, 'report'), wake);
+});
+
+test('never started is proved from the full history before anything is cancelled', async () => {
+  const run = { runId: 'q1', agentId: 'id-codex', status: 'queued', startedAt: null };
+  const attempt = async ({ runs = [run], activity = [], issue = task({ executionRunId: 'q1' }) } = {}) => {
+    const sent = [];
+    const call = async (method, route) => {
+      if (method === 'POST') { sent.push(route); return { statusCode: 200, json: {} }; }
+      if (route.endsWith('/activity')) return activity ? { statusCode: 200, json: activity } : { statusCode: 500 };
+      return { statusCode: 200, json: route.endsWith('/runs') ? (sent.length ? runs.map((r) => ({ ...r, status: 'cancelled' })) : runs) : task() };
+    };
+    return [await cancelOldClaim({ issue, call, readLeases: async () => [], estopFile: '/nonexistent/ESTOP', neverStarted: true }), sent.length];
+  };
+  const given = (actorType) => [{ action: 'issue.updated', actorType, createdAt: iso(5), details: { changes: { assigneeAgentId: { from: null, to: 'id-codex' } } } }];
+  assert.deepEqual(await attempt(), [null, 1]);
+  assert.deepEqual(await attempt({ activity: given('agent') }), [null, 1]);
+  assert.deepEqual(await attempt({ activity: given('user') }), ['assigned_by_person', 0]);
+  assert.deepEqual(await attempt({ issue: task({ createdByUserId: 'u' }) }), ['assigned_by_person', 0]);
+  assert.deepEqual(await attempt({ runs: [run, { runId: 'old', status: 'failed', startedAt: iso(9) }] }), ['has_started_before', 0]);
+  assert.deepEqual(await attempt({ runs: [{ runId: 'old', status: 'failed' }] }), ['has_started_before', 0]);
+  assert.deepEqual(await attempt({ activity: [{ action: 'issue.checked_out', createdAt: iso(4) }] }), ['has_started_before', 0]);
+  assert.deepEqual(await attempt({ activity: null }), ['activity_unavailable', 0]);
 });

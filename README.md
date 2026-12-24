@@ -11,6 +11,7 @@ This repository is the reviewable source snapshot. Merging a pull request update
 | `pc/adapters/run-agy.mjs` | `C:\Users\joshs\.paperclip\adapters\run-agy.mjs` |
 | `pc/adapters/run-claude-desktop.mjs` | `C:\Users\joshs\.paperclip\adapters\run-claude-desktop.mjs` |
 | `pc/adapters/run-claude.mjs` | `C:\Users\joshs\.paperclip\adapters\run-claude.mjs` |
+| `pc/adapters/claude-allowance.mjs` | `C:\Users\joshs\.paperclip\adapters\claude-allowance.mjs` (imported by `run-claude.mjs`; install it first; does nothing until `PAPERCLIP_CLAUDE_ALLOWANCE=on`) |
 | `pc/adapters/run-codex.mjs` | `C:\Users\joshs\.paperclip\adapters\run-codex.mjs` |
 | `pc/adapters/codex-sandbox.mjs` | `C:\Users\joshs\.paperclip\adapters\codex-sandbox.mjs` (imported by `run-codex.mjs`; install it with it. Default is unchanged: full access. `PAPERCLIP_CODEX_SANDBOX=auto` turns the sandbox on, removing it turns it off) |
 | `pc/adapters/codex-github-job.mjs` | `C:\Users\joshs\.paperclip\adapters\codex-github-job.mjs` (imported by `run-codex.mjs`; used only by sandboxed runs) |
@@ -59,11 +60,21 @@ This repository is the reviewable source snapshot. Merging a pull request update
 | `vm/services/paperclip-ops-common.mjs` | `/opt/paperclip/services/paperclip-ops-common.mjs` |
 | `vm/services/paperclip-orphan-reconciler.mjs` | `/opt/paperclip/services/paperclip-orphan-reconciler.mjs` |
 | `vm/services/paperclip-phi.mjs` | `/opt/paperclip/services/paperclip-phi.mjs` |
+| `vm/services/filter-switches.mjs` | `/opt/paperclip/services/filter-switches.mjs` (imported by `paperclip-phi.mjs`; install it first) |
 | `vm/services/paperclip-remote-run.mjs` | `/opt/paperclip/services/paperclip-remote-run.mjs` |
 | `vm/services/paperclip-sweeper.mjs` | `/opt/paperclip/services/paperclip-sweeper.mjs` |
 | `vm/services/paperclip-recovery-guards.mjs` | `/opt/paperclip/services/paperclip-recovery-guards.mjs` (imported by the three files below; install it first) |
 | `vm/services/paperclip-fallback-chooser.mjs` | `/opt/paperclip/services/paperclip-fallback-chooser.mjs` (imported by the sweeper; install it first) |
 | `vm/services/paperclip-repeat-block.mjs` | `/opt/paperclip/services/paperclip-repeat-block.mjs` (imported by the sweeper; install it first) |
+| `vm/services/paperclip-write-check.mjs` | `/opt/paperclip/services/paperclip-write-check.mjs` (used by the sweeper; install it first; no switch) |
+| `vm/services/paperclip-working-agents.mjs` | `/opt/paperclip/services/paperclip-working-agents.mjs` (used by the sweeper; install it first; no switch) |
+| `vm/services/paperclip-paid-pause.mjs` | `/opt/paperclip/services/paperclip-paid-pause.mjs` (used by the sweeper; install it first; does nothing until its switch is set) |
+| `vm/services/paperclip-night-safe.mjs` | `/opt/paperclip/services/paperclip-night-safe.mjs` (used by the sweeper; install it first; does nothing until its switch is set) |
+| `vm/services/paperclip-daily-check-job.mjs` | `/opt/paperclip/services/paperclip-daily-check-job.mjs` (used by the sweeper; install it first; does nothing until its switch is set) |
+| `vm/services/paperclip-second-check.mjs` | `/opt/paperclip/services/paperclip-second-check.mjs` (used by the sweeper; install it first; does nothing until its switch is set) |
+| `vm/services/paperclip-proof-close.mjs` | `/opt/paperclip/services/paperclip-proof-close.mjs` (used by the sweeper; install it first; does nothing until its switch is set) |
+| `vm/services/paperclip-blocked-sort.mjs` | `/opt/paperclip/services/paperclip-blocked-sort.mjs` (used by the sweeper; install it first; does nothing until its switch is set) |
+| `vm/services/paperclip-seen-before.mjs` | `/opt/paperclip/services/paperclip-seen-before.mjs` (used by the sweeper; install it first; does nothing until its switch is set) |
 | `vm/services/paperclip-failed-run-notes.mjs` | `/opt/paperclip/services/paperclip-failed-run-notes.mjs` (imported by the sweeper; install it first) |
 | `vm/services/paperclip-spend-meter.mjs` | `/opt/paperclip/services/paperclip-spend-meter.mjs` (imported by the sweeper) |
 | `vm/services/paperclip-spend-readers.mjs` | `/opt/paperclip/services/paperclip-spend-readers.mjs` (imported by the sweeper) |

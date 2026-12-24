@@ -65,14 +65,22 @@ test("empty file with no expiry blocks while recent", () => {
   });
 });
 
-test("no usable expiry lapses after the 7-day cap from write time", () => {
-  withEstop((p) => {
-    writeFileSync(p, "");
-    const old = new Date(NOW - 8 * 24 * HOUR);
-    utimesSync(p, old, old);
-  }, (c) => {
-    assert.equal(check(c).frozen, false);
-  });
+// Josh, 19 Dec 2026: a stop with no end time holds until Josh lifts it, however old it is.
+test("a stop with no end time still blocks after 9 days", () => {
+  const then = NOW - 9 * 24 * HOUR;
+  const writers = {
+    "written by estop.mjs": (p) => setStop({ estopPath: p, reason: "t", now: then }),
+    "empty file": (p) => writeFileSync(p, ""),
+    "plain words": (p) => writeFileSync(p, "stop"),
+    "no expires_at": (p) => writeFileSync(p, JSON.stringify({ active: true, reason: "t", created_at: new Date(then).toISOString() })),
+  };
+  for (const [name, write] of Object.entries(writers)) {
+    withEstop((p) => { write(p); utimesSync(p, new Date(then), new Date(then)); }, (c) => {
+      const r = check(c);
+      assert.equal(r.frozen, true, name);
+      assert.equal(r.expiresAt, null, name); // the cloud is told no end either
+    });
+  }
 });
 
 import { readFileSync } from "node:fs";
