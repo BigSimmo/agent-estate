@@ -18,6 +18,12 @@
 - Run it as a new s6 service (`hermes-text`) as user `hermes`, next to `main-hermes`. It never touches the gateway or memory. A kill switch: the service only answers while `/opt/data/hermes-text.enabled` exists.
 - **Stop:** this machine has no hub stop marker, and the PC host already refuses a hermes-cloud question when the hub stop covers it (global, `hermes`, `hermes-cloud`). As a second layer, the endpoint refuses unless the request carries a fresh Access JWT (see step 2), so a stopped or revoked PC can't reach it.
 
+### Drafted (not deployed)
+- `hermes-cloud-answer.py` loads `hermes-answer.py` and reuses its `answer_once`, `prevent_mutations` and `main` unchanged. Only the install (`/opt/hermes`) and home (`/opt/data`, to confirm on the machine) differ.
+- `hermes-text-endpoint.py` is standard library only and listens on 127.0.0.1:8765. It verifies the Access JWT itself (RS256 against the team's certs, audience, issuer, expiry, and `common_name` equal to the service token's client ID), runs one answer at a time, and logs no requests. It returns 503 while the kill-switch file is missing or the config is unset.
+- `hermes-text.s6-run` is the s6 run script, run as user `hermes`. Its environment comes from `/opt/data/hermes-text.env` (ACCESS_TEAM_DOMAIN, ACCESS_AUD, ACCESS_CLIENT_ID). None of these are secrets.
+- Tests: `test_hermes_cloud.py` uses synthetic RSA keys and no network.
+
 ## 2. How the PC reaches it (Josh's yes, Cloudflare and Fly)
 - Prefer no public Fly port. Run `cloudflared` as a second s6 service on the Fly machine, with a new named tunnel to `hermes-text.joshsimpson.me`. That needs a tunnel credential, stored as a Fly secret.
 - A Cloudflare Access application on that hostname, with one Service Auth policy for a new service token, `switchboard-pc-hermes-cloud`. No browser login.

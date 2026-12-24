@@ -1,0 +1,9 @@
+#!/command/execlineb -P
+# s6 run script for the hermes-text service on the hermes-cloud Fly machine (copy to the
+# service directory as "run"). Runs as user hermes; loopback only; the kill switch is
+# /opt/data/hermes-text.enabled. ACCESS_* values are not secrets (the AUD tag, team domain
+# and service-token client ID); the client secret never reaches this machine.
+s6-setuidgid hermes
+s6-envdir /opt/data/hermes-text.env
+cd /
+/opt/hermes/.venv/bin/python -I -B -X utf8 /opt/data/switchboard/hermes-text-endpoint.py
