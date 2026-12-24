@@ -2,11 +2,12 @@
 .SYNOPSIS
   [#187] Clean & Retry Failed Agent for Paperclip.
 .DESCRIPTION
-  Inspects Paperclip agents with zero active running heartbeats, clears error state,
-  resumes paused agents, optionally removes dead stale checkpoint files under
+  Takes one named Paperclip agent with no active running heartbeat, clears its error state,
+  resumes it if paused, optionally removes dead stale checkpoint files under
   C:\Users\joshs\.paperclip\adapters\.active-runs\<agentId>\ when -CleanCheckpoint is passed
   (only after verifying PID and runId are inactive), and optionally sends an agent wakeup
-  when -Retry is explicitly passed. Supports -Agent / -AgentId, -AllFailed, -DryRun, and -Json.
+  when -Retry is explicitly passed. Requires -Agent / -AgentId (name or id); supports -DryRun and -Json.
+  -AllFailed is refused.
 #>
 [CmdletBinding()]
 param(
@@ -19,6 +20,11 @@ param(
   [switch]$Json
 )
 $ErrorActionPreference = 'Stop'
+
+# A26-16: with no name this once resumed every paused agent, including ones paused on purpose.
+if ($AllFailed -or [string]::IsNullOrWhiteSpace($Agent)) {
+  throw 'Name one agent with -Agent <name or id>. Nothing was changed.'
+}
 
 $regApiUrl = [Environment]::GetEnvironmentVariable('PAPERCLIP_API_URL', 'User')
 $rawApiUrl = if ($regApiUrl -and $regApiUrl -notmatch '^https?://(?:127\.0\.0\.1|localhost)(?::\d+)?(?:\/|$)') {
@@ -126,13 +132,9 @@ if (-not $cid) { $cid = '9ce3e1b6-321c-44a2-9d62-f9a2956dbf01' }
 if (-not $cid) { throw 'No Paperclip company id returned.' }
 
 $agents = @((Invoke-RestMethod -Method Get -Uri "$apiBase/companies/$cid/agents" -Headers $headers -TimeoutSec 10) | ForEach-Object { $_ })
-$targets = @(if ($AllFailed -or [string]::IsNullOrWhiteSpace($Agent)) {
-  $agents | Where-Object { $_.status -in @('error', 'paused') -or $_.errorReason -or $_.pauseReason }
-} else {
-  $agents | Where-Object { $_.name -ieq $Agent -or $_.id -eq $Agent }
-})
+$targets = @($agents | Where-Object { $_.name -ieq $Agent -or $_.id -eq $Agent })
 
-if (-not $AllFailed -and -not [string]::IsNullOrWhiteSpace($Agent) -and $targets.Count -eq 0) {
+if ($targets.Count -eq 0) {
   throw "Agent '$Agent' not found in company $cid."
 }
 

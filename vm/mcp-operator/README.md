@@ -17,6 +17,7 @@ Claude's connection already creates, edits, reassigns, blocks and closes tasks. 
 | Cancel a task while an agent is working on it, in one step | `paperclip_cancel_task` |
 | Pause or resume an agent | `paperclip_pause_agent`, `paperclip_resume_agent` |
 | Clear an agent's error | `paperclip_clear_agent_error` |
+| See whether the server's services are running, and their recent log lines | `paperclip_service_status`, `paperclip_service_logs` |
 
 Closing a task that is waiting for review already works through a `CLOSE-REQUEST: cancelled` comment.
 
@@ -27,7 +28,7 @@ Closing a task that is waiting for review already works through a `CLOSE-REQUEST
   by root only. Missing, unreadable or doubtful means off. One connection per line, `#` for notes:
 
   ```
-  <connection id>            # list and cancel runs, cancel a busy task, pause agents, clear an agent's error
+  <connection id>            # list and cancel runs, cancel a busy task, pause agents, clear an agent's error, read service status and logs
   <connection id> resume     # the same, and resume agents
   ```
 
@@ -37,6 +38,14 @@ Closing a task that is waiting for review already works through a `CLOSE-REQUEST
   tell, it treats ESTOP as on. The tools cannot clear it.
 - Resume works only on an ordinary (`manual`) pause. A budget, setup, company or unknown hold is refused, and Paperclip keeps
   budget and company holds itself, inside its own locked update.
+- Service status and logs are read only: no restart, stop, enable or undo. Only the services listed in
+  `operator-capabilities.js`, at most 100 lines (40 by default), each cut at 500 characters. They work during an ESTOP.
+- Every value passes `/opt/paperclip/services/paperclip-phi.mjs` (the patient filter and secret check). A line that fails,
+  or looks like a sign-in token, is withheld whole; a name and number spread over lines withholds them all. If the filter
+  cannot load, nothing is shown. A name on its own is not treated as patient detail by the filter.
+- **Logs may be refused after install.** `journalctl` needs the Paperclip service user to be able to read the system
+  journal. This patch adds no group or permission. Do not add `systemd-journal` to that user without a separate decision:
+  every process it runs, agents included, could then read all journals unfiltered. Status needs no extra permission.
 - `paperclip_cancel_task` stops the task's own runs, then unassigns and cancels it. It never deletes, never closes a task
   waiting for review, and never stops a run that names another task anywhere in its record. If it gets only part of the way,
   the answer lists the runs it stopped, any stop Paperclip did not confirm, and the task's status now, or says that is

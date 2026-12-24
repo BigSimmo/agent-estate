@@ -62,6 +62,10 @@ This repository is the reviewable source snapshot. Merging a pull request update
 | `vm/services/filter-switches.mjs` | `/opt/paperclip/services/filter-switches.mjs` (imported by `paperclip-phi.mjs`; install it first) |
 | `vm/services/paperclip-remote-run.mjs` | `/opt/paperclip/services/paperclip-remote-run.mjs` |
 | `vm/services/paperclip-sweeper.mjs` | `/opt/paperclip/services/paperclip-sweeper.mjs` |
+| `vm/services/paperclip-recovery-guards.mjs` | `/opt/paperclip/services/paperclip-recovery-guards.mjs` (imported by the three files below; install it first) |
+| `vm/services/paperclip-fallback-chooser.mjs` | `/opt/paperclip/services/paperclip-fallback-chooser.mjs` (imported by the sweeper; install it first) |
+| `vm/services/paperclip-repeat-block.mjs` | `/opt/paperclip/services/paperclip-repeat-block.mjs` (imported by the sweeper; install it first) |
+| `vm/services/paperclip-failed-run-notes.mjs` | `/opt/paperclip/services/paperclip-failed-run-notes.mjs` (imported by the sweeper; install it first) |
 | `vm/services/paperclip-spend-meter.mjs` | `/opt/paperclip/services/paperclip-spend-meter.mjs` (imported by the sweeper) |
 | `vm/services/paperclip-spend-readers.mjs` | `/opt/paperclip/services/paperclip-spend-readers.mjs` (imported by the sweeper) |
 | `vm/services/paperclip-shadow.mjs` | `/opt/paperclip/services/paperclip-shadow.mjs` (imported by the sweeper) |

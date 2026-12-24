@@ -7,6 +7,7 @@ import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { PaperclipPcWorker } from "../paperclip-pc-worker.mjs";
 import { applyItem8RoutePolicy } from "../phi-filter.mjs";
+import { applyItem8RoutePolicy as applyOnServer } from "../../../vm/services/paperclip-phi.mjs";
 
 const WITHHELD = "output withheld: patient identifier check failed";
 const AGENT = "hermes-cloud";
@@ -149,4 +150,37 @@ test("the masking block is the same in the PC and VM copies", () => {
   const pc = block("../phi-filter.mjs");
   assert.ok(pc);
   assert.equal(pc, block("../../../vm/services/paperclip-phi.mjs"));
+});
+
+test("a dose beside a hospital number is masked whole, and the same dose later stays whole", () => {
+  for (const apply of [applyItem8RoutePolicy, applyOnServer]) {
+    const save = (text) => apply({ text }, auth(Date.now() + 60_000)).value.text;
+    const range = save("Test Person MRN 1234567 5-10 mg given. Continue 5-10 mg nocte.");
+    assert.doesNotMatch(range.split("given")[0], /\d/);
+    assert.match(range, /Continue 5-10 mg nocte\.$/);
+    const ratio = save("Test Person MRN 1234567 1:1000 12.5 mL given. Continue 1:1000 12.5 mL nocte.");
+    assert.doesNotMatch(ratio, /1234567/);
+    assert.match(ratio, /Continue 1:1000 12\.5 mL nocte\.$/);
+  }
+});
+
+test("masking a whole dose never leaves part of a spaced hospital number after it", () => {
+  for (const apply of [applyItem8RoutePolicy, applyOnServer]) {
+    for (const text of [
+      "Test Person MRN 5778425 5-10 mg. 577 8425 reviewed",
+      "Test Person MRN 5778425 5-10 mg - 5 778425 reviewed",
+      "Test Person MRN 5778425 1:10,000 1 mL. 57 784 25 reviewed",
+    ]) {
+      const saved = apply({ text }, auth(Date.now() + 60_000)).value.text;
+      assert.doesNotMatch(saved, /577|778|784|8425|25/, saved);
+      assert.match(saved, /reviewed$/);
+    }
+  }
+});
+
+test("the same holds when the name is only in the task the write is read beside", () => {
+  const res = applyItem8RoutePolicy({ comment: "MRN 5778425 5-10 mg. 577 8425 reviewed" }, auth(Date.now() + 60_000),
+    { context: { issueTitle: "Test Person", description: "", leaseDescription: "" } });
+  assert.equal(res.outcome, "masked_own_agent");
+  assert.doesNotMatch(res.value.comment, /577|8425/);
 });

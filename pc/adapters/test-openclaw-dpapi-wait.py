@@ -13,6 +13,19 @@ from unittest import mock
 HERE = pathlib.Path(__file__).resolve().parent
 
 
+GUARDS = ("josh-estop-guard", "vital-path-guard", "shared-guard")
+
+
+def guard_plugins(**states):
+    """Plugin list with every guard active, except ids given as keywords (underscores for dashes; None = absent)."""
+    rows = [{"id": "browser", "runtime": {"state": "active"}}]
+    for guard in GUARDS:
+        state = states.get(guard.replace("-", "_"), "active")
+        if state is not None:
+            rows.append({"id": guard, "runtime": {"state": state}})
+    return rows
+
+
 class FakeGW:
     history = []
     sent = []
@@ -29,6 +42,8 @@ class FakeGW:
     history_session = None
     history_active = False
     history_at = None
+    plugins = None  # None = all three guards active; "refused" / "dropped" = no usable reply
+    plugin_calls = 0
 
     def __init__(self):
         self.red = lambda text: text
@@ -42,6 +57,14 @@ class FakeGW:
         return {"ok": True, "type": "res", "payload": payload}
 
     def call(self, method, params, _deadline):
+        if method == "plugins.list":
+            FakeGW.plugin_calls += 1
+            if FakeGW.plugins == "refused":
+                return {"ok": False, "error": {"message": "missing scope"}}
+            if FakeGW.plugins == "dropped":
+                raise ConnectionError("synthetic drop")
+            plugins = guard_plugins() if FakeGW.plugins is None else FakeGW.plugins
+            return {"ok": True, "payload": {"plugins": plugins}}
         if method == "chat.history":
             history = FakeGW.history_at() if FakeGW.history_at else FakeGW.history
             payload = {"messages": list(history[-params.get("limit", 50):])}
@@ -532,6 +555,57 @@ class WaitModeTests(unittest.TestCase):
             self.mod.classify_reply_status("I am unable to finish.\n[PROOF] command=x exit_code=1"),
             "blocked",
         )
+
+
+class GuardCheckTests(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        env = mock.patch.dict(os.environ, {"PAPERCLIP_OPENCLAW_PENDING_DIR": folder.name})
+        env.start()
+        self.addCleanup(env.stop)
+        self.addCleanup(setattr, FakeGW, "plugins", None)
+        FakeGW.send_attempts = []
+        FakeGW.admitted = set()
+        FakeGW.archived = set()
+        FakeGW.history = []
+        FakeGW.plugin_calls = 0
+        self.mod = load_module()
+
+    def guards(self, plugins):
+        FakeGW.plugins = plugins
+        return run(self.mod, ["guards"])
+
+    def test_all_three_active_passes(self):
+        code, out = self.guards(None)
+        self.assertEqual((code, out["ok"], out["guardsOk"], out["guardsMissing"]), (0, True, True, []))
+
+    def test_absent_unloaded_failed_disabled_or_duplicate_guard_is_missing(self):
+        for state in (None, "unloaded", "service-failed", "disabled", "", 1):
+            code, out = self.guards(guard_plugins(vital_path_guard=state))
+            self.assertEqual((code, out["ok"], out["guardsOk"], out["guardsMissing"]), (1, False, False, ["vital-path-guard"]), state)
+        doubled = guard_plugins() + [{"id": "shared-guard", "runtime": {"state": "unloaded"}}]
+        self.assertEqual(self.guards(doubled)[1]["guardsMissing"], ["shared-guard"])
+        no_runtime = [{"id": guard} for guard in GUARDS]
+        self.assertEqual(self.guards(no_runtime)[1]["guardsMissing"], list(GUARDS))
+
+    def test_no_usable_list_is_unconfirmed_not_ok(self):
+        for plugins in ("refused", "dropped", {"not": "a list"}):
+            code, out = self.guards(plugins)
+            self.assertEqual((code, out["ok"]), (1, False))
+            self.assertIsNot(out.get("guardsOk"), True)
+
+    def test_send_is_refused_before_anything_is_sent(self):
+        for plugins in (guard_plugins(josh_estop_guard=None), "refused"):
+            FakeGW.plugins = plugins
+            code, out = run(self.mod, ["send", "Synthetic job", "--session", "guarded", "--wait", "10"])
+            self.assertEqual((code, out["ok"], out["status"], out["notSent"]), (1, False, "blocked", True))
+        self.assertEqual(FakeGW.send_attempts, [])
+
+    def test_waiting_on_work_already_sent_does_not_need_the_guards(self):
+        FakeGW.plugins = guard_plugins(shared_guard=None)
+        run(self.mod, ["wait", "--session", "guarded", "--token", "tok1", "--wait", "1"])
+        self.assertEqual(FakeGW.plugin_calls, 0)
 
 
 if __name__ == "__main__":

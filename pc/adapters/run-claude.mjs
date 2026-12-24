@@ -7,6 +7,7 @@ import { CLAUDE_QUOTA_EXIT, claudeQuotaNotice } from "./claude-quota.mjs";
 import {
   checkAndAdvanceRoute,
   computeRemainingRunTimeoutMs,
+  deadlineNote,
   execChecked,
   paperclipFetch,
   hasSensitiveContent,
@@ -289,7 +290,7 @@ if (!isPaperclipMode) {
       }
     : await execChecked({
         executable: claudeExe,
-        args: buildClaudeArgs(prompt, cliArgs),
+        args: buildClaudeArgs(brief.issue?.id ? prompt + deadlineNote(timeoutBudget.timeoutMs) : prompt, cliArgs),
         env: childEnv,
         cwd: brief.projectCwd,
         defaultTimeoutMs: timeoutBudget.timeoutMs,
@@ -332,7 +333,7 @@ if (!isPaperclipMode) {
       brief.issue,
       summary,
       effectiveExitCode === 0 && !res.timedOut ? "done" : undefined,
-      { wakeReason: brief.wakeReason },
+      { wakeReason: brief.wakeReason, needsStatedDone: true },
     );
   }
 

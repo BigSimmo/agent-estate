@@ -270,6 +270,81 @@ test('ESTOP: never over here while the shared reader says it is active', async (
   assert.equal(estopActive(), false);
 });
 
+test('service status and logs: listed services, line cap, filtering, and nothing without the filter', async (t) => {
+  const f = fixture(t);
+  f.run();
+  const { operatorSettings, operatorMcpCapabilities } = await import(pathToFileURL(path.join(f.dir, 'operator-capabilities.js')));
+  const tool = (name) => operatorMcpCapabilities.find((c) => c.name === name);
+  const status = tool('paperclip_service_status');
+  const logs = tool('paperclip_service_logs');
+  for (const c of [status, logs]) assert.ok(c.admitted && !c.configure && !c.destructive, c.name);
+  const lines = [];
+  t.mock.method(console, 'log', (line) => lines.push(line));
+  const commands = [];
+  let output = { stdout: '', stderr: '' };
+  operatorSettings.run = async (file, args) => { commands.push([file, ...args]); return output; };
+  const realFilter = path.join(here, '../services/paperclip-phi.mjs');
+  operatorSettings.filterFile = realFilter;
+  const person = { actor: { type: 'board' }, grant: { id: 'conn-1' } };
+  const api = async () => ({});
+  const read = (args = {}) => logs.run(person, { companyId: 'c', service: 'paperclip-sweeper', ...args }, api);
+
+  // Synthetic lines only.
+  const secret = `token=${'Ab3dEf9h'.repeat(3)}`;
+  output = { stdout: ['2026-12-22 sweep finished', `2026-12-22 ${secret}`, '2026-12-22 header Bearer abcdefgh12345678',
+    `2026-12-22 ${'x '.repeat(400)}`, ''].join('\n'), stderr: '' };
+  let got = await read();
+  assert.equal(commands.at(-1).join(' '), '/usr/bin/journalctl --unit=paperclip-sweeper.service --lines=40 --no-pager --output=short-iso');
+  assert.deepEqual(got.lines.slice(0, 3), ['2026-12-22 sweep finished', '[line withheld]', '[line withheld]']);
+  assert.equal(got.lines[3].length, 500);
+  // A made-up name and number, together or apart.
+  for (const stdout of ['patient: Testy Example UMRN A0000000', 'ok\npatient: Testy Example\nok\nUMRN A0000000']) {
+    output = { stdout, stderr: '' };
+    const text = (await read()).lines.join('\n');
+    assert.ok(!(text.includes('Testy') && text.includes('A0000000')), text);
+    assert.ok(!text.includes('Testy Example UMRN'), text);
+  }
+  output = { stdout: 'ok\n-----BEGIN PRIVATE KEY-----\nabc', stderr: '' };
+  assert.deepEqual((await read()).lines, Array(3).fill('[line withheld]'));
+
+  // Never more than asked for, whatever the command prints.
+  output = { stdout: Array.from({ length: 300 }, (_, i) => `line ${i}`).join('\n'), stderr: '' };
+  assert.deepEqual((await read({ lines: 2 })).lines, ['line 298', 'line 299']);
+  const before = commands.length;
+  for (const count of [0, 101, 1.5, '5']) await assert.rejects(read({ lines: count }), /1 to 100 lines/, String(count));
+  for (const name of ['sshd', 'paperclip-sweeper.service', '--since=today', '*', undefined]) {
+    await assert.rejects(read({ service: name }), /not on the list/, String(name));
+    if (name !== undefined) await assert.rejects(status.run(person, { companyId: 'c', service: name }, api), /not on the list/);
+  }
+  await assert.rejects(logs.run(person, { companyId: 'c', service: 'paperclip' }, async () => { throw new Error('no access'); }), /no access/);
+  assert.equal(commands.length, before);
+
+  output = { stdout: '', stderr: 'Hint: You are currently not seeing messages from other users and the system.\n' };
+  await assert.rejects(read(), /not allowed to read/);
+  operatorSettings.run = async () => { throw new Error(secret); };
+  await assert.rejects(read(), (error) => /could not be read/.test(error.message) && !error.message.includes(secret));
+
+  operatorSettings.run = async (file, args) => { commands.push([file, ...args]); return { stdout: 'ActiveState=active\nSubState=running\nEnvironment=SECRET\nResult=success\n', stderr: '' }; };
+  const all = await status.run(person, { companyId: 'c' }, api);
+  assert.ok(all.services.length > 5);
+  assert.deepEqual(all.services[0], { service: 'paperclip', ActiveState: 'active', SubState: 'running', Result: 'success' });
+  const verbs = new Set(commands.filter(([file]) => file === '/usr/bin/systemctl').map(([, verb]) => verb));
+  assert.deepEqual([...verbs], ['show']);
+  assert.ok(lines.some((line) => line === '[mcp-operator] read service_status all connection=conn-1'));
+
+  // Filter missing, unloadable, incomplete or failing: nothing is read or shown.
+  const broken = (name, text) => { const file = path.join(f.root, name); if (text !== null) fs.writeFileSync(file, text); return file; };
+  const count = commands.length;
+  for (const file of [broken('absent.mjs', null), broken('throws.mjs', 'throw new Error("x");'), broken('partial.mjs', 'export const checkSecrets = () => ({ blocked: false });')]) {
+    operatorSettings.filterFile = file;
+    await assert.rejects(read(), /could not load/);
+    await assert.rejects(status.run(person, { companyId: 'c' }, api), /could not load/);
+  }
+  assert.equal(commands.length, count);
+  operatorSettings.filterFile = broken('failing.mjs', 'const f = () => { throw new Error("x"); }; export { f as checkSecrets, f as checkPaperclipPhi, f as checkStoreSendEgress };');
+  await assert.rejects(read(), /filter failed/);
+});
+
 test('cancel task: stops its runs first, then closes it, and never hides a half-finished cancel', async (t) => {
   const f = fixture(t);
   f.run();

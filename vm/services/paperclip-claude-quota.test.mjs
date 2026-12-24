@@ -81,7 +81,7 @@ test("dated Perth limits require an unambiguous, standalone future refusal", () 
   assert.equal(claudeQuotaNotice({ ...failed, stdout: failed.stderr, stderr: "" }, instant), "2026-12-17T00:00:00.000Z");
   for (const change of [{ timedOut: true }, { exitCode: 0 }, { stdout: "started" },
     { stderr: failed.stderr + "\nmore output" }, { stderr: weekly + "Dec 17, 8am" },
-    { stderr: weekly + "Dec 17, 8am (UTC)" }, { stderr: weekly + "Dec 17, 13pm (Australia/Perth)" }]) {
+    { stderr: weekly + "Dec 17, 8am (Nowhere/Town)" }, { stderr: weekly + "Dec 17, 13pm (Australia/Perth)" }]) {
     assert.equal(claudeQuotaNotice({ ...failed, ...change }, instant), null);
   }
   assert.equal(claudeQuotaNotice(failed, Date.parse("2026-12-17T00:00Z")), null);
@@ -118,4 +118,32 @@ test("exact weekly reset reaches the process adapter and prevents a second sweep
     assert.equal(handle(invalid).retryNotBefore, undefined);
   }
   assert.throws(() => patchProcessAdapter(patched.replace("const dated", "const broken")));
+});
+
+test("a weekly limit with a zone other than Perth, with or without the credits note, gives the exact reset", () => {
+  const now = "2026-12-22T10:00Z";
+  const at = (tail, when = now) => claudeQuotaNotice({ ...failed, stderr: weekly + tail }, Date.parse(when));
+  for (const credits of ["", " \u00b7 out of usage credits"]) {
+    assert.equal(at("Dec 24, 12am (UTC)" + credits), "2026-12-24T00:00:00.000Z");
+    assert.equal(at("Dec 24, 12:30pm (Australia/Perth)" + credits), "2026-12-24T04:30:00.000Z");
+    assert.equal(at("Dec 24, 9am (America/New_York)" + credits), "2026-12-24T14:00:00.000Z");
+    assert.equal(at("Dec 24, 5:45pm (Asia/Kathmandu)" + credits), "2026-12-24T12:00:00.000Z");
+    assert.equal(at("Jan 1, 12am (UTC)" + credits, "2026-12-30T00:00Z"), "2027-01-01T00:00:00.000Z");
+    // Still 31 Dec in Los Angeles while it is already 1 Jan in UTC.
+    assert.equal(at("Dec 31, 11pm (America/Los_Angeles)" + credits, "2027-01-01T02:00Z"), "2027-01-01T07:00:00.000Z");
+  }
+  // A repeated wall-clock hour takes the later instant; a skipped one, or an unknown zone, is refused.
+  assert.equal(at("Nov 1, 1:30am (America/New_York)", "2026-10-30T00:00Z"), "2026-11-01T06:30:00.000Z");
+  assert.equal(at("Mar 8, 2:30am (America/New_York)", "2026-03-06T00:00Z"), null);
+  assert.equal(at("Dec 24, 12am (Mars/Olympus)"), null);
+});
+
+test("an ordinary sentence that mentions limits is never a quota refusal", () => {
+  const sentence = "You've hit your weekly limit \u00b7 resets Dec 24, 12am (UTC)";
+  for (const stderr of [
+    "The log said: " + sentence, sentence + " so I stopped the task.", sentence + " \u00b7 and more",
+    sentence + " \u00b7 out of usage credits, then carried on", sentence + "\n\u00b7 out of usage credits",
+    "You've hit your weekly limit of 40 hours, so plan the rest for next week.",
+    "If you've hit your weekly limit, it resets Dec 24.",
+  ]) assert.equal(claudeQuotaNotice({ ...failed, stderr }, Date.parse("2026-12-22T10:00Z")), null, stderr);
 });

@@ -83,3 +83,13 @@ export function computeRemainingRunTimeoutMs({
     budgetStart,
   };
 }
+
+// An agent that does not know when it will be cut off loses its unfinished work. Tell it the real moment.
+export function deadlineNote(timeoutMs, nowMs = Date.now()) {
+  if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) return "";
+  const wrapUpMs = Math.min(5 * 60_000, Math.floor(timeoutMs / 3));
+  const clock = (ms) => `${new Date(ms).toISOString().slice(11, 16)} UTC`;
+  return `\n\nTime limit: this run is stopped at ${clock(nowMs + timeoutMs)}, about ${Math.max(1, Math.floor(timeoutMs / 60_000))} minutes from now. ` +
+    `If the work will not be finished by ${clock(nowMs + timeoutMs - wrapUpMs)}, stop then and make your final reply a progress note: ` +
+    "what is done, where it is saved, what is left, and the next step. Do not call unfinished work done.";
+}

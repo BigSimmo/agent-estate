@@ -199,7 +199,7 @@ export function evaluateOpenClawOutput({ exitCode, timedOut = false, stdout = ""
         if (replyClass === "blocked") {
           reportsBlocked = true;
           explicitlyCompleted = false;
-        } else if (replyClass !== "done" && replyClass !== "empty") {
+        } else if (replyClass !== "done") {
           reportsBlocked = false;
           explicitlyCompleted = false;
         } else {
@@ -222,14 +222,14 @@ export function evaluateOpenClawOutput({ exitCode, timedOut = false, stdout = ""
           ? "Completed"
           : "Reply received (not marked done)";
       const reply = replyStr || stdout;
-      summary = `[openclaw-${target}] ${outcomeLabel} (${parsedOut.model || "gateway"}):\n${explicitlyCompleted ? reply : reply.slice(0, 3000)}`;
+      summary = `[openclaw-${target}] ${outcomeLabel} (${parsedOut.model || "gateway"}):\n${reply}`;
     } else {
       const rawOut = (stdout || "").trim();
       const replyClass = classifyOpenClawReply(rawOut, issueIdentifier);
       reportsBlocked = replyClass === "blocked";
       explicitlyCompleted = replyClass === "done";
       const outcomeLabel = reportsBlocked ? "Run reported blocked" : explicitlyCompleted ? "Completed" : "Reply received (not marked done)";
-      summary = `[openclaw-${target}] ${outcomeLabel}:\n${explicitlyCompleted ? rawOut : (rawOut || "(no stdout)").slice(0, 3000)}`;
+      summary = `[openclaw-${target}] ${outcomeLabel}:\n${rawOut || "(no stdout)"}`;
     }
   } else {
     summary = `[openclaw-${target}] Run exited ${exitCode}:\n${(stderr || stdout || "").trim().slice(0, 1500)}`;
@@ -599,6 +599,23 @@ export function classifyRewait(res) {
   return "retry_later";
 }
 
+export const GUARDS_UNBLOCK_ACTION =
+  "Check why OpenClaw's safety guards did not load, get all three loaded, then set this task back to todo.";
+
+// This task's one send has been spent, so setting it back to todo would not send it again.
+export const GUARDS_CONTINUE_UNBLOCK_ACTION =
+  "Check why OpenClaw's safety guards did not load, get all three loaded, then check what was already done and put the rest in a new task.";
+
+/** Refusal text when the helper's `guards` reply does not prove all three OpenClaw guards are loaded; else null. */
+export function openClawGuardRefusal(res) {
+  const out = parseLastJsonLine(res?.stdout);
+  if (res?.exitCode === 0 && !res.timedOut && out?.ok === true && out.guardsOk === true) return null;
+  const missing = Array.isArray(out?.guardsMissing) ? out.guardsMissing.filter((id) => /^[a-z0-9-]{1,60}$/.test(id)) : [];
+  return missing.length
+    ? `OpenClaw is running without its safety guard(s): ${missing.join(", ")}. Nothing was sent.`
+    : "Could not confirm that OpenClaw's safety guards are loaded. Nothing was sent.";
+}
+
 // JOSA-560: the same adapter also runs on the Linux cloud VM (target cloud). The Windows paths below are unchanged.
 // On Linux there is no tray route; the gateway helper sits beside this file (openclaw-dpapi-task.py with the Linux
 // watchdog_gw.py) and the paired device key and cloud token are root-only files, loaded at boot from the
@@ -914,6 +931,7 @@ const reportFinal = async (res, envelope = "", evaluated = evaluateRes(res)) => 
     wakeReason: brief.wakeReason,
     agentName: `openclaw-${target}`,
     runStartedAt: startedAt,
+    needsStatedDone: true,
     ...(evaluated.outcome === "blocked" && evaluated.earlyStop ? { unblockAction: EARLY_STOP_UNBLOCK_ACTION } : {}),
   });
 };
@@ -1112,6 +1130,40 @@ if (!route.allowed) {
   process.exit(2);
 }
 
+// OpenClaw starts even when a guard plugin fails to load. Refuse new work until all three are proved loaded.
+// This runs before the reservation, so a refused task can be sent normally once the guards are back.
+const refuseForGuards = async (refusal, unblockAction = GUARDS_UNBLOCK_ACTION) => {
+  process.stderr.write(`[run-openclaw] ${refusal}\n`);
+  recordBridgeTelemetry({
+    adapter: "run-openclaw",
+    model: `openclaw-${target}`,
+    transport: routeMode,
+    outcome: "blocked_guards_not_loaded",
+    exitCode: 2,
+    durationMs: Date.now() - startedAt,
+    issueIdentifier: brief?.issue?.identifier || brief?.issue?.id || null,
+    worker: `openclaw-${target}`,
+  });
+  if (!brief?.issue?.id) process.exit(2);
+  const reported = await reportRunResult(brief.issue, `[openclaw-${target}] ${refusal}`, "blocked", {
+    wakeReason: brief.wakeReason,
+    agentName: `openclaw-${target}`,
+    unblockAction,
+  });
+  process.exit(reported ? 0 : 1);
+};
+const checkGuards = async () => openClawGuardRefusal(hasDpapiRoute
+  ? await execChecked({
+      executable: PYTHON_EXE,
+      args: ["-B", DPAPI_TASK_PY, "guards"],
+      env: baseChildEnv,
+      defaultTimeoutMs: 75_000,
+      allowEnvTimeoutOverride: false,
+      streamOutput: false,
+    })
+  : null);
+const guardRefusal = await checkGuards();
+
 // Before any reservation or send: a run that sat queued past its server budget is reported, not dispatched.
 const sendBudget = resolveOpenClawRunBudgets({ runStartedAtMs: brief?.runStartedAtMs });
 if (sendBudget.preExpired) {
@@ -1131,6 +1183,7 @@ if (sendBudget.preExpired) {
   }
   process.exit(124);
 }
+if (guardRefusal) await refuseForGuards(guardRefusal);
 
 const childEnv = route.routePresent ? { ...baseChildEnv, ...route.nextEnv } : baseChildEnv;
 const forwardedArgs = brief.prompt ? parsed.extraArgs : [];
@@ -1187,13 +1240,19 @@ const res = await execChecked({
   allowEnvTimeoutOverride: false,
   streamOutput: !issueId,
 });
+const sendOut = parseLastJsonLine(res.stdout);
+// A guard dropped out between the check above and the send. The helper sent nothing, so this run's own reservation
+// must not fence the task once the guards are back, even when the task has changed hands meanwhile.
+const refusedByHelper = (r, out = parseLastJsonLine(r.stdout)) =>
+  routeMode === "dpapi" && out?.ok === false && out.notSent === true && out.guardsOk !== true;
+const unsent = refusedByHelper(res);
+if (unsent && reservationFile && readRunRecord(reservationFile)?.token === runToken) rmSync(reservationFile, { force: true });
 if (issueId) {
   await requireCurrentOrigin();
   if (res.stdout) process.stdout.write(res.stdout);
   if (res.stderr) process.stderr.write(res.stderr);
 }
-
-const sendOut = parseLastJsonLine(res.stdout);
+if (unsent) await refuseForGuards(openClawGuardRefusal(res));
 const sendKind = classifyRewait(res);
 if (reservationFile && routeMode === "dpapi" && sendOut?.runToken && sendOut.runToken !== runToken) {
   await reconcile("the gateway returned a different run token");
@@ -1234,8 +1293,18 @@ const early = await resolveEarlyStop({
     // Same session, fresh run token; the continuation prompt replaces the task text.
     const contToken = randomUUID().replace(/-/g, "").slice(0, 16);
     const contArgs = sendArgs.map((a) => (a === prompt ? EARLY_STOP_CONTINUE_PROMPT : a === runToken ? contToken : a));
+    // A second send needs its own check: the tray route has no other, and a guard may have dropped out since the first.
+    const refuseContinuation = async (refusal) => {
+      clearEarlyStopState(target, issueId);
+      await refuseForGuards(refusal.replace("Nothing was sent.", "OpenClaw stopped early and was not asked to continue."),
+        GUARDS_CONTINUE_UNBLOCK_ACTION);
+    };
+    const refusal = await checkGuards();
     await requireCurrentOrigin();
-    return execChecked({ executable: execBin, args: contArgs, env: childEnv, defaultTimeoutMs: OPENCLAW_WRAPPER_TIMEOUT_MS, streamOutput: false });
+    if (refusal) await refuseContinuation(refusal);
+    const contRes = await execChecked({ executable: execBin, args: contArgs, env: childEnv, defaultTimeoutMs: OPENCLAW_WRAPPER_TIMEOUT_MS, streamOutput: false });
+    if (refusedByHelper(contRes)) await refuseContinuation(openClawGuardRefusal(contRes));
+    return contRes;
   },
 });
 const reported = await reportFinal(early.res, route.routePresent && route.envelope ? route.envelope : "", early.evaluated);

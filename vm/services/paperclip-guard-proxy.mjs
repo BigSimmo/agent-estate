@@ -8,7 +8,7 @@ import { createHmac, timingSafeEqual } from 'node:crypto';
 import { pathToFileURL } from 'node:url';
 import {
   readEstop, estopFile, isWeakSecret, requireStrongSecret, textHasValidProof, findStoredAssigneeProof, commentsSinceCheckout, hasStalledClosure,
-  storedAssigneeProofRefusal, isCompletionProof, terminalStatusRefusal, latestHumanStatusChange, TERMINAL_ISSUE_STATUSES,
+  storedAssigneeProofRefusal, isCompletionProof, terminalStatusRefusal, latestHumanStatusChange, TERMINAL_ISSUE_STATUSES, ownerClosesOnly, ownerMarks, takenFromOwner,
 } from './paperclip-ops-common.mjs';
 import { redactObjectPatientData } from './vendor/patient-filter.mjs';
 import { applyItem8RoutePolicy, checkPaperclipPhi, checkSecrets, classifyItem8Caller, paperclipSwitchOn } from './paperclip-phi.mjs';
@@ -60,6 +60,110 @@ const RESTRICTED_NON_BOARD_PATTERNS = [
   /^\/(?:api\/)?cli-auth\/challenges\/[^/]+\/approve(?:\/|$)/i,
   /^\/(?:api\/)?setup-secret(?:\/|$)/i,
 ];
+
+// Paperclip's router ignores letter case and one trailing slash. Checks that refuse match this form, which also folds
+// doubled slashes and needless %XX, so no spelling skips one. Allow-lists and doors keep matching the path as sent.
+export function normalisePath(pathname) {
+  const plain = pathname.replace(/%(2D|2E|5F|7E|3\d|[46][1-9A-F]|[57][\dA])/gi, (_, hex) => String.fromCharCode(parseInt(hex, 16)));
+  return plain.replace(/\/{2,}/g, '/').replace(/(.)\/$/, '$1');
+}
+
+const CLOSE_REQUEST_RE = /^\s*CLOSE-REQUEST:\s*(done|cancell?ed)\b/i; // the sweeper acts on these
+const lower = (value) => String(value ?? '').toLowerCase();
+const isObject = (value) => Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+
+// The issue call behind a connector tool, unwrapping the tools that carry another one: [method, path, body] or null.
+function toolIssueCall(name, args, depth = 0) {
+  if (!isObject(args) || depth > 4) return null;
+  if (/(?:dot|grok)_tool$/i.test(name)) return toolIssueCall(String(args.name ?? ''), args.arguments, depth + 1);
+  if (/call_?api$/i.test(name)) {
+    const operation = String(args.operationId ?? '').trim();
+    const rest = operation.match(/^([a-z]+)\s+(\/\S*)$/i);
+    if (!rest) return toolIssueCall(operation, args.arguments, depth + 1);
+    const call = isObject(args.arguments) ? { ...args.arguments, ...args } : args;
+    const path = rest[2].replace(/\{([^}]+)\}/g, (_, key) => encodeURIComponent(call.pathParams?.[key] ?? ''));
+    return [rest[1].toUpperCase(), path, isObject(call.body) ? call.body : {}];
+  }
+  if (/api_?request$/i.test(name) && depth && typeof args.path === 'string') {
+    let extra = null;
+    try { extra = JSON.parse(args.jsonBody ?? 'null'); } catch { /* the server cannot read it either */ }
+    return [String(args.method ?? 'GET').toUpperCase(), args.path, { ...args.body, ...extra }];
+  }
+  if (/update_?project$/i.test(name) && args.projectId) {
+    return ['PATCH', `/api/projects/${encodeURIComponent(args.projectId)}`, isObject(args.changes) ? args.changes : args];
+  }
+  const id = /issue/i.test(name) ? args.issueId ?? args.id ?? args.taskId : args.taskId ?? args.issueId ?? args.id;
+  if (!id) return null;
+  const path = `/api/issues/${encodeURIComponent(id)}`;
+  if (/finish_?task/i.test(name)) return ['PATCH', path, { status: 'done' }];
+  if (/cancel_?task/i.test(name)) return ['PATCH', path, { status: 'cancelled' }];
+  if (/update_?task/i.test(name) && isObject(args.changes)) return ['PATCH', path, args.changes];
+  if (/update_?issue/i.test(name)) return ['PATCH', path, args];
+  if (/add_?comment/i.test(name)) return ['POST', `${path}/comments`, args];
+  return null;
+}
+
+const NATIVE_RUN_RE = /^\/mcp\/native-runs\/([^/]+)$/i;
+const RUN_TOOL_RE = /_(dot|grok)_(?:tool|finish)$/i;
+
+// A run session's finish or review call names no task. True when it could close the one the session works on: any
+// finish not plainly reported as unfinished, or any review not rejected.
+function finishesRun(name, args) {
+  const input = isObject(args) ? args : {};
+  if (/_(?:dot|grok)_tool$/i.test(name)) return finishesRun(String(input.name ?? '').trim(), input.arguments);
+  if (/resolve_review$/i.test(name)) return input.decision !== 'reject';
+  return /finish$/i.test(name) &&
+    !['needs_review', 'yielded', 'blocked'].includes((isObject(input.result) ? input.result : input).reportedWorkDisposition);
+}
+
+// The task as it would read after a change to its labels, project or wording, or null when none is touched.
+function issueAfterChange(issue, tail, body) {
+  const after = { ...issue, kvLabels: { ...issue?.kvLabels } };
+  let touched = false;
+  if (tail === '' || tail === '/title') {
+    for (const key of ['title', 'description']) if (Object.hasOwn(body, key)) { after[key] = body[key]; touched = true; }
+  }
+  if (tail === '' && Object.hasOwn(body, 'projectId') && body.projectId !== issue?.projectId) { after.project = null; touched = true; }
+  if (tail === '' && Object.hasOwn(body, 'labelIds')) {
+    after.labels = (Array.isArray(issue?.labels) ? issue.labels : []).filter((label) => Array.isArray(body.labelIds) && body.labelIds.includes(label?.id));
+    touched = true;
+  }
+  // Other spellings of a mark. Paperclip may replace the whole field, so a mark the change leaves out counts as removed.
+  for (const key of tail === '' ? ['metadata', 'needsJosh'] : []) if (Object.hasOwn(body, key)) { after[key] = body[key]; touched = true; }
+  if (tail === '' && Object.hasOwn(body, 'kvLabels') && !isObject(body.kvLabels)) { after.kvLabels = {}; touched = true; }
+  if (tail === '' && Object.hasOwn(body, 'labels') && !isObject(body.labels)) { after.labels = body.labels; touched = true; }
+  for (const set of [body.kvLabels, body.labels, body.set]) {
+    if (isObject(set)) { Object.assign(after.kvLabels, set); touched = true; }
+  }
+  for (const unset of [body.unset, body.unsetLabels]) {
+    if (Array.isArray(unset)) { for (const key of unset) delete after.kvLabels[key]; touched = true; }
+  }
+  return touched ? after : null;
+}
+
+// Fields that can carry the same mark. Text is apart, so a long description is read three times at most.
+const TEXT_FIELDS = ['title', 'description'];
+const MARK_FIELDS = ['labelIds', 'labels', 'metadata', 'kvLabels', 'set', 'unset', 'unsetLabels'];
+
+/**
+ * True when every mark on the task survives the change. Which fields Paperclip acts on is not known, so a mark must
+ * survive any mix of them: one that repeats a mark cannot cover for others that drop it.
+ */
+function keepsMarks(issue, tail, body) {
+  const wordless = { ...issue, title: '', description: '' };
+  const survives = (from, fields) => {
+    const present = fields.filter((key) => Object.hasOwn(body, key));
+    const marks = ownerMarks(from);
+    for (let mix = 1; marks.length && mix < 2 ** present.length; mix += 1) {
+      const after = issueAfterChange(from, tail, Object.fromEntries(present.filter((_, i) => mix & (2 ** i)).map((key) => [key, body[key]])));
+      if (!after) continue;
+      const left = ownerMarks(after);
+      if (!marks.every((mark) => left.includes(mark))) return false;
+    }
+    return true;
+  };
+  return survives(issue, TEXT_FIELDS) && survives(wordless, MARK_FIELDS) && survives(wordless, ['needsJosh']) && survives(wordless, ['projectId']);
+}
 
 // Operator door (josh, 20 Dec 2026): named agents may cancel a heartbeat run or pause an agent, nothing else.
 // Resume is never offered: ai-rules hard lines say agent resume never relays, and a resume could undo a pause
@@ -290,11 +394,15 @@ function upstreamRequest(upstreamHost, upstreamPort, method, path, headers = {},
 
 const WS_EVENTS_PATH_RE = /^\/api\/companies\/[^/]+\/events\/ws$/;
 
-function isRestrictedNonBoardRoute(method, pathname) {
-  if (method === 'DELETE' && /^\/(?:api\/)?(?:companies\/[^/]+\/)?(?:issues|projects)(?:\/|$)/i.test(pathname)) {
-    return true;
-  }
-  return RESTRICTED_NON_BOARD_PATTERNS.some((re) => re.test(pathname));
+// Deleting or renaming a label takes its mark off every task, clinical ones included. Deleting a task or project ends it.
+function removesMarks(method, rawPath) {
+  const kinds = method === 'DELETE' ? 'issues|projects|labels' : ['PATCH', 'PUT'].includes(method) ? 'labels' : null;
+  return Boolean(kinds) && new RegExp(`^/(?:api/)?(?:companies/[^/]+/)?(?:${kinds})(?:/|$)`, 'i').test(normalisePath(rawPath));
+}
+
+function isRestrictedNonBoardRoute(method, rawPath) {
+  const pathname = normalisePath(rawPath);
+  return removesMarks(method, pathname) || RESTRICTED_NON_BOARD_PATTERNS.some((re) => re.test(pathname));
 }
 
 function isAutomationAllowedRoute(method, pathname, parsedBody) {
@@ -924,11 +1032,104 @@ export function createGuardProxyServer(userOptions = {}) {
     return true;
   }
 
-  async function inspectIssueMutation(method, pathname, bodyObj, caller, reqHeaders) {
+  // josh, 23 Dec 2026: only a board user closes a clinical task or one that waits on him, whatever proof an agent has.
+  const OWNER_CLOSES_REFUSAL = { status: 422, payload: { error: 'owner_closes_only',
+    message: 'This task is clinical or needs Josh, so only he closes it. Set it to in_review with your proof instead.' } };
+  const LOOKUP_REFUSAL = { status: 422, payload: { error: 'issue_lookup_failed',
+    message: 'This task or its project could not be read, so it was not changed. Check the task id and try again in a minute.' } };
+  const MARK_REFUSAL = { status: 422, payload: { error: 'owner_mark_removal',
+    message: 'This change would remove what marks the task as clinical, private or waiting on Josh. Only he removes that.' } };
+
+  const PERSON_REFUSAL = { status: 422, payload: { error: 'assigned_to_person',
+    message: 'This task is assigned to a person. Assign it to yourself with a PATCH first, so the change is on record.' } };
+  const BLOCKED_REFUSAL = { status: 422, payload: { error: 'blocked_reason_required',
+    message: 'To set a task to blocked, say why in `comment`, and name who or what unblocks it in `unblockDescriptor` or `blockedByIssueIds`. Add a check date if there is one.' } };
+
+  // A connector acts under Josh's login, so its calls get these checks whatever the role.
+  const ownerRulesApply = (caller) => caller.role !== 'board' || Boolean(caller.connector);
+
+  // A connector's own token cannot read /api, so its lookups (only reads) use a server key.
+  function lookupHeaders(caller, reqHeaders) {
+    const key = caller.connector && caller.role === 'unknown' && (opts.boardKey || opts.operatorKey);
+    return key ? { authorization: `Bearer ${key}` } : reqHeaders;
+  }
+
+  async function ownerCloseRefusal(issue, caller, reqHeaders) {
+    if (!ownerRulesApply(caller)) return null;
+    if (!issue?.id) return LOOKUP_REFUSAL;
+    // His login also makes the connector's own tasks, so there only the marks and who holds it now decide. A run session is an agent.
+    const marksOnly = caller.connector && !caller.runSession && caller.role !== 'agent';
+    const his = marksOnly ? (it) => ownerMarks(it).length > 0 || Boolean(it.assigneeUserId && !it.assigneeAgentId) : ownerClosesOnly;
+    if (his(issue)) return OWNER_CLOSES_REFUSAL;
+    const activity = await readIssueActivity(issue.id, lookupHeaders(caller, reqHeaders));
+    if (!activity) return LOOKUP_REFUSAL;
+    if (takenFromOwner(issue, activity)) return OWNER_CLOSES_REFUSAL;
+    if (!issue.projectId || issue.project?.name) return null;
+    const res = await upstreamRequest(opts.upstreamHost, opts.upstreamPort, 'GET',
+      `/api/projects/${encodeURIComponent(issue.projectId)}`, forwardAuthHeaders(lookupHeaders(caller, reqHeaders))).catch(() => null);
+    if (res?.statusCode !== 200 || !res.json?.name) return LOOKUP_REFUSAL;
+    return his({ ...issue, project: res.json }) ? OWNER_CLOSES_REFUSAL : null;
+  }
+
+  // Finds the task behind a run session's finish call. A bot's call names only its assignment, which its own connection
+  // can read, and that names the run.
+  async function finishRefusal(toolName, args, pathname, caller, reqHeaders) {
+    let runId = normalisePath(pathname).match(NATIVE_RUN_RE)?.[1];
+    if (!runId) {
+      const body = JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: {
+        name: toolName.replace(RUN_TOOL_RE, '_$1_read'), arguments: { assignmentId: args?.assignmentId } } });
+      const read = await upstreamRequest(opts.upstreamHost, opts.upstreamPort, 'POST', pathname, {
+        ...forwardAuthHeaders(reqHeaders), 'content-type': 'application/json', accept: 'application/json, text/event-stream',
+        'content-length': String(Buffer.byteLength(body)) }, body).catch(() => null);
+      runId = read?.json?.result?.structuredContent?.result?.binding?.runId;
+    }
+    const headers = lookupHeaders(caller, reqHeaders);
+    const run = runId && await upstreamRequest(opts.upstreamHost, opts.upstreamPort, 'GET',
+      `/api/heartbeat-runs/${encodeURIComponent(decodeURIComponent(runId))}`, forwardAuthHeaders(headers)).catch(() => null);
+    const issueId = run?.statusCode === 200 && (run.json?.nativeIssueId ?? run.json?.issueId);
+    if (!issueId) return LOOKUP_REFUSAL;
+    const { issue } = await fetchIssueContext(opts.upstreamHost, opts.upstreamPort, issueId, headers);
+    const refusal = await ownerCloseRefusal(issue, caller, reqHeaders);
+    return refusal === OWNER_CLOSES_REFUSAL ? { status: 422, payload: { ...refusal.payload,
+      message: 'This task is clinical or needs Josh, so only he closes it. Report needs_review with your proof instead.' } } : refusal;
+  }
+
+  // Closes, cancels and mark changes that do not go through the PATCH, approval and recovery checks below.
+  async function inspectOwnerTask(method, pathname, body, caller, reqHeaders, known) {
+    const match = pathname.match(/^\/(?:api\/)?issues\/([^/]+)(|\/(?:comments|title|kv-labels|handoff|cancel|tree-holds|stalled-review-decision|claim\/(?:release|complete)))$/i);
+    if (!match || ['GET', 'HEAD'].includes(method) || !ownerRulesApply(caller)) return null;
+    const tail = match[2].toLowerCase();
+    if (tail === '/tree-holds') return lower(body.mode) === 'cancel' ? OWNER_CLOSES_REFUSAL : null;
+    const request = ['body', 'text', 'comment'].map((key) => CLOSE_REQUEST_RE.exec(String(body[key] ?? ''))?.[1]).find(Boolean);
+    const done = tail === '/claim/complete' || lower(request) === 'done' ||
+      (tail === '/stalled-review-decision' && lower(body.action) === 'approve');
+    const closes = done || Boolean(request) || tail === '/cancel' || (tail === '' && ['done', 'cancelled'].includes(lower(body.status)));
+    if (!closes && !issueAfterChange(null, tail, body)) return null;
+    const ctx = known ?? await fetchIssueContext(opts.upstreamHost, opts.upstreamPort, decodeURIComponent(match[1]), lookupHeaders(caller, reqHeaders));
+    if (closes) {
+      const refusal = await ownerCloseRefusal(ctx.issue, caller, reqHeaders);
+      if (refusal) return refusal;
+      if (done && caller.connector) {
+        await loadOpenChildren(opts.upstreamHost, opts.upstreamPort, ctx, lookupHeaders(caller, reqHeaders));
+        const proofCheck = checkIssueWideProofAndChildren(ctx, body, caller);
+        if (!proofCheck.ok) return { status: 422, payload: proofCheck };
+      }
+    }
+    // A move out of a project that cannot be read could be a move out of the private one.
+    if (!ctx.issue || (Object.hasOwn(body, 'projectId') && ctx.issue.projectId && !ctx.issue.project?.name && body.projectId !== ctx.issue.projectId)) return LOOKUP_REFUSAL;
+    return keepsMarks(ctx.issue, tail, body) ? null : MARK_REFUSAL;
+  }
+
+  async function inspectIssueMutation(method, rawPath, bodyObj, caller, reqHeaders) {
+    const pathname = normalisePath(rawPath);
+    const readHeaders = lookupHeaders(caller, reqHeaders);
     const patchIssueMatch = method === 'PATCH' && pathname.match(/^\/(?:api\/)?issues\/([^/]+)$/i);
     if (patchIssueMatch && bodyObj && typeof bodyObj === 'object') {
       const issueId = decodeURIComponent(patchIssueMatch[1]);
-      const ctx = await fetchIssueContext(opts.upstreamHost, opts.upstreamPort, issueId, reqHeaders);
+      const ctx = await fetchIssueContext(opts.upstreamHost, opts.upstreamPort, issueId, readHeaders);
+
+      const ownerRefusal = await inspectOwnerTask(method, pathname, bodyObj, caller, reqHeaders, ctx);
+      if (ownerRefusal) return ownerRefusal;
 
       const existingChat =
         ctx.issue?.originating_chat ?? ctx.issue?.metadata?.originating_chat ?? null;
@@ -1003,9 +1204,9 @@ export function createGuardProxyServer(userOptions = {}) {
           }
           return null;
         } else {
-          await loadOpenChildren(opts.upstreamHost, opts.upstreamPort, ctx, reqHeaders);
+          await loadOpenChildren(opts.upstreamHost, opts.upstreamPort, ctx, readHeaders);
           // The shared board key also resolves to role=board. Only the configured owner's web session qualifies.
-          const allowMissingProof = caller.webSession === true && caller.userId === opts.boardUserId;
+          const allowMissingProof = !caller.connector && caller.webSession === true && caller.userId === opts.boardUserId;
           const proofCheck = checkIssueWideProofAndChildren(ctx, bodyObj, caller, { allowMissingProof });
           if (!proofCheck.ok) return { status: 422, payload: proofCheck };
         }
@@ -1015,19 +1216,44 @@ export function createGuardProxyServer(userOptions = {}) {
       // human's latest cancelled/done decision (a comment wake can move it to in_progress in core).
       // Fails closed for the status field only: if the issue or its activity cannot be read, the
       // status change is refused (409) and the agent can retry or comment instead.
-      if (caller.role !== 'board' && Object.hasOwn(bodyObj, 'status')) {
+      if (caller.role !== 'board' && !caller.taskTool && Object.hasOwn(bodyObj, 'status')) {
         const refusal = await nonBoardStatusRefusal(issueId, ctx.issue, bodyObj.status, reqHeaders, caller, bodyObj);
         if (refusal) return refusal;
       }
+
+      // Paperclip already refuses a move to blocked that names nobody and nothing to unblock it, so only the reason is
+      // checked here: with the change, or in the agent's own comment just before it. The connector's own task tools
+      // have no field for one.
+      if (!['board', 'paperclip-automation', 'github-webhook'].includes(caller.role) && (!caller.taskTool || caller.runSession) &&
+          lower(bodyObj.status) === 'blocked' && lower(ctx.issue?.status) !== 'blocked' &&
+          !String(bodyObj.comment ?? '').trim() &&
+          !ctx.comments.some((c) => caller.agentId && c?.authorAgentId === caller.agentId && Date.now() - Date.parse(c.createdAt) < 600_000)) {
+        return BLOCKED_REFUSAL;
+      }
+    }
+
+    if (!patchIssueMatch) {
+      const ownerRefusal = await inspectOwnerTask(method, pathname, bodyObj ?? {}, caller, reqHeaders);
+      if (ownerRefusal) return ownerRefusal;
+    }
+
+    // Renaming the private or a clinical project would unmark every task in it.
+    const projectMatch = method === 'PATCH' && pathname.match(/^\/(?:api\/)?projects\/([^/]+)$/i);
+    if (projectMatch && ownerRulesApply(caller) && Object.hasOwn(bodyObj ?? {}, 'name')) {
+      const res = await upstreamRequest(opts.upstreamHost, opts.upstreamPort, 'GET', `/api/projects/${projectMatch[1]}`, forwardAuthHeaders(readHeaders));
+      if (res.statusCode !== 200 || !res.json?.name) return LOOKUP_REFUSAL;
+      if (ownerMarks({ project: res.json }).length && !ownerMarks({ project: { ...res.json, name: bodyObj.name } }).length) return MARK_REFUSAL;
     }
 
     const checkoutMatch = method === 'POST' && pathname.match(/^\/(?:api\/)?issues\/([^/]+)\/checkout$/i);
     if (checkoutMatch && caller.role !== 'board') {
       const issueId = decodeURIComponent(checkoutMatch[1]);
-      const ctx = await fetchIssueContext(opts.upstreamHost, opts.upstreamPort, issueId, reqHeaders);
+      const ctx = await fetchIssueContext(opts.upstreamHost, opts.upstreamPort, issueId, readHeaders);
       if (ctx.issue && TERMINAL_ISSUE_STATUSES.has(String(ctx.issue.status || '').toLowerCase())) {
         return terminalStatusResponse(issueId, caller, 'issue_terminal_status', ctx.issue.status, 'checkout');
       }
+      // Checkout takes a task off a person without a trace, which would hide that it was his (takenFromOwner).
+      if (ctx.issue?.assigneeUserId) return PERSON_REFUSAL;
     }
 
     const commentMatch =
@@ -1035,10 +1261,12 @@ export function createGuardProxyServer(userOptions = {}) {
     if (commentMatch && bodyObj && typeof bodyObj === 'object') {
       if (isApprovalReviewComment(bodyObj.body)) {
         const issueId = decodeURIComponent(commentMatch[1]);
-        const ctx = await fetchIssueContext(opts.upstreamHost, opts.upstreamPort, issueId, reqHeaders);
+        const ctx = await fetchIssueContext(opts.upstreamHost, opts.upstreamPort, issueId, readHeaders);
         // Fail closed: unknown/missing issue is treated like in_review (no upstream 404 leak, no proof => 422)
         if (!ctx.issue || ctx.issue?.status === 'in_review') {
-          await loadOpenChildren(opts.upstreamHost, opts.upstreamPort, ctx, reqHeaders);
+          const refusal = await ownerCloseRefusal(ctx.issue, caller, reqHeaders);
+          if (refusal) return refusal;
+          await loadOpenChildren(opts.upstreamHost, opts.upstreamPort, ctx, readHeaders);
           const proofCheck = checkIssueWideProofAndChildren(ctx, bodyObj, caller);
           if (!proofCheck.ok) return { status: 422, payload: proofCheck };
         }
@@ -1049,10 +1277,14 @@ export function createGuardProxyServer(userOptions = {}) {
       method === 'POST' &&
       pathname.match(/^\/(?:api\/)?issues\/([^/]+)\/recovery-actions(?:\/[^/]+)?\/resolve$/i);
     if (recoveryMatch && bodyObj && typeof bodyObj === 'object') {
-      if (bodyObj.outcome === 'resolved' || bodyObj.sourceIssueStatus === 'done') {
+      const closes = bodyObj.outcome === 'resolved' || bodyObj.sourceIssueStatus === 'done';
+      if (closes || lower(bodyObj.sourceIssueStatus) === 'cancelled') {
         const issueId = decodeURIComponent(recoveryMatch[1]);
-        const ctx = await fetchIssueContext(opts.upstreamHost, opts.upstreamPort, issueId, reqHeaders);
-        await loadOpenChildren(opts.upstreamHost, opts.upstreamPort, ctx, reqHeaders);
+        const ctx = await fetchIssueContext(opts.upstreamHost, opts.upstreamPort, issueId, readHeaders);
+        const refusal = await ownerCloseRefusal(ctx.issue, caller, reqHeaders);
+        if (refusal) return refusal;
+        if (!closes) return null;
+        await loadOpenChildren(opts.upstreamHost, opts.upstreamPort, ctx, readHeaders);
         const proofCheck = checkIssueWideProofAndChildren(ctx, bodyObj, caller);
         if (!proofCheck.ok) return { status: 422, payload: proofCheck };
       }
@@ -1162,7 +1394,9 @@ export function createGuardProxyServer(userOptions = {}) {
       let forwardBody = rawBody;
       const contentType = String(req.headers['content-type'] || '').toLowerCase();
       if (rawBody.length > 0 && !isUpload) {
-        if (contentType.split(';')[0].trim() !== 'application/json' || req.headers['content-encoding']) {
+        // Paperclip decodes the body with the charset named here, so any but UTF-8 would hide it from these checks.
+        if (contentType.split(';')[0].trim() !== 'application/json' || req.headers['content-encoding'] ||
+            (contentType.includes('charset') && !/^application\/json\s*;\s*charset="?utf-?8"?\s*$/.test(contentType))) {
           return sendJson(res, 415, { error: 'json_required' });
         }
         try {
@@ -1224,20 +1458,25 @@ export function createGuardProxyServer(userOptions = {}) {
       }
 
       // 3. /mcp JSON-RPC inspection (PHI, secrets, route 403s, and [PROOF] 422s)
-      if (method === 'POST' && /^\/mcp(?:\/|$)/i.test(pathname) && parsedBody && typeof parsedBody === 'object') {
+      if (method === 'POST' && parsedBody && typeof parsedBody === 'object') {
         if (parsedBody.method === 'tools/call') {
-          const toolName = String(parsedBody.params?.name || '');
+          const toolName = String(parsedBody.params?.name || '').trim(); // a native run's server trims it too
+          const runSession = NATIVE_RUN_RE.test(normalisePath(pathname)) || RUN_TOOL_RE.test(toolName);
+          const connector = { ...caller, connector: true, runSession };
           const args = parsedBody.params?.arguments || {};
 
           // Inspect paperclipApiRequest / API-wrapping MCP tools
           if (toolName === 'paperclipApiRequest' && typeof args.path === 'string') {
             const subMethod = String(args.method || 'GET').toUpperCase();
-            const subPath = new URL(args.path, 'http://127.0.0.1').pathname;
+            const subPath = new URL(args.path.trim().replace(/^[\\/]+/, '/'), 'http://127.0.0.1').pathname;
             if (args.body != null && (typeof args.body !== 'object' || Array.isArray(args.body))) {
               return sendJson(res, 400, { error: 'json_object_required' });
             }
-            const subBody = args.body ?? null;
-            if (caller.role !== 'board' && isRestrictedNonBoardRoute(subMethod, subPath)) {
+            let subBody = args.body ?? null;
+            if (typeof args.jsonBody === 'string' && args.jsonBody.trim()) {
+              try { subBody = { ...subBody, ...JSON.parse(args.jsonBody) }; } catch { return sendJson(res, 400, { error: 'invalid_json' }); }
+            }
+            if (caller.role !== 'board' ? isRestrictedNonBoardRoute(subMethod, subPath) : removesMarks(subMethod, subPath)) {
               return sendRefusal(res, 403, {
                 error: 'forbidden_non_board_route',
                 message: `MCP ${toolName} cannot access ${subMethod} ${subPath}`,
@@ -1249,7 +1488,7 @@ export function createGuardProxyServer(userOptions = {}) {
                 message: `MCP ${toolName} exceeds paperclip-automation allow-list`,
               }, { method, pathname, caller, req, tool: toolName, subMethod, subPath });
             }
-            const mcpMutationErr = await inspectIssueMutation(subMethod, subPath, subBody, caller, req.headers);
+            const mcpMutationErr = await inspectIssueMutation(subMethod, subPath, subBody, connector, req.headers);
             if (mcpMutationErr) {
               return sendRefusal(
                 res,
@@ -1284,7 +1523,7 @@ export function createGuardProxyServer(userOptions = {}) {
               'PATCH',
               targetPath,
               args,
-              caller,
+              connector,
               req.headers,
             );
             if (mcpMutationErr) {
@@ -1295,6 +1534,23 @@ export function createGuardProxyServer(userOptions = {}) {
                 { method, pathname, caller, req, tool: toolName, subMethod: 'PATCH', subPath: targetPath },
               );
             }
+          }
+
+          if (runSession && finishesRun(toolName, args)) {
+            const finishErr = await finishRefusal(toolName, args, pathname, connector, req.headers);
+            if (finishErr) return sendRefusal(res, finishErr.status, finishErr.payload, { method, pathname, caller, req, tool: toolName });
+          }
+
+          // The connector's own task tools, and any tool that wraps one.
+          const call = toolIssueCall(toolName, args);
+          if (call) {
+            const callPath = new URL(call[1].replace(/^[\\/]+/, '/'), 'http://127.0.0.1').pathname;
+            if (caller.role !== 'board' ? isRestrictedNonBoardRoute(call[0], callPath) : removesMarks(call[0], callPath)) {
+              return sendRefusal(res, 403, { error: 'forbidden_non_board_route', message: `MCP ${toolName} cannot access ${call[0]} ${callPath}` },
+                { method, pathname, caller, req, tool: toolName, subMethod: call[0], subPath: callPath });
+            }
+            const callErr = await inspectIssueMutation(call[0], callPath, call[2], { ...connector, taskTool: true }, req.headers);
+            if (callErr) return sendRefusal(res, callErr.status, callErr.payload, { method, pathname, caller, req, tool: toolName, subMethod: call[0], subPath: callPath });
           }
 
           // Public MCP paperclip_update_task nests fields under changes and PATCHes /issues/:id.
@@ -1355,7 +1611,7 @@ export function createGuardProxyServer(userOptions = {}) {
         return sendRefusal(res, mutationErr.status, mutationErr.payload, { method, pathname, caller, req });
       }
 
-      const restPatchMatch = method === 'PATCH' && pathname.match(/^\/(?:api\/)?issues\/([^/]+)$/i);
+      const restPatchMatch = method === 'PATCH' && normalisePath(pathname).match(/^\/(?:api\/)?issues\/([^/]+)$/i);
       if (restPatchMatch && parsedBody && typeof parsedBody === 'object') {
         const assigned = await assignBoardUserIfStartingUnassigned(
           decodeURIComponent(restPatchMatch[1]), parsedBody, caller, req.headers,

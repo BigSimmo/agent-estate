@@ -67,6 +67,8 @@ jobs:
       - name: Save-this and auto-file (B16 L3, made-up files)
         if: runner.os == 'Windows'
         run: node --test pc/scripts/save-this/test-save-this.mjs
+      - name: Heavy job queue (made-up jobs and a stand-in scheduler)
+        run: node --test pc/scripts/heavy-queue/heavy-queue.test.mjs
       - name: Yearly exit-copy (synthetic folders, Windows and Ubuntu)
         if: runner.os == 'Windows'
         run: node --test pc/scripts/test-exit-copy.mjs
@@ -89,7 +91,7 @@ jobs:
         if: runner.os == 'Windows'
         shell: bash
         run: |
-          source_url=https://raw.githubusercontent.com/BigSimmo/ai-rules/f33002d382a1fd3abdd6cb6c3673e0452ee2a896
+          source_url=https://raw.githubusercontent.com/BigSimmo/ai-rules/a53b860cea0fdcef2fe82a95990b67a93f6c58af
           vendor_dir=vm/services/vendor
           mkdir -p "$vendor_dir"
           curl --fail --silent --show-error --location "$source_url/patient-filter.mjs" --output "$vendor_dir/patient-filter.mjs"
@@ -116,6 +118,8 @@ jobs:
       - name: Run the review handover tests (synthetic, no network)
         if: runner.os == 'Windows'
         run: node --test vm/services/paperclip-review-handover.test.mjs
+      - name: Run the stuck-job and server install tests (synthetic, no network)
+        run: node --test vm/services/paperclip-fallback-chooser.test.mjs vm/services/paperclip-repeat-block.test.mjs vm/services/paperclip-failed-run-notes.test.mjs vm/scripts/install-server-set.test.mjs
       - name: Run the alert routes tests (synthetic, no network)
         if: runner.os == 'Windows'
         run: node --test vm/services/paperclip-alert-routes.test.mjs

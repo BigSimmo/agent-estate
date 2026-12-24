@@ -14,6 +14,9 @@ const ANSWER = "Both files were read and the report is finished.";
 // Stands in for the OpenClaw gateway helper: logs each call, never answers the send, answers a wait when told to.
 const STUB = `import json, os, sys
 a = sys.argv[1:]
+if a[0] == "guards":
+    print(json.dumps({"ok": True, "guardsOk": True, "guardsMissing": []}))
+    sys.exit(0)
 token = a[a.index("--token") + 1]
 session = a[a.index("--session") + 1]
 with open(os.environ["STUB_LOG"], "a") as f: f.write(json.dumps({"mode": a[0], "token": token, "session": session}) + "\\n")

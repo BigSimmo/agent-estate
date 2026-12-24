@@ -157,7 +157,7 @@ test('Hermes Cloud: native correlated multi-step reply closes only with its full
 
 test('Hermes Cloud: complete native multi-step reply reaches the issue-aware done gate', async t => {
   const board = fakeBoard(t, multi);
-  const result = await reportCloud(multi, bundle);
+  const result = await reportCloud(multi, `Status: done\n${bundle}`);
   assert.match(result.note, /returned work evidence via ssh-api-8642 for plan synthetic-plan/);
   assert.equal(board.read().status, 'done');
 });
