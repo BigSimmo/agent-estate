@@ -78,7 +78,7 @@ export async function runHubClearedAlertsPass({ report, issues, call, dryRun, wr
   let token = '';
   try { token = readFileSync(tokenFile, 'utf8').trim(); } catch { /* reported below */ }
   if (!token) { out.error = 'token_unavailable'; return; }
-  const clock = options.hubClock ?? (() => nowMs);
+  const clock = options.hubClock ?? Date.now; // not the sweep's start: a long sweep would call a fresh list stale
   const readHub = async () => {
     const got = await fetchClearedAlerts(token, options.hubFetch);
     try { return got.error ? got : readList(got.list, clock()); } catch { return { error: 'bad_shape' }; }

@@ -23,7 +23,7 @@ async function pass({ tasks = [task(1)], list = listOf([entry(1)]), status = 200
   const report = {}, writes = [], asked = [];
   await runHubClearedAlertsPass({
     report, issues: tasks, nowMs: NOW, dryRun: false, writerKey: 'k', estopActive: () => false, env: {},
-    options: { hubClearedAlerts: mode, edgeHubTokenFile: tokenFile, hubFetch: async (url, init) => { asked.push([url, init]); if (asked.length > 1) list = again; return { status, text: async () => JSON.stringify(list) }; } },
+    options: { hubClearedAlerts: mode, hubClock: () => NOW, edgeHubTokenFile: tokenFile, hubFetch: async (url, init) => { asked.push([url, init]); if (asked.length > 1) list = again; return { status, text: async () => JSON.stringify(list) }; } },
     openStatuses: ['todo', 'in_progress', 'in_review', 'blocked'], replayHold: issueReplayHold, completeList: completeProofList, terminalRuns: STALE_LOCK_TERMINAL,
     trackingOnly: (i) => Boolean(i.tracking), ownerCloseHold: async (i) => (i.his ? 'owner_closes_only' : null), readLeases: async () => leases,
     call: async (method, route, body) => {
