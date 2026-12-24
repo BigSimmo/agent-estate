@@ -97,7 +97,7 @@ if (!$admin -and $CheckAction -ne 'TrialStart') {exit 40}
 $target='C:\Program Files\SwitchboardTrial\owner-v3'
 $pins=@{
     'switchboard-permit-install.ps1'='6768B5FBF2E1B3C1F1D0F5495EB3B18812035CD82A802525831223FF9373E041'
-    'switchboard-release.ps1'='3A9028B03D48947C7EB7600B4DF644389FF6E2AC7545194A6C2AE60724A10B86'
+    'switchboard-release.ps1'='F21751127CADB3BA90C2B3BD39A8D0CD7665BC82EACCA650D225FBC77463F6CC'
     'switchboard-session-task.ps1'='A3390C9D1FB0F252230D9A0B58A25A102648F7BC4C22D2A6DDDB66C523EAB270'
     'switchboard-reader-proof.ps1'='C09EA63B05B9A15046238DFDC646BC648F83AE9137469BCEBB58F9E4F74CE710'
     'switchboard-isolation.ps1'='4240943160D4833D86B6C359BDAEFA29376E28A659677C5F798ED87573F7BA6F'
@@ -209,6 +209,7 @@ try {
     'SwitchboardSend.exe'=@{Source='D:\Worktrees\switchboard-host-7d630568\build\switchboard-host-fixes\SwitchboardSend.exe';Hash='AADC85DDC2F37B5BC0A7E533E4B65D00E10A5C741E79E144364B566A5FF01E07'}
     'release1\guards\sender-paths.txt'=@{Source='C:\Users\joshs\Documents\Codex\2026-12-21\build-job-the-switchboard-direct-agent\work\sender-paths.txt';Hash='52499605337213D7AC870A9845B9A74FEEA6602B5F64953ED90CC1B7AB5C729D'}
     'release1\pc\worker\vendor\patient-filter.mjs'=@{Source='D:\Worktrees\switchboard-host-7d630568\pc\worker\vendor\patient-filter.mjs';Hash='7CA833C313E552EEFCBDF718FCC312E097789E2C6DB96F2272A305FC1623AB04'}
+    'release1\pc\worker\vendor\sensitive-patterns.json'=@{Source='D:\Worktrees\switchboard-host-7d630568\pc\worker\vendor\sensitive-patterns.json';Hash='DB7BA99793BFDE18262912D8CC696CACA51942668217FA1961C85DE26F44F2D5'}
     'release1\guards\hardstops.mjs'=@{Source='C:\Users\joshs\ai-rules\hardstops.mjs';Hash='C789FC63E58C67A9E7FE04726A16A040474D15673863B2FF9DB4F2701B300C7B'}
     'release1\guards\protect-ward-flow.mjs'=@{Source='C:\Users\joshs\ai-rules\protect-ward-flow.mjs';Hash='E0DCF624D05A44F038D882B525D83D1A31F6A588BFCFB74EF2BEA68B8EF71BDA'}
     'release1\guards\save-before-delete.mjs'=@{Source='C:\Users\joshs\ai-rules\save-before-delete.mjs';Hash='B20A56A001FC1D3D07125A68F227202AEA4AE23EF7957237AE07BE4E33E84DBE'}
