@@ -803,47 +803,18 @@ def check_rung4_phone_fallback(
     }
 
 
-def check_network_policy(*, cache_path=None, auth_path=None, api_base=API_BASE, timeout=10.0):
-    """Verify local cached hard-line networkPolicyId and live Browser Use Cloud policy."""
-    if cache_path is not None:
-        cp = pathlib.Path(cache_path)
-    else:
-        env_c = (os.environ.get("BU_NETWORK_POLICY_CACHE") or "").strip()
-        cp = pathlib.Path(env_c) if env_c else (pathlib.Path.home() / ".config" / "browser-harness" / "bu-network-policy.json")
+def check_network_policy(*, auth_path=None, api_base=API_BASE, timeout=10.0):
+    """Verify that the networkPolicyId every start sends exists and still blocks."""
+    from bu_session import DEFAULT_NETWORK_POLICY_ID
 
-    if not cp.is_file():
-        return {
-            "status": "warn",
-            "summary": "no local network policy cache (run bu-session network-policy-ensure)",
-            "cache_path": str(cp),
-            "cached": False,
-        }
-    try:
-        cached = json.loads(cp.read_text(encoding="utf-8"))
-        cached_id = (cached.get("id") or "").strip().lower() if isinstance(cached, dict) else ""
-    except Exception as exc:
-        return {
-            "status": "fail",
-            "summary": f"network policy cache unreadable: {exc}",
-            "cache_path": str(cp),
-            "cached": False,
-        }
-    if not cached_id:
-        return {
-            "status": "warn",
-            "summary": "network policy cache missing id (run bu-session network-policy-ensure)",
-            "cache_path": str(cp),
-            "cached": False,
-        }
+    policy_id = DEFAULT_NETWORK_POLICY_ID.lower()
 
     api_key, _src = _load_api_key(auth_path)
     if not api_key:
         return {
             "status": "warn",
-            "summary": f"cached policy {cached_id}; skipped live verification (API key missing)",
-            "cache_path": str(cp),
-            "cached": True,
-            "id": cached_id,
+            "summary": f"policy {policy_id}; skipped live verification (API key missing)",
+            "id": policy_id,
         }
     try:
         res = _api_get_json("/api/v4/network-policies?pageSize=100", api_key, api_base=api_base, timeout=timeout)
@@ -851,28 +822,24 @@ def check_network_policy(*, cache_path=None, auth_path=None, api_base=API_BASE, 
         return {
             "status": "fail",
             "summary": _safe_http_err(exc, "/api/v4/network-policies"),
-            "cache_path": str(cp),
-            "cached": True,
-            "id": cached_id,
+            "id": policy_id,
         }
 
     items = res.get("items", []) if isinstance(res, dict) else []
-    hit = next((x for x in items if isinstance(x, dict) and (x.get("id") or "").lower() == cached_id), None)
+    hit = next((x for x in items if isinstance(x, dict) and (x.get("id") or "").lower() == policy_id), None)
     if not hit:
         return {
             "status": "fail",
-            "summary": f"cached networkPolicyId {cached_id} not found on Browser Use Cloud",
-            "cache_path": str(cp),
-            "cached": True,
-            "id": cached_id,
+            "summary": f"enforced networkPolicyId {policy_id} not found on Browser Use Cloud",
+            "id": policy_id,
         }
     blocked = ((hit.get("block") or {}).get("domains") or [])
     if hit.get("defaultAction") != "allow" or len(blocked) < 20:
+        # A default other than "allow" is stricter, not weaker: flag the drift without failing.
+        weaker = hit.get("defaultAction") == "allow"
         return {
-            "status": "warn",
-            "summary": f"policy {hit.get('name')} drift (defaultAction={hit.get('defaultAction')}, blocked={len(blocked)})",
-            "cache_path": str(cp),
-            "cached": True,
+            "status": "fail" if weaker else "warn",
+            "summary": f"policy {hit.get('name')} {'not enforced' if weaker else 'drift'} (defaultAction={hit.get('defaultAction')}, blocked={len(blocked)})",
             "id": hit.get("id"),
             "name": hit.get("name"),
             "blocked_domains_count": len(blocked),
@@ -881,8 +848,6 @@ def check_network_policy(*, cache_path=None, auth_path=None, api_base=API_BASE, 
     return {
         "status": "pass",
         "summary": f"{hit.get('name')} active (blocked={len(blocked)}, v{hit.get('version')})",
-        "cache_path": str(cp),
-        "cached": True,
         "id": hit.get("id"),
         "name": hit.get("name"),
         "blocked_domains_count": len(blocked),

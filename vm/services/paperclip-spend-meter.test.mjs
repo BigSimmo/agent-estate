@@ -119,3 +119,20 @@ test('the cap comes from one setting: default 60, env override, junk falls back'
   assert.equal(alerts.length, 1);
   assert.match(alerts[0].title, /80% of AUD 45$/);
 });
+
+test('the document carries one machine-readable reading below the existing lines, null when unknown', () => {
+  const read = meter => {
+    const lines = spendDocument(meter).split('\n');
+    const found = lines.filter(line => line.startsWith('<!-- spend-reading '));
+    assert.equal(found.length, 1);
+    assert.equal(lines[2], meter.summary);
+    return JSON.parse(found[0].slice('<!-- spend-reading '.length, -' -->'.length));
+  };
+  assert.deepEqual(read(makeMeter(12.344)), { v: 1, month: '2026-12', aud: 12.34, cap_aud: 60, complete: false,
+    as_of: '2026-12-19T16:00:00.000Z' });
+  assert.equal(read(summarizeSpend(period, {}, null)).aud, null);
+  assert.equal(read(makeMeter(0)).aud, 0);
+  const all = Object.fromEntries(makeMeter(0).rows.map(({ service }) =>
+    [service, { amounts: [{ amount: 1, currency: 'AUD' }], complete: true }]));
+  assert.equal(read(summarizeSpend(period, all, null)).complete, true);
+});
