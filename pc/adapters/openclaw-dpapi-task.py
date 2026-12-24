@@ -567,6 +567,7 @@ def poll_for_final(state, session_key, select_new, wait_s, token, history_limit=
                     "runToken": token,
                     "model": last_msg.get("model"),
                     "status": reply_status,
+                    "stopReason": stop,
                     "reply": reply_text[:8000],
                 },
                 0,

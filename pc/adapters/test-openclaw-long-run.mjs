@@ -30,7 +30,7 @@ if turn < len(script) and str(script[turn]).startswith("ESTOP "):
     open(os.path.join(os.environ["HERMES_FREEZE_DIR"], "ESTOP"), "w").write("stop")
     script[turn] = script[turn][6:]
 if turn < len(script) and script[turn] is not None:
-    print(json.dumps({"ok": True, "reply": script[turn], "runToken": token, "sessionKey": key}))
+    print(json.dumps({"ok": True, "stopReason": "stop", "reply": script[turn], "runToken": token, "sessionKey": key}))
 elif a[0] == "wait" and os.environ.get("STUB_READY") == "1":
     print(json.dumps({"ok": True, "reply": ${JSON.stringify(ANSWER)}, "runToken": token, "sessionKey": key}))
 else:
@@ -185,7 +185,7 @@ test("nothing more is sent once the emergency stop is set, with the step on or o
     s.issue.kvLabels = kvLabels;
     const out = await s.wake("run-1", { script: [`ESTOP ${first}`, FINISHED] });
     assert.equal(s.calls().length, 1, out);
-    assert.match(out, /"ok": true, "reply"/, "the first reply arrived, so the stop is what held the second");
+    assert.match(out, /"ok": true, "stopReason": "stop", "reply"/, "the first reply arrived, so the stop is what held the second");
     assert.doesNotMatch(JSON.stringify([s.patches, s.posts]), /stopped early twice/);
   }
 });
@@ -203,7 +203,7 @@ test("a failed follow-up keeps the real reason", opts, async (t) => {
   assert.match(JSON.stringify([s.patches, s.posts]), /The download timed out.*no confirmed reply/, out);
 });
 
-test("with the step off, an early stop is continued exactly as before", opts, async (t) => {
+test("with the step off, an early stop is continued with the short message only", opts, async (t) => {
   const s = await setup(t);
   const out = await s.wake("run-1", { script: [EARLY, FINISHED] });
   assert.equal(s.calls().length, 2, out);

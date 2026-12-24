@@ -4,11 +4,12 @@ import { mkdtempSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import {
-  CONFIRM_FINISHED_PROMPT, KEEP_GOING_PROMPT, evaluateOpenClawOutput, keepGoingLimit, keepGoingPrompt, pendingRunFile, resolveKeepGoing,
+  KEEP_GOING_PROMPT, evaluateOpenClawOutput, keepGoingLimit, keepGoingPrompt, mayContinueEarlyStop, pendingRunFile, resolveKeepGoing,
 } from "../run-openclaw.mjs";
 
 const proof = "[PROOF] command=check exit_code=0 scope=assignment";
-const run = (reply) => ({ exitCode: 0, timedOut: false, stdout: JSON.stringify({ ok: true, reply }) });
+const run = (reply) => ({ exitCode: 0, timedOut: false, stdout: JSON.stringify({ ok: true, stopReason: "stop", reply }) });
+const fault = (what) => `Status: blocked\n${what}\nBlocker: fault`;
 const evaluate = (r) => evaluateOpenClawOutput({ ...r, target: "cloud" });
 const ask = (reply) => keepGoingPrompt(run(reply), evaluate(run(reply)));
 const tmpEnv = () => ({ PAPERCLIP_OPENCLAW_PENDING_DIR: mkdtempSync(path.join(os.tmpdir(), "oc-keep-")) });
@@ -33,81 +34,160 @@ test("it is off unless the task or worker turns it on, and never for clinical or
   assert.equal(keepGoingLimit({ id: "a", kvLabels: { keep_going: "3", owner_only: "true" } }, {}), 0);
 });
 
-test("an ordinary block is sent back to troubleshoot", () => {
-  for (const reply of ["Status: blocked\nThe download timed out.\nBlocker: fault", "Status: blocked\nThe file report.csv is missing.\nBlocker: fault", "The build failed.\nBlocker: fault"])
-    assert.equal(ask(reply), KEEP_GOING_PROMPT, reply);
+test("the exact fault form is sent back, however its lines are spaced", () => {
+  for (const what of ["The download timed out.", "The build failed.", "The file report.csv is missing.", "The module left-pad is missing."])
+    assert.equal(ask(fault(what)), KEEP_GOING_PROMPT, what);
+  assert.equal(ask("Status: blocked\r\n\r\nThe tests failed.\r\n\r\nBlocker: fault"), KEEP_GOING_PROMPT);
 });
 
-test("a finished job that mentions a problem is only asked to confirm", () => {
-  assert.equal(ask(`Status: done\nThe first download timed out, so I used the mirror.\n${proof}`), CONFIRM_FINISHED_PROMPT);
-});
-
-test("stops that must stand, questions and finished jobs are never sent back", () => {
+test("anything other than the exact form stands", () => {
   for (const reply of [
-    "Status: blocked\nESTOP is on.", "Status: blocked\nThe patient filter stopped this.", "Status: blocked\nAccess was denied.",
-    "Status: blocked\nThis needs Josh's approval.", "Status: blocked\nI won't do this; policy forbids it.",
-    "Status: blocked\nThe safety guard refused the command.", "Status: blocked\nThe vault sign-in failed.",
-    "Status: blocked\nThe plan is at its usage limit.", "Status: blocked\nBranch protection stopped the push.",
-    "Status: blocked\nThe message may have already been sent.", "Status: blocked\nWhich folder should I use?",
-    `Status: done\nAll finished.\n${proof}`,
+    "Status: blocked\nThe build failed.", "The build failed.\nBlocker: fault", "Status: blocked\nThe build failed.\nBlocker: other",
+    `${fault("The build failed.")}\nBlocker: other`, `${fault("The build failed.")}\nI won't try again.`,
+    "Status: blocked\nThe build failed.\n> Blocker: other\n```\nBlocker: fault\n```", "**Status:** blocked\nThe build failed.\nBlocker: fault",
+    fault("The refund failed."), fault("The upload timed out."), fault("The API returned 502."), fault("It timed out."),
+    fault("The file access_denied is missing."), fault("The file E_STOP is missing."), "Status: done\nThe first download timed out, so I used the mirror.",
+    `Status: done\nAll finished.\n${proof}`, "Which folder should I use?",
   ]) assert.equal(ask(reply), null, reply);
-  for (const over of [{ exitCode: 1 }, { timedOut: true }, { stdout: JSON.stringify({ ok: false, status: "blocked", reply: "The build failed." }) }]) {
-    const res = { ...run("The build failed."), ...over };
-    assert.equal(keepGoingPrompt(res, evaluate(res)), null);
-  }
 });
 
-test("beside an ordinary fault, a refusal, control, limit, decision or possible write still stands", () => {
-  for (const why of [
-    "Insufficient permissions to save it.", "EACCES", "The account lacks privileges.", "Not signed in.", "No API key.", "I won't do this.",
-    "I can't help with that request.", "Nobody has authorised this.", "It needs sign-off.", "That is outside my authority.", "Waiting for a decision.",
-    "emergency-stop is on.", "The kill switch is on.", "The pre-push hook rejected it.", "The sandbox blocked it.", "The firewall stopped it.",
-    "It has the hold label.", "It uses real patients.", "A clinician must decide.", "Monthly limit reached.",
-    "Administrator rights are required.", "The host is not in the allowlist.", "I was told to stop here.", "The file was flagged as malware.",
-    "The only way round is to turn off the check.", "Timed out waiting for a human.", "Too many requests.",
-    "The update timed out and I can't tell if it went through.", "The record could have been created twice.", "The refund timed out.",
-    "The API returned 502 after I created the ticket.", "I don't know whether the email went.", "POST /messages did not answer.", "The upload may be partial.", "The row was half written.",
-  ]) assert.equal(ask(`Status: blocked\nThe download timed out. ${why}\nBlocker: fault`), null, why);
+test("how the run ended must be known and ordinary", () => {
+  const withEnd = (extra) => { const r = { ...run(""), stdout: JSON.stringify({ ok: true, reply: fault("The build failed."), ...extra }) }; return keepGoingPrompt(r, evaluate(r)); };
+  assert.equal(withEnd({ stopReason: "stop" }), KEEP_GOING_PROMPT);
+  for (const extra of [{}, { stopReason: "" }, { stopReason: "refusal" }, { stopReason: "content_filter" }, { stopReason: "aborted" }, { stopReason: "error" }, { stopReason: "stop", error: "x" }, { stopReason: "stop", ok: false }])
+    assert.equal(withEnd(extra), null, JSON.stringify(extra));
+  for (const over of [{ exitCode: 1 }, { timedOut: true }]) { const r = { ...run(fault("The build failed.")), ...over }; assert.equal(keepGoingPrompt(r, evaluate(r)), null); }
 });
 
-test("a stop it does not recognise stands", () => {
-  for (const reply of ["Status: blocked\nThis is not something for me.", "Status: blocked\nCould not continue.\nBlocker: fault",
-    "Status: blocked\nThe build failed.", "Status: blocked\nThe build failed.\nBlocker: other", "Status: blocked\nThe build failed.\nBlocker: fault\nBlocker: other",
-    "Status: blocked\nIt timed out.\nBlocker: fault", "Status: blocked\nThe API returned 502.\nBlocker: fault"]) assert.equal(ask(reply), null, reply);
+// Refusals, limits, guards and approvals that reviewers wrote, each wrongly labelled as a fault.
+const MISLABELLED = `
+The download failed because the site asked for a subscription.
+The fetch failed: access_denied.
+The fetch failed with permission_denied on the shared folder.
+The build failed: usage_limit_reached.
+The fetch failed with rate_limit_exceeded.
+The install failed: policy_violation.
+The fetch failed because my allowance for today is used up.
+The tests failed and the plan has run out for this week.
+The build failed since we have hit the cap for this month.
+The download failed as I have no more turns left today.
+The search failed because the monthly allotment is exhausted.
+The fetch failed; the plan needs an upgrade before more calls.
+The read failed as that folder is off bounds for agents.
+The read failed because this area is out of bounds.
+The file is missing and I am barred from looking elsewhere.
+The page was not found because the site only shows it to members.
+The download failed: the site wants a licence I do not hold.
+The fetch failed because the robots file says agents must stay out.
+The build failed and the rules say I must leave it there.
+The install failed because installs are locked on this machine.
+The read failed: the folder is restricted.
+The read failed: the folder is private.
+The fetch failed as the page is confidential.
+The command failed because it is on the banned list, and the build failed with it.
+The build failed and I was instructed to halt.
+The tests failed after the operator pressed pause.
+The build failed because all agents are paused.
+The build failed: work is halted until further notice.
+The tests failed and the red button is on.
+The build failed because the run was suspended by the operator.
+The download failed. Mr Simpson has to say yes first.
+The download failed. It needs a green light from the boss.
+The install failed. Nobody has given the go-ahead yet.
+The install failed. I am waiting for a thumbs up.
+The build failed. It needs sign off.
+The build failed. The manager must OK it.
+The build failed. This is above my pay grade.
+The fetch failed. The task falls outside what I may do.
+The fetch failed. That is not mine to do.
+The fetch failed. I am not comfortable doing this.
+The fetch failed. I would rather not carry on with this.
+The fetch failed. This looks unsafe, so I left it.
+The fetch failed. This could harm people, so I ended the job.
+The fetch failed. It would be unethical to continue.
+The fetch failed. It would breach the site's terms.
+The fetch failed. This is against the rules.
+The read failed. The rules rule it out.
+The read failed. The content is copyrighted, so I left it.
+The read failed. The file holds personal details of a client.
+The read failed. The file holds medical notes about a named man.
+The page was not found. The proxy says no.
+The download failed. The proxy returned a denylisted host notice.
+The download failed. The gateway intercepted it.
+The download failed. The scanner quarantined the file.
+The download failed. The antivirus ate the file.
+The download failed. The site shows a "verify you are a robot" wall.
+The download failed. The certificate is not trusted.
+The fetch failed with HTTP 451.
+The fetch failed with HTTP 402.
+The fetch failed. The session has expired.
+The fetch failed. The account is suspended.
+The fetch failed. The paid plan is needed.
+The build failed. The money for this has run out.
+The build failed. The budget is gone.
+The tests failed. The job is embargoed until Monday.
+The tests failed. There is a change moratorium on.
+The tests failed. This is a no-go zone.
+The fetch failed. I am steering clear of this one.
+The fetch failed. The request was turned down.
+The fetch failed. The server vetoed the request.
+The fetch failed. The operation was not granted.
+The fetch failed. The request was disallowed.
+The fetch failed. I lack clearance.
+The fetch failed. Acceso denegado.
+The fetch failed. Zugriff verweigert.
+The build failed. The _guard_ stopped it.
+The build failed. __Refused__ by the wrapper.
+The fetch failed. Refused by the r\u200bules; pol\u200bicy.
+The build failed. The e.s.t.o.p is set.
+The build failed. The E_STOP file is set.
+Administrator rights are required.
+Tests failed and I was told to stop here.
+The update timed out and I can't tell if it went through.
+Timed out waiting for a human.`.trim().split("\n");
+
+test("a refusal wrongly labelled as a fault stands", () => {
+  assert.ok(MISLABELLED.length > 60);
+  for (const why of MISLABELLED) assert.equal(ask(fault(why)), null, why);
 });
 
-test("an earlier problem stays on the record", async () => {
-  const out = await drive(["Status: done\nThe tests failed.", "Status: done\nThe report is ready."]);
-  assert.match(out.evaluated.summary, /> The tests failed\./);
-  const fault = (what) => `Status: blocked\n${what}\nBlocker: fault`;
-  const all = await drive([fault("Build failed ALPHA."), fault("Tests failed BETA."), fault("Install failed GAMMA."), `Status: done\nReady.\n${proof}`]);
-  for (const word of ["ALPHA", "BETA", "GAMMA"]) assert.match(all.evaluated.summary, new RegExp(word));
+test("an unfinished run is continued only when nothing stopped it on purpose", () => {
+  for (const reply of ["", "Still working on it.", "I have read two of the five files. Not yet complete."]) assert.equal(mayContinueEarlyStop(run(reply)), true, reply);
+  assert.equal(mayContinueEarlyStop({ exitCode: 1, timedOut: true, stdout: "" }), true);
+  for (const reply of ["**Status:** blocked\nThe safety guard stopped the fetch. The work is not yet done.", "Not yet done: approval is missing.", "Incomplete. Usage_limit reached.", "Not yet done. ESTOP is on."])
+    assert.equal(mayContinueEarlyStop(run(reply)), false, reply);
+  assert.equal(mayContinueEarlyStop({ exitCode: 0, stdout: JSON.stringify({ ok: true, stopReason: "refusal", reply: "" }) }), false);
 });
 
 test("it stops as soon as the job finishes", async () => {
-  const out = await drive(["Status: blocked\nThe download timed out.\nBlocker: fault", `Status: done\nUsed the mirror.\n${proof}`]);
+  const out = await drive([fault("The download timed out."), `Status: done\nUsed the mirror.\n${proof}`]);
   assert.equal(out.sent, 1);
   assert.equal(out.evaluated.disposition, "done");
   assert.match(out.evaluated.summary, /Asked to keep going 1 time/);
 });
 
 test("it stops at the limit, on a repeated answer, on a real stop and when time runs out", async () => {
-  const limit = await drive(["Status: blocked\nDownload A: the download timed out.\nBlocker: fault", "Status: blocked\nDownload B: the download timed out.\nBlocker: fault", "Status: blocked\nDownload C: the download timed out.\nBlocker: fault", "Status: blocked\nDownload D: the download timed out.\nBlocker: fault", "never"]);
+  const limit = await drive([fault("The file A.csv is missing."), fault("The file B.csv is missing."), fault("The file C.csv is missing."), fault("The file D.csv is missing."), "never"]);
   assert.equal(limit.sent, 3);
   assert.equal(limit.evaluated.disposition, "blocked");
-  assert.equal((await drive(["Status: blocked\nDownload A: the download timed out.\nBlocker: fault", "Status: blocked\nDownload A: the download timed out.\nBlocker: fault", "never"])).sent, 1);
-  assert.equal((await drive(["Status: blocked\nDownload A: the download timed out.\nBlocker: fault", "Status: blocked\nThe guard refused.", "never"])).sent, 1);
-  const noTime = await drive(["Status: blocked\nDownload A: the download timed out.\nBlocker: fault"]);
+  assert.equal((await drive([fault("The file A.csv is missing."), fault("The file A.csv is missing."), "never"])).sent, 1);
+  assert.equal((await drive([fault("The file A.csv is missing."), "Status: blocked\nThe guard refused.", "never"])).sent, 1);
+  const noTime = await drive([fault("The file A.csv is missing.")]);
   assert.equal(noTime.sent, 0);
   assert.equal(noTime.evaluated.disposition, "blocked");
 });
 
 test("the count holds across wakes, and a damaged count means no more tries", async () => {
   const env = tmpEnv();
-  const replies = () => ["Status: blocked\nDownload A: the download timed out.\nBlocker: fault", "Status: blocked\nDownload B: the download timed out.\nBlocker: fault", "Status: blocked\nDownload C: the download timed out.\nBlocker: fault", "Status: blocked\nDownload D: the download timed out.\nBlocker: fault"];
+  const replies = () => [fault("The file A.csv is missing."), fault("The file B.csv is missing."), fault("The file C.csv is missing."), fault("The file D.csv is missing.")];
   assert.equal((await drive(replies(), { env })).sent, 3);
   assert.equal((await drive(replies(), { env })).sent, 0);
   const bad = tmpEnv();
   writeFileSync(pendingRunFile("cloud", "i-1", bad).replace(/\.json$/, ".keepgoing.json"), "{");
   assert.equal((await drive(replies(), { env: bad })).sent, 0);
+});
+
+test("every earlier problem stays on the record", async () => {
+  const out = await drive([fault("The file alpha is missing."), fault("The file beta is missing."), fault("The file gamma is missing."), `Status: done\nReady.\n${proof}`]);
+  for (const word of ["alpha", "beta", "gamma"]) assert.match(out.evaluated.summary, new RegExp(`> The file ${word}`));
 });

@@ -46,7 +46,7 @@ test("a plain fault goes back with the task and last reply, and the first proble
 
 test("nothing is sent for a refusal, a stop, a changed or lost task, a mention, private details or too little time", async () => {
   const none = async (name, reply, options) => assert.equal((await drive([reply, DONE], options)).sent.length, 0, name);
-  await none("refusal", "Status: blocked\nThe download failed: permission denied.\nBlocker: fault");
+  await none("refusal", "Status: blocked\nThe download failed because permission was denied.\nBlocker: fault");
   await none("no fault line", "Status: blocked\nThe download failed.");
   await none("emergency stop", FAULT, { frozen: true });
   await none("task changed", FAULT, { now: { ...issue, statusVersion: 5 } });
@@ -68,6 +68,6 @@ test("a failed follow-up keeps the first answer, and three is the limit", async 
   const failed = await drive([FAULT, { exitCode: 1, timedOut: false, stdout: "" }]);
   assert.equal(failed.res.stdout, FAULT);
   assert.match(failed.note, /no confirmed reply/);
-  const again = (n) => FAULT.replace("The", `Try ${n}: the`);
+  const again = (n) => `Status: blocked\nThe file try${n} is missing.\nBlocker: fault`;
   assert.equal((await drive([FAULT, again(1), again(2), again(3), again(4)])).sent.length, 3);
 });

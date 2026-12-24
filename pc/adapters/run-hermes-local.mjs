@@ -57,7 +57,7 @@ export async function keepHermesGoing({ res, brief, task, send, startedAt = null
   const issue = brief.issue;
   const settings = hermesKeepGoingEnv(env);
   if (!issue?.id || isMentionWakeReason(brief.wakeReason) || !keepGoingLimit(issue, settings)) return { res, note: "" };
-  const wrap = (r) => ({ ...r, raw: r, stdout: JSON.stringify({ ok: true, reply: String(r.stdout ?? "") }) });
+  const wrap = (r) => ({ ...r, raw: r, stdout: JSON.stringify({ ok: true, stopReason: "stop", reply: String(r.stdout ?? "") }) });
   const evaluate = (r) => ({ disposition: r.exitCode === 0 && !r.timedOut ? localOutcome(r.raw.stdout, issue.id) : undefined, summary: "" });
   let last = res;
   const rerun = async (instruction) => {
