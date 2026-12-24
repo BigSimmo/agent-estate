@@ -11,7 +11,7 @@ const NEXT_DAY = Date.parse('2026-12-25T16:05:00Z'); // 00:05 in Perth
 const env = { PAPERCLIP_CREDIT_LIMIT: 'on', PAPERCLIP_SWEEPER_WRITER_KEY: 'k', PAPERCLIP_COMPANY_ID: 'c', PAPERCLIP_AGENT_OPS_PROJECT_ID: 'p' };
 
 /** A made-up Paperclip with three agents, and one state file across passes. */
-function bench({ runs = [], recent = [], mode = 'on', estop = false, losePauseReply = false, loseResumeReply = false } = {}) {
+function bench({ runs = [], recent = [], mode = 'on', estop = false, losePauseReply = false, loseResumeReply = false, refusePause = false } = {}) {
   const b = { runs, recent, mode, estop, writes: [], pauses: 0,
     agents: ['codex', 'openclaw-cloud', 'antigravity'].map((name) => ({ id: `id-${name}`, name, status: 'idle', pausedAt: null })) };
   const stateFile = join(mkdtempSync(join(tmpdir(), 'credit-')), 'state.json');
@@ -26,6 +26,7 @@ function bench({ runs = [], recent = [], mode = 'on', estop = false, losePauseRe
     if (path.includes('/heartbeat-runs')) return reply(b.recent);
     if (path.endsWith('/issues')) { b.issue = JSON.parse(body); return reply({ id: 'i' }, 201); }
     const agent = b.agents.find((a) => path.includes(`/${a.id}/`));
+    if (path.endsWith('/pause') && refusePause) return reply({}, 403);
     if (path.endsWith('/pause')) {
       Object.assign(agent, { status: 'paused', pausedAt: new Date(b.now + (b.pauses += 1)).toISOString() });
       if (losePauseReply) throw new Error('timeout');
@@ -155,6 +156,17 @@ test('only a fresh, whole balance is used', () => {
   assert.throws(at(MIDDAY - 600_000), /too old/);
   assert.throws(at(MIDDAY, { error: 'usage.status refused' }), /usage.status refused/);
   assert.throws(at(MIDDAY, { credits: null }), /unreadable/);
+});
+
+test('a refused pause is not ours: the task counts no agents, and a pause made by someone else just after it stays', async () => {
+  const b = bench({ refusePause: true });
+  await b.pass(15000);
+  await b.pass(13400);
+  assert.match(b.issue.description, /left\. 0 Paperclip agents are paused/);
+  Object.assign(b.agent('codex'), { status: 'paused', pausedAt: new Date(MIDDAY + 60_000).toISOString() });
+  await b.pass(13400, NEXT_DAY);
+  assert.equal(b.agent('codex').status, 'paused');
+  assert.equal(b.writes.some((w) => w.endsWith('/resume')), false);
 });
 
 test('an unreadable balance changes nothing, even after midnight', async () => {

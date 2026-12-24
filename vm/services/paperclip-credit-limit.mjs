@@ -77,7 +77,7 @@ export async function runOnce({ env = process.env, fetcher = fetch, nowMs = Date
       headers: { authorization: `Bearer ${key}`, accept: 'application/json', ...(body ? { 'content-type': 'application/json' } : {}) },
       body: body && JSON.stringify(body),
     });
-    if (!response.ok) throw new Error(`${method} HTTP ${response.status}`);
+    if (!response.ok) throw Object.assign(new Error(`${method} HTTP ${response.status}`), { refused: response.status < 500 });
     return response.json().catch(() => null);
   };
   const companyPath = `/api/companies/${encodeURIComponent(company)}`;
@@ -101,6 +101,7 @@ export async function runOnce({ env = process.env, fetcher = fetch, nowMs = Date
   const write = cfg.mode === 'on' || cfg.mode === 'release';
   const stopped = () => estop().active !== false;
 
+  const confirmed = () => Object.values(state.paused).filter((p) => p.pausedAt).length;
   const raise = async (title, description) => {
     if (!write || stopped()) return write ? 'estop_hold' : 'would_alert';
     await call('POST', `${companyPath}/issues`, { title, description, status: 'todo', projectId, assigneeAgentId: null, assigneeUserId: null,
@@ -153,7 +154,11 @@ export async function runOnce({ env = process.env, fetcher = fetch, nowMs = Date
           // Recorded first: if the reply is lost, the next pass still knows this pause is ours.
           state.paused[agent.id] = { at: new Date(nowMs).toISOString() };
           saveState(stateFile, state);
-          const after = await call('POST', `${path}/pause`);
+          const after = await call('POST', `${path}/pause`).catch((error) => {
+            // A plain refusal changed nothing, so a pause seen later is someone else's.
+            if (error.refused) { delete state.paused[agent.id]; saveState(stateFile, state); }
+            throw error;
+          });
           state.paused[agent.id].pausedAt = after?.pausedAt;
           saveState(stateFile, state);
           note('paused');
@@ -164,12 +169,12 @@ export async function runOnce({ env = process.env, fetcher = fetch, nowMs = Date
 
   if (today && state.used >= cfg.limit && state.alertedDay !== state.day) {
     out.alert = await raise(`ChatGPT credits: over the daily limit of ${cfg.limit} on ${state.day}`,
-      `The account has used about ${Math.round(state.used)} credits today and has about ${Math.round(state.balance)} left. ${Object.keys(state.paused).length} Paperclip agents are paused until midnight. The rest is being used by jobs still finishing or by work outside Paperclip. This job never buys credits.`);
+      `The account has used about ${Math.round(state.used)} credits today and has about ${Math.round(state.balance)} left. ${confirmed()} Paperclip agents are paused until midnight. The rest is being used by jobs still finishing or by work outside Paperclip. This job never buys credits.`);
     if (out.alert === 'sent') state.alertedDay = state.day;
   }
   if (nowMs - (state.unreadSince ?? nowMs) >= 60 * MINUTE && state.unreadAlertDay !== perthDay(nowMs)) {
     out.unreadAlert = await raise('ChatGPT credits: the balance can\'t be read, so the daily limit isn\'t working',
-      `No reading for an hour or more (${out.problem}). ${Object.keys(state.paused).length} Paperclip agents are paused by the limit and stay paused until it can be read. To give them back, set PAPERCLIP_CREDIT_LIMIT=release. An agent can fix this: start with paperclip-credit-balance.service.`);
+      `No reading for an hour or more (${out.problem}). ${confirmed()} Paperclip agents are paused by the limit and stay paused until it can be read. To give them back, set PAPERCLIP_CREDIT_LIMIT=release. An agent can fix this: start with paperclip-credit-balance.service.`);
     if (out.unreadAlert === 'sent') state.unreadAlertDay = perthDay(nowMs);
   }
   saveState(stateFile, state);
