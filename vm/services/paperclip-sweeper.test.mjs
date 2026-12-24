@@ -1,5 +1,5 @@
 import { WorkerKeyStore } from './paperclip-ops-common.mjs';
-import { keyExpiryWarnings } from './paperclip-sweeper.mjs';
+import { keyExpiryWarnings, noProofComment } from './paperclip-sweeper.mjs';
 import { DEFAULT_CONTINUATION_WINDOW_MS, DEFAULT_MAX_CONTINUATIONS_PER_ISSUE, resolveMaxContinuationsPerIssue, countRecentIssueRuns } from './paperclip-sweeper.mjs';
 import { runBoardCadence } from './paperclip-sweeper.mjs';
 
@@ -3773,6 +3773,13 @@ test('close request: done needs a real proof line on the task, not the one the s
     [closeNote, crNote('CLOSE-REQUEST: done')],
     [{ ...crNote(PROOF), id: 'p0', createdAt: '2026-12-12T03:00:00Z' }, closeNote, crNote('CLOSE-REQUEST: done')],
     [{ ...crNote(PROOF), id: 'p1', deletedAt: old }, crNote('CLOSE-REQUEST: done')],
+    [crNote(`CLOSE-REQUEST: done\nI could not give a ${PROOF} line`)],
+    // Notes the automation writes itself are not proof, and an automatic close makes older proof stale.
+    [{ ...crNote(noProofComment({ id: 'C1', identifier: 'JOSA-1' })), id: 'n1', createdAt: old }, crNote('CLOSE-REQUEST: done')],
+    [{ ...crNote(PROOF), id: 'p3', createdAt: '2026-12-12T03:00:00Z' },
+      { ...crNote(`Closed by the sweeper: the agent recovered.\n${PROOF}`), id: 'n2', createdAt: old }, crNote('CLOSE-REQUEST: done')],
+    [{ ...crNote(`Closed by the automation checker: fresh again.\n${PROOF}`), id: 'n3', createdAt: old }, crNote('CLOSE-REQUEST: done')],
+    [{ ...crNote(`Review verdict recorded: APPROVE.\n${PROOF}`), id: 'n4', createdAt: old }, crNote('CLOSE-REQUEST: done')],
   ]) {
     const m = await closeSweep(t, { comments });
     assert.deepEqual((await sweepOnce(m.options)).closeRequests.held, held);

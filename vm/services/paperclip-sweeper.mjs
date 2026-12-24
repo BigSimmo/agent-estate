@@ -1136,12 +1136,17 @@ async function ownerCloseHold(fresh, call, his = markedOrHeldByPerson) {
   return takenFromOwner(fresh, activity) ? 'owner_closes_only' : null;
 }
 
-// A real [PROOF] line written since the sweeper last closed this task; its own close notes never count.
+// Notes the automation writes itself. Several carry a [PROOF] line, or an example of one; none proves the work was done.
+const AUTOMATION_NOTE = /^\s*(?:Closed (?:as (?:done|cancelled) )?by the (?:sweeper|automation checker)\b|Review verdict recorded:|\[sweeper:no-proof-reopen\])/;
+const PROOF_START = /^[ \t]*(?:\[[\w-]+\][ \t]+)?\[PROOF\]/;
+
+// A real [PROOF] line written by someone else since the automation last closed this task.
 function hasProofForClose(rows) {
   const live = rows.filter((c) => !c?.deletedAt && typeof c?.body === 'string');
-  const lastClose = Math.max(-Infinity, ...live.filter((c) => CLOSE_REQUEST_DONE_NOTE.test(c.body))
+  const lastClose = Math.max(-Infinity, ...live.filter((c) => AUTOMATION_NOTE.test(c.body) && /^\s*Closed /.test(c.body))
     .map((c) => Date.parse(c.createdAt)).filter(Number.isFinite));
-  return live.some((c) => !CLOSE_REQUEST_DONE_NOTE.test(c.body) && Date.parse(c.createdAt) > lastClose && textHasValidProof(c.body).valid);
+  return live.some((c) => !AUTOMATION_NOTE.test(c.body) && Date.parse(c.createdAt) > lastClose &&
+    c.body.split(/\r?\n/).some((line) => PROOF_START.test(line) && textHasValidProof(line).valid));
 }
 
 export async function runCloseRequestPass({ report, issues, call, dryRun, writerKey, estopFile, nowMs, options = {}, commentCache = null }) {
