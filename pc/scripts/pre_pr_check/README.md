@@ -4,7 +4,7 @@ Run the checker locally from the agent-estate checkout with Python 3.10 or later
 
     git diff origin/review-base...HEAD | python -B pc/scripts/pre_pr_check/pre_pr_check.py --diff - --repo agent-estate --format json
 
-Pass the PR body file with --pr-body and a text file or JSON array of comment strings or objects with --comments. Use --files for paths missing from an abbreviated diff. The checker reads the shared Windows privacy filter and pattern policy from C:\Users\joshs\ai-rules.
+Pass the PR body file with --pr-body and a text file or JSON array of comment strings or objects with --comments. Use --files for paths missing from an abbreviated diff. The checker reads the shared Windows privacy filter and pattern policy from the folder named by AI_RULES_DIR, else an ai-rules checkout beside this repository, else C:\Users\joshs\ai-rules.
 
 The bundled v2 model reports an advisory probability and a flag at 0.55. Deterministic findings are separate. Review live-write findings against the full control flow and check the recorded PR head, review identities, dependencies, and resolved threads on GitHub. The local checker sees only the supplied diff and metadata.
 

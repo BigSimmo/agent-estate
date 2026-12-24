@@ -143,10 +143,35 @@ class TestLoopGuardShadow(unittest.TestCase):
         self.assertEqual(re75["action"], "PAUSE_CANDIDATE")
         self.assertEqual(re75["fault_class"], "exit_75_queue_unclaimed")
 
-    def test_empty_windows_safe(self) -> None:
-        res = lg.score_trace({"trace_id": "empty", "windows": []}, weights=self.weights)
-        self.assertFalse(res["flagged"])
-        self.assertEqual(res["action"], "OK")
+    def test_empty_and_negative_time_inputs_rejected(self) -> None:
+        for trace in (
+            {"events": []},
+            {"windows": []},
+            {"events": [{"ts_sec": -1, "event_type": "heartbeat"}]},
+            {"windows": [{"t_sec": -60}]},
+        ):
+            with self.assertRaises(ValueError):
+                lg.score_trace(trace, weights=self.weights)
+        with tempfile.TemporaryDirectory() as td:
+            for name, text in (("list.json", "[]"), ("suite.json", '{"traces": []}'), ("empty.jsonl", "")):
+                fp = Path(td) / name
+                fp.write_text(text, encoding="utf-8")
+                for args in (["score", str(fp)], ["eval", "--suite", str(fp)]):
+                    proc = subprocess.run(
+                        [sys.executable, "-B", str(HERE / "loop_guard.py"), *args], capture_output=True, text=True
+                    )
+                    self.assertEqual(proc.returncode, 2, (name, args, proc.stdout))
+                    self.assertEqual(json.loads(proc.stderr)["status"], "INVALID_INPUT")
+
+    def test_trace_ids_are_opaque_unless_safe(self) -> None:
+        ev = [{"ts_sec": 0, "event_type": "heartbeat"}]
+        shown = lambda raw: lg.score_trace({"trace_id": raw, "events": ev})["trace_id"]
+        for safe in ("JOSA-123", "123e4567-e89b-12d3-a456-426614174000"):
+            self.assertEqual(shown(safe), safe)
+        for raw in ("jane.example-1900-01-01", "ZZ-0000000"):
+            self.assertRegex(shown(raw), r"^id-[0-9a-f]{12}$")
+            self.assertEqual(shown(raw), shown(raw))
+        self.assertEqual(shown(None), "surrogate-0000")
 
     def test_shadow_only_no_top_level_ml_or_side_effect_imports(self) -> None:
         forbidden = {"torch", "transformers", "onnxruntime", "sklearn", "numpy", "subprocess", "requests", "urllib"}
@@ -228,7 +253,7 @@ class TestLoopGuardShadow(unittest.TestCase):
                 [sys.executable, "-B", str(HERE / "loop_guard.py"), "score", str(single_win), "--weights", str(WEIGHTS_PATH)],
                 capture_output=True, text=True, check=True,
             )
-            self.assertEqual(json.loads(ok_proc.stdout)["trace_id"], "single-win-ok")
+            self.assertEqual(json.loads(ok_proc.stdout)["trace_id"], lg._safe_trace_id("single-win-ok"))
 
             bad_cases = [
                 ("missing_body.json", {"trace_id": "bad"}),
@@ -277,8 +302,9 @@ class TestLoopGuardShadow(unittest.TestCase):
 
     def test_b3_trace_id_surrogates_never_echo_arbitrary_prose(self) -> None:
         sentinel = "SENTINEL SECRET PROSE WITH SPACES 12345"
-        res = lg.score_trace({"trace_id": sentinel, "events": []}, weights=self.weights)
-        self.assertEqual(res["trace_id"], "surrogate-0000")
+        ev = [{"ts_sec": 0, "event_type": "heartbeat"}]
+        res = lg.score_trace({"trace_id": sentinel, "events": ev}, weights=self.weights)
+        self.assertRegex(res["trace_id"], r"^id-[0-9a-f]{12}$")
         self.assertNotIn(sentinel, json.dumps(res))
 
         # CLI eval batch check
@@ -288,8 +314,8 @@ class TestLoopGuardShadow(unittest.TestCase):
             out_p = d / "out.json"
             suite.write_text(json.dumps({
                 "traces": [
-                    {"trace_id": sentinel, "label": 0, "events": []},
-                    {"trace_id": "valid-id_01.ok", "label": 0, "events": []},
+                    {"trace_id": sentinel, "label": 0, "events": ev},
+                    {"trace_id": "JOSA-123", "label": 0, "events": ev},
                 ],
             }), encoding="utf-8")
             proc = subprocess.run(
@@ -301,7 +327,7 @@ class TestLoopGuardShadow(unittest.TestCase):
             self.assertNotIn(sentinel, proc.stdout)
             self.assertNotIn(sentinel, proc.stderr)
             parsed = json.loads(raw_out)
-            self.assertEqual([r["trace_id"] for r in parsed["results"]], ["surrogate-0000", "valid-id_01.ok"])
+            self.assertEqual([r["trace_id"] for r in parsed["results"]], [res["trace_id"], "JOSA-123"])
 
             # Invalid input error message also never echoes sentinel
             bad_fp = d / "bad.json"

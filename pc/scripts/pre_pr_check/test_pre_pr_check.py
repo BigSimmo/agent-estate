@@ -56,6 +56,17 @@ class CheckerTests(unittest.TestCase):
         self.assertEqual(analyze(files=["monkey.py"])["overall_risk"], "low")
         self.assertEqual(analyze(files=["unknown.payload"])["overall_risk"], "high")
 
+    def test_hunk_content_is_not_read_as_a_header(self):
+        diff = ("--- a/notes.py\n+++ b/notes.py\n@@ -1,2 +1,3 @@\n--- x\n+++ y\n context\n+later\n"
+                "--- a/other.py\n+++ b/other.py\n@@ -1 +1 @@\n-a\n+b\n")
+        files, hunks, added, removed = check.parse_diff(diff, ())
+        self.assertEqual(files, ["notes.py", "other.py"])
+        self.assertEqual((added, removed), (3, 2))
+        self.assertIn(("+", "later"), hunks["notes.py"][0])
+
+    def test_workflow_named_like_a_test_is_high_risk(self):
+        self.assertEqual(analyze(files=[".github/workflows/library-daily-test.yml"])["overall_risk"], "high")
+
     def test_live_write_scope(self):
         statements = ["+try:", "+    api.update_task(i, {'project': 'active', 'priority': 1})",
                       "+except Exception:", "+    return True"]

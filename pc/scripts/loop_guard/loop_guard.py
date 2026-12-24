@@ -10,6 +10,7 @@ Never mutates live agents or clears ESTOP.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import math
 import re
@@ -30,10 +31,17 @@ import trace_schema as ts  # noqa: E402
 OPAQUE_TRACE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 
 
+SAFE_TRACE_ID_RE = re.compile(
+    r"JOSA-[0-9]{1,7}|[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"
+)
+
+
 def _safe_trace_id(raw_id: Any, surrogate_idx: int = 0) -> str:
-    if isinstance(raw_id, str) and OPAQUE_TRACE_ID_RE.fullmatch(raw_id):
+    if not isinstance(raw_id, str) or not raw_id:
+        return f"surrogate-{surrogate_idx:04d}"
+    if SAFE_TRACE_ID_RE.fullmatch(raw_id):
         return raw_id
-    return f"surrogate-{surrogate_idx:04d}"
+    return "id-" + hashlib.sha256(raw_id.encode("utf-8", "surrogatepass")).hexdigest()[:12]
 
 
 def _safe_model_status(weights: Optional[Dict[str, Any]]) -> str:
@@ -252,6 +260,13 @@ def score_trace(
 
 
 def _load_traces_flexible(path: Path) -> List[Dict[str, Any]]:
+    traces = _read_traces(path)
+    if not traces:
+        raise ValueError("Trace input contains no traces")
+    return traces
+
+
+def _read_traces(path: Path) -> List[Dict[str, Any]]:
     if not path.is_file():
         raise FileNotFoundError("Trace input file not found")
     if path.suffix.lower() == ".jsonl":
