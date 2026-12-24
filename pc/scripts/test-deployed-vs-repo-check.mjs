@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import {
   chmodSync,
   mkdirSync,
@@ -94,6 +94,7 @@ test("temp folders: classifies identical, changed, and missing files; ignores de
     "checkedAt",
     "drifted",
     "errors",
+    "execLost",
     "matched",
     "missing",
   ]);
@@ -123,11 +124,13 @@ test("CLI prints one valid JSON object with {checkedAt, matched, drifted, missin
   writeRel(deployedDir, "adapters/ok.mjs", "console.log('ok');\n");
   writeRel(deployedDir, "scripts/drift.mjs", "console.log('v2');\n");
 
-  const stdout = execFileSync(
+  const run = spawnSync(
     process.execPath,
     [SCRIPT_PATH, "--deployed", deployedDir, "--repo-pc-dir", repoPcDir],
     { encoding: "utf8" },
   );
+  assert.equal(run.status, 1, run.stderr);
+  const { stdout } = run;
 
   const lines = stdout.trim().split(/\r?\n/);
   assert.equal(lines.length, 1, "CLI must emit one JSON line by default");
@@ -136,6 +139,7 @@ test("CLI prints one valid JSON object with {checkedAt, matched, drifted, missin
     "checkedAt",
     "drifted",
     "errors",
+    "execLost",
     "matched",
     "missing",
   ]);
@@ -523,4 +527,91 @@ test("real chmod 000 deployed file is reported in errors (skipped when root)", (
   }
   assert.deepEqual(result.errors, [{ path: "adapters/a.mjs", code: "EACCES" }]);
   assert.equal(result.matched, 1);
+});
+
+function gitRepo(t, prefix, files, executable = []) {
+  const root = withTempDir(t, prefix);
+  const repoDir = path.join(root, "repo");
+  const deployedDir = path.join(root, "deployed");
+  mkdirSync(repoDir, { recursive: true });
+  mkdirSync(deployedDir, { recursive: true });
+  const git = (args) =>
+    execFileSync("git", ["-c", "user.name=Test", "-c", "user.email=test@example.com", ...args], {
+      cwd: repoDir,
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+  git(["init", "-b", "review-base"]);
+  git(["config", "core.autocrlf", "false"]);
+  for (const [rel, content] of Object.entries(files)) writeRel(repoDir, rel, content);
+  git(["add", "."]);
+  for (const rel of executable) git(["update-index", "--chmod=+x", rel]);
+  git(["commit", "-m", "snap"]);
+  return { repoDir, deployedDir };
+}
+
+test("server mode compares the server program files, including the shared adapters", (t) => {
+  const files = {
+    "vm/services/a.mjs": "a\n",
+    "vm/services/a.test.mjs": "not installed\n",
+    "vm/services/a.service": "not under /opt\n",
+    "vm/services/paperclip-completion-evidence.mjs": "e\n",
+    "vm/worker/paperclip-cloud-worker.mjs": "w\n",
+    "vm/worker/fetch-cloud-secrets.sh": "f\n",
+    "vm/worker/install-worker.sh": "not installed\n",
+    "vm/worker/tests/t.py": "not installed\n",
+    "pc/adapters/run-openclaw.mjs": "o\n",
+    "pc/adapters/run-claude.mjs": "PC only\n",
+  };
+  const { repoDir, deployedDir } = gitRepo(t, "deployed-vs-repo-server-", files);
+  writeRel(deployedDir, "services/a.mjs", "changed\n");
+  writeRel(deployedDir, "services/paperclip-completion-evidence.mjs", "e\n");
+  writeRel(deployedDir, "worker/paperclip-cloud-worker.mjs", "w\n");
+  writeRel(deployedDir, "worker/fetch-cloud-secrets.sh", "f\n");
+  writeRel(deployedDir, "worker/adapters/run-openclaw.mjs", "o\n");
+
+  const result = checkDeployedVsRepo({ deployedDir, repoDir, server: true, platform: "win32" });
+  assert.equal(result.matched, 4);
+  assert.deepEqual(result.drifted, ["services/a.mjs"]);
+  assert.deepEqual(result.missing, ["worker/adapters/paperclip-completion-evidence.mjs"]);
+});
+
+test("PC mode also compares the completion-evidence parser installed beside the adapters", (t) => {
+  const { repoDir, deployedDir } = gitRepo(t, "deployed-vs-repo-shared-", {
+    "pc/scripts/a.mjs": "a\n",
+    "vm/services/paperclip-completion-evidence.mjs": "e\n",
+  });
+  writeRel(deployedDir, "scripts/a.mjs", "a\n");
+  const result = checkDeployedVsRepo({ deployedDir, repoDir });
+  assert.deepEqual(result.missing, ["adapters/paperclip-completion-evidence.mjs"]);
+});
+
+test("a program file that lost its execute permission is reported, and the CLI exits 1", (t) => {
+  if (process.platform === "win32") return t.skip("Windows has no execute bit");
+  const { repoDir, deployedDir } = gitRepo(t, "deployed-vs-repo-exec-", {
+    "vm/services/run.sh": "r\n",
+    "vm/services/kept.sh": "k\n",
+    "vm/worker/fetch-cloud-secrets.sh": "f\n",
+  }, ["vm/services/run.sh", "vm/services/kept.sh"]);
+  for (const [rel, content, mode] of [["services/run.sh", "r\n", 0o644], ["services/kept.sh", "k\n", 0o755],
+    ["worker/fetch-cloud-secrets.sh", "f\n", 0o644]]) {
+    writeRel(deployedDir, rel, content);
+    chmodSync(path.join(deployedDir, rel), mode);
+  }
+  const run = spawnSync(process.execPath, [SCRIPT_PATH, "--server", "--deployed", deployedDir, "--repo-dir", repoDir],
+    { encoding: "utf8" });
+  const result = JSON.parse(run.stdout);
+  assert.deepEqual(result.execLost, ["services/run.sh", "worker/fetch-cloud-secrets.sh"]);
+  assert.equal(result.matched, 3);
+  assert.equal(run.status, 1);
+});
+
+test("exit codes: 0 no difference, 2 when the check itself breaks", (t) => {
+  const { repoPcDir, deployedDir } = makeRepoAndDeployed(t, "deployed-vs-repo-exit-");
+  writeRel(repoPcDir, "scripts/a.mjs", "a\n");
+  writeRel(deployedDir, "scripts/a.mjs", "a\n");
+  const run = (...args) => spawnSync(process.execPath, [SCRIPT_PATH, ...args], { encoding: "utf8" }).status;
+  assert.equal(run("--deployed", deployedDir, "--repo-pc-dir", repoPcDir), 0);
+  assert.equal(run("--deployed", path.join(deployedDir, "nope"), "--repo-pc-dir", repoPcDir), 2);
+  assert.equal(run("--nonsense"), 2);
+  assert.equal(run("--server", "--deployed", deployedDir, "--repo-pc-dir", repoPcDir), 2);
 });

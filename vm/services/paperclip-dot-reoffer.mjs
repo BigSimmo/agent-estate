@@ -198,7 +198,8 @@ export async function reofferOnce({ api, env = process.env, apply = false, nowMs
 
       if (count >= cfg.max) {
         if (!apply) { log(`issue ${issueId}: would park as blocked with exhausted note (${count}/${cfg.max})`); continue; }
-        const p = await api('PATCH', `/api/issues/${encodeURIComponent(issueId)}`, { status: 'blocked', comment: exhaustedText(cfg.max) });
+        const p = await api('PATCH', `/api/issues/${encodeURIComponent(issueId)}`, { status: 'blocked',
+          unblockDescriptor: { owner: 'board', action: 'Give this task to another agent or a person.' }, comment: exhaustedText(cfg.max) });
         if (p?.statusCode >= 200 && p.statusCode < 300) { dropPending(issueId); report.exhausted.push(issueId); log(`issue ${issueId}: parked as blocked (exhausted)`); }
         else { report.errors++; log(`issue ${issueId}: exhausted park failed (${p?.statusCode})`); }
         continue;

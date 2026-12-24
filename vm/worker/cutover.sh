@@ -263,6 +263,13 @@ do_undo() {
     return "$rc"
 }
 
+# Without the setting a drill cannot back up the sidecar state, and the new sidecar refuses to start.
+require_state_file_setting() {
+    env_value PAPERCLIP_SIDECAR_STATE_FILE "$env_file"
+    [[ -n $value ]] || fail 'PAPERCLIP_SIDECAR_STATE_FILE is not set in the env file; nothing was changed'
+    unset value
+}
+
 undo_command() {
     printf 'sudo bash %q --env-file %q undo\n' "$(realpath -- "${BASH_SOURCE[0]}")" "$env_file"
 }
@@ -273,6 +280,7 @@ case "$action" in
         flipped=$( { read_flag; printf '%s' "$state"; } 2>/dev/null ) || true
         [[ $flipped != 0 ]] || fail 'already cut over: a drill now would back up the flipped env; undo first'
         [[ ! -e $env_file.preflip && ! -L $env_file.preflip ]] || fail 'a pre-flip backup is pinned: undo first'
+        require_state_file_setting
         dependency_check
         unit=$(systemctl show -p FragmentPath --value paperclip-lease-sidecar 2>/dev/null) || unit=
         [[ -n $unit && -f $unit ]] || fail 'cannot find the sidecar unit file'
@@ -287,12 +295,8 @@ case "$action" in
         # Sidecar state, run ledger and unit go into a root-only tarball beside the env backup.
         env_value PAPERCLIP_SIDECAR_STATE_FILE "$env_file"
         members=("$unit")
-        if [[ -z $value ]]; then
-            printf 'cutover: warning: PAPERCLIP_SIDECAR_STATE_FILE is not set; the state backup holds only the unit file\n' >&2
-        else
-            [[ -f $value ]] || printf 'cutover: warning: the sidecar state file does not exist yet; the state backup holds only the unit file\n' >&2
-            for f in "$value" "$value".runs.sqlite*; do [[ -f $f ]] && members+=("$f"); done
-        fi
+        [[ -f $value ]] || printf 'cutover: warning: the sidecar state file does not exist yet; the state backup holds only the unit file\n' >&2
+        for f in "$value" "$value".runs.sqlite*; do [[ -f $f ]] && members+=("$f"); done
         unset value
         tar -cf "$env_file.drillstate.$stamp.tar" --absolute-names -- "${members[@]}" 2>/dev/null || fail 'drill state backup failed'
         chmod 0600 -- "$env_file.drillstate.$stamp.tar"
@@ -305,6 +309,7 @@ case "$action" in
         printf 'state backup: %s sha256=%s\n' "$tarball" "$(sha256sum -- "$tarball" | cut -d' ' -f1)" >&2
         ;;
     flip)
+        require_state_file_setting
         newest_backup
         [[ -n $backup ]] || fail 'run a successful drill before flip'
         age=$(( $(date +%s) - $(stat -c %Y -- "$backup") ))

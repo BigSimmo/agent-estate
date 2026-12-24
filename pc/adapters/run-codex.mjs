@@ -9,6 +9,7 @@ import { isInspectionRun, resolveCodexSandbox } from "./codex-sandbox.mjs";
 import {
   checkAndAdvanceRoute,
   computeRemainingRunTimeoutMs,
+  deadlineNote,
   execChecked,
   paperclipFetch,
   hasSensitiveContent,
@@ -242,7 +243,7 @@ if (!isPaperclipMode) {
       }
     : await execChecked({
         executable: NODE_EXE,
-        args: buildCodexArgs(resultPrompt, [...(githubJob?.args ?? []), ...forwardedArgs]),
+        args: buildCodexArgs(brief.issue?.id ? resultPrompt + deadlineNote(timeoutBudget.timeoutMs) : resultPrompt, [...(githubJob?.args ?? []), ...forwardedArgs]),
         env: runEnv,
         cwd: runCwd,
         defaultTimeoutMs: timeoutBudget.timeoutMs,

@@ -200,7 +200,7 @@ async function run(wrapper, { child = success, brief = {}, patch = "verified", r
 }
 
 const calls = (dir) => readFileSync(path.join(dir, "calls.ndjson"), "utf8").trim().split("\n").map((line) => JSON.parse(line));
-const finalReply = { ...success, stdout: JSON.stringify({ ok: true, status: "done", reply: success.stdout }) };
+const finalReply = { ...success, stdout: JSON.stringify({ ok: true, status: "done", reply: `Status: done\n${success.stdout}` }) };
 const pendingReply = { ...success, stdout: JSON.stringify({ pending: true }) };
 const reassigned = { ...issue, assigneeAgentId: "agent-b", executionRunId: "run-b", checkoutRunId: "run-b", statusVersion: 8 };
 const reopened = { ...issue, executionRunId: "run-b", checkoutRunId: "run-b", statusVersion: 10 };
@@ -435,7 +435,7 @@ for (const wrapper of ["agy", "claude", "codex", "grok", "hermes-local"]) {
     const child = wrapper === "hermes-local" ? {
       ...success,
       stdout: "Status: done\n[PROOF] command=node --test fixture.mjs exit_code=0 scope=issue issue=fixture",
-    } : wrapper === "codex" ? codexDone : success;
+    } : codexDone;
     const { code, requests, writes, stderr } = await run(wrapper, { patch: "locked", child });
     assert.deepEqual(writes.map(({ body }) => body.status), ["done"], stderr);
     assert.equal(requests.at(-1).method, "GET");
@@ -472,9 +472,9 @@ test("Codex preserves reviewer, no issue and child failure exits", async () => {
 
 for (const reattached of [false, true]) {
   test(`OpenClaw ${reattached ? "reattached" : "fresh"} final result: refused report fails the wrapper`, async () => {
-    const child = { ...success, stdout: JSON.stringify({ ok: true, status: "done", reply: success.stdout }) };
+    const child = { ...success, stdout: JSON.stringify({ ok: true, status: "done", reply: codexDone.stdout }) };
     const { code, writes, stderr } = await run("openclaw", { child, patch: "refused", reattached });
-    assert.deepEqual(writes.map(({ method }) => method), ["PATCH"], stderr);
+    assert.deepEqual(writes.map(({ method, body }) => body.status ?? method), ["done", "POST", "done", "blocked"], stderr);
     if (reattached) assert.doesNotMatch(stderr, /cleared run receipt/);
     assert.equal(code, 1, stderr);
   });
@@ -539,7 +539,7 @@ test("OpenClaw leaves an unreadable receipt for manual reconciliation", async ()
 });
 
 test("OpenClaw records a proven final reply from the original token", async () => {
-  const child = { ...success, stdout: JSON.stringify({ ok: true, status: "done", reply: success.stdout }) };
+  const child = { ...success, stdout: JSON.stringify({ ok: true, status: "done", reply: codexDone.stdout }) };
   const { code, writes, stderr } = await run("openclaw", { child, reattached: true });
   assert.match(stderr, /waited on original run/);
   assert.match(stderr, /cleared run receipt/);
@@ -572,3 +572,15 @@ test("OpenClaw does not claim a parked run when both writes are refused", async 
   assert.deepEqual(writes.map(({ body }) => body.status), [undefined, "blocked"], stderr);
   assert.equal(code, 1, stderr);
 });
+
+for (const wrapper of ["agy", "claude", "grok", "openclaw"]) {
+  test(`${wrapper}: proof without a plain Status: done, or an empty reply, leaves the job open`, async () => {
+    for (const [stdout, note] of [[success.stdout, /does not say "Status: done"/], [codexDone.stdout.replace("done", "in_review"), /Waiting for review/], [`> ${codexDone.stdout}`, /does not say "Status: done"/], ["", null]]) {
+      const child = { ...success, stdout: wrapper === "openclaw" ? JSON.stringify({ ok: true, status: "done", reply: stdout }) : stdout };
+      const { writes } = await run(wrapper, { child });
+      assert.ok(writes.length > 0);
+      assert.equal(writes.some(({ body }) => body.status === "done"), false, stdout);
+      if (note) assert.match(writes.at(-1).body.comment, note);
+    }
+  });
+}

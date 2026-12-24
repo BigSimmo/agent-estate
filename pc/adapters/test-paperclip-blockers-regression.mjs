@@ -596,7 +596,7 @@ test("OpenClaw regression: refusal, clarification, uncertainty, and error replie
       exitCode: 0,
       stdout: JSON.stringify({ ok: true, status: "done" }),
     }).disposition,
-    "done",
+    undefined, // An empty reply never closes a task (A3-11).
   );
 
   assert.equal(classifyOpenClawReply('{"status":"blocked","reason":"missing token"}'), "blocked");

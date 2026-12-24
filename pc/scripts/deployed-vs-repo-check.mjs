@@ -1,8 +1,10 @@
 #!/usr/bin/env node
 // Read-only drift check: hashes files under the installed PC Paperclip folder
 // (default C:\Users\joshs\.paperclip) that have a counterpart in this repo's pc/ tree,
-// compares against the review-base copy, and prints one JSON:
-//   { checkedAt, matched, drifted: [paths], missing: [paths], errors: [{path, code}] }
+// or with --server the server's program files (default /opt/paperclip) against vm/services,
+// vm/worker and the shared pc/adapters, compares against the review-base copy, and prints one JSON:
+//   { checkedAt, matched, drifted: [paths], missing: [paths], execLost: [paths], errors: [{path, code}] }
+// Exit 0: no difference. 1: differences found. 2: the check broke or could not finish.
 // Text files are hashed with CRLF normalised to LF on both sides; binary files (any NUL
 // byte) are hashed byte for byte. Unreadable deployed files go to "errors" and the run continues.
 // Never writes, copies, or deletes anything; skips secrets, .env, logs, and databases.
@@ -14,7 +16,39 @@ import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 export const DEFAULT_DEPLOYED_DIR = "C:\\Users\\joshs\\.paperclip";
+export const DEFAULT_SERVER_DIR = "/opt/paperclip";
 export const DEFAULT_GIT_REF = "review-base";
+
+// Shared PC adapters that vm/worker/install-worker.sh copies into /opt/paperclip/worker/adapters.
+const SERVER_SHARED_ADAPTERS = new Set([
+  "paperclip-run-helper.mjs", "run-budget.mjs", "codex-api-lane.mjs", "run-hermes-cloud.mjs",
+  "hermes-cloud-evidence.mjs", "cloud-dispatch-journal.mjs", "dispatch-guard-retry.mjs", "run-openclaw.mjs",
+  "openclaw-rewake.mjs", "owner-approval.mjs", "openclaw-dpapi-task.py",
+]);
+const COMPLETION_EVIDENCE = "vm/services/paperclip-completion-evidence.mjs";
+// In vm/ but never installed under /opt/paperclip: tests, unit files, installers and run-from-checkout tools.
+const SERVER_NOT_INSTALLED = /(^|\/)(tests|fixtures|vendor|systemd|[^/]*\.service\.d)\/|\.(test\.[a-z]+|service|socket|timer|example|md)$|(^|\/)(test_[^/]*|install-[^/]*\.sh|cutover\.sh|sidecar-upgrade-preflight\.mjs)$/i;
+// Program code whose name matches the secret-file patterns, or that the installer makes executable
+// although git records it as a plain file.
+const PROGRAM_FILES = new Set(["worker/fetch-cloud-secrets.sh"]);
+
+// Where a repo file is installed: a list of paths relative to the installed folder.
+function installedPaths(gitPath, server) {
+  if (!server) {
+    if (gitPath.startsWith("pc/")) return [gitPath.slice(3)];
+    return gitPath === COMPLETION_EVIDENCE ? [`adapters/${path.posix.basename(gitPath)}`] : [];
+  }
+  const shared = gitPath.startsWith("pc/adapters/") ? gitPath.slice("pc/adapters/".length) : null;
+  if (shared !== null) return SERVER_SHARED_ADAPTERS.has(shared) ? [`worker/adapters/${shared}`] : [];
+  if (!/^vm\/(services|worker)\//.test(gitPath) || SERVER_NOT_INSTALLED.test(gitPath)) return [];
+  const installed = [gitPath.slice(3)];
+  if (gitPath === COMPLETION_EVIDENCE) installed.push(`worker/adapters/${path.posix.basename(gitPath)}`);
+  return installed;
+}
+
+function isSkippedInstall(rel) {
+  return !PROGRAM_FILES.has(rel) && shouldSkipPath(rel);
+}
 
 export const SKIP_DIR_NAMES = new Set([
   "secrets",
@@ -242,11 +276,11 @@ function readGitBlobsBatch(repoDir, entries) {
   return hashes;
 }
 
-function loadRepoHashesFromGit(repoDir, ref, isExplicitRef) {
+function loadRepoHashesFromGit(repoDir, ref, isExplicitRef, server, executable) {
   const resolvedSha = resolveGitRef(repoDir, ref, isExplicitRef);
   const treeOut = execFileSync(
     "git",
-    ["ls-tree", "-r", "-z", "--full-tree", resolvedSha, "--", "pc"],
+    ["ls-tree", "-r", "-z", "--full-tree", resolvedSha, "--", "pc", "vm/services", "vm/worker"],
     { cwd: repoDir, encoding: "utf8", maxBuffer: 16 * 1024 * 1024, stdio: ["ignore", "pipe", "pipe"] },
   );
 
@@ -259,10 +293,11 @@ function loadRepoHashesFromGit(repoDir, ref, isExplicitRef) {
     const gitPath = record.slice(tabIdx + 1);
     const [mode, type, oid] = meta;
     if (type !== "blob" || mode === "120000") continue;
-    if (!gitPath.startsWith("pc/")) continue;
-    const rel = gitPath.slice(3);
-    if (shouldSkipPath(rel)) continue;
-    entries.push({ rel, oid });
+    for (const rel of installedPaths(gitPath, server)) {
+      if (isSkippedInstall(rel)) continue;
+      if (mode === "100755" || (server && PROGRAM_FILES.has(rel))) executable.add(rel);
+      entries.push({ rel, oid });
+    }
   }
 
   entries.sort((a, b) => asciiCompare(a.rel, b.rel));
@@ -326,7 +361,11 @@ function inspectDeployedCounterpart(deployedDir, realDeployedRoot, deployedRel) 
 
 export function checkDeployedVsRepo(options = {}) {
   const {
-    deployedDir = process.env.PAPERCLIP_DEPLOYED_DIR || DEFAULT_DEPLOYED_DIR,
+    server = false,
+    deployedDir = server
+      ? process.env.PAPERCLIP_SERVER_DIR || DEFAULT_SERVER_DIR
+      : process.env.PAPERCLIP_DEPLOYED_DIR || DEFAULT_DEPLOYED_DIR,
+    platform = process.platform,
     repoDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", ".."),
     ref,
     repoPcDir = null,
@@ -340,17 +379,24 @@ export function checkDeployedVsRepo(options = {}) {
   }
   const realDeployedRoot = realpathSync(deployedDir);
 
+  if (server && repoPcDir) {
+    throw new Error("--server compares against a git ref; it cannot be used with --repo-pc-dir");
+  }
+  const executable = new Set();
   const expectedHashes = repoPcDir
     ? loadRepoHashesFromDir(repoPcDir, readFileFn)
     : loadRepoHashesFromGit(
         repoDir,
         ref ?? DEFAULT_GIT_REF,
         ref !== undefined && ref !== null,
+        server,
+        executable,
       );
 
   const workerStat = safeLstat(path.join(deployedDir, "worker"));
   const pcWorkerStat = safeLstat(path.join(deployedDir, "pc-worker"));
   const usePcWorkerDir =
+    !server &&
     !(workerStat && workerStat.isDirectory() && !workerStat.isSymbolicLink()) &&
     Boolean(pcWorkerStat && pcWorkerStat.isDirectory() && !pcWorkerStat.isSymbolicLink());
 
@@ -358,15 +404,16 @@ export function checkDeployedVsRepo(options = {}) {
   const drifted = [];
   const missing = [];
   const errors = [];
+  const execLost = [];
 
   const relPaths = [...expectedHashes.keys()].sort(asciiCompare);
   for (const rel of relPaths) {
-    if (shouldSkipPath(rel)) continue;
+    if (isSkippedInstall(rel)) continue;
     const deployedRel =
       usePcWorkerDir && rel.startsWith("worker/")
         ? `pc-worker/${rel.slice("worker/".length)}`
         : rel;
-    if (shouldSkipPath(deployedRel)) continue;
+    if (isSkippedInstall(deployedRel)) continue;
 
     try {
       const inspected = inspectDeployedCounterpart(
@@ -381,6 +428,11 @@ export function checkDeployedVsRepo(options = {}) {
       if (inspected.status === "drifted") {
         drifted.push(rel);
         continue;
+      }
+
+      // Windows has no execute bit to lose.
+      if (platform !== "win32" && executable.has(rel) && !(lstatSync(inspected.fullPath).mode & 0o111)) {
+        execLost.push(rel);
       }
 
       const actualHash = hashContent(readFileFn(inspected.fullPath));
@@ -399,6 +451,7 @@ export function checkDeployedVsRepo(options = {}) {
     matched,
     drifted,
     missing,
+    execLost,
     errors,
   };
 }
@@ -409,6 +462,10 @@ function parseCliArgs(argv) {
     const arg = argv[i];
     if (arg === "--help" || arg === "-h") {
       opts.help = true;
+      continue;
+    }
+    if (arg === "--server") {
+      opts.server = true;
       continue;
     }
     if (arg === "--pretty") {
@@ -445,9 +502,11 @@ function usage() {
     "Usage: node pc/scripts/deployed-vs-repo-check.mjs [options]",
     "",
     "Read-only check comparing installed PC Paperclip files against repo pc/ at review-base.",
-    "Prints one JSON: {checkedAt, matched, drifted:[paths], missing:[paths], errors:[{path, code}]}.",
+    "Prints one JSON: {checkedAt, matched, drifted:[paths], missing:[paths], execLost:[paths], errors:[{path, code}]}.",
+    "Exit 0: no difference. 1: differences found. 2: the check broke or could not finish.",
     "",
     "Options:",
+    `  --server             Check the server's program files instead (default folder ${DEFAULT_SERVER_DIR}, or PAPERCLIP_SERVER_DIR)`,
     `  --deployed <dir>     Installed PC folder (default: ${DEFAULT_DEPLOYED_DIR}, or PAPERCLIP_DEPLOYED_DIR)`,
     "  --repo-dir <dir>     Git repository root containing pc/ (default: auto-detected)",
     `  --ref <git-ref>      Git ref to compare against (default: ${DEFAULT_GIT_REF}, fallback origin/${DEFAULT_GIT_REF})`,
@@ -469,10 +528,11 @@ if (import.meta.url === pathToFileURL(process.argv[1] ?? "").href) {
       ? JSON.stringify(result, null, 2)
       : JSON.stringify(result);
     process.stdout.write(`${json}\n`);
-    // Exit 2: the run finished but some deployed files could not be checked.
+    // Unchecked files outrank differences: the answer is incomplete.
     if (result.errors.length > 0) process.exitCode = 2;
+    else if (result.drifted.length || result.missing.length || result.execLost.length) process.exitCode = 1;
   } catch (err) {
     process.stderr.write(`${err instanceof Error ? err.message : String(err)}\n`);
-    process.exit(1);
+    process.exit(2);
   }
 }

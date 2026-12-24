@@ -3,7 +3,7 @@
 // pc/adapters/tests); skipped on Windows.
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
-import { existsSync, chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import http from "node:http";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -87,7 +87,7 @@ const ISSUE = {
   executionLockedAt: "2026-01-01T00:00:00Z", startedAt: "2026-01-01T00:00:00Z", blockedBy: [],
 };
 
-async function withPaperclip(fn, { persistComments = false } = {}) {
+async function withPaperclip(fn, { persistComments = false, patchStatus = 200 } = {}) {
   const comments = [];
   let snapshot = ISSUE;
   const requests = [];
@@ -100,6 +100,21 @@ async function withPaperclip(fn, { persistComments = false } = {}) {
     let response = [];
     if (req.url === "/api/agents/me") response = { status: "running" };
     else if (req.url === "/api/issues/fixture") {
+      if (req.method === "PATCH" && patchStatus === "saved_with_comment") {
+        comments.unshift({ id: "saved", authorAgentId: "agent", createdByRunId: "run", createdAt: new Date().toISOString(), body: body.comment });
+        req.socket.destroy();
+        return;
+      }
+      if (req.method === "PATCH" && patchStatus === "saved_status_only") {
+        snapshot = { ...snapshot, status: body.status, statusVersion: snapshot.statusVersion + 1 };
+        req.socket.destroy();
+        return;
+      }
+      if (req.method === "PATCH" && patchStatus !== 200) {
+        res.statusCode = patchStatus;
+        res.end('{"error":"refused"}');
+        return;
+      }
       if (req.method === "PATCH" && body?.status) {
         snapshot = { ...snapshot, status: body.status, statusVersion: snapshot.statusVersion + 1,
           ...(body.status === "done" ? { executionRunId: null, checkoutRunId: null, executionLockedAt: null } : {}) };
@@ -108,7 +123,7 @@ async function withPaperclip(fn, { persistComments = false } = {}) {
     } else if (persistComments && req.url.startsWith("/api/issues/fixture/comments")) {
       if (req.method === "POST") {
         res.statusCode = 201;
-        comments.unshift({ id: String(comments.length + 1), authorAgentId: "agent", body: body.body });
+        comments.unshift({ id: String(comments.length + 1), authorAgentId: "agent", createdByRunId: "run", createdAt: new Date().toISOString(), body: body.body });
       }
       response = req.method === "POST" ? comments[0] : comments;
     } else if (/^\/api\/heartbeat-runs\//.test(req.url)) {
@@ -128,6 +143,7 @@ async function withPaperclip(fn, { persistComments = false } = {}) {
         PAPERCLIP_TASK_ID: ISSUE.id, PAPERCLIP_SKIP_APPROVAL_NOTIFY: "1",
       },
       requests,
+      comments,
       final: () => snapshot,
     });
   } finally {
@@ -162,7 +178,7 @@ test("adapter + Linux dispatcher: a plain Hermes reply on an issue is a diagnost
 
 test("adapter + Linux dispatcher: a reply with assignment-scoped proof completes the issue", linuxOnly, async () => {
   const proof = "[PROOF] command=node --test fixture.mjs exit_code=0 scope=assignment";
-  await withFixture(replyFixture(`Summary written.\n${proof}`), async ({ env }) => {
+  await withFixture(replyFixture(`Status: done\nSummary written.\n${proof}`), async ({ env }) => {
     await withPaperclip(async ({ env: paperclip, requests, final }) => {
       const res = await run({ ...env, ...paperclip }, null);
       assert.equal(res.status, 0, res.stderr);
@@ -229,4 +245,121 @@ test("adapter reports Hermes evidence once and sends no execution on repeated wa
       assert.equal(existsSync(sshLog), false, "no dispatch or health preflight reached the transport");
     }, { persistComments: true });
   }, evidence);
+});
+
+test("adapter posts one emergency-stop notice, not one per wake (JOSA-1695)", linuxOnly, async () => {
+  await withFixture("exit 255", async ({ env: transport, dir }) => {
+    await withPaperclip(async ({ env, requests, comments }) => {
+      mkdirSync(join(dir, "control"));
+      writeFileSync(join(dir, "control", "ESTOP"), '{"reason":"test"}');
+      const notices = () => requests.filter(({ method, url }) => method === "POST" && url.endsWith("/comments"));
+      for (let wake = 0; wake < 3; wake += 1) {
+        const result = await run({ ...transport, ...env }, null);
+        assert.equal(result.status, 2, result.stderr);
+      }
+      assert.equal(notices().length, 1, JSON.stringify(notices()));
+      assert.match(notices()[0].body.body, /estop_freeze_active/);
+
+      // Someone answers, so the next refusal is news again. The same words from another author do not count either.
+      comments.unshift({ id: "human", authorUserId: "josh", body: comments[0].body });
+      await run({ ...transport, ...env }, null);
+      assert.equal(notices().length, 2);
+
+      // An old notice does not silence a later stop.
+      comments[0].createdAt = new Date(Date.now() - 13 * 3_600_000).toISOString();
+      await run({ ...transport, ...env }, null);
+      assert.equal(notices().length, 3);
+    }, { persistComments: true });
+  });
+});
+
+test("adapter records the outcome Hermes Cloud states, and never closes on words alone", { ...linuxOnly, concurrency: 4 }, async (t) => {
+  await Promise.all([
+    ["Status: blocked\nThe repo is read-only for this seat.", "blocked"],
+    ["Status: in_review\nDraft is ready for a second reader.", "in_review"],
+    ["**Status: blocked**\nThe repo is read-only for this seat.", "blocked"],
+    ["Status: blocked - The repo is read-only for this seat.", "blocked"],
+    ["Status: in_review\n[PROOF] command=node --test fixture.mjs exit_code=0 scope=assignment", "in_review"],
+    ["**Status**: in_review\n[PROOF] command=node --test fixture.mjs exit_code=0 scope=assignment", "in_review"],
+    ["__Status: in_review__\n[PROOF] command=node --test fixture.mjs exit_code=0 scope=assignment", "in_review"],
+    ["Status: `blocked`\n[PROOF] command=node --test fixture.mjs exit_code=0 scope=assignment", "blocked"],
+    ["Status: in review\n[PROOF] command=node --test fixture.mjs exit_code=0 scope=assignment", "in_review"],
+    ["Status: In-Review\n[PROOF] command=node --test fixture.mjs exit_code=0 scope=assignment", "in_review"],
+    ["Status: waiting on josh\n[PROOF] command=node --test fixture.mjs exit_code=0 scope=assignment", "blocked", "unclear"],
+    ["Status: done/blocked\n[PROOF] command=node --test fixture.mjs exit_code=0 scope=assignment", "blocked", "unclear"],
+    ["Status: done\nAll finished.", "blocked", "unclear"],
+    ["Looked at it.\nStatus: blocked", "blocked", "unclear"],
+    ["Summary written.\n[PROOF] command=node --test fixture.mjs exit_code=0 scope=assignment", "blocked", "unclear"],
+    ["Checked it.\n**Status: failed**\n[PROOF] command=node --test fixture.mjs exit_code=0 scope=assignment", "blocked", "unclear"],
+    ["Status: done\n**Blocked:** Josh must supply the key.\n[PROOF] command=node --test fixture.mjs exit_code=0 scope=assignment", "blocked", "unclear"],
+    ["Status: done\n## Status\nBlocked\n[PROOF] command=node --test fixture.mjs exit_code=0 scope=assignment", "blocked", "unclear"],
+    ["Status: blocked\nStatus: in_review\nUnsure.", "blocked", "unclear"],
+  ].map(([reply, expected, unclear]) => t.test(reply.split("\n")[0], async () => {
+    await withFixture(replyFixture(reply), async ({ env, dir }) => {
+      await withPaperclip(async ({ env: paperclip, requests, final }) => {
+        const res = await run({ ...env, ...paperclip }, null);
+        assert.equal(res.status, 0, res.stderr);
+        assert.equal(final().status, expected, reply);
+        assert.deepEqual(doneWrites(requests), []);
+        assert.match(JSON.parse(readFileSync(join(dir, "ssh.stdin"), "utf8")).message, /Start your final reply with one standalone line/);
+        if (expected === "blocked") {
+          const write = requests.find(({ body }) => body?.status === "blocked").body;
+          assert.match(write.unblockDescriptor.action, unclear ? /without accepted completion proof/ : /blocker Hermes Cloud named/);
+          if (reply.includes("read-only")) assert.match(write.comment, /read-only for this seat/);
+        }
+      });
+    });
+  })));
+});
+
+test("adapter closes proved work whose reply only mentions a blocker or failure as cleared", { ...linuxOnly, concurrency: 4 }, async (t) => {
+  await Promise.all([
+    "Status: done\nBlocked: none", "Status: done\n**Blocked:** No", "Status: done\n## Status\n- Failed: 0",
+    "Status: done\nFailed tests now pass.", "Status: done\nBlocked users list updated.", "Status: done\nPartial index added.",
+  ].map((reply) => t.test(reply, async () => {
+    await withFixture(replyFixture(`${reply}\n[PROOF] command=node --test fixture.mjs exit_code=0 scope=assignment`), async ({ env }) => {
+      await withPaperclip(async ({ env: paperclip, final }) => {
+        const res = await run({ ...env, ...paperclip }, null);
+        assert.equal(res.status, 0, res.stderr);
+        assert.equal(final().status, "done");
+      });
+    });
+  })));
+});
+
+test("adapter keeps the reply when Paperclip refuses the stated status, and a reply quoting a stop notice still posts", linuxOnly, async () => {
+  for (const [reply, patchStatus] of [
+    ["Status: blocked\nNeeds a key.", 403], ["Status: blocked\nNeeds a key.", 500], ["Status: in_review\nReady.", 422],
+    ["Status: blocked\nNeeds a key.", "saved_with_comment"], ["Status: blocked\nNeeds a key.", "saved_status_only"],
+  ]) {
+    await withFixture(replyFixture(reply), async ({ env }) => {
+      await withPaperclip(async ({ env: paperclip, comments }) => {
+        comments.unshift({ id: "old", authorAgentId: "agent", createdAt: new Date().toISOString(),
+          body: "[hermes-cloud] Dispatch blocked by route guard (estop_freeze_active)." });
+        const res = await run({ ...env, ...paperclip }, null);
+        assert.equal(res.status, 1, res.stderr); // The reply is kept, but the task is not confirmed as settled.
+        assert.equal(comments.length, 2, `${patchStatus}: ${reply}`);
+        assert.match(comments[0].body, /^\[hermes-cloud\] Cloud run /);
+        assert.ok(comments[0].body.includes(reply.split("\n").at(-1)));
+        // A later wake, a different Paperclip run, collects the same Cloud run: still one copy.
+        if (patchStatus === 403) {
+          comments[0].createdByRunId = "earlier-run";
+          await run({ ...env, ...paperclip }, null);
+          assert.equal(comments.length, 2);
+        }
+      }, { persistComments: true, patchStatus });
+    });
+  }
+  for (const reply of ["Found the cause:\nmany wakes\n[hermes-cloud] Dispatch blocked by route guard (estop_freeze_active).",
+    "[hermes-cloud] Dispatch blocked by route guard (estop_freeze_active)."]) {
+    await withFixture(replyFixture(reply), async ({ env }) => {
+      await withPaperclip(async ({ env: paperclip, comments, requests }) => {
+        comments.unshift({ id: "old", authorAgentId: "agent", createdAt: new Date().toISOString(),
+          body: "[hermes-cloud] Dispatch blocked by route guard (estop_freeze_active)." });
+        const res = await run({ ...env, ...paperclip }, null);
+        assert.equal(res.status, 0, res.stderr);
+        assert.ok(requests.some(({ body }) => body?.status === "blocked" && body.comment.includes(reply)));
+      }, { persistComments: true });
+    });
+  }
 });

@@ -5,10 +5,12 @@
 //
 // ALLOW_FILE switches the tools on, one connection id per line. It must be a root-owned file that only root can
 // write, and it is read on every call, so emptying or removing it switches the tools off at once:
-//   <connection id>            list and cancel runs, cancel a busy task, pause agents, clear an agent's error
+//   <connection id>            list and cancel runs, cancel a busy task, pause agents, clear an agent's error, read service status and logs
 //   <connection id> resume     the same, and resume agents
 // `admitted` runs in the patched executor before any stored result is looked up, and hides the tools elsewhere.
-import { closeSync, constants, fstatSync, openSync, readFileSync, statSync } from "node:fs";
+import { execFile } from "node:child_process";
+import { closeSync, constants, existsSync, fstatSync, openSync, readFileSync, statSync } from "node:fs";
+import { pathToFileURL } from "node:url";
 import { z } from "zod";
 import { McpApiError, company, requestId, boundedLimit, object, pick, rows, pathId } from "./contracts.js";
 
@@ -17,7 +19,23 @@ export const operatorSettings = {
     allowFile: "/etc/paperclip/mcp-operator-connections",
     allowFileOwner: 0,
     estopFile: "/var/lib/paperclip-control/ESTOP", // Same marker as the guard proxy.
+    filterFile: "/opt/paperclip/services/paperclip-phi.mjs", // Loads the vendored patient filter beside it.
+    // No shell, fixed programs, arguments built only from the allow-list below.
+    run: (file, args) => new Promise((resolve, reject) => execFile(file, args,
+        { timeout: 15_000, maxBuffer: 1024 * 1024, env: { PATH: "/usr/bin:/bin", LANG: "C" } },
+        (error, stdout, stderr) => error ? reject(error) : resolve({ stdout, stderr }))),
 };
+// The only units these tools can name.
+const SERVICES = ["paperclip", "paperclip-guard-proxy", "paperclip-lease-sidecar", "paperclip-sweeper", "paperclip-cloud-worker",
+    "paperclip-hub-estop-relay", "paperclip-alert-routes", "paperclip-runaway-stop", "paperclip-b10-gate"];
+const service = z.enum(SERVICES);
+const LOG_LINES_DEFAULT = 40;
+const LOG_LINES_MAX = 100;
+const LOG_LINE_CHARS = 500;
+const STATUS_FIELDS = ["LoadState", "ActiveState", "SubState", "Result", "NRestarts", "ExecMainStatus", "ActiveEnterTimestamp"];
+const WITHHELD = "[line withheld]";
+// Shapes the shared secret check does not cover. These only ever hide more.
+const EXTRA_SECRET = /\bbearer\s+\S{8,}|\bauthorization\b|\bcookie\b|\beyJ[A-Za-z0-9_-]{8,}\.|:\/\/[^\/\s:@]*:[^\/\s@]+@|[?&](?:key|token|secret|code|sig)=|\b(?:ntn|sbp)_[A-Za-z0-9]{8,}|\bctx7sk-|[A-Za-z0-9+/]{64,}/i;
 const agent = { ...company, agentId: z.uuid() };
 const recordTaskId = z.uuid().describe("The Paperclip task where you have already written why, when and, for a resume, Josh's own words.");
 const agentFields = ["id", "name", "status", "pauseReason", "pausedAt"];
@@ -60,7 +78,9 @@ export function estopActive() {
         statSync(operatorSettings.estopFile);
     }
     catch (error) {
-        return error?.code !== "ENOENT"; // Cannot tell means stopped.
+        if (error?.code !== "ENOENT") return true; // Cannot tell means stopped.
+        // While the hub relay clears its stop, the marker is briefly here. Same rule as readEstop.
+        return existsSync(`${operatorSettings.estopFile}.releasing`) || existsSync(operatorSettings.estopFile);
     }
     try {
         const { expires_at: until, reason = "" } = JSON.parse(readFileSync(operatorSettings.estopFile, "utf8"));
@@ -88,6 +108,56 @@ async function readAgent(principal, args, api) {
     if (found.companyId !== args.companyId)
         refuse("Agent is not in the authorized company.", 403);
     return found;
+}
+
+function serviceName(name) {
+    if (!SERVICES.includes(name))
+        refuse("That service is not on the list.", 403);
+    return name;
+}
+
+/** Without the patient filter nothing from the server is shown. */
+async function patientFilter() {
+    try {
+        const filter = await import(pathToFileURL(operatorSettings.filterFile).href);
+        if (typeof filter.checkStoreSendEgress === "function" && typeof filter.checkPaperclipPhi === "function" && typeof filter.checkSecrets === "function")
+            return filter;
+    }
+    catch { /* refused below */ }
+    return refuse("The patient filter could not load, so nothing is shown.", 503);
+}
+
+/** Drops each line the filter or the secret checks dislike. A filter error drops everything. */
+function redact(filter, lines) {
+    try {
+        const shown = lines.map((line) => filter.checkStoreSendEgress(line).blocked === false && filter.checkSecrets(line).blocked === false
+            && !EXTRA_SECRET.test(line) ? line : WITHHELD);
+        // A name and a number, or a private key, can be spread over several lines: check what is left as one piece.
+        if (filter.checkPaperclipPhi(shown.join("\n")).blocked !== false || /PRIVATE KEY-----/.test(lines.join("\n")))
+            return lines.map(() => WITHHELD);
+        return shown.map((line) => line.slice(0, LOG_LINE_CHARS));
+    }
+    catch {
+        return refuse("The patient filter failed, so nothing is shown.", 503);
+    }
+}
+
+/** Runs one read-only command. The command's own error text is never passed on. */
+async function command(file, args) {
+    try {
+        return await operatorSettings.run(file, args);
+    }
+    catch {
+        return refuse("The server could not be read.", 503);
+    }
+}
+
+/** Company access is checked by Paperclip itself, and each read is noted in the journal. */
+async function readServer(principal, args, api, what) {
+    await api(principal, "GET", `/companies/${pathId(args.companyId)}`);
+    const filter = await patientFilter();
+    console.log(`[mcp-operator] read ${what} connection=${principal.grant.id}`);
+    return filter;
 }
 
 /**
@@ -249,6 +319,42 @@ export const operatorMcpCapabilities = [
             if (a.agentId)
                 query.set("agentId", a.agentId);
             return { runs: rows(await api(p, "GET", `/companies/${pathId(a.companyId)}/heartbeat-runs?${query}`)).map((v) => pick(v, runFields)) };
+        },
+    },
+    {
+        name: "paperclip_service_status", admitted: listed,
+        description: "Show whether the Paperclip server's own services are running. Read only: it cannot restart or stop anything.",
+        schema: z.object({ ...company, service: service.optional() }).strict(),
+        run: async (p, a, api) => {
+            const names = a.service === undefined ? SERVICES : [serviceName(a.service)];
+            const filter = await readServer(p, a, api, `service_status ${a.service ?? "all"}`);
+            const services = [];
+            for (const name of names) {
+                const { stdout } = await command("/usr/bin/systemctl", ["show", `${name}.service`, `--property=${STATUS_FIELDS.join(",")}`, "--no-pager"]);
+                const values = new Map(String(stdout).split("\n").map((line) => [line.split("=", 1)[0], line.slice(line.indexOf("=") + 1)]));
+                const kept = STATUS_FIELDS.filter((key) => values.has(key));
+                const clean = redact(filter, kept.map((key) => values.get(key)));
+                services.push({ service: name, ...Object.fromEntries(kept.map((key, i) => [key, clean[i]])) });
+            }
+            return { services };
+        },
+    },
+    {
+        name: "paperclip_service_logs", admitted: listed,
+        description: `Show the latest log lines of one Paperclip server service, at most ${LOG_LINES_MAX}. Lines with patient details or secrets are withheld. Read only.`,
+        schema: z.object({ ...company, service, lines: z.number().int().min(1).max(LOG_LINES_MAX).default(LOG_LINES_DEFAULT) }).strict(),
+        run: async (p, a, api) => {
+            const name = serviceName(a.service);
+            const count = a.lines ?? LOG_LINES_DEFAULT;
+            if (!Number.isInteger(count) || count < 1 || count > LOG_LINES_MAX)
+                refuse(`Ask for 1 to ${LOG_LINES_MAX} lines.`, 400);
+            const filter = await readServer(p, a, api, `service_logs ${name}`);
+            const { stdout, stderr } = await command("/usr/bin/journalctl", [`--unit=${name}.service`, `--lines=${count}`, "--no-pager", "--output=short-iso"]);
+            // journalctl succeeds with little or nothing when it may not read the system journal.
+            if (/not seeing messages|insufficient permissions|No journal files were/i.test(String(stderr)))
+                refuse("The Paperclip service user is not allowed to read this log. No permission was added.", 503);
+            const lines = String(stdout).split("\n").filter((line) => line !== "").slice(-count);
+            return { service: name, lines: redact(filter, lines) };
         },
     },
     {

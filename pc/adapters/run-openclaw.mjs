@@ -199,7 +199,7 @@ export function evaluateOpenClawOutput({ exitCode, timedOut = false, stdout = ""
         if (replyClass === "blocked") {
           reportsBlocked = true;
           explicitlyCompleted = false;
-        } else if (replyClass !== "done" && replyClass !== "empty") {
+        } else if (replyClass !== "done") {
           reportsBlocked = false;
           explicitlyCompleted = false;
         } else {
@@ -222,14 +222,14 @@ export function evaluateOpenClawOutput({ exitCode, timedOut = false, stdout = ""
           ? "Completed"
           : "Reply received (not marked done)";
       const reply = replyStr || stdout;
-      summary = `[openclaw-${target}] ${outcomeLabel} (${parsedOut.model || "gateway"}):\n${explicitlyCompleted ? reply : reply.slice(0, 3000)}`;
+      summary = `[openclaw-${target}] ${outcomeLabel} (${parsedOut.model || "gateway"}):\n${reply}`;
     } else {
       const rawOut = (stdout || "").trim();
       const replyClass = classifyOpenClawReply(rawOut, issueIdentifier);
       reportsBlocked = replyClass === "blocked";
       explicitlyCompleted = replyClass === "done";
       const outcomeLabel = reportsBlocked ? "Run reported blocked" : explicitlyCompleted ? "Completed" : "Reply received (not marked done)";
-      summary = `[openclaw-${target}] ${outcomeLabel}:\n${explicitlyCompleted ? rawOut : (rawOut || "(no stdout)").slice(0, 3000)}`;
+      summary = `[openclaw-${target}] ${outcomeLabel}:\n${rawOut || "(no stdout)"}`;
     }
   } else {
     summary = `[openclaw-${target}] Run exited ${exitCode}:\n${(stderr || stdout || "").trim().slice(0, 1500)}`;
@@ -931,6 +931,7 @@ const reportFinal = async (res, envelope = "", evaluated = evaluateRes(res)) => 
     wakeReason: brief.wakeReason,
     agentName: `openclaw-${target}`,
     runStartedAt: startedAt,
+    needsStatedDone: true,
     ...(evaluated.outcome === "blocked" && evaluated.earlyStop ? { unblockAction: EARLY_STOP_UNBLOCK_ACTION } : {}),
   });
 };

@@ -456,3 +456,61 @@ export function storedAssigneeProofRefusal(issue, currentComments, allComments =
   if (findStoredAssigneeProof(issue, allComments)) return 'stale_assignee_proof';
   return 'missing_stored_assignee_proof';
 }
+
+// josh, 23 Dec 2026: clinical tasks and his own cannot close themselves; an agent's proof moves them to review.
+// Word lists follow pc/bridges/paperclip-review-autoclose.py. A product project (PsychSift, Ward Flow) alone does not
+// count, or every code job in it would wait for him.
+const OWNER_LABEL_RE = /(^|-)(clinical|josh|owner|hold|held)(-|$)/;
+const OWNER_KV_RE = /(^|-)clinical(-|$)|^owner-only-|^hold-|^(needs|waiting|awaiting|blocked)-(.*-)?(josh|owner|hold|held)(-|$)/;
+const DRUGS = String.raw`quetiapine|amisulpride|zuclopenthixol|flupenti?xol|droperidol|(?:chlor)?promazine|promethazine|bupropion|zopiclone|zolpidem|pregabalin|gabapentin|naltrexone|acamprosate|buprenorphine|naloxone|methylphenidate|(?:lis)?dexamfetamine|propranolol|lithium|clozapine|valproate|lamotrigine|ketamine|methadone|sertraline|(?:es)?citalopram|haloperidol|\w{2,}(?:azepam|azolam|zapine|idone|piprazole|oxetine|triptyline|azodone|faxine)`;
+const DRUG_RE = new RegExp(String.raw`\b(?:${DRUGS})\b|\b\d+(?:\.\d+)?\s?(?:mg|mcg|microg(?:ram)?s?)\b`, 'i');
+const CLINICAL_TITLE_RE = /\boverdos|\belectroconvulsive\b|\brisk\s+(assessment|formulation)|\bseclusion\b|\brestraints?\b|\binvoluntary\b|\bmental\s+health\s+act\b|\bligature\b|\b(clinical|treatment)\s+(content|wording|text|sign[\s-]?off|approval|review|decision|guideline)|\bsign[\s-]?off\b.*\bclinical|\bprescri|\bdos(es?|ed|ing|ages?)\b|\bmedicat|\bmedicines?\b|\btitrat|\bcontraindicat|\bpsychotropic|\bantidepress|\bantipsychotic|\bbenzodiazepine|\bflowcharts?\b(?!\s+of\s+(the\s+)?(agents?|bots?|code|scripts?|services?|servers?|pipelines?|builds?|workflows?|system)\b)|\bpatients?\b|\bsuicid|\bself[\s-]?harm|\bcrisis\s+(line|wording|plan|contact)/i;
+// Lower case, every run of spaces or punctuation one dash. "non-clinical" is not "clinical".
+const markWords = (value) => String(value ?? '').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '').replace(/\bnon-?clinical\b/g, '');
+
+/** What marks a task as clinical, private or waiting on Josh. Descriptions count only for drug names and doses. */
+export function ownerMarks(issue) {
+  const kv = issue?.kvLabels && typeof issue.kvLabels === 'object' ? issue.kvLabels : {};
+  const marks = (Array.isArray(issue?.labels) ? issue.labels : []).map((label) => markWords(label?.name ?? label))
+    .filter((label) => OWNER_LABEL_RE.test(label)).map((label) => `label:${label}`);
+  for (const [key, value] of Object.entries({ lane: issue?.metadata?.lane, ...kv })) {
+    if (['', 'false', '0', 'no', 'none', 'null'].includes(String(value ?? '').trim().toLowerCase())) continue;
+    if (OWNER_KV_RE.test(markWords(`${key}-${value}`))) marks.push(`kv:${key}`);
+  }
+  if (issue?.needsJosh === true) marks.push('needsJosh');
+  const project = markWords(issue?.project?.name);
+  if (/(^|-)(clinical|private)(-|$)/.test(project) || project.replaceAll('-', '').startsWith('myprivate') || issue?.project?.personalOwnerUserId) marks.push('project');
+  const text = (value) => String(value ?? '').replaceAll('_', ' ');
+  const title = text(issue?.title).replace(/\bpatient[\s-]+((details?|data)[\s-]+)?filter\w*/gi, ' ');
+  if (CLINICAL_TITLE_RE.test(title) || /\bECT\b/.test(title) || DRUG_RE.test(title) || DRUG_RE.test(text(issue?.description))) marks.push('text');
+  return marks;
+}
+
+/**
+ * True when an agent took a task off a person, whoever made it, and no person has since given it to an agent. An
+ * agent that handed over its own task may take it back once a person has commented. A task made with nobody on it
+ * looks the same whoever made it, so that one is not caught.
+ */
+export function takenFromOwner(issue, activity) {
+  if (!Array.isArray(activity)) return false;
+  let taken = false;
+  let asked = false;
+  let answered = false;
+  for (const event of [...activity].sort((a, b) => Date.parse(a.createdAt) - Date.parse(b.createdAt))) {
+    const byPerson = HUMAN_ACTOR_TYPES.has(String(event?.actorType || '').toLowerCase());
+    if (event?.action === 'issue.comment_added' && byPerson) answered = true;
+    if (event?.action !== 'issue.updated') continue;
+    const { assigneeUserId: user, assigneeAgentId: agent } = event.details?.changes ?? {};
+    if (user?.to) { asked = !byPerson && Boolean(agent?.from); answered = false; }
+    if (byPerson && agent?.to) taken = false;
+    else if (!byPerson && user?.from && !user.to) taken ||= !(asked && answered);
+  }
+  return taken;
+}
+
+// Also his: a task with no agent on it that is assigned to him, or that his login created. A task with no creator
+// (made by a routine) is not his unless it is marked.
+export function ownerClosesOnly(issue) {
+  return ownerMarks(issue).length > 0 ||
+    Boolean(issue && !issue.assigneeAgentId && (issue.assigneeUserId || (issue.createdByUserId && !issue.createdByAgentId)));
+}
