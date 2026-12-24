@@ -1,12 +1,12 @@
 import assert from "node:assert/strict";
-import { execFile } from "node:child_process";
+import { execFile, spawnSync } from "node:child_process";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync, chmodSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
-import { OFF_LIMITS_SITES, agentsBrowserPreamble, agentsBrowserRequest } from "../agents-browser.mjs";
+import { OFF_LIMITS_SITES, agentsBrowserPreamble, agentsBrowserRequest, agentsBrowserRun, browserCallRefusal } from "../agents-browser.mjs";
 
 const deviceId = "11111111-2222-4333-8444-555555555555";
 const on = { AGENTS_BROWSER_DEVICE_ID: deviceId };
@@ -34,12 +34,12 @@ test("the instructions name the one browser and every off-limits site", () => {
 });
 
 // Runs the real wrapper against a made-up Paperclip and a stand-in Claude that records its arguments.
-async function runWrapper(t, { title, env = {}, wakeReason = "issue_assigned", owner = "agent-1" }) {
+async function runWrapper(t, { title, env = {}, wakeReason = "issue_assigned", owner = "agent-1", extra = [] }) {
   const cwd = mkdtempSync(path.join(tmpdir(), "agents-browser-"));
   t.after(() => rmSync(cwd, { recursive: true, force: true }));
   const log = path.join(cwd, "args.json");
   const fake = path.join(cwd, "claude.exe");
-  writeFileSync(fake, `#!${process.execPath}\nrequire("fs").writeFileSync(${JSON.stringify(log)}, JSON.stringify(process.argv.slice(2)));console.log("Status: in_review");\n`);
+  writeFileSync(fake, `#!${process.execPath}\nrequire("fs").writeFileSync(${JSON.stringify(log)}, JSON.stringify([...process.argv.slice(2), "cfc=" + process.env.CLAUDE_CODE_ENABLE_CFC]));console.log("Status: in_review");\n`);
   chmodSync(fake, 0o755);
   const issue = { id: "issue-1", identifier: "JOSA-1", companyId: "company-1", title, description: "Synthetic job", status: "in_progress",
     assigneeAgentId: owner, executionRunId: "run-1", checkoutRunId: "run-1", startedAt: new Date().toISOString() };
@@ -58,7 +58,7 @@ async function runWrapper(t, { title, env = {}, wakeReason = "issue_assigned", o
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
   t.after(() => { server.close(); server.closeAllConnections(); });
   const base = { PATH: `${cwd}${path.delimiter}${process.env.PATH}`, HOME: cwd, USERPROFILE: cwd, LOCALAPPDATA: cwd };
-  const result = await new Promise((resolve) => execFile(process.execPath, [wrapper, "--paperclip"], {
+  const result = await new Promise((resolve) => execFile(process.execPath, [wrapper, "--paperclip", ...extra], {
     cwd, timeout: 60_000, env: { ...base, PAPERCLIP_API_URL: `http://127.0.0.1:${server.address().port}/api`,
       PAPERCLIP_API_KEY: "synthetic", PAPERCLIP_COMPANY_ID: "company-1", PAPERCLIP_AGENT_ID: "agent-1", PAPERCLIP_RUN_ID: "run-1",
       PAPERCLIP_TASK_ID: "issue-1", PAPERCLIP_WAKE_REASON: wakeReason, PAPERCLIP_RUN_STARTED_AT: new Date().toISOString(), ...env },
@@ -97,4 +97,55 @@ test("a mention on someone else's marked job gets no browser and changes nothing
     assert.ok(!run.args.includes("--chrome"));
     assert.ok(!run.writes.some((write) => write.body?.status), JSON.stringify(run.writes));
   }
+});
+
+test("inherited or passed-through switches can't give an ordinary job the browser", unix, async (t) => {
+  const run = await runWrapper(t, { title: "Read a file", env: { ...on, CLAUDE_CODE_ENABLE_CFC: "1" }, extra: ["--chrome", "--verbose"] });
+  assert.ok(run.args, run.stderr);
+  assert.ok(!run.args.includes("--chrome") && run.args.includes("--verbose") && run.args.includes("cfc=undefined"), JSON.stringify(run.args));
+});
+
+test("a marked job carries the browser check and one browser switch", unix, async (t) => {
+  const run = await runWrapper(t, { title: "[agents-browser] Read a page", env: on, extra: ["--chrome", "--no-chrome", "--verbose"] });
+  assert.deepEqual(run.args.filter((arg) => /chrome$/.test(arg)), ["--chrome"]);
+  assert.ok(run.args.includes("--verbose"));
+  assert.ok(JSON.parse(run.args[run.args.indexOf("--settings") + 1]).hooks.PreToolUse[0].hooks[0].command.includes(deviceId));
+});
+
+const tool = (name, tool_input = {}) => ({ tool_name: `mcp__claude-in-chrome__${name}`, tool_input });
+
+test("nothing works until the Agents browser is selected, and no other browser can be", () => {
+  for (const name of ["tabs_context_mcp", "navigate", "computer", "a_future_tool"]) assert.ok(browserCallRefusal(tool(name), deviceId, false), name);
+  assert.equal(browserCallRefusal(tool("list_connected_browsers"), deviceId, false), "");
+  assert.equal(browserCallRefusal(tool("select_browser", { deviceId }), deviceId, false), "");
+  assert.ok(browserCallRefusal(tool("select_browser", { deviceId: deviceId.replace("1", "9") }), deviceId, true));
+  assert.ok(browserCallRefusal(tool("switch_browser"), deviceId, true));
+  assert.ok(browserCallRefusal(tool("browser_batch", { actions: [{ name: "select_browser", input: { deviceId: "x" } }] }), deviceId, true));
+  assert.equal(browserCallRefusal({ tool_name: "Read" }, deviceId, false), "");
+});
+
+test("addresses of off-limits sites are refused, ordinary ones are not", () => {
+  for (const url of ["https://www.paypal.com/au", "mail.google.com", "HTTPS://MY.GOV.AU", "https://my.gov.au.", "https://x@ato.gov.au/", "https://%70aypal.com", "https://a.b.health.wa.gov.au:443"]) {
+    assert.ok(browserCallRefusal(tool("navigate", { url }), deviceId, true), url);
+    assert.ok(browserCallRefusal(tool("browser_batch", { actions: [{ name: "navigate", input: { url } }] }), deviceId, true), url);
+  }
+  for (const url of ["https://colab.research.google.com", "https://hpanel.hostinger.com", "https://notpaypal.com", "https://paypal.com.example.org"]) {
+    assert.equal(browserCallRefusal(tool("navigate", { url }), deviceId, true), "", url);
+  }
+});
+
+test("the command Claude Code runs remembers the selection and refuses on any fault", unix, () => {
+  const run = agentsBrowserRun(deviceId);
+  const { hooks } = JSON.parse(run.args[run.args.indexOf("--settings") + 1]);
+  const ask = (hook_event_name, call) => spawnSync("bash", ["-c", hooks[hook_event_name][0].hooks[0].command],
+    { input: typeof call === "string" ? call : JSON.stringify({ hook_event_name, ...call }), encoding: "utf8" }).status;
+  const open = tool("navigate", { url: "https://example.com" });
+  assert.equal(ask("PreToolUse", open), 2);
+  assert.equal(ask("PreToolUse", tool("select_browser", { deviceId })), 0);
+  assert.equal(ask("PreToolUse", open), 2, "asking to select is not enough");
+  assert.equal(ask("PostToolUse", tool("select_browser", { deviceId })), 0);
+  assert.equal(ask("PreToolUse", open), 0);
+  assert.equal(ask("PreToolUse", "not json"), 2);
+  run.cleanUp();
+  assert.equal(ask("PreToolUse", open), 2);
 });
