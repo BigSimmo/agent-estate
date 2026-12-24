@@ -2,6 +2,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import {
   applyItem8RoutePolicy,
   checkPaperclipPhiTier,
@@ -9,6 +11,12 @@ import {
   redactForStoreSend,
   STORE_SEND_REDACTION_STUB,
 } from "../phi-filter.mjs";
+
+// These tests cover the masking itself, so they run with josh's Paperclip patient switch on (its default is off).
+const switchDir = fs.mkdtempSync(path.join(os.tmpdir(), "suite-switch-"));
+process.env.JOSH_FILTER_SWITCHES_PATH = path.join(switchDir, "filter-switches.json");
+fs.writeFileSync(process.env.JOSH_FILTER_SWITCHES_PATH, JSON.stringify({ paperclip_privacy_filter: true }));
+test.after(() => fs.rmSync(switchDir, { recursive: true, force: true }));
 
 const cases = JSON.parse(fs.readFileSync(new URL("../fixtures/safety-gate-cases.json", import.meta.url), "utf8"));
 const internal = cases.filter((c) => c.kind === "patient");

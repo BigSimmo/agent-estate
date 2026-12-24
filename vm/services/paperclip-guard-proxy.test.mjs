@@ -16,6 +16,12 @@ import {
 
 const vendorStaged = existsSync(new URL('./vendor/patient-filter.mjs', import.meta.url));
 
+// Most tests here cover the masking itself, so they run with josh's Paperclip patient switch on (its default is off).
+const suiteSwitchDir = mkdtempSync(join(tmpdir(), 'proxy-suite-switch-'));
+process.env.JOSH_FILTER_SWITCHES_PATH = join(suiteSwitchDir, 'filter-switches.json');
+writeFileSync(process.env.JOSH_FILTER_SWITCHES_PATH, JSON.stringify({ paperclip_privacy_filter: true }));
+test.after(() => rmSync(suiteSwitchDir, { recursive: true, force: true }));
+
 test('private ESTOP socket confines the relay to company roster and pause, also during an ESTOP', { skip: !vendorStaged }, async t => {
   const { createEstopRelayServer } = await import('./paperclip-guard-proxy.mjs');
   const { relayOnce } = await import('./paperclip-hub-estop-relay.mjs');
@@ -2010,6 +2016,21 @@ test('Item 8: active guard proxy REST and MCP routes mask verified allowlisted o
   assert.equal(medRes.status, 422);
   assert.equal((await medRes.json()).error, 'phi_blocked');
   assert.equal(forwarded.length, before, 'refused writes must never reach upstream');
+
+  // 5. With paperclip_privacy_filter off (Josh #12, the default) an own agent's write is forwarded as written; an
+  // unverified caller is still refused.
+  writeFileSync(process.env.JOSH_FILTER_SWITCHES_PATH, JSON.stringify({ paperclip_privacy_filter: false }));
+  t.after(() => {
+    writeFileSync(process.env.JOSH_FILTER_SWITCHES_PATH, JSON.stringify({ paperclip_privacy_filter: true }));
+    return new Promise((resolve) => setTimeout(resolve, 300));
+  });
+  await new Promise((resolve) => setTimeout(resolve, 300));
+  const offRest = await send('/api/issues', patientBody, { authorization: 'Bearer own-agent-tok' });
+  assert.equal(offRest.status, 200);
+  assert.equal(offRest.headers.get('x-paperclip-patient-masked'), null);
+  assert.deepEqual(JSON.parse(forwarded.at(-1).body), patientBody);
+  assert.equal((await send('/api/issues', patientBody, { authorization: 'Bearer unlisted-tok' })).status, 422);
+  assert.equal(forwarded.length, before + 1);
 });
 
 test('Item 8: the static board key still gets masked writes through when PAPERCLIP_BOARD_USER_ID is set', { skip: !vendorStaged }, async (t) => {

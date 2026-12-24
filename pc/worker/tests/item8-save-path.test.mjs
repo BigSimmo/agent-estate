@@ -1,13 +1,19 @@
 // Item 8 "mask and save": the worker's completion route end to end. Synthetic data only.
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { PaperclipPcWorker } from "../paperclip-pc-worker.mjs";
 import { applyItem8RoutePolicy } from "../phi-filter.mjs";
 import { applyItem8RoutePolicy as applyOnServer } from "../../../vm/services/paperclip-phi.mjs";
+
+// These tests cover the masking itself, so they run with josh's Paperclip patient switch on (its default is off).
+const switchDir = mkdtempSync(path.join(os.tmpdir(), "item8-switch-"));
+process.env.JOSH_FILTER_SWITCHES_PATH = path.join(switchDir, "filter-switches.json");
+writeFileSync(process.env.JOSH_FILTER_SWITCHES_PATH, JSON.stringify({ paperclip_privacy_filter: true }));
+test.after(() => rmSync(switchDir, { recursive: true, force: true }));
 
 const WITHHELD = "output withheld: patient identifier check failed";
 const AGENT = "hermes-cloud";

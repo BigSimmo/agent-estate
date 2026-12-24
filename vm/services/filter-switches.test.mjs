@@ -127,17 +127,19 @@ for (const [label, apply, own, onlySecret] of [
   ['VM', applyItem8RoutePolicy, ownAgent, vmOnlySecret],
   ['PC', pcApplyItem8RoutePolicy, pcOwnAgent, pcOnlySecret],
 ]) {
-  test(`${label} Item 8 with the Paperclip switches off (the default): masking and the public secret guard stay on`, async () => {
+  test(`${label} Item 8 with the Paperclip switches off (the default): own agents pass unmasked, every other guard stays on`, async () => {
     await withTempSwitches(async () => {
-      // Own agent: the Paperclip secret scanner is off (Josh #12), name+UMRN is still masked, and the shared core
-      // filter (secrets, card, bank, TFN, Medicare, passport) still refuses what it knows.
+      // Own agent: the Paperclip secret scanner and patient masking are off (Josh #12), and the shared core filter
+      // (secrets, card, bank, TFN, Medicare, passport) still refuses what it knows.
       const ownSecret = apply(`deploy note ${onlySecret}`, own());
       assert.equal(ownSecret.allowed, true);
-      assert.equal(ownSecret.outcome, 'pass_clean');
-      const ownPatient = apply({ title: 'Review', body: samplePatient }, own());
+      assert.equal(ownSecret.outcome, 'pass_filter_off');
+      const payload = { title: 'Review', body: samplePatient };
+      const ownPatient = apply(payload, own());
       assert.equal(ownPatient.allowed, true);
-      assert.equal(ownPatient.outcome, 'masked_own_agent');
-      assert.ok(!JSON.stringify(ownPatient.value).includes('A1234567'));
+      assert.equal(ownPatient.outcome, 'pass_filter_off');
+      assert.equal(ownPatient.masked, false);
+      assert.deepEqual(ownPatient.value, payload);
       assert.equal(apply(`deploy note ${sampleSecret}`, own()).outcome, 'blocked_core');
       // Public, external or unverified caller: secrets blocked, patient items hidden.
       assert.equal(apply(`deploy note ${onlySecret}`, unverified).outcome, 'blocked_secret');
@@ -153,9 +155,26 @@ for (const [label, apply, own, onlySecret] of [
 
       writeFileSync(file, JSON.stringify({ paperclip_secret_filter: false, outbound_secret_filter: false }), 'utf8');
       await sleep(300);
-      assert.equal(apply(`deploy note ${onlySecret}`, own()).outcome, 'pass_clean');
+      assert.equal(apply(`deploy note ${onlySecret}`, own()).outcome, 'pass_filter_off');
       assert.equal(apply(`deploy note ${onlySecret}`, unverified).outcome, 'blocked_secret', 'hard line holds');
       assert.equal(apply(samplePatient, unverified).outcome, 'hidden_unverified_caller');
+    });
+  });
+
+  test(`${label} Item 8 hot-reloads paperclip_privacy_filter for own agents only`, async () => {
+    await withTempSwitches(async (file) => {
+      writeFileSync(file, JSON.stringify({ paperclip_privacy_filter: true }), 'utf8');
+      await sleep(300);
+      const masked = apply({ title: 'Review', body: samplePatient }, own());
+      assert.equal(masked.outcome, 'masked_own_agent');
+      assert.ok(!JSON.stringify(masked.value).includes('A1234567'));
+
+      writeFileSync(file, JSON.stringify({ paperclip_privacy_filter: false }), 'utf8');
+      await sleep(300);
+      assert.equal(apply(samplePatient, own()).outcome, 'pass_filter_off');
+      for (const caller of [unverified, null, { ...own(), agentId: 'not-listed' }, { ...own(), expiresAt: Date.now() - 1 }]) {
+        assert.equal(apply(samplePatient, caller).outcome, 'hidden_unverified_caller');
+      }
     });
   });
 }

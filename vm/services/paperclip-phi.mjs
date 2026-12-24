@@ -798,13 +798,16 @@ function item8MaskWrite(payload, masked, originals) {
  * Item 8 route outcome using existing shared filter patterns unchanged:
  * - Bank/card, TFN, Medicare, and passport stay blocked for EVERY caller. Secrets stay blocked for every caller except a
  *   verified own agent while paperclip_secret_filter is off (Josh #12, 23 Dec 2026; the default).
- * - Verified allowlisted own-agent routes mask name+UMRN and return the rest (fail closed if unmaskable).
+ * - With paperclip_privacy_filter on, verified allowlisted own-agent routes mask name+UMRN and return the rest (fail
+ *   closed if unmaskable).
  * - Unknown, unlisted, expired, public, free, or unverifiable callers have patient-bearing items hidden.
+ * - While paperclip_privacy_filter is off (the default), a verified own agent's patient text passes unmasked. Every
+ *   other caller keeps the checks above, and the shared core refusals still apply to everyone.
  */
 export function applyItem8RoutePolicy(payload, callerAuth, options = {}) {
-  // Switches (Josh #12, 23 Dec 2026, Paperclip has no filter): only paperclip_secret_filter acts here, and only for a
-  // verified own agent. Every other caller keeps the secret block through outbound_secret_filter, a hard line. The
-  // patient masking below runs for every caller whatever the switches say.
+  // Switches (Josh #12, 23 Dec 2026, Paperclip has no filter): paperclip_secret_filter and paperclip_privacy_filter act
+  // only for a verified own agent. Every other caller keeps the secret block through outbound_secret_filter, a hard
+  // line, and the patient checks below, whatever the switches say.
   const caller = classifyItem8Caller(callerAuth, options);
   const secretGuard = paperclipSwitchOn(caller.ownAgent ? 'paperclip_secret_filter' : 'outbound_secret_filter');
   const secretsIn = (value) => (secretGuard ? checkSecrets(value) : { blocked: false, reasons: [] });
@@ -817,6 +820,17 @@ export function applyItem8RoutePolicy(payload, callerAuth, options = {}) {
   const coreReasons = [...new Set([...phiRes.reasons, ...(masked.reasons || [])])];
   if (hasCoreNonPatientReason(coreReasons)) {
     return { allowed: false, hidden: true, masked: false, outcome: 'blocked_core', value: null, reasons: coreReasons };
+  }
+  if (caller.ownAgent && !paperclipSwitchOn('paperclip_privacy_filter')) {
+    return {
+      allowed: true,
+      hidden: false,
+      masked: false,
+      outcome: 'pass_filter_off',
+      callerId: caller.callerId,
+      value: payload,
+      reasons: [],
+    };
   }
   const hasPatientData = Boolean(phiRes.blocked || masked.blocked || masked.changed);
   if (!hasPatientData) {
