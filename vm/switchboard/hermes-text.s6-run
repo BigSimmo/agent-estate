@@ -1,0 +1,10 @@
+#!/command/execlineb -P
+# s6 run script for the hermes-text service on the hermes-cloud Fly machine (copy to the
+# service directory as "run"). Runs as user hermes; loopback only. Root owns the code in
+# /opt/switchboard, the env directory /etc/hermes-text/env (one file per variable:
+# ACCESS_TEAM_DOMAIN, ACCESS_AUD, ACCESS_CLIENT_ID) and the kill switch /etc/hermes-text/enabled.
+# None of these are secrets; the service token's secret never reaches this machine.
+s6-setuidgid hermes
+s6-envdir /etc/hermes-text/env
+cd /
+/opt/hermes/.venv/bin/python -I -B -X utf8 /opt/switchboard/hermes-text-endpoint.py
