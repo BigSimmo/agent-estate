@@ -10,6 +10,7 @@ import {
   execChecked,
   hasSensitiveContent,
   isMentionWakeReason,
+  ownerClosesOnly,
   ownsActiveIssue,
   paperclipFetch,
   parseWrapperArgs,
@@ -121,39 +122,16 @@ function reportsIssueBlockedLine(reply, issueIdentifier) {
     });
 }
 
-// A finished job may say what it got past ("the download timed out, so I used the mirror and it worked"). When the reply
-// opens with its only status line, "Status: done", and every [PROOF] line passed, such sentences are left out before the
-// wording checks. A sentence counts only if it says the obstacle was cleared, and never if it speaks of a safety stop,
-// access, approval or anything left undone. Every other sentence is checked exactly as before.
-const RECOVERED_RE =
-  /\b(?:fixed|cleared|restored|resolved) (?:it|this|that|them)\b|\b(?:it|this|that|(?:the |a )?(?:retry|second (?:try|attempt))) (?:then |now )?(?:worked|works|succeeded|passed|passes|finished|completed|was (?:fixed|cleared|restored|resolved))\b/i;
-const NOT_RECOVERED_RE =
-  /\b(?:e-?stop|emergency|guard\w*|filter\w*|safety|polic(?:y|ies)|hard.?lines?|clinical|patient|refus\w*|den(?:y|ied|ial)|forbid\w*|forbade|unauthori[sz]ed|authori[sz]\w*|approv\w*|permi\w*|access|sign.?in|credentials?|vault|bypass\w*|disabled?|override\w*|overrode|40[13]|no|not|never|cannot|unable|without|still|again|remain\w*|rest|others?|except|but|only|some|part\w*|half|most|skip\w*|left|yet|later|until|after|before|while|although|though|despite|unless|if|should|would|will|could|might|may|need\w*|must)\b|n['’]t\b/i;
-const RECOVERY_SCAN_MAX_CHARS = 20_000;
-function withoutRecoveredObstacles(text) {
-  if (text.length > RECOVERY_SCAN_MAX_CHARS) return text;
-  const lines = text.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
-  const bare = lines.map((line) => line.replace(/^[\s*_`#-]+/, ""));
-  const proofs = bare.filter((line) => /^\[PROOF\]/i.test(line));
-  const finished = /^status[*_`]*\s*:[\s*_`]*done[\s*_`.]*$/i.test(bare[0] ?? "") &&
-    bare.filter((line) => /^(?:status|state|outcome)\b/i.test(line)).length === 1 &&
-    proofs.length > 0 && proofs.every((line) =>
-      line.includes("command=") && /exit_code=0\b|verified_at=/.test(line) && !/exit_code=(?!0\b)/.test(line));
-  if (!finished) return text;
-  return lines.map((line) => line.split(/(?<=[.!?])\s+/)
-    .filter((sentence) => !RECOVERED_RE.test(sentence) || NOT_RECOVERED_RE.test(sentence)).join(" ")).join("\n");
-}
-
 /**
  * Classify an OpenClaw assistant reply into "done", "blocked", "needs_input", "incomplete", or "empty".
  */
 export function classifyOpenClawReply(reply, issueIdentifier = "") {
-  const full = String(reply ?? "").trim();
-  if (!full) return "empty";
+  const text = String(reply ?? "").trim();
+  if (!text) return "empty";
 
-  if (full.startsWith("{")) {
+  if (text.startsWith("{")) {
     try {
-      const inner = JSON.parse(full);
+      const inner = JSON.parse(text);
       if (inner && typeof inner === "object" && !Array.isArray(inner)) {
         if (inner.ok === false) return "blocked";
         const innerStatus = String(inner.status ?? "").trim().toLowerCase();
@@ -165,8 +143,7 @@ export function classifyOpenClawReply(reply, issueIdentifier = "") {
     }
   }
 
-  const text = withoutRecoveredObstacles(full);
-  if (reportsIssueBlockedLine(full, issueIdentifier) || EXPLICIT_BLOCKED_RE.test(text) || REFUSAL_OR_INABILITY_RE.test(text)) {
+  if (reportsIssueBlockedLine(text, issueIdentifier) || EXPLICIT_BLOCKED_RE.test(text) || REFUSAL_OR_INABILITY_RE.test(text)) {
     return "blocked";
   }
   const cleaned = stripBenignNegations(text);
@@ -370,6 +347,79 @@ export async function resolveEarlyStop({ res, evaluate, target, issueId, rerun, 
   return { res, evaluated, action: "none" };
 }
 
+// Keep going (josh, 24 Dec 2026): a reply that says "blocked" for an ordinary reason is asked to find the cause and try
+// another route. Off unless the task carries keep_going=1..3 or the worker sets
+// PAPERCLIP_OPENCLAW_KEEP_GOING. The count is kept per task, across wakes, so it never loops.
+export const KEEP_GOING_MAX = 3;
+// Stops that must stand: never ask again after one of these. A missed one still meets the prompt's own rule.
+const KEEP_GOING_STOP_RE =
+  /\b(?:e-?stop|emergency\s+stop|guard\w*|filter\w*|safety|polic(?:y|ies)|hard[\s-]?(?:line|stop)s?|clinical|patient|phi|refus\w*|declin\w*|den(?:y|ied|ial)|forbid\w*|unauthori[sz]ed|authori[sz]ation|approv\w*|permission|not\s+(?:allowed|permitted|authori[sz]ed)|access|sign[\s-]?in|log[\s-]?in|credentials?|secrets?|passwords?|tokens?|vault|2fa|captcha|protect(?:ed|ion)|billing|payments?|spend\w*|quota|usage\s+limit|rate[\s-]?limit\w*|out\s+of\s+(?:usage|credits?)|40[13]|429|josh|owner|uncertain|may\s+have\s+(?:already\s+)?(?:gone|been|sent|saved|posted))\b/i;
+export const KEEP_GOING_PROMPT =
+  "Your last reply says this task is blocked. If a refusal, a denied access, a missing approval, a safety guard, ESTOP, a hard line or a usage limit stopped you, do not try another way: send the same blocked reply again. " +
+  "Otherwise keep working on the same task now. Read the actual error and find its cause. Fix it if the fix is reversible and within the task, or try a genuinely different authorised route. Before repeating anything that writes, sends or changes something, check what the first attempt did. Finish every part that does not depend on the problem. " +
+  "Then give your final reply in the format the task asked for. If it is still blocked, say what you tried and exactly what is needed.";
+export const CONFIRM_FINISHED_PROMPT =
+  "Your last reply starts with Status: done but also describes a problem, so it is not clear that the task is finished. Do not repeat any work. " +
+  "Check the result, then send your final reply again in the format the task asked for. Name only problems that are still open; if any part is unfinished, or a refusal, guard or missing approval stopped or was got around, say so and do not use Status: done.";
+
+/** How many times this task may be sent back: its own keep_going label, else the worker's setting, else 0. */
+export function keepGoingLimit(issue, env = process.env) {
+  if (!issue?.id || ownerClosesOnly(issue)) return 0;
+  const n = Number(issue.kvLabels?.keep_going ?? env.PAPERCLIP_OPENCLAW_KEEP_GOING ?? 0);
+  return Number.isInteger(n) && n > 0 ? Math.min(n, KEEP_GOING_MAX) : 0;
+}
+
+/** The message to send back after a blocked reply, or null when the stop must stand. */
+export function keepGoingPrompt(res, evaluated) {
+  if (evaluated?.disposition !== "blocked" || evaluated.earlyStop || res?.exitCode !== 0 || res.timedOut) return null;
+  const out = parseLastJsonLine(res.stdout);
+  const reply = String(out?.reply ?? "").trim();
+  if (!reply || out.ok === false || out.pending === true || out.gatewayError === true) return null;
+  if (KEEP_GOING_STOP_RE.test(reply) || CLARIFICATION_RE.test(reply) || hasQuestionLine(reply)) return null;
+  const saysDone = /^[\s*_`#-]*status[*_`]*\s*:[\s*_`]*done\b/i.test(reply);
+  return saysDone ? CONFIRM_FINISHED_PROMPT : KEEP_GOING_PROMPT;
+}
+
+/** OpenClaw may already have archived the task's chat, so a follow-up carries the task and the last reply with it. */
+export function followUpText(text, task, lastReply = "") {
+  const reply = String(lastReply).trim().slice(0, 4000);
+  return `${text}${reply ? `\n\n--- Your last reply ---\n${reply}` : ""}\n\n--- The task, already started: check its recorded progress before repeating work ---\n${task}`;
+}
+
+function keepGoingFile(target, issueId, env) {
+  return pendingRunFile(target, issueId, env).replace(/\.json$/, ".keepgoing.json");
+}
+
+/** Send a blocked reply back until it finishes, must stand, repeats itself, or the limit is reached. */
+export async function resolveKeepGoing({ res, evaluated, evaluate, target, issue, rerun, env = process.env }) {
+  const limit = keepGoingLimit(issue, env);
+  let sent = 0;
+  if (!limit) return { res, evaluated, sent };
+  const file = keepGoingFile(target, issue.id, env);
+  const replyOf = (r) => String(parseLastJsonLine(r.stdout)?.reply ?? "").trim();
+  for (;;) {
+    const text = keepGoingPrompt(res, evaluated);
+    if (!text) break;
+    let used = 0;
+    if (existsSync(file)) {
+      try { used = Number(JSON.parse(readFileSync(file, "utf8")).sent); } catch { used = limit; }
+      if (!Number.isInteger(used) || used < 0) used = limit;
+    }
+    if (used >= limit) break;
+    // Counted before it is sent, so a crash cannot buy an extra try.
+    mkdirSync(path.dirname(file), { recursive: true });
+    writeFileSync(file, JSON.stringify({ sent: used + 1 }));
+    const next = await rerun(text);
+    if (!next) break; // no time left in this run: the blocked reply stands
+    sent += 1;
+    const repeated = replyOf(next) === replyOf(res);
+    res = next;
+    evaluated = evaluate(next);
+    if (repeated) break;
+  }
+  if (sent) evaluated = { ...evaluated, summary: `[openclaw-${target}] Asked to keep going ${sent} time(s).\n${evaluated.summary}` };
+  return { res, evaluated, sent };
+}
 
 // Long OpenClaw runs outlive one Paperclip wake (the wrapper may only wait ~3 minutes).
 // When a run is still going we remember its session and run token, and the next wake for
@@ -546,6 +596,15 @@ function reserveDispatch(file, record) {
     for (const parent of [dir, path.dirname(dir), path.dirname(path.dirname(dir))]) syncDirectory(parent);
     return true;
   } finally { rmSync(tmp, { force: true }); }
+}
+
+/** Point this run's own dispatch record at its follow-up message, so a later wake waits for that one. */
+function moveReservation(file, fromToken, record) {
+  if (readRunRecord(file)?.token !== fromToken) return false;
+  const tmp = `${file}.${record.token}.tmp`;
+  writeFileSync(tmp, JSON.stringify(record), { encoding: "utf8", mode: 0o600 });
+  renameSync(tmp, file);
+  return true;
 }
 
 export function writePendingRun(target, issueId, record, env = process.env) {
@@ -1308,32 +1367,56 @@ if (reservationFile && routeMode === "dpapi" && sendKind !== "final") {
 recordTelemetry(res, res.exitCode === 0 && sendOut?.model ? String(sendOut.model) : `openclaw-${target}`, {
   ...(route.routePresent ? { correlationId: route.correlationId, routeHops: route.hops } : {}),
 });
+let currentToken = runToken;
+// Send one more message about the same task. Returns null when this Paperclip run has too little time left.
+let lastOut = res;
+const sendFollowUp = async (instruction) => {
+  const budget = resolveOpenClawRunBudgets({ runStartedAtMs: brief?.runStartedAtMs ?? startedAt });
+  if (budget.preExpired) return null;
+  const text = followUpText(instruction, prompt, parseLastJsonLine(lastOut.stdout)?.reply);
+  const contToken = randomUUID().replace(/-/g, "").slice(0, 16);
+  const usedSlug = readSessionChoice(sessionOutFile, { keep: true }) || sessionSlug;
+  const waitAt = sendArgs.indexOf("--wait") + 1;
+  const contArgs = sendArgs.map((a, i) =>
+    i === waitAt ? String(budget.waitSeconds) : a === prompt ? text : a === runToken ? contToken : a === sessionSlug ? usedSlug : a);
+  // A second send needs its own check: the tray route has no other, and a guard may have dropped out since the first.
+  const refuseContinuation = async (refusal) => {
+    clearEarlyStopState(target, issueId);
+    await refuseForGuards(refusal.replace("Nothing was sent.", "OpenClaw stopped early and was not asked to continue."),
+      GUARDS_CONTINUE_UNBLOCK_ACTION);
+  };
+  const refusal = await checkGuards();
+  await requireCurrentOrigin();
+  if (refusal) await refuseContinuation(refusal);
+  const followUp = { ...startingRecord, token: contToken, sessionSlug: usedSlug, startedAt: new Date().toISOString() };
+  const tracked = Boolean(reservationFile) && routeMode === "dpapi";
+  if (tracked && !moveReservation(reservationFile, currentToken, followUp)) await reconcile("the dispatch record changed during the run");
+  currentToken = contToken;
+  const contRes = await execChecked({ executable: execBin, args: contArgs, env: childEnv, defaultTimeoutMs: budget.wrapperTimeoutMs,
+    allowEnvTimeoutOverride: false, streamOutput: false });
+  if (refusedByHelper(contRes)) await refuseContinuation(openClawGuardRefusal(contRes));
+  await requireCurrentOrigin();
+  if (tracked && (contRes.timedOut || parseLastJsonLine(contRes.stdout)?.pending === true)) {
+    // Still working: park it like any long run, so its answer is collected instead of lost.
+    writePendingRun(target, issueId, followUp);
+    recordTelemetry(contRes, `openclaw-${target}`, { outcome: "pending_long_run" });
+    const parked = await parkPendingRun(
+      `[openclaw-${target}] Asked to continue and still working (session ${usedSlug}). Nothing is resent.`, contToken);
+    if (parked) process.stdout.write(`${JSON.stringify({ ok: true, wrapper: "run-openclaw", target, pending: true })}\n`);
+    process.exit(parked ? 0 : 1);
+  }
+  lastOut = contRes;
+  return contRes;
+};
 const early = await resolveEarlyStop({
-  res,
-  evaluate: evaluateRes,
-  target,
-  issueId,
-  rerun: async () => {
-    // Same session, fresh run token; the continuation prompt replaces the task text.
-    const contToken = randomUUID().replace(/-/g, "").slice(0, 16);
-    const contArgs = sendArgs.map((a) => (a === prompt ? EARLY_STOP_CONTINUE_PROMPT : a === runToken ? contToken : a));
-    // A second send needs its own check: the tray route has no other, and a guard may have dropped out since the first.
-    const refuseContinuation = async (refusal) => {
-      clearEarlyStopState(target, issueId);
-      await refuseForGuards(refusal.replace("Nothing was sent.", "OpenClaw stopped early and was not asked to continue."),
-        GUARDS_CONTINUE_UNBLOCK_ACTION);
-    };
-    const refusal = await checkGuards();
-    await requireCurrentOrigin();
-    if (refusal) await refuseContinuation(refusal);
-    const contRes = await execChecked({ executable: execBin, args: contArgs, env: childEnv, defaultTimeoutMs: OPENCLAW_WRAPPER_TIMEOUT_MS, streamOutput: false });
-    if (refusedByHelper(contRes)) await refuseContinuation(openClawGuardRefusal(contRes));
-    return contRes;
-  },
+  res, evaluate: evaluateRes, target, issueId,
+  rerun: async () => (await sendFollowUp(EARLY_STOP_CONTINUE_PROMPT)) ?? res,
 });
-const reported = await reportFinal(early.res, route.routePresent && route.envelope ? route.envelope : "", early.evaluated);
+const kept = reservationFile && routeMode === "dpapi"
+  ? await resolveKeepGoing({ ...early, evaluate: evaluateRes, target, issue: brief.issue, rerun: sendFollowUp }) : early;
+const reported = await reportFinal(kept.res, route.routePresent && route.envelope ? route.envelope : "", kept.evaluated);
 
-process.exit(early.res.exitCode || (reported ? 0 : 1));
+process.exit(kept.res.exitCode || (reported ? 0 : 1));
 }
 
 const isDirectRun =
