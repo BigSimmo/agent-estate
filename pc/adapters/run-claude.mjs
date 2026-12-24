@@ -3,6 +3,7 @@ import { existsSync, readdirSync } from "node:fs";
 import path from "node:path";
 import { runCliWrapper } from "./spawn-wrapper.mjs";
 import { switchboardModel } from "./model-switchboard.mjs";
+import { AGENTS_BROWSER_OFF_NOTICE, agentsBrowserPreamble, agentsBrowserRequest } from "./agents-browser.mjs";
 import { CLAUDE_QUOTA_EXIT, claudeQuotaNotice } from "./claude-quota.mjs";
 import {
   checkAndAdvanceRoute,
@@ -199,6 +200,14 @@ if (!isPaperclipMode) {
     process.stdout.write('{"ok":true,"wrapper":"run-claude","skipped":"issue_not_owned"}\n');
     process.exit(0);
   }
+  const browser = agentsBrowserRequest(brief.issue);
+  const browserJob = browser.requested && !reviewWake && ownsActiveIssue(brief.issue);
+  const useBrowser = browserJob && browser.enabled;
+  if (browserJob && !browser.enabled) {
+    const recorded = await reportRunResult(brief.issue, AGENTS_BROWSER_OFF_NOTICE, "blocked", { wakeReason: brief.wakeReason });
+    process.exit(recorded ? 0 : 1);
+  }
+  if (useBrowser) prompt = `${agentsBrowserPreamble(browser.deviceId)}\n\n${prompt}`;
   if (reviewWake) prompt = `${reviewerPreamble(brief.issue)}\n\n${prompt}`;
   const lightRun = reviewWake || ["ask", "planning"].includes(String(brief.issue?.workMode || ""));
   if (lightRun && !process.env.PAPERCLIP_CLAUDE_MODEL?.trim()) {
@@ -269,7 +278,7 @@ if (!isPaperclipMode) {
     process.exit(2);
   }
 
-  const forwardedArgs = brief.prompt ? parsed.extraArgs : [];
+  const forwardedArgs = [...(brief.prompt ? parsed.extraArgs : []), ...(useBrowser ? ["--chrome"] : [])];
   const selectsSession = hasCliFlag(forwardedArgs, [
     "--session-id", "--resume", "-r", "--continue", "-c", "--fork-session", "--from-pr", "--teleport",
   ]);
