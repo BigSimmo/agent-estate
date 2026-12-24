@@ -6,6 +6,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   checkAndAdvanceRoute,
+  checkFreezeMarker,
   computeRemainingRunTimeoutMs,
   execChecked,
   hasSensitiveContent,
@@ -326,7 +327,13 @@ export async function resolveEarlyStop({ res, evaluate, target, issueId, rerun, 
   if (action === "continue") {
     state = { ...state, continuations: state.continuations + 1 };
     writeEarlyStopState(target, issueId, state, env);
-    res = await rerun();
+    const next = await rerun();
+    if (!next) {
+      // Nothing was sent (emergency stop, or no time left), so this continuation is still available to a later wake.
+      writeEarlyStopState(target, issueId, { ...state, continuations: state.continuations - 1 }, env);
+      return { res, evaluated, action: "none" };
+    }
+    res = next;
     evaluated = evaluate(res);
     if (!evaluated.earlyStop) {
       clearEarlyStopState(target, issueId, env);
@@ -351,9 +358,17 @@ export async function resolveEarlyStop({ res, evaluate, target, issueId, rerun, 
 // another route. Off unless the task carries keep_going=1..3 or the worker sets
 // PAPERCLIP_OPENCLAW_KEEP_GOING. The count is kept per task, across wakes, so it never loops.
 export const KEEP_GOING_MAX = 3;
-// Stops that must stand: never ask again after one of these. A missed one still meets the prompt's own rule.
-const KEEP_GOING_STOP_RE =
-  /\b(?:e-?stop|emergency\s+stop|guard\w*|filter\w*|safety|polic(?:y|ies)|hard[\s-]?(?:line|stop)s?|clinical|patient|phi|refus\w*|declin\w*|den(?:y|ied|ial)|forbid\w*|unauthori[sz]ed|authori[sz]ation|approv\w*|permission|not\s+(?:allowed|permitted|authori[sz]ed)|access|sign[\s-]?in|log[\s-]?in|credentials?|secrets?|passwords?|tokens?|vault|2fa|captcha|protect(?:ed|ion)|billing|payments?|spend\w*|quota|usage\s+limit|rate[\s-]?limit\w*|out\s+of\s+(?:usage|credits?)|40[13]|429|josh|owner|uncertain|may\s+have\s+(?:already\s+)?(?:gone|been|sent|saved|posted))\b/i;
+// Only a plain, recognised fault is sent back. Anything else stands, so an unfamiliar refusal is never argued with.
+const ORDINARY_FAULT_RE =
+  /\b(?:tim(?:ed|ing)\s+out|timeout|(?:build|compile|compilation|tests?|lint|install|download|fetch|parse|parsing|conversion)\s+(?:has\s+|have\s+)?(?:failed|failing|errored|broke)|(?:failing|failed)\s+(?:build|tests?|download|fetch|install)|(?:file|folder|module|package|command|dependency|page)\b[^\n]{0,60}\b(?:missing|not\s+found|does(?:n['’]t|\s+not)\s+exist)|(?:missing|no\s+such)\s+(?:file|folder|module|package|command|dependency)|syntax\s+error|ENOENT|ECONNRESET|connection\s+(?:was\s+)?reset|50[234])\b/i;
+// Even beside a plain fault, these stand: a refusal, a control, a limit, a person's decision, or a write that may have happened.
+const KEEP_GOING_STOP_RE = new RegExp([
+  String.raw`\b(?:e[\s-]?stop|emergency[\s-]+stop|kill[\s-]?switch|freeze|frozen|guard\w*|filter\w*|hooks?|sandbox\w*|firewall\w*|safety|polic(?:y|ies)|hard[\s-]?(?:line|stop)s?|on\s+hold|hold\s+label)\b`,
+  String.raw`\b(?:clinical|clinicians?|doctors?|patients?|phi|medicare|umrn|mrn)\b`,
+  String.raw`\b(?:refus\w*|declin\w*|den(?:y|ied|ial)|reject\w*|forbid\w*|prohibit\w*|block(?:ed|s)?\s+by|unauthori[sz]ed|authori[sz]\w*|authority|approv\w*|permissions?|privileges?|EACCES|EPERM|not\s+(?:allowed|permitted)|access|can(?:no|['’])t\s+(?:help|assist|do\s+(?:this|that))|cannot\s+(?:help|assist|do\s+(?:this|that))|(?:won['’]t|will\s+not|should\s+not|shouldn['’]t)|sign(?:ed)?[\s-]?(?:in|off)|log(?:ged)?[\s-]?in|credentials?|secrets?|passwords?|tokens?|keys?|vault|2fa|captcha|protect(?:ed|ion)|40[13])\b`,
+  String.raw`\b(?:billing|payments?|pay|spend\w*|costs?|quota|limits?|limited|credits?|429|josh|owner|decisions?|decide\w*|confirm(?:ation)?|consent)\b`,
+  String.raw`\b(?:uncertain|unsure|unclear|don['’]t\s+know|do\s+not\s+know|not\s+sure|may\s+have|might\s+have|sen[dt]\w*|e?mails?|messag\w*|repl(?:y|ied)|post(?:ed|ing)?|put|patch(?:ed)?|push\w*|merg\w*|publish\w*|deploy\w*|delet\w*|remov\w*|purge\w*|drop(?:ped)?|upload\w*|submit\w*|book(?:ed|ing)?|order(?:ed)?|purchas\w*|migrat\w*|restart\w*|writ(?:e|es|ing|ten)|wrote|insert\w*|transfer\w*)\b`,
+].join("|"), "i");
 export const KEEP_GOING_PROMPT =
   "Your last reply says this task is blocked. If a refusal, a denied access, a missing approval, a safety guard, ESTOP, a hard line or a usage limit stopped you, do not try another way: send the same blocked reply again. " +
   "Otherwise keep working on the same task now. Read the actual error and find its cause. Fix it if the fix is reversible and within the task, or try a genuinely different authorised route. Before repeating anything that writes, sends or changes something, check what the first attempt did. Finish every part that does not depend on the problem. " +
@@ -375,7 +390,7 @@ export function keepGoingPrompt(res, evaluated) {
   const out = parseLastJsonLine(res.stdout);
   const reply = String(out?.reply ?? "").trim();
   if (!reply || out.ok === false || out.pending === true || out.gatewayError === true) return null;
-  if (KEEP_GOING_STOP_RE.test(reply) || CLARIFICATION_RE.test(reply) || hasQuestionLine(reply)) return null;
+  if (!ORDINARY_FAULT_RE.test(reply) || KEEP_GOING_STOP_RE.test(reply) || CLARIFICATION_RE.test(reply) || hasQuestionLine(reply)) return null;
   const saysDone = /^[\s*_`#-]*status[*_`]*\s*:[\s*_`]*done\b/i.test(reply);
   return saysDone ? CONFIRM_FINISHED_PROMPT : KEEP_GOING_PROMPT;
 }
@@ -394,6 +409,7 @@ function keepGoingFile(target, issueId, env) {
 export async function resolveKeepGoing({ res, evaluated, evaluate, target, issue, rerun, env = process.env }) {
   const limit = keepGoingLimit(issue, env);
   let sent = 0;
+  let note = "";
   if (!limit) return { res, evaluated, sent };
   const file = keepGoingFile(target, issue.id, env);
   const replyOf = (r) => String(parseLastJsonLine(r.stdout)?.reply ?? "").trim();
@@ -410,14 +426,21 @@ export async function resolveKeepGoing({ res, evaluated, evaluate, target, issue
     mkdirSync(path.dirname(file), { recursive: true });
     writeFileSync(file, JSON.stringify({ sent: used + 1 }));
     const next = await rerun(text);
-    if (!next) break; // no time left in this run: the blocked reply stands
+    if (!next) break; // nothing was sent: the blocked reply stands
     sent += 1;
-    const repeated = replyOf(next) === replyOf(res);
+    if (classifyRewait(next) !== "final") {
+      // The earlier answer still holds the reason, so it is reported rather than the failed send.
+      note = " The last follow-up gave no confirmed reply: check what it did before running this again.";
+      break;
+    }
+    const earlier = replyOf(res);
+    const repeated = replyOf(next) === earlier;
     res = next;
     evaluated = evaluate(next);
     if (repeated) break;
+    note = `\nReply before the last follow-up:\n${earlier.slice(0, 1500).replace(/^/gm, "> ")}`;
   }
-  if (sent) evaluated = { ...evaluated, summary: `[openclaw-${target}] Asked to keep going ${sent} time(s).\n${evaluated.summary}` };
+  if (sent) evaluated = { ...evaluated, summary: `${evaluated.summary}\n\n[openclaw-${target}] Asked to keep going ${sent} time(s).${note}` };
   return { res, evaluated, sent };
 }
 
@@ -1368,17 +1391,17 @@ recordTelemetry(res, res.exitCode === 0 && sendOut?.model ? String(sendOut.model
   ...(route.routePresent ? { correlationId: route.correlationId, routeHops: route.hops } : {}),
 });
 let currentToken = runToken;
-// Send one more message about the same task. Returns null when this Paperclip run has too little time left.
 let lastOut = res;
+// With the keep-going step off, an early stop is continued as before: a short message in the same chat.
+const keepGoingOn = Boolean(reservationFile) && routeMode === "dpapi" && keepGoingLimit(brief.issue) > 0;
+// Send one more message about the same task. Returns null when nothing may be sent: stopped, private text, or no time left.
 const sendFollowUp = async (instruction) => {
-  const budget = resolveOpenClawRunBudgets({ runStartedAtMs: brief?.runStartedAtMs ?? startedAt });
-  if (budget.preExpired) return null;
-  const text = followUpText(instruction, prompt, parseLastJsonLine(lastOut.stdout)?.reply);
+  const reply = neutraliseApprovalClaims(String(parseLastJsonLine(lastOut.stdout)?.reply ?? ""));
+  // An owner approval covers one send, so a follow-up never carries it again.
+  const text = keepGoingOn ? followUpText(instruction, noRecord(), reply) : instruction;
+  if (hasSensitiveContent(text).blocked) return null;
   const contToken = randomUUID().replace(/-/g, "").slice(0, 16);
-  const usedSlug = readSessionChoice(sessionOutFile, { keep: true }) || sessionSlug;
-  const waitAt = sendArgs.indexOf("--wait") + 1;
-  const contArgs = sendArgs.map((a, i) =>
-    i === waitAt ? String(budget.waitSeconds) : a === prompt ? text : a === runToken ? contToken : a === sessionSlug ? usedSlug : a);
+  const usedSlug = (keepGoingOn && readSessionChoice(sessionOutFile, { keep: true })) || sessionSlug;
   // A second send needs its own check: the tray route has no other, and a guard may have dropped out since the first.
   const refuseContinuation = async (refusal) => {
     clearEarlyStopState(target, issueId);
@@ -1388,15 +1411,23 @@ const sendFollowUp = async (instruction) => {
   const refusal = await checkGuards();
   await requireCurrentOrigin();
   if (refusal) await refuseContinuation(refusal);
+  // Last, because the checks above take time: the emergency stop may have been set since the first send.
+  const budget = keepGoingOn ? resolveOpenClawRunBudgets({ runStartedAtMs: brief?.runStartedAtMs ?? startedAt }) : null;
+  if (budget?.preExpired || checkFreezeMarker().frozen) return null;
+  const waitAt = sendArgs.indexOf("--wait") + 1;
+  const contArgs = sendArgs.map((a, i) =>
+    budget && i === waitAt ? String(budget.waitSeconds) : a === prompt ? text : a === runToken ? contToken : a === sessionSlug ? usedSlug : a);
   const followUp = { ...startingRecord, token: contToken, sessionSlug: usedSlug, startedAt: new Date().toISOString() };
-  const tracked = Boolean(reservationFile) && routeMode === "dpapi";
-  if (tracked && !moveReservation(reservationFile, currentToken, followUp)) await reconcile("the dispatch record changed during the run");
+  if (keepGoingOn && !moveReservation(reservationFile, currentToken, followUp)) await reconcile("the dispatch record changed during the run");
   currentToken = contToken;
-  const contRes = await execChecked({ executable: execBin, args: contArgs, env: childEnv, defaultTimeoutMs: budget.wrapperTimeoutMs,
-    allowEnvTimeoutOverride: false, streamOutput: false });
+  const contRes = await execChecked({ executable: execBin, args: contArgs, env: childEnv, streamOutput: false,
+    ...(budget ? { defaultTimeoutMs: budget.wrapperTimeoutMs, allowEnvTimeoutOverride: false } : { defaultTimeoutMs: OPENCLAW_WRAPPER_TIMEOUT_MS }) });
   if (refusedByHelper(contRes)) await refuseContinuation(openClawGuardRefusal(contRes));
+  if (!keepGoingOn) return contRes;
   await requireCurrentOrigin();
-  if (tracked && (contRes.timedOut || parseLastJsonLine(contRes.stdout)?.pending === true)) {
+  const contOut = parseLastJsonLine(contRes.stdout);
+  if (contOut?.runToken && contOut.runToken !== contToken) await reconcile("the gateway returned a different run token");
+  if (contRes.timedOut || contOut?.pending === true) {
     // Still working: park it like any long run, so its answer is collected instead of lost.
     writePendingRun(target, issueId, followUp);
     recordTelemetry(contRes, `openclaw-${target}`, { outcome: "pending_long_run" });
@@ -1410,9 +1441,9 @@ const sendFollowUp = async (instruction) => {
 };
 const early = await resolveEarlyStop({
   res, evaluate: evaluateRes, target, issueId,
-  rerun: async () => (await sendFollowUp(EARLY_STOP_CONTINUE_PROMPT)) ?? res,
+  rerun: () => sendFollowUp(EARLY_STOP_CONTINUE_PROMPT),
 });
-const kept = reservationFile && routeMode === "dpapi"
+const kept = keepGoingOn
   ? await resolveKeepGoing({ ...early, evaluate: evaluateRes, target, issue: brief.issue, rerun: sendFollowUp }) : early;
 const reported = await reportFinal(kept.res, route.routePresent && route.envelope ? route.envelope : "", kept.evaluated);
 

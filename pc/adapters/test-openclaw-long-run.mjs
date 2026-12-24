@@ -23,6 +23,12 @@ with open(os.environ["STUB_LOG"], "a") as f: f.write(json.dumps({"mode": a[0], "
 key = "agent:main:peer-" + session
 script = json.loads(os.environ.get("STUB_SCRIPT", "[]"))
 turn = sum(1 for _ in open(os.environ["STUB_LOG"])) - 1
+if turn < len(script) and script[turn] == "CRASH":
+    sys.exit(1)
+if turn < len(script) and str(script[turn]).startswith("ESTOP "):
+    os.makedirs(os.environ["HERMES_FREEZE_DIR"], exist_ok=True)
+    open(os.path.join(os.environ["HERMES_FREEZE_DIR"], "ESTOP"), "w").write("stop")
+    script[turn] = script[turn][6:]
 if turn < len(script) and script[turn] is not None:
     print(json.dumps({"ok": True, "reply": script[turn], "runToken": token, "sessionKey": key}))
 elif a[0] == "wait" and os.environ.get("STUB_READY") == "1":
@@ -44,12 +50,13 @@ async function setup(t) {
     description: "Read two files and report.", status: "in_progress", statusVersion: 4, executionRunId: null, checkoutRunId: null,
   };
   const patches = [];
+  const posts = [];
   const server = http.createServer((req, res) => {
     let text = "";
     req.on("data", (d) => { text += d; });
     req.on("end", () => {
       const send = (body) => { res.setHeader("content-type", "application/json"); res.end(JSON.stringify(body)); };
-      if (req.url.includes("/comments")) return send([]);
+      if (req.url.includes("/comments")) { if (req.method === "POST") posts.push(JSON.parse(text)); return send([]); }
       if (req.method === "PATCH") {
         const body = JSON.parse(text);
         patches.push(body);
@@ -82,7 +89,7 @@ async function setup(t) {
         PAPERCLIP_AGENT_ID: agent, PAPERCLIP_RUN_ID: runId, PAPERCLIP_TASK_ID: "issue-1", PAPERCLIP_WAKE_REASON: "issue_monitor_due",
         PAPERCLIP_RUN_STARTED_AT: new Date().toISOString(), PAPERCLIP_OPENCLAW_PENDING_DIR: path.join(dir, "pending"),
         PAPERCLIP_BRIDGE_TELEMETRY_LOG: path.join(dir, "telemetry.jsonl"), PAPERCLIP_SKIP_APPROVAL_NOTIFY: "1",
-        OPENCLAW_DEVICE_KEY_FILE: key, OPENCLAW_CLOUD_TOKEN_FILE: key,
+        HERMES_FREEZE_DIR: path.join(dir, "freeze"), OPENCLAW_DEVICE_KEY_FILE: key, OPENCLAW_CLOUD_TOKEN_FILE: key,
       },
     });
     let out = "";
@@ -91,7 +98,7 @@ async function setup(t) {
     await new Promise((r) => child.on("close", r));
     return out;
   };
-  return { issue, patches, calls, wake };
+  return { issue, patches, posts, calls, wake };
 }
 
 const opts = { skip: process.platform === "win32" ? "the Windows adapter uses fixed PC paths" : false };
@@ -163,4 +170,38 @@ test("a follow-up that runs long is parked, and the next wake collects that answ
   assert.equal(calls().at(-1).mode, "wait", out);
   assert.equal(calls().at(-1).token, calls()[1].token, "it waits for the follow-up, not the first message");
   assert.ok(patches.some((p) => String(p.comment).includes(ANSWER)), out);
+});
+
+const allowed = async (t) => { const s = await setup(t); s.issue.kvLabels = { keep_going: "2" }; return s; };
+const EARLY = "Still working on it.";
+
+test("nothing more is sent once the emergency stop is set, with the step on or off", opts, async (t) => {
+  for (const [kvLabels, first] of [[{ keep_going: "2" }, BLOCKED], [{ keep_going: "2" }, EARLY], [{}, EARLY]]) {
+    const s = await setup(t);
+    s.issue.kvLabels = kvLabels;
+    const out = await s.wake("run-1", { script: [`ESTOP ${first}`, FINISHED] });
+    assert.equal(s.calls().length, 1, out);
+    assert.match(out, /"ok": true, "reply"/, "the first reply arrived, so the stop is what held the second");
+    assert.doesNotMatch(JSON.stringify([s.patches, s.posts]), /stopped early twice/);
+  }
+});
+
+test("a last reply with private details is never sent on", opts, async (t) => {
+  const s = await allowed(t);
+  await s.wake("run-1", { script: [`${EARLY} File for UMRN A1234567, Medicare 2123 45670 1.`, FINISHED] });
+  assert.equal(s.calls().length, 1);
+});
+
+test("a failed follow-up keeps the real reason", opts, async (t) => {
+  const s = await allowed(t);
+  const out = await s.wake("run-1", { script: [BLOCKED, "CRASH", FINISHED] });
+  assert.equal(s.calls().length, 2, out);
+  assert.match(JSON.stringify([s.patches, s.posts]), /The download timed out.*no confirmed reply/, out);
+});
+
+test("with the step off, an early stop is continued exactly as before", opts, async (t) => {
+  const s = await setup(t);
+  const out = await s.wake("run-1", { script: [EARLY, FINISHED] });
+  assert.equal(s.calls().length, 2, out);
+  assert.match(s.calls()[1].text, /^Your previous run ended before a final result\. [^\n]*$/);
 });

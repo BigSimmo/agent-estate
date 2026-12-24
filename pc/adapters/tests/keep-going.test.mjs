@@ -57,6 +57,25 @@ test("stops that must stand, questions and finished jobs are never sent back", (
   }
 });
 
+test("beside an ordinary fault, a refusal, control, limit, decision or possible write still stands", () => {
+  for (const why of [
+    "Insufficient permissions to save it.", "EACCES", "The account lacks privileges.", "Not signed in.", "No API key.", "I won't do this.",
+    "I can't help with that request.", "Nobody has authorised this.", "It needs sign-off.", "That is outside my authority.", "Waiting for a decision.",
+    "emergency-stop is on.", "The kill switch is on.", "The pre-push hook rejected it.", "The sandbox blocked it.", "The firewall stopped it.",
+    "It has the hold label.", "It uses real patients.", "A clinician must decide.", "Monthly limit reached.",
+    "I don't know whether the email went.", "POST /messages did not answer.", "The upload may be partial.", "The row was half written.",
+  ]) assert.equal(ask(`Status: blocked\nThe download timed out. ${why}`), null, why);
+});
+
+test("a stop it does not recognise stands", () => {
+  for (const reply of ["Status: blocked\nThis is not something for me.", "Status: blocked\nCould not continue."]) assert.equal(ask(reply), null, reply);
+});
+
+test("an earlier problem stays on the record", async () => {
+  const out = await drive(["Status: done\nThe tests failed.", "Status: done\nThe report is ready."]);
+  assert.match(out.evaluated.summary, /> The tests failed\./);
+});
+
 test("it stops as soon as the job finishes", async () => {
   const out = await drive(["Status: blocked\nThe download timed out.", `Status: done\nUsed the mirror.\n${proof}`]);
   assert.equal(out.sent, 1);
