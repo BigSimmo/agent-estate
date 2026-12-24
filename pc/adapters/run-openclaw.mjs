@@ -310,19 +310,30 @@ export function planEarlyStop(state, cap = DEFAULT_MAX_CONTINUATIONS_PER_ISSUE) 
 export const EARLY_STOP_CONTINUE_PROMPT =
   "Your previous run ended before a final result. Continue the same task from where you stopped and finish with a final result and a [PROOF] line. " +
   "If a refusal, guard, missing approval, limit or stop ended it, do not continue: say so instead.";
+export const EARLY_STOP_STANDS_ACTION =
+  "OpenClaw stopped before finishing, and its reply may mean something stopped it on purpose. Read the reply, then resume or reassign the task.";
 export const EARLY_STOP_UNBLOCK_ACTION =
   "OpenClaw stopped early twice without a final result. Inspect the session, then resume or reassign the task.";
 
 /**
  * Evaluate a run; if it stopped early, continue once via rerun(), then escalate once.
+ * When mayContinue says the reply must stand, it is reported as blocked, so it reaches someone instead of sitting open.
  * Returns { res, evaluated, action } where evaluated.disposition is what to report.
  */
-export async function resolveEarlyStop({ res, evaluate, target, issueId, rerun, env = process.env, cap }) {
+export async function resolveEarlyStop({ res, evaluate, target, issueId, rerun, mayContinue = () => true, env = process.env, cap }) {
   let evaluated = evaluate(res);
   if (!issueId || !evaluated.earlyStop) {
     if (issueId && evaluated.outcome !== "incomplete") clearEarlyStopState(target, issueId, env);
     return { res, evaluated, action: "none" };
   }
+  const stands = () => ({ res, action: "stands", evaluated: {
+    ...evaluated,
+    disposition: "blocked",
+    outcome: "blocked",
+    unblockAction: EARLY_STOP_STANDS_ACTION,
+    summary: `[openclaw-${target}] Stopped before finishing, and not continued automatically.\n${evaluated.summary}`,
+  } });
+  if (!mayContinue()) return stands();
   let state = readEarlyStopState(target, issueId, env);
   let action = planEarlyStop(state, cap);
   if (action === "continue") {
@@ -330,9 +341,9 @@ export async function resolveEarlyStop({ res, evaluate, target, issueId, rerun, 
     writeEarlyStopState(target, issueId, state, env);
     const next = await rerun();
     if (!next) {
-      // Nothing was sent (emergency stop, or no time left), so this continuation is still available to a later wake.
+      // Nothing was sent (emergency stop, no time left, or the task changed), so this continuation is not used up.
       writeEarlyStopState(target, issueId, { ...state, continuations: state.continuations - 1 }, env);
-      return { res, evaluated, action: "none" };
+      return stands();
     }
     res = next;
     evaluated = evaluate(res);
@@ -1081,7 +1092,7 @@ const reportFinal = async (res, envelope = "", evaluated = evaluateRes(res)) => 
     agentName: `openclaw-${target}`,
     runStartedAt: startedAt,
     needsStatedDone: true,
-    ...(evaluated.outcome === "blocked" && evaluated.earlyStop ? { unblockAction: EARLY_STOP_UNBLOCK_ACTION } : {}),
+    ...(evaluated.outcome === "blocked" && evaluated.earlyStop ? { unblockAction: evaluated.unblockAction ?? EARLY_STOP_UNBLOCK_ACTION } : {}),
   });
 };
 
@@ -1176,7 +1187,9 @@ if (pendingRun) {
     }
     if (kind === "final") {
       recordTelemetry(waitRes, out?.model ? String(out.model) : `openclaw-${target}`);
-      const reported = await reportFinal(waitRes);
+      // A collected answer is never followed up here, so an unfinished one goes to someone as blocked.
+      const collected = await resolveEarlyStop({ res: waitRes, evaluate: evaluateRes, target, issueId, mayContinue: () => false });
+      const reported = await reportFinal(waitRes, "", collected.evaluated);
       if (reported && !waitRes.dryRun) {
         // The shared reporter can return true for a stale no-op. Only retire the
         // pending copy if the original generation remains or completion is read back.
@@ -1442,7 +1455,11 @@ const sendFollowUp = async (instruction) => {
   const contArgs = sendArgs.map((a, i) =>
     budget && i === waitAt ? String(budget.waitSeconds) : a === prompt ? text : a === runToken ? contToken : a === sessionSlug ? usedSlug : a);
   const followUp = { ...startingRecord, token: contToken, sessionSlug: usedSlug, startedAt: new Date().toISOString() };
-  if (keepGoingOn && !moveReservation(reservationFile, currentToken, followUp)) await reconcile("the dispatch record changed during the run");
+  if (keepGoingOn) {
+    let moved = null;
+    try { moved = moveReservation(reservationFile, currentToken, followUp); } catch { return null; } // Not saved: nothing is sent, and the reply in hand is still reported.
+    if (!moved) await reconcile("the dispatch record changed during the run");
+  }
   currentToken = contToken;
   const contRes = await execChecked({ executable: execBin, args: contArgs, env: childEnv, streamOutput: false,
     ...(budget ? { defaultTimeoutMs: budget.wrapperTimeoutMs, allowEnvTimeoutOverride: false } : { defaultTimeoutMs: OPENCLAW_WRAPPER_TIMEOUT_MS }) });
@@ -1466,7 +1483,8 @@ const early = await resolveEarlyStop({
   res, evaluate: evaluateRes, target, issueId,
   // With the step on, a task it doesn't cover (clinical, owner-only, opted out) and the backup route, which can't recheck
   // labels or guards, never get a second message.
-  rerun: () => keepGoingWanted === keepGoingOn && mayContinueEarlyStop(res, keepGoingOn) ? sendFollowUp(EARLY_STOP_CONTINUE_PROMPT) : null,
+  mayContinue: () => keepGoingWanted === keepGoingOn && mayContinueEarlyStop(res, keepGoingOn),
+  rerun: () => sendFollowUp(EARLY_STOP_CONTINUE_PROMPT),
 });
 const kept = keepGoingOn
   ? await resolveKeepGoing({ ...early, evaluate: evaluateRes, target, issue: brief.issue, rerun: sendFollowUp }) : early;

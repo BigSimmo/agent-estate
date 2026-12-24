@@ -58,6 +58,7 @@ async function setup(t) {
     req.on("data", (d) => { text += d; });
     req.on("end", () => {
       const send = (body) => { res.setHeader("content-type", "application/json"); res.end(JSON.stringify(body)); };
+      if (req.url.includes("/activity")) return send([]);
       if (req.url.includes("/comments")) { if (req.method === "POST") posts.push(JSON.parse(text)); return send([]); }
       if (req.method === "PATCH") {
         const body = JSON.parse(text);
@@ -225,5 +226,31 @@ test("with the step on for the worker, a task it does not cover gets no second m
     s.issue.kvLabels = kvLabels;
     const out = await s.wake("run-1", { script: [reply, FINISHED], setting });
     assert.equal(s.calls().length, sends, `${JSON.stringify(kvLabels)} ${setting}: ${out}`);
+  }
+});
+
+test("an unfinished reply that must stand is reported as blocked, not left open", opts, async (t) => {
+  for (const setting of ["0", "2"]) {
+    const s = await setup(t);
+    const out = await s.wake("run-1", { script: ["3 of 5 read, access logs parsed. Remaining steps: 2.", FINISHED], setting });
+    assert.equal(s.calls().length, 1, out);
+    const said = JSON.stringify([s.patches, s.posts]);
+    assert.match(said, /"status":"blocked"/, said);
+    assert.match(said, /3 of 5 read/);
+    assert.match(said, /may mean something stopped it on purpose/);
+  }
+});
+
+test("an unfinished reply is reported as blocked when a later wake collects it, or a stop or new label holds the follow-up", opts, async (t) => {
+  for (const [name, wakes] of Object.entries({
+    "collected later": [{ script: [null] }, { script: [null, EARLY] }],
+    "emergency stop": [{ script: [`ESTOP ${EARLY}`, FINISHED] }],
+    "made clinical": [{ script: ["Status: incomplete\nNothing is in the way.", FINISHED], relabel: { lane: "clinical" }, setting: "2" }],
+  })) {
+    const s = await setup(t);
+    let out = "";
+    for (const [i, options] of wakes.entries()) out += await s.wake(`run-${i + 1}`, options);
+    assert.equal(s.calls().filter((c) => c.mode === "send").length, 1, `${name}: ${out}`);
+    assert.match(JSON.stringify(s.patches.at(-1) ?? {}), /"status":"blocked"/, `${name}: ${out}`);
   }
 });
