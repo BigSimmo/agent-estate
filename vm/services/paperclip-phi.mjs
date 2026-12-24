@@ -22,6 +22,7 @@ const repoVendorUrl = new URL('../../pc/worker/vendor/patient-filter.mjs', impor
 const {
   checkObjectCoreContent,
   checkPatientData,
+  cutDosesSpec,
   hasCoreNonPatientReason,
   PATIENT_MASK,
   redactObjectPatientData,
@@ -32,6 +33,7 @@ const {
 if (
   typeof checkObjectCoreContent !== 'function' ||
   typeof checkPatientData !== 'function' ||
+  typeof cutDosesSpec !== 'function' ||
   typeof hasCoreNonPatientReason !== 'function' ||
   typeof redactObjectPatientData !== 'function' ||
   typeof redactPatientData !== 'function' ||
@@ -630,7 +632,7 @@ function item8WithProbes(text, offset) {
   }
 }
 
-const item8Redact = (text, offset) => redactPatientData(item8WithProbes(text, offset), { tier: 'paperclip_write', replacement: PATIENT_MASK })
+const item8Redact = (text, offset, spec) => redactPatientData(item8WithProbes(text, offset), { tier: 'paperclip_write', spec, replacement: PATIENT_MASK })
   .text.replace(ITEM8_PROBE_RE, '');
 
 // Every whole number in `text`, with spaces or hyphens between its digit groups ignored. A run starts and ends on a
@@ -665,7 +667,8 @@ function item8KnownNumbers(texts) {
     if (ITEM8_ID_KEY_RE.test(key)) runs.forEach(({ number }) => numbers.add(number));
     const all = count(runs);
     for (const offset of [0, ITEM8_PROBE_STEP / 2]) {
-      const left = count(item8DigitRuns(item8Redact(text, offset)));
+      // cutDosesSpec: a dose masked whole beside a number is not a hospital number, so the same dose elsewhere stays whole.
+      const left = count(item8DigitRuns(item8Redact(text, offset, cutDosesSpec())));
       for (const { number, length } of runs) {
         if (length >= 6 && (left.get(number) ?? 0) < all.get(number)) numbers.add(number);
       }
@@ -686,12 +689,12 @@ function item8MaskNumbers(text, numbers) {
   return out + text.slice(cursor);
 }
 
-function item8MaskText(text, known, beforeLabelledId) {
+function item8MaskText(text, known, beforeLabelledId, spec) {
   if (text.includes(ITEM8_MARK)) throw new Error('item8_reserved_character');
   let out = item8MaskKnown(text, known).replace(ITEM8_TITLED_RE, PATIENT_MASK);
   // Two passes with different probe positions, so a name that one pass splits is whole in the other.
   for (const offset of [0, ITEM8_PROBE_STEP / 2]) {
-    out = item8Redact(out, offset);
+    out = item8Redact(out, offset, spec);
     if (out.includes(ITEM8_MARK)) throw new Error('item8_probe_not_cleared');
   }
   // An unlabelled lower-case name is known only by the labelled number after it, which can be the next field.
@@ -709,13 +712,13 @@ function item8MaskText(text, known, beforeLabelledId) {
  * holds a name or number afterwards, or when a known hospital number sits in a field that must not change (a routing id,
  * a numeric field, a field name), so the caller withholds the write.
  */
-export function maskItem8Payload(value, originals) {
+export function maskItem8Payload(value, originals, spec) {
   const texts = item8Texts(originals);
   const known = item8KnownNames(texts);
   const numbers = item8KnownNumbers(texts);
   const beforeLabelledId = texts.some(({ key, text }) => ITEM8_LABELLED_ID_START_RE.test(text)
     || (ITEM8_ID_KEY_RE.test(key) && /\d{5,}/.test(text)));
-  const maskText = (text) => item8MaskNumbers(item8MaskText(text, known, beforeLabelledId), numbers);
+  const maskText = (text) => item8MaskNumbers(item8MaskText(text, known, beforeLabelledId, spec), numbers);
   const toolCall = item8ToolCall(originals) ?? item8ToolCall(originals?.payload);
   const maskedCall = toolCall && value?.method === 'tools/call' ? value.params : value;
   let changed = false;
@@ -745,6 +748,49 @@ export function maskItem8Payload(value, originals) {
     return v;
   };
   return { value: walk(value), changed };
+}
+
+// True when `now` shows only text that `earlier` shows, in the same order.
+function item8ShowsNoMore(now, earlier) {
+  const pieces = earlier.split(PATIENT_MASK);
+  let piece = 0;
+  let from = 0;
+  for (const part of now.split(PATIENT_MASK)) {
+    if (!part) continue;
+    let at = -1;
+    for (; piece < pieces.length; piece += 1, from = 0) {
+      at = pieces[piece].indexOf(part, from);
+      if (at >= 0) break;
+    }
+    if (at < 0) return false;
+    from = at + part.length;
+  }
+  return true;
+}
+
+function item8Safest(now, earlier) {
+  if (typeof now === 'string') return typeof earlier === 'string' && !item8ShowsNoMore(now, earlier) ? earlier : now;
+  if (Array.isArray(now)) return now.map((item, i) => item8Safest(item, earlier[i]));
+  if (now && typeof now === 'object') {
+    return Object.fromEntries(Object.entries(now).map(([k, v]) => [k, item8Safest(v, earlier[k])]));
+  }
+  return now;
+}
+
+// Masking a whole dose can take part of a spaced hospital number after it, and the rest is then no longer known as one.
+// So each field is also masked with doses left as they fall, and that version is used where the first shows anything it
+// hides. A payload that version cannot clear is withheld, as before.
+function item8MaskWrite(payload, masked, originals) {
+  const spec = cutDosesSpec();
+  const before = redactObjectPatientData(payload, { maskCore: false, spec });
+  const earlier = maskItem8Payload(before.changed ? before.value : payload, originals, spec);
+  let latest;
+  try {
+    latest = maskItem8Payload(masked.changed ? masked.value : payload, originals);
+  } catch {
+    return earlier;
+  }
+  return { value: item8Safest(latest.value, earlier.value), changed: latest.changed || earlier.changed };
 }
 // --- end Item 8 whole-payload masking
 
@@ -792,7 +838,7 @@ export function applyItem8RoutePolicy(payload, callerAuth, options = {}) {
   }
   let value;
   try {
-    value = maskItem8Payload(masked.value, payload).value;
+    value = item8MaskWrite(payload, masked, payload).value;
   } catch {
     return { allowed: false, hidden: true, masked: false, outcome: 'blocked_unmaskable', value: null, reasons: coreReasons };
   }
