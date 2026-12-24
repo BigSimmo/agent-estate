@@ -92,7 +92,11 @@ async function run(wrapper, { child = success, brief = {}, patch = "verified", r
       const next = (list) => (list.length > 1 ? list.shift() : list[0]);
       const guardReplies = ${JSON.stringify([guards].flat())}, childReplies = ${JSON.stringify([child].flat())};
       export const execChecked = async ({ args }) => {
-        if (args[2] === "guards") { process.stderr.write("fixture: guard check\\n"); return next(guardReplies); }
+        if (args[2] === "guards") {
+          process.stderr.write("fixture: guard check\\n");
+          if (process.env.FIXTURE_STOP_DURING_CHECK) writeFileSync(process.env.PAPERCLIP_ESTOP_FILE, "{}");
+          return next(guardReplies);
+        }
         process.stderr.write("fixture: transport " + args[${tray ? 1 : 2}] + "\\n");
         ${scenario ? `
           const log = ${JSON.stringify(path.join(dir, "calls.ndjson"))};
@@ -388,6 +392,18 @@ for (const [name, guards, warning] of [
     });
   }
 }
+
+test("OpenClaw sends nothing when the emergency stop is pressed during the guard check", { skip: process.platform === "win32" }, async (t) => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "openclaw-guards-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const { code, stderr, writes } = await run("openclaw", { child: finalReply, context: {
+    FIXTURE_STOP_DURING_CHECK: "1", PAPERCLIP_ESTOP_FILE: path.join(dir, "ESTOP"),
+  } });
+  assert.equal(code, 2, stderr);
+  assert.match(stderr, /guard check[^]*Blocked dispatch by route guard: estop_freeze_active/);
+  assert.doesNotMatch(stderr, /fixture: transport/);
+  assert.deepEqual(writes.map(({ body }) => body.status), [undefined]);
+});
 
 test("OpenClaw runs the job when the check result cannot be saved, and replaces a damaged file", async (t) => {
   const dir = mkdtempSync(path.join(os.tmpdir(), "openclaw-guards-"));

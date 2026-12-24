@@ -6,6 +6,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   checkAndAdvanceRoute,
+  checkFreezeMarker,
   computeRemainingRunTimeoutMs,
   execChecked,
   hasSensitiveContent,
@@ -1121,13 +1122,13 @@ const route = checkAndAdvanceRoute({
   prompt,
   env: process.env,
 });
-if (!route.allowed) {
-  process.stderr.write(`[run-openclaw] Blocked dispatch by route guard: ${route.reason}\n`);
+const refuseRoute = async (reason) => {
+  process.stderr.write(`[run-openclaw] Blocked dispatch by route guard: ${reason}\n`);
   recordBridgeTelemetry({
     adapter: "run-openclaw",
     model: `openclaw-${target}`,
     transport: "route-guard",
-    outcome: `blocked_route_${route.reason}`,
+    outcome: `blocked_route_${reason}`,
     exitCode: 2,
     durationMs: Date.now() - startedAt,
     issueIdentifier: brief.issue?.identifier || brief.issue?.id || null,
@@ -1138,13 +1139,14 @@ if (!route.allowed) {
     const prefix = route.routePresent && route.envelope ? `${route.envelope}\n` : "";
     await reportRunResult(
       brief.issue,
-      `${prefix}[openclaw-${target}] Dispatch blocked by route guard (${route.reason}).`,
+      `${prefix}[openclaw-${target}] Dispatch blocked by route guard (${reason}).`,
       undefined,
       { wakeReason: brief.wakeReason },
     );
   }
   process.exit(2);
-}
+};
+if (!route.allowed) await refuseRoute(route.reason);
 
 // Before any reservation or send: a run that sat queued past its server budget is reported, not dispatched.
 const sendBudget = resolveOpenClawRunBudgets({ runStartedAtMs: brief?.runStartedAtMs });
@@ -1184,6 +1186,9 @@ if (!guardRes?.dryRun) {
   recordGuardState(guardAlert);
   if (guardAlert) process.stderr.write(`[run-openclaw] ${guardAlert}\n`);
 }
+// A stop pressed while the check waited still holds this job.
+const stop = checkFreezeMarker();
+if (stop.frozen) await refuseRoute(stop.reason);
 
 const childEnv = route.routePresent ? { ...baseChildEnv, ...route.nextEnv } : baseChildEnv;
 const forwardedArgs = brief.prompt ? parsed.extraArgs : [];
