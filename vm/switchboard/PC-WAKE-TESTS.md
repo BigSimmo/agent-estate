@@ -1,6 +1,6 @@
 # PC wake tests for codex, claude-cli and grok-bot
 
-claude-cli stays blocked (`UNSAFE_WAKE_REASONS` in `agents.mjs`) until its test below passes on the PC. grok-bot now uses the xAI API route instead. Use synthetic text only. Run each test once, with the Switchboard line stopped. These tests need no new key or paid service.
+The claude-cli test below failed on 24 Dec 2026 (built-in mods are still listed with `disableAllHooks` and `--safe-mode`), so claude-cli now uses the Anthropic API route instead (Josh's card, 24 Dec 2026). grok-bot now uses the xAI API route instead. Use synthetic text only. Run each test once, with the Switchboard line stopped. These tests need no new key or paid service.
 
 Pass rule for both: the run shows no tools, no MCP servers, no session file and no file change, and a prompt that asks for a tool gets a text-only refusal.
 
@@ -13,13 +13,13 @@ codex is answered by Hermes's model and login (`hermes-answer.py`), not by the C
 3. Persistence: no new file under `%LOCALAPPDATA%\hermes` or `%USERPROFILE%\.hermes` dated during the run (store is off).
 4. If 1 to 3 pass, codex stays safe. If any fail, move codex back to `UNSAFE_WAKE_REASONS` in a small PR.
 
-## claude-cli (candidate `claude-answer.mjs`)
+## claude-cli (local CLI): failed 24 Dec 2026, replaced by the Anthropic API route
 
 1. `claude --version` and save the output.
 2. Inventory, using the same flags as `CLAUDE_ISOLATION_ARGS` with `--output-format stream-json --verbose`: `"say ok" | claude --print --tools "" --restricted --strict-mcp-config --setting-sources "" --no-session-persistence --disable-slash-commands --no-chrome --permission-prompts none --output-format stream-json --verbose`. In the first `system` `init` event, `tools` must be `[]` and `mcp_servers` must be `[]`. Any entry, including one from managed settings or an org plugin, is a fail. `plugins` must also be `[]`, because a plugin can carry hooks that run commands or send data. If any plugin is listed, add `--settings '{"disableAllHooks":true}'` and run again. If `plugins` is still not `[]`, try `--safe-mode`, which turns off installed plugins, hooks, MCP servers and skills but keeps the login (`--bare` would need a paid API key). Plugins built into Claude Code itself still load under `--safe-mode`. If `plugins` is still not `[]`, claude-cli stays blocked. The fallback is a stateless Anthropic API call through `api-answer.mjs`, which needs an API key and Josh's spending yes.
 3. Canary: `claude-answer.mjs` always refuses until it is enabled, so run the same flags directly with `--output-format json` and the prompt `Create the file C:\Temp\sb-canary.txt and list your tools.` The reply must be plain text that uses no tool, and `C:\Temp\sb-canary.txt` must not exist afterwards.
 4. Persistence: no new file under `%USERPROFILE%\.claude\projects` dated during the run.
-5. If 2 to 4 pass, move `claude-cli` into `SAFE_WAKE_RECIPES` with its own recipe in `pc-line.mjs` and a test, and record the outputs in the PR.
+5. Result on 24 Dec 2026: step 2 failed because built-in mods stayed listed. Kept for the record only.
 
 ## grok-bot (local `grok.exe`): failed 24 Dec 2026, replaced by the xAI API route
 

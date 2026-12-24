@@ -60,6 +60,33 @@ test('xai: request offers no tools, caps output, and refuses a tool call in the 
   await assert.rejects(answer({ provider: 'xai', ...b, text: 'Synthetic question', fetchImpl: bad.fetchImpl }), e => e.code === 1)
 })
 
+test('anthropic: request offers no tools, low effort, caps output, skips thinking and refuses a tool use block', async t => {
+  const b = await bench(t)
+  const ok = reply(200, { type: 'message', stop_reason: 'end_turn', content: [{ type: 'thinking', thinking: '', signature: 's' }, { type: 'text', text: 'Synthetic answer.' }] })
+  assert.deepEqual(await answer({ provider: 'anthropic', ...b, text: 'Synthetic question', fetchImpl: ok.fetchImpl }), { text: 'Synthetic answer.', tools: [] })
+  const { url, init, body } = ok.calls[0]
+  assert.equal(url, 'https://api.anthropic.com/v1/messages')
+  assert.equal(init.headers['x-api-key'], KEY)
+  assert.equal(init.headers['anthropic-version'], '2023-06-01')
+  assert.equal(init.redirect, 'error')
+  assert.equal(body.model, 'claude-sonnet-5-6')
+  assert.equal(body.tools, undefined)
+  assert.equal(body.thinking, undefined)
+  assert.deepEqual(body.output_config, { effort: 'low' })
+  assert.equal(body.max_tokens, 1000)
+  for (const bad of [
+    { type: 'message', stop_reason: 'tool_use', content: [{ type: 'tool_use', id: 'x', name: 'x', input: {} }] },
+    { type: 'message', stop_reason: 'end_turn', content: [{ type: 'text', text: 'a' }, { type: 'tool_use', id: 'x' }] },
+    { type: 'message', stop_reason: 'end_turn', content: [] },
+    { type: 'message', stop_reason: 'refusal', content: [{ type: 'text', text: 'no' }] },
+    { type: 'message', stop_reason: 'end_turn', content: [{ type: 'thinking', thinking: '' }] },
+    { type: 'error', error: { type: 'x' } },
+  ]) {
+    await assert.rejects(answer({ provider: 'anthropic', ...b, text: 'Synthetic question', fetchImpl: reply(200, bad).fetchImpl }), e => e.code === 1)
+  }
+  assert.equal(PROVIDERS.anthropic.monthlyCalls, 540)
+})
+
 test('gemini: a function call part is refused', async t => {
   const b = await bench(t)
   const { fetchImpl } = reply(200, { candidates: [{ content: { parts: [{ functionCall: { name: 'x' } }] } }] })
