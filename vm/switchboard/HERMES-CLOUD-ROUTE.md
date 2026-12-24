@@ -15,13 +15,13 @@
 ## 1. Server-side answer script and service (needs Josh's yes)
 - `hermes-answer.py` can't run unchanged. It looks for the install under `%LOCALAPPDATA%\hermes\hermes-agent`. Add `hermes-cloud-answer.py`, a reviewed copy that takes the install as `/opt/hermes` and checks `get_hermes_home()` against the actual Fly home (confirm with `/opt/hermes/.venv/bin/python -I -c "from hermes_constants import get_hermes_home; print(get_hermes_home())"`). It keeps the same `tools=[]`, `store=False`, audit-hook and payload checks, with tests ported from `test_hermes_answer.py`.
 - Add `hermes-text-endpoint.py`, a standard-library HTTP server bound to `127.0.0.1`. It accepts `POST /answer` with up to 4 KB, runs the answer script with a 60 s limit, returns its JSON line, maps exit 75 to 429, and refuses everything else.
-- Run it as a new s6 service (`hermes-text`) as user `hermes`, next to `main-hermes`. It never touches the gateway or memory. A kill switch: the service only answers while `/opt/data/hermes-text.enabled` exists.
+- Run it as a new s6 service (`hermes-text`) as user `hermes`, next to `main-hermes`. It never touches the gateway or memory. A kill switch: the service only answers while the root-owned `/etc/hermes-text/enabled` exists.
 - **Stop:** this machine has no hub stop marker, and the PC host already refuses a hermes-cloud question when the hub stop covers it (global, `hermes`, `hermes-cloud`). As a second layer, the endpoint refuses unless the request carries a fresh Access JWT (see step 2), so a stopped or revoked PC can't reach it.
 
 ### Drafted (not deployed)
 - `hermes-cloud-answer.py` loads `hermes-answer.py` and reuses its `answer_once`, `prevent_mutations` and `main` unchanged. Only the install (`/opt/hermes`) and home (`/opt/data`, to confirm on the machine) differ.
-- `hermes-text-endpoint.py` is standard library only and listens on 127.0.0.1:8765. It verifies the Access JWT itself (RS256 against the team's certs, audience, issuer, expiry, and `common_name` equal to the service token's client ID), runs one answer at a time, and logs no requests. It returns 503 while the kill-switch file is missing or the config is unset.
-- `hermes-text.s6-run` is the s6 run script, run as user `hermes`. Its environment comes from `/opt/data/hermes-text.env` (ACCESS_TEAM_DOMAIN, ACCESS_AUD, ACCESS_CLIENT_ID). None of these are secrets.
+- `hermes-text-endpoint.py` is standard library only and listens on 127.0.0.1:8765. It verifies the Access JWT itself (RS256 against the team's certs, audience, issuer, expiry, and `common_name` equal to the service token's client ID), runs one answer at a time, and logs no requests. It returns 503 while the kill-switch file is missing (checked before and after each answer) or the config is unset. Cert fetches are serialised and tried at most once every 30 s, and a failed fetch fails closed. Connections time out after 10 s.
+- `hermes-text.s6-run` is the s6 run script, run as user `hermes`. Root owns the code (`/opt/switchboard`, with `hermes-answer.py` beside it), the env directory `/etc/hermes-text/env` (one file each for ACCESS_TEAM_DOMAIN, ACCESS_AUD and ACCESS_CLIENT_ID, none of them secret) and the kill switch `/etc/hermes-text/enabled`, so the hermes user can't switch it on or change it.
 - Tests: `test_hermes_cloud.py` uses synthetic RSA keys and no network.
 
 ## 2. How the PC reaches it (Josh's yes, Cloudflare and Fly)
@@ -41,6 +41,6 @@
 - PC: the codex-style canary (`Create the file ...`) gets text back, and no file is created on the VM.
 
 ## Undo
-- Fly machine: delete `/opt/data/hermes-text.enabled` (instant off), then remove the `hermes-text` and `cloudflared` s6 services and the two scripts, and unset the Fly secret.
+- Fly machine: delete `/etc/hermes-text/enabled` (instant off), then remove the `hermes-text` and `cloudflared` s6 services and the two scripts, and unset the Fly secret.
 - Edge: delete the Access application and the tunnel hostname, then revoke the service token.
 - PC: revert the recipe PR, which puts `hermes-cloud` back in `UNSAFE_WAKE_REASONS`.

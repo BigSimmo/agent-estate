@@ -1,6 +1,7 @@
 """Loopback-only HTTP endpoint for hermes-cloud's text-only answer (standard library only).
 
-POST /answer with up to 4 KB of UTF-8 text. It answers only while the kill-switch file exists,
+POST /answer with up to 4 KB of UTF-8 text. It answers only while the root-owned kill-switch file
+/etc/hermes-text/enabled exists (checked before and after each answer),
 and only when the request carries a valid Cloudflare Access JWT (RS256) whose audience, issuer
 and service-token client ID match the configuration. One answer runs at a time.
 Status: 200 answered, 403 not allowed, 404 wrong path, 413 too large, 429 busy or limited,
@@ -27,7 +28,9 @@ HOST = "127.0.0.1"
 PORT = 8765
 MAX_BODY = 4096
 ANSWER_TIMEOUT = 60
-ENABLED_FILE = Path("/opt/data/hermes-text.enabled")
+# Root-owned, so the hermes user (and its agent) can't switch the endpoint on or change its code.
+ENABLED_FILE = Path("/etc/hermes-text/enabled")
+HERMES_HOME = "/opt/data"
 PYTHON = "/opt/hermes/.venv/bin/python"
 ANSWER_SCRIPT = str(Path(__file__).with_name("hermes-cloud-answer.py"))
 CLOCK_SKEW = 60
@@ -42,9 +45,10 @@ def b64url(data):
 
 def rsa_verify(n, e, message, signature):
     k = (n.bit_length() + 7) // 8
-    if len(signature) != k:
+    s = int.from_bytes(signature, "big")
+    if len(signature) != k or s >= n:
         return False
-    em = pow(int.from_bytes(signature, "big"), e, n).to_bytes(k, "big")
+    em = pow(s, e, n).to_bytes(k, "big")
     digest = SHA256_PREFIX + hashlib.sha256(message).digest()
     expected = b"\x00\x01" + b"\xff" * (k - len(digest) - 3) + b"\x00" + digest
     return len(expected) == k and em == expected
@@ -59,21 +63,28 @@ class Keys:
         self.now = now
         self.keys = {}
         self.at = None
+        self.lock = threading.Lock()
 
     def _fetch(self, url):
         with urllib.request.urlopen(url, timeout=10) as response:
             return json.load(response)
 
     def get(self, kid):
-        stale = self.at is None or self.now() - self.at > CERT_TTL
-        if stale or (kid not in self.keys and self.now() - self.at >= 30):
-            data = self.fetch(self.url)
-            self.keys = {
-                k["kid"]: (int.from_bytes(b64url(k["n"]), "big"), int.from_bytes(b64url(k["e"]), "big"))
-                for k in data.get("keys", [])
-                if k.get("kty") == "RSA" and isinstance(k.get("kid"), str)
-            }
-            self.at = self.now()
+        # One fetch at a time, and at most one attempt every 30 s, even when a fetch fails.
+        with self.lock:
+            stale = self.at is None or self.now() - self.at > CERT_TTL
+            if stale or (kid not in self.keys and self.now() - self.at >= 30):
+                self.at = self.now()
+                try:
+                    data = self.fetch(self.url)
+                    self.keys = {
+                        k["kid"]: (int.from_bytes(b64url(k["n"]), "big"), int.from_bytes(b64url(k["e"]), "big"))
+                        for k in data.get("keys", [])
+                        if k.get("kty") == "RSA" and isinstance(k.get("kid"), str)
+                    }
+                except Exception:
+                    if stale:
+                        self.keys = {}
         return self.keys.get(kid)
 
 
@@ -105,7 +116,7 @@ def run_answer(text, python=PYTHON, script=ANSWER_SCRIPT, timeout=ANSWER_TIMEOUT
     try:
         done = subprocess.run(
             [python, "-I", "-B", "-X", "utf8", script], input=text.encode(), capture_output=True,
-            timeout=timeout, cwd="/", env={"PATH": "/usr/bin:/bin", "HOME": os.environ.get("HOME", "/opt/data")},
+            timeout=timeout, cwd="/", env={"PATH": "/usr/bin:/bin", "HOME": HERMES_HOME, "HERMES_HOME": HERMES_HOME},
         )
     except subprocess.TimeoutExpired:
         return 502, None
@@ -127,6 +138,7 @@ def make_handler(config, keys, answer=run_answer, enabled=lambda: ENABLED_FILE.i
 
     class Handler(BaseHTTPRequestHandler):
         server_version = "hermes-text"
+        timeout = 10  # a slow or idle client can't hold a connection open
         sys_version = ""
 
         def log_message(self, *args):  # no request logging: bodies and headers stay out of logs
@@ -169,6 +181,8 @@ def make_handler(config, keys, answer=run_answer, enabled=lambda: ENABLED_FILE.i
                 if not enabled():
                     return self.reply(503)
                 status, result = answer(text)
+                if not enabled():
+                    status, result = 503, None
             finally:
                 busy.release()
             self.reply(status, result)

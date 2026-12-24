@@ -125,6 +125,25 @@ class JwtTests(unittest.TestCase):
         forged = b64(json.dumps(claims(common_name="x")).encode())
         self.assertFalse(self.ok(f"{head}.{forged}.{sig}"))
 
+    def test_failed_fetch_fails_closed_and_backs_off(self):
+        calls = []
+        clock = [NOW]
+
+        def broken(url):
+            calls.append(url)
+            raise OSError("synthetic network failure")
+
+        keys = EP.Keys(TEAM, fetch=broken, now=lambda: clock[0])
+        for _ in range(5):
+            self.assertFalse(EP.check_jwt(sign(claims()), keys, TEAM, AUD, CID, now=lambda: NOW))
+        self.assertEqual(len(calls), 1)
+        clock[0] += 31
+        EP.check_jwt(sign(claims()), keys, TEAM, AUD, CID, now=lambda: NOW)
+        self.assertEqual(len(calls), 2)
+
+    def test_signature_not_below_modulus_is_refused(self):
+        self.assertFalse(EP.rsa_verify(N, E, b"m", (N).to_bytes(128, "big")))
+
     def test_unknown_kid_does_not_refetch_in_a_loop(self):
         self.ok(sign(claims()))
         self.ok(sign(claims(), kid="unknown"))
@@ -184,6 +203,43 @@ class EndpointTests(unittest.TestCase):
         self.assertEqual(self.post(token=sign(claims()), path="/other")[0], 404)
         self.assertEqual(self.post(token=sign(claims()))[0], 429)
 
+    def test_switch_off_during_an_answer_discards_it(self):
+        state = {"on": True}
+
+        def answer(text):
+            state["on"] = False
+            return 200, {"text": "Synthetic answer.", "tools": []}
+
+        self.start(answer=answer)
+        handler_enabled = lambda: state["on"]
+        keys = EP.Keys(TEAM, fetch=lambda url: jwks(), now=lambda: NOW)
+        server = ThreadingHTTPServer(("127.0.0.1", 0), EP.make_handler(
+            {"team_domain": TEAM, "aud": AUD, "client_id": CID}, keys, answer=answer, enabled=handler_enabled))
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        self.url = f"http://127.0.0.1:{server.server_address[1]}"
+        self.assertEqual(self.post(token=sign(claims()))[0], 503)
+
+    def test_only_one_answer_runs_at_a_time(self):
+        release = threading.Event()
+        entered = threading.Event()
+
+        def slow(text):
+            entered.set()
+            release.wait(5)
+            return 200, {"text": "Synthetic answer.", "tools": []}
+
+        self.start(answer=slow)
+        results = []
+        first = threading.Thread(target=lambda: results.append(self.post(token=sign(claims()))[0]))
+        first.start()
+        self.assertTrue(entered.wait(5))
+        self.assertEqual(self.post(token=sign(claims()))[0], 429)
+        release.set()
+        first.join(5)
+        self.assertEqual(results, [200])
+
 
 class RunAnswerTests(unittest.TestCase):
     def test_maps_exit_codes_and_checks_output_shape(self):
@@ -196,6 +252,8 @@ class RunAnswerTests(unittest.TestCase):
 
         def fake(cmd, **kwargs):
             code, out = next(outcomes)
+            self.assertEqual(kwargs["env"]["HERMES_HOME"], "/opt/data")
+            self.assertNotIn("shell", kwargs)
             self.assertEqual(cmd[1:5], ["-I", "-B", "-X", "utf8"])
             self.assertEqual(kwargs["timeout"], 60)
             return subprocess.CompletedProcess(cmd, code, out, b"")
