@@ -6,7 +6,7 @@
     "expiring14": 4,
     "expired": 0,
     "retired": 1,
-    "stale": 566
+    "stale": 565
   },
   "items": [
     {
@@ -71,6 +71,15 @@
       "expiresOn": null,
       "checkedOn": null,
       "stale": true
+    },
+    {
+      "id": "automations:github-psychsift-4883010d692a6ef4",
+      "kind": "automations",
+      "owner": "claude",
+      "expectedVersion": null,
+      "expiresOn": null,
+      "checkedOn": "2026-12-25",
+      "stale": false
     },
     {
       "id": "automations:paperclip-morning-brief",

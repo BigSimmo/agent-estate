@@ -1,6 +1,7 @@
 import base64
 import json
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -110,6 +111,17 @@ class ObserveGithub(unittest.TestCase):
     def test_jobs_listed_in_an_archived_repo_have_vanished(self):
         out = og.observe(["o/r"], fake({"a.yml": WORKFLOW}), {("r", "a"): "rec-a"}, archived={"o/r"})
         self.assertEqual((out["jobs"], out["vanished"]), ([], ["rec-a"]))
+
+    def test_a_removed_or_paused_job_is_not_reported_as_vanished(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            (root / "automations").mkdir()
+            job = {"host": "GitHub · a", "name": "gone"}
+            for name, record in (("gone", job), ("removed", {**job, "name": "old", "deletion": "already-removed"}),
+                                 ("resting", {**job, "name": "rest", "checker": {"id": "resting", "status": "paused"}})):
+                (root / "automations" / f"{name}.json").write_text(json.dumps(record), encoding="utf-8")
+            data = og.observe(["BigSimmo/a"], archived={"BigSimmo/a"}, root=root)
+        self.assertEqual(data["vanished"], ["gone"])
 
     def test_an_unreadable_repo_never_makes_jobs_vanish(self):
         for part in ("/workflows?", "/contents/", "/runs?"):

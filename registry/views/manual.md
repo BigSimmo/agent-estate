@@ -142,7 +142,7 @@ Credentials and renewals are shown as counts only.
 | answer-feedback-weekly | - | not checked |
 | sentry-alerts | - | not checked |
 | ci | - | not checked |
-| staging-tenancy | - | not checked |
+| staging-tenancy (retired 23 Dec 2026) | claude | 2026-12-25 |
 | dependency-report | - | not checked |
 | bundle-budget-refresh | - | not checked |
 | learning-directory-weekly | - | not checked |

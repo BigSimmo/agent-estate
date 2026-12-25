@@ -130,6 +130,8 @@ def registered(root=ROOT):
     keys = {}
     for file in sorted((root / "automations").glob("*.json")):
         record = json.loads(file.read_text(encoding="utf-8"))
+        if record.get("deletion") == "already-removed":
+            continue  # a removed job is expected to be gone, and must be listed again if it comes back
         match = re.match(r"GitHub · (.+)$", record.get("host") or "")
         if file.stem.startswith("github-private-"):
             keys[("", file.stem)] = file.stem
@@ -143,6 +145,12 @@ def registered(root=ROOT):
             for repo, workflow in re.findall(r"BigSimmo/([\w.-]+)/[^\s\"]*?\.github/workflows/([\w.-]+?)\.ya?ml", text):
                 keys[(repo.lower(), workflow.lower())] = file.stem
     return keys
+
+
+def paused(root=ROOT):
+    """Records whose job is switched off on purpose, so its missing timer is no surprise."""
+    return {file.stem for file in (root / "automations").glob("*.json")
+            if json.loads(file.read_text(encoding="utf-8")).get("checker", {}).get("status") == "paused"}
 
 
 def compare(jobs, repos, unreadable, keys):
@@ -166,7 +174,7 @@ def compare(jobs, repos, unreadable, keys):
     }
 
 
-def observe(repos, get=github_get, keys=None, now=None, archived=frozenset()):
+def observe(repos, get=github_get, keys=None, now=None, archived=frozenset(), root=ROOT):
     """GitHub runs no schedules in an archived repository, so its listed jobs count as vanished."""
     def attempt(repo):
         if repo in archived:
@@ -181,8 +189,10 @@ def observe(repos, get=github_get, keys=None, now=None, archived=frozenset()):
     jobs = [job for found, _ in results for job in found]
     unreadable = {repo: error for repo, (_, error) in zip(repos, results) if error}
     now = now or datetime.datetime.now(datetime.timezone.utc)
-    return {"readAt": now.strftime("%Y-%m-%dT%H:%M:%SZ"), "source": "github-actions", "jobs": jobs, "unreadable": unreadable,
-            **compare(jobs, repos, unreadable, registered() if keys is None else keys)}
+    found = compare(jobs, repos, unreadable, registered(root) if keys is None else keys)
+    resting = paused(root)
+    found["vanished"] = [name for name in found["vanished"] if name not in resting]
+    return {"readAt": now.strftime("%Y-%m-%dT%H:%M:%SZ"), "source": "github-actions", "jobs": jobs, "unreadable": unreadable, **found}
 
 
 if __name__ == "__main__":
