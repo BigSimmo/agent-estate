@@ -27,6 +27,9 @@ for (const entry of list.exceptions) {
   if (!files.includes(entry.file)) problems.push(`${entry.file}: listed but no longer in the repository; remove the line`);
   exceptions.set(entry.file, entry);
 }
+for (const file of list.startFirst ?? []) {
+  if (!files.includes(file)) problems.push(`${file}: listed in startFirst but no longer in the repository; remove the line`);
+}
 for (const file of files.filter(looksLikeTest)) {
   if (!runnable(file) && !exceptions.has(file)) {
     problems.push(`${file}: looks like a test but is not run. Name it *.test.mjs or test_*.py (or test-*.mjs/.sh), or add it to tools/test-run/exceptions.json with a reason`);
@@ -81,8 +84,11 @@ function run(file) {
 
 let failed = [];
 if (!args.includes('--check')) {
-  const queue = [...wanted];
-  const workers = Math.max(2, os.availableParallelism());
+  // The slowest files start first, so none of them is left running alone at the end. Most of their time is waiting, not
+  // work, so twice as many files as cores run at once.
+  const first = list.startFirst ?? [];
+  const queue = [...first.filter(file => wanted.includes(file)), ...wanted.filter(file => !first.includes(file))];
+  const workers = Math.max(2, os.availableParallelism() * 2);
   await Promise.all(Array.from({ length: workers }, async () => {
     while (queue.length) {
       const result = await run(queue.shift());
