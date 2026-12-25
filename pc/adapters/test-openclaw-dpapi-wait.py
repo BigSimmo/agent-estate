@@ -64,6 +64,9 @@ class FakeGW:
             FakeGW.plugin_calls += 1
             if FakeGW.plugins == "refused":
                 return {"ok": False, "error": {"message": "missing scope"}}
+            if FakeGW.plugins == "updating":
+                FakeGW.plugins, FakeGW.server = None, {"version": "2026.12.20"}
+                raise ConnectionError("synthetic restart")
             if FakeGW.plugins == "dropped":
                 raise ConnectionError("synthetic drop")
             plugins = guard_plugins() if FakeGW.plugins is None else FakeGW.plugins
@@ -608,6 +611,11 @@ class GuardCheckTests(unittest.TestCase):
         for server in (None, "x", {}, {"version": 5}, {"version": "2026.12.12\n"}, {"version": "latest"}, {"version": "1" * 41}):
             FakeGW.server = server
             self.assertNotIn("serverVersion", self.guards(None)[1])
+
+    def test_an_update_during_the_check_gives_the_new_version(self):
+        FakeGW.server = {"version": "2026.12.12"}
+        out = self.guards("updating")[1]
+        self.assertEqual((out["ok"], out["serverVersion"]), (True, "2026.12.20"))
 
     def test_no_usable_list_is_unconfirmed_not_ok(self):
         for plugins in ("refused", "dropped", {"not": "a list"}):
