@@ -753,8 +753,19 @@ export function openClawGuardAlert(res) {
     : "Could not confirm that OpenClaw's safety guards are loaded.";
 }
 
-/** Save the latest check for the sweeper's alert. `since` moves only when the message changes. Never throws. */
-export function recordGuardState(alert, env = process.env, now = new Date()) {
+const OPENCLAW_VERSION = /^\d[0-9A-Za-z.+-]{0,39}$/;
+
+/** The OpenClaw version the helper's `guards` reply carried, or null. */
+export function openClawVersion(res) {
+  const version = parseLastJsonLine(res?.stdout)?.serverVersion;
+  return typeof version === "string" && OPENCLAW_VERSION.test(version) ? version : null;
+}
+
+/**
+ * Save the latest check for the sweeper's alerts. `since` moves only when the message changes. The last known OpenClaw
+ * version is kept when a check couldn't read one. Never throws.
+ */
+export function recordGuardState(alert, env = process.env, now = new Date(), version = null) {
   let tmp;
   try {
     const file = env.PAPERCLIP_OPENCLAW_GUARDS_FILE || path.join(env.LOCALAPPDATA || os.homedir(), "openclaw-guards.json");
@@ -762,9 +773,10 @@ export function recordGuardState(alert, env = process.env, now = new Date()) {
     let last = null;
     try { last = JSON.parse(readFileSync(file, "utf8")); } catch { /* first check, or damaged: start again */ }
     const since = last?.alert === alert && Number.isFinite(Date.parse(last.since)) ? last.since : at;
+    const known = version ?? (OPENCLAW_VERSION.test(last?.version) ? last.version : null);
     mkdirSync(path.dirname(file), { recursive: true });
     tmp = `${file}.${process.pid}.tmp`;
-    writeFileSync(tmp, `${JSON.stringify({ alert, since, at })}\n`);
+    writeFileSync(tmp, `${JSON.stringify({ alert, since, at, ...(known ? { version: known } : {}) })}\n`);
     chmodSync(tmp, 0o644); // the sweeper reads it from another account
     renameSync(tmp, file);
   } catch (err) {
@@ -1328,7 +1340,7 @@ const guardRes = hasDpapiRoute
   : null;
 if (!guardRes?.dryRun) {
   guardAlert = openClawGuardAlert(guardRes);
-  recordGuardState(guardAlert);
+  recordGuardState(guardAlert, process.env, new Date(), openClawVersion(guardRes));
   if (guardAlert) process.stderr.write(`[run-openclaw] ${guardAlert}\n`);
 }
 // A stop pressed while the check waited still holds this job.

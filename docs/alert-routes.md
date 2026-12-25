@@ -76,6 +76,12 @@ Each new OpenClaw job checks that OpenClaw's safety guards are loaded and saves 
 
 The file is `/var/lib/paperclip-worker/openclaw-guards.json`. To move it, set `PAPERCLIP_OPENCLAW_GUARDS_FILE` to the same path for the cloud worker and the sweeper; the sweeper's account must be able to read it. If it can't, the sweeper's log line says so under `openclawGuards`. Turn the alert off with `PAPERCLIP_OPENCLAW_GUARD_ALERT=off`.
 
+## OpenClaw version notice in the sweeper
+
+The same saved file carries the OpenClaw version its server reported to the job. The sweeper sends one Telegram message when that version changes, up or down, outside quiet hours. The first version it sees is only remembered, and a check that couldn't read a version changes nothing. It is noticed when the next OpenClaw job runs, not at the moment of the update. Turn it off with `PAPERCLIP_OPENCLAW_VERSION_NOTICE=off`.
+
+It needs the current cloud worker adapters (`run-openclaw.mjs`, `openclaw-dpapi-task.py`) and the sweeper. With only one of them installed, no notice is sent and nothing else changes.
+
 ## Closing alert tasks the hub opened
 
 The hub may open a Paperclip task for an alert but not close it, because its key has no run. So the hub publishes a read-only list of cleared alerts at `/api/alerts/cleared`, and the sweeper closes those tasks (`vm/services/paperclip-hub-cleared-alerts.mjs`).

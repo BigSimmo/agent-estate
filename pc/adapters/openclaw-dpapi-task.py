@@ -286,6 +286,7 @@ def call_read_with_retry(state, method, params, timeout_s=25.0, attempts=2):
         if attempt < attempts:
             safe_close(state["g"])
             state["g"] = None
+            state["version"] = {}  # it may have dropped because it is being updated
             time.sleep(1.5)
             g, conn, redact = connect_with_retry(attempts=2, connect_timeout_s=25.0, backoff_s=1.5)
             if redact is not None:
@@ -294,6 +295,7 @@ def call_read_with_retry(state, method, params, timeout_s=25.0, attempts=2):
                 return conn
             state["g"] = g
             state["boot_at"] = hello_boot_at(conn)
+            state["version"] = hello_version(conn)
     return {"ok": False, "error": last_err}
 
 
@@ -316,6 +318,16 @@ def guard_check(state):
             states.setdefault(plugin["id"], []).append(runtime.get("state") if isinstance(runtime, dict) else None)
     missing = [guard for guard in REQUIRED_GUARDS if states.get(guard) != ["active"]]
     return {"guardsOk": not missing, "guardsMissing": missing}
+
+
+def hello_version(conn):
+    """OpenClaw's own version from the connect reply, as {"serverVersion": ...}, or {} when it gives no usable one."""
+    payload = conn.get("payload") if isinstance(conn, dict) else None
+    server = payload.get("server") if isinstance(payload, dict) else None
+    version = server.get("version") if isinstance(server, dict) else None
+    if isinstance(version, str) and re.fullmatch(r"[0-9][0-9A-Za-z.+-]{0,39}", version):
+        return {"serverVersion": version}
+    return {}
 
 
 def guard_error(check):
@@ -723,13 +735,14 @@ def main():
     session_slug = safe_name(get_opt(args, "--session", from_slug)) or "pc"
     session_key = f"agent:main:peer-{session_slug}"
 
-    state = {"g": None, "redact": None, "token": None}
+    state = {"g": None, "redact": None, "token": None, "version": {}}
     send_succeeded = False
     try:
         g, conn, redact = connect_with_retry(attempts=3, connect_timeout_s=25.0, backoff_s=1.5)
         state["g"] = g
         state["redact"] = redact
         state["boot_at"] = hello_boot_at(conn)
+        state["version"] = hello_version(conn)
         if g is None:
             emit({"ok": False, "sessionKey": session_key, "error": f"gateway connect failed: {conn.get('error')}"}, 1, state["redact"])
         hello = conn.get("payload")
@@ -740,7 +753,7 @@ def main():
         if mode == "guards":
             check = guard_check(state)
             ok = check["guardsOk"] is True
-            emit({"ok": ok, **check, **({} if ok else {"error": guard_error(check)})}, 0 if ok else 1, state["redact"])
+            emit({"ok": ok, **check, **state["version"], **({} if ok else {"error": guard_error(check)})}, 0 if ok else 1, state["redact"])
 
         if mode == "history":
             limit = max(1, min(parse_int(get_opt(args, "--limit", "6"), 6), 100))

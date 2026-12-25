@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
-  buildBody, cpuPercent, diskFromStatfs, driveRoots, gatherMetrics, isSendUrl, main, parsePowercfgRequests, parseVersion, readToken, sendBody, worstDisk,
+  buildBody, cpuPercent, diskFromStatfs, driveRoots, gatherMetrics, isSendUrl, main, missingDrives, parsePowercfgRequests, parseVersion, readToken, sendBody, worstDisk,
 } from './pc-health-metrics.mjs';
 
 const NONE = (n) => `${n}:\nNone.\n`;
@@ -60,6 +60,7 @@ function stubDeps(over = {}) {
       statfs: (p) => (p === 'C:\\' ? { blocks: 1000, bavail: 500, bsize: 1024 ** 3 } : { blocks: 1000, bavail: 90, bsize: 1024 ** 3 }),
       cpus: () => (n++ === 0 ? snap([0, 0]) : snap([60, 40])),
       uptime: () => 7200 * 12.5,
+      driveSeen: () => true,
       run: (cmd, args) => {
         calls.push([cmd, ...args].join(' '));
         if (cmd === 'powercfg') return { ok: true, stdout: REQ({ SYSTEM: '[PROCESS] synthetic.exe' }) };
@@ -75,12 +76,23 @@ test('gatherMetrics shape: numbers, enum and helper versions only', async () => 
   const { deps, calls } = stubDeps();
   const m = await gatherMetrics(deps);
   assert.deepEqual(m, {
-    disk_free_pct: 9, disk_free_gb: 90, cpu_pct: 40, uptime_hours: 25, sleep_state: 'sleep_blocked',
+    disk_free_pct: 9, disk_free_gb: 90, cpu_pct: 40, missing_drives: [], uptime_hours: 25, sleep_state: 'sleep_blocked',
     helpers: { node: '1.2.3', git: '2.47.0.windows.1', claude: '1.2.3', gh: '1.2.3' },
   });
   assert.deepEqual(calls, ['powercfg /requests', 'node --version', 'git --version', 'claude --version', 'codex --version', 'gh --version']);
   const text = JSON.stringify(m);
   assert.ok(!/synthetic|\\\\|[A-Z]:\\/.test(text), 'no process names or paths in the body');
+});
+
+test('a missing D: is reported by letter only if it is missing at both looks', async () => {
+  const looks = (...seen) => ({ driveSeen: (letter) => { assert.equal(letter, 'D'); return seen.shift(); } });
+  const drives = async (over) => (await gatherMetrics(stubDeps(over).deps)).missing_drives;
+  assert.deepEqual(await drives(looks(false, false)), ['D']);
+  assert.deepEqual(await drives(looks(false, true)), []);
+  assert.deepEqual(await drives(looks(true, false)), []);
+  assert.deepEqual(await drives(looks(true, true)), []);
+  assert.equal(await drives({ platform: 'linux' }), undefined);
+  assert.deepEqual(missingDrives(() => false, 'win32', ['D', 'E']), ['D', 'E']);
 });
 
 test('gatherMetrics: powercfg failure is unknown; non-Windows is unknown without running powercfg', async () => {

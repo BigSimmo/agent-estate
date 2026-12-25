@@ -1,5 +1,5 @@
 import { WorkerKeyStore } from './paperclip-ops-common.mjs';
-import { keyExpiryWarnings, noProofComment, openclawGuardNotice } from './paperclip-sweeper.mjs';
+import { keyExpiryWarnings, noProofComment, openclawGuardNotice, openclawVersionNotice } from './paperclip-sweeper.mjs';
 import { DEFAULT_CONTINUATION_WINDOW_MS, DEFAULT_MAX_CONTINUATIONS_PER_ISSUE, resolveMaxContinuationsPerIssue, countRecentIssueRuns } from './paperclip-sweeper.mjs';
 import { runBoardCadence } from './paperclip-sweeper.mjs';
 
@@ -4870,6 +4870,42 @@ test('OpenClaw guards: one message per outage, one when it clears, and the next 
   assert.equal(sent.length, 0);
   await sweep(20 * 60); // 08:00 the next day
   assert.match(sent[0], /all loaded at the last check, 1:50 pm on 2026-12-24 Perth/);
+});
+
+test('OpenClaw version: the first is only remembered, each change is told once, and quiet hours or a failed send hold it', async (t) => {
+  const { options } = await mockSweep(t, { '/api/companies/company/issues': [] });
+  const noon = Date.parse('2026-12-24T04:00:00Z'); // 12:00 Perth
+  const file = join(mkdtempSync(join(tmpdir(), 'guards-')), 'openclaw-guards.json');
+  const save = (version) => writeFileSync(file, JSON.stringify({ alert: null, since: new Date(noon).toISOString(), at: new Date(noon).toISOString(), version }));
+  let works = true;
+  const sweep = async (min, extra = {}) => {
+    const sent = [];
+    await sweepOnce({ ...options, automationCheck: false, taskHygieneCheck: false, keyWarning: 'off', openclawGuardsFile: file,
+      nowMs: noon + min * 60_000, notify: (text) => { if (text.startsWith('ℹ️')) sent.push(text); return { sent: works }; }, ...extra });
+    return sent;
+  };
+  const changed = (from, to) => [`ℹ️ OpenClaw's version changed from ${from} to ${to}. If nobody planned an update, ask Claude in the main chat to check it.`];
+  assert.deepEqual(await sweep(0), []); // no file yet
+  save(undefined); // saved by an older wrapper
+  assert.deepEqual(await sweep(5), []);
+  save('2026.12.12');
+  assert.deepEqual(await sweep(10), []);
+  save('2026.12.20');
+  assert.deepEqual(await sweep(15, { openclawVersionNotice: 'off' }), []);
+  assert.deepEqual(await sweep(15, { dryRun: true }), []);
+  assert.deepEqual(await sweep(11 * 60), []); // 23:00: held
+  works = false;
+  assert.equal((await sweep(20 * 60)).length, 1);
+  works = true;
+  assert.deepEqual(await sweep(20 * 60 + 5), changed('2026.12.12', '2026.12.20'));
+  assert.deepEqual(await sweep(20 * 60 + 10), []);
+  writeFileSync(file, '{broken');
+  assert.deepEqual(await sweep(20 * 60 + 15), []);
+  save('not a version');
+  assert.deepEqual(await sweep(20 * 60 + 20), []);
+  save('2026.12.12'); // an undo is a change too
+  assert.deepEqual(await sweep(20 * 60 + 25), changed('2026.12.20', '2026.12.12'));
+  assert.deepEqual(openclawVersionNotice(join(file, 'none'), '1.0'), { text: null, next: '1.0' });
 });
 
 test('OpenClaw guards: a single slow check is quiet, a lasting one is told, and an old result is not called current', () => {
