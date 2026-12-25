@@ -58,6 +58,9 @@ jobs:
       - name: Backup pruner refuses Google Drive paths (PS 5.1)
         shell: powershell
         run: ./pc/scripts/test-prune-refuses-drive.ps1
+      - name: Everyday Switchboard host start, stop and restart rules (PS 5.1, stubs only)
+        shell: powershell
+        run: ./pc/scripts/test-switchboard-standing.ps1
 
   w5-restore-drill:
     runs-on: ${{ matrix.os }}
