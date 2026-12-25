@@ -1,9 +1,11 @@
 {
   "name": "Weekly connector sign-in tests",
-  "source": "Claude scheduled task (id added when it is created)",
+  "source": "Claude scheduled task trig_01ABG7qnZS8BLYnWg3fDJ4Ni",
   "checker": {
     "id": "connector-signin-tests",
-    "aliases": [],
+    "aliases": [
+      "claude-routine-trig_01abg7qnzs8blynwg3fdj4ni"
+    ],
     "owner": "claude",
     "host": "claude-routine",
     "schedule": {
@@ -14,7 +16,7 @@
     "maxGapMinutes": 12960,
     "firstEvidenceDueAt": "2027-01-03T14:00:00+08:00",
     "evidence": "Read time inside the JOSA-770 connector-signin-tests document, accepted only when its digest matches",
-    "status": "paused",
+    "status": "active",
     "undo": "Set this record to paused and switch off the Claude scheduled task",
     "source": "registry/signin_tests.py"
   },
