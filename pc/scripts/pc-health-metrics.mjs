@@ -1,7 +1,7 @@
 // PC health numbers sender for the hub tile (B8 F175). Node only, no dependencies, Windows first.
 //
 // Gathers: disk free (system drive and D: when present; the tighter drive is reported), CPU % (two os.cpus() samples
-// about a second apart), uptime, sleep state (from `powercfg /requests`) and helper versions (node, git, claude, codex,
+// about a second apart), any expected drive that is missing (letter only), uptime, sleep state (from `powercfg /requests`) and helper versions (node, git, claude, codex,
 // gh via `--version`, 5 s each; missing = omitted). Builds the `metrics` object accepted by the hub's POST /api/checkin
 // (edge-platform src/pcMetrics.ts) and, only with --send, posts it as a normal host check-in.
 //
@@ -14,7 +14,7 @@ import os from 'node:os';
 import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
-export const SCRIPT_VERSION = '1.0.0';
+export const SCRIPT_VERSION = '1.1.0';
 export const DEFAULT_URL = 'https://edge.joshsimpson.me/api/checkin';
 export const DEFAULT_AGENT = 'pc-health-metrics';
 export const DEFAULT_HOST = 'paperclip-pc'; // the hub places a check-in on the PC tile when the host text names a PC
@@ -99,23 +99,38 @@ export function driveRoots(env = process.env, exists = existsSync, platform = pr
   return roots;
 }
 
+/** Drives this PC should always have. Only the letter is ever sent. */
+export const EXPECTED_DRIVES = ['D'];
+
+const seenDrive = (letter) => existsSync(`${letter}:\\`);
+
+/** The expected drives that can't be seen: absent, offline or locked. Null off Windows. */
+export function missingDrives(exists = seenDrive, platform = process.platform, expected = EXPECTED_DRIVES) {
+  return platform === 'win32' ? expected.filter((d) => !exists(d)) : null;
+}
+
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 /** Collects the metrics object. All side effects come in through `deps`, so tests run no real commands. */
 export async function gatherMetrics(deps = {}) {
   const {
     run = realRun, cpus = () => os.cpus(), uptime = () => os.uptime(), statfs = (p) => statfsSync(p),
-    roots = driveRoots(), wait = sleep, sampleMs = 1000, platform = process.platform,
+    roots = driveRoots(), wait = sleep, sampleMs = 1000, platform = process.platform, driveSeen = seenDrive,
   } = deps;
   const metrics = {};
 
   const disk = worstDisk(roots.map((r) => { try { return diskFromStatfs(statfs(r)); } catch { return null; } }));
   if (disk) { metrics.disk_free_pct = disk.pct; metrics.disk_free_gb = disk.gb; }
 
+  const missingFirst = missingDrives(driveSeen, platform);
   const first = cpus();
   await wait(sampleMs);
   const cpu = cpuPercent(first, cpus());
   if (cpu !== null) metrics.cpu_pct = cpu;
+
+  // Missing at both looks, a second apart, so one slow moment isn't a missing drive.
+  const missingNow = missingDrives(driveSeen, platform);
+  if (missingNow) metrics.missing_drives = missingNow.filter((d) => missingFirst.includes(d));
 
   const up = uptime();
   if (Number.isFinite(up) && up >= 0) metrics.uptime_hours = round1(up / 3600);

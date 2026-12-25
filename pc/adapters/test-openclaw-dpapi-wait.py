@@ -42,6 +42,7 @@ class FakeGW:
     history_session = None
     history_active = False
     history_at = None
+    server = None
     plugins = None  # None = all three guards active; "refused" / "dropped" = no usable reply
     plugin_calls = 0
 
@@ -54,6 +55,8 @@ class FakeGW:
             payload["snapshot"] = {"uptimeMs": FakeGW.uptime_ms}
         if FakeGW.wait_response is not None:
             payload["features"] = {"methods": ["agent.wait"]}
+        if FakeGW.server is not None:
+            payload["server"] = FakeGW.server
         return {"ok": True, "type": "res", "payload": payload}
 
     def call(self, method, params, _deadline):
@@ -576,6 +579,7 @@ class GuardCheckTests(unittest.TestCase):
         FakeGW.archived = set()
         FakeGW.history = []
         FakeGW.plugin_calls = 0
+        FakeGW.server = None
         self.mod = load_module()
 
     def guards(self, plugins):
@@ -594,6 +598,16 @@ class GuardCheckTests(unittest.TestCase):
         self.assertEqual(self.guards(doubled)[1]["guardsMissing"], ["shared-guard"])
         no_runtime = [{"id": guard} for guard in GUARDS]
         self.assertEqual(self.guards(no_runtime)[1]["guardsMissing"], list(GUARDS))
+
+    def test_openclaw_version_is_passed_on_only_when_usable(self):
+        FakeGW.server = {"version": "2026.12.12", "connId": "private"}
+        for plugins in (None, "refused"):
+            out = self.guards(plugins)[1]
+            self.assertEqual(out["serverVersion"], "2026.12.12")
+            self.assertNotIn("private", json.dumps(out))
+        for server in (None, "x", {}, {"version": 5}, {"version": "2026.12.12\n"}, {"version": "latest"}, {"version": "1" * 41}):
+            FakeGW.server = server
+            self.assertNotIn("serverVersion", self.guards(None)[1])
 
     def test_no_usable_list_is_unconfirmed_not_ok(self):
         for plugins in ("refused", "dropped", {"not": "a list"}):

@@ -421,6 +421,21 @@ test("OpenClaw runs the job when the check result cannot be saved, and replaces 
   assert.equal(JSON.parse(readFileSync(file, "utf8")).alert, null);
 });
 
+test("OpenClaw's version is saved beside the check, and a check without a usable one keeps the last", async (t) => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "openclaw-guards-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const file = path.join(dir, "openclaw-guards.json");
+  const job = async (guards) => {
+    await run("openclaw", { ...(guards ? { guards } : {}), child: finalReply, context: { PAPERCLIP_OPENCLAW_GUARDS_FILE: file } });
+    return JSON.parse(readFileSync(file, "utf8")).version;
+  };
+  const loadedOn = (serverVersion) => ({ ...success, stdout: JSON.stringify({ ok: true, guardsOk: true, guardsMissing: [], serverVersion }) });
+  assert.equal(await job(), undefined); // an older helper
+  assert.equal(await job(loadedOn("2026.12.12")), "2026.12.12");
+  for (const bad of [undefined, "", 7, "latest build", "1".repeat(41)]) assert.equal(await job(loadedOn(bad)), "2026.12.12");
+  assert.equal(await job(loadedOn("2026.12.20")), "2026.12.20");
+});
+
 test("OpenClaw jobs finishing together leave one whole result, and only known-safe guard names are kept", async (t) => {
   const dir = mkdtempSync(path.join(os.tmpdir(), "openclaw-guards-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));

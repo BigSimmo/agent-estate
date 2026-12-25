@@ -318,6 +318,16 @@ def guard_check(state):
     return {"guardsOk": not missing, "guardsMissing": missing}
 
 
+def hello_version(conn):
+    """OpenClaw's own version from the connect reply, as {"serverVersion": ...}, or {} when it gives no usable one."""
+    payload = conn.get("payload") if isinstance(conn, dict) else None
+    server = payload.get("server") if isinstance(payload, dict) else None
+    version = server.get("version") if isinstance(server, dict) else None
+    if isinstance(version, str) and re.fullmatch(r"[0-9][0-9A-Za-z.+-]{0,39}", version):
+        return {"serverVersion": version}
+    return {}
+
+
 def guard_error(check):
     if check["guardsOk"] is None:
         return "could not confirm that OpenClaw's safety guards are loaded"
@@ -740,7 +750,7 @@ def main():
         if mode == "guards":
             check = guard_check(state)
             ok = check["guardsOk"] is True
-            emit({"ok": ok, **check, **({} if ok else {"error": guard_error(check)})}, 0 if ok else 1, state["redact"])
+            emit({"ok": ok, **check, **hello_version(conn), **({} if ok else {"error": guard_error(check)})}, 0 if ok else 1, state["redact"])
 
         if mode == "history":
             limit = max(1, min(parse_int(get_opt(args, "--limit", "6"), 6), 100))
