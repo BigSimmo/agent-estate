@@ -1,6 +1,10 @@
 {
-  "name": "staging-tenancy",
+  "name": "staging-tenancy (retired 23 Dec 2026)",
   "source": "Paperclip JOSA-770 Schedule directory (projects), 2026-12-19 AWST",
   "host": "GitHub \u00b7 PsychSift",
-  "cadence": "30 18 * * * UTC"
+  "cadence": "30 18 * * * UTC",
+  "checkedOn": "2026-12-25",
+  "owner": "claude",
+  "removeOn": "2026-12-25",
+  "deletion": "already-removed"
 }
