@@ -92,6 +92,7 @@ Credentials and renewals are shown as counts only.
 | 10-minute review in the private Agent Ops Daily brief for Claude retrieval | - | not checked |
 | openclaw-crosswalk-relay (retired: no longer on Cloudflare) | claude | 2026-12-22 |
 | josh-edge-hub worker timers | - | 2026-12-22 |
+| josh-telegram-bots worker timers | - | 2026-12-25 |
 | switchboard-test worker timers | - | 2026-12-22 |
 | Review Hermes PC link after 24 hours | - | not checked |
 | Track Hostinger’s OpenClaw Desktop reply | - | not checked |

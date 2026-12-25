@@ -1,0 +1,7 @@
+{
+  "name": "josh-telegram-bots worker timers",
+  "source": "Daily automation census",
+  "checkedOn": "2026-12-25",
+  "host": "Cloudflare",
+  "cadence": "*/10 * * * * UTC"
+}
