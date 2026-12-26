@@ -10,6 +10,15 @@ import { pathToFileURL } from 'node:url';
 import { SCOPES, connectGateway, publicPart } from './openclaw-line.mjs';
 
 export const RELAY = 'ws://127.0.0.1:18889';
+const DROPPED = ['Gateway closed', 'Gateway timeout', 'Gateway unavailable'];
+const KNOWN = ['Already paired', 'Invalid code', 'Not paired', 'Unexpected arguments', 'Unexpected gateway access', 'Gateway refused', 'Invalid challenge', 'Not approved in time', ...DROPPED];
+
+// Only the gateway's own reason code or one of the fixed texts above. Anything else could quote what it was given.
+export function reason(error) {
+  const code = error?.details?.code;
+  if (typeof code === 'string' && /^[A-Z_]{3,60}$/.test(code)) return code;
+  return KNOWN.includes(error?.message) ? error.message : 'unexpected error';
+}
 
 export async function pair(code, file, { url = RELAY, connect = connectGateway, tell = () => {}, waitMs = 240_000, everyMs = 3_000 } = {}) {
   if (existsSync(file)) throw new Error('Already paired');
@@ -23,13 +32,18 @@ export async function pair(code, file, { url = RELAY, connect = connectGateway, 
   let first;
   let waiting = false;
   while (!first) {
-    try { first = await connect({ url, privateKey, bootstrapToken }); } catch (error) {
-      const code = error?.details?.code;
-      // Only a wait for approval is worth another try, or a dropped line during one. Any other refusal is final.
-      if (code ? code !== 'PAIRING_REQUIRED' : !waiting) throw error;
+    const connectTimeoutMs = Math.min(15_000, end - Date.now());
+    try { first = await connect({ url, privateKey, bootstrapToken }, { connectTimeoutMs }); } catch (error) {
+      // Only a wait for approval is worth another try, or a line that dropped during one. Any other refusal is final.
+      const held = error?.details?.code === 'PAIRING_REQUIRED';
+      const dropped = waiting && !error?.code && !error?.details && DROPPED.includes(error?.message);
+      if (!held && !dropped) throw error;
       if (!waiting) tell(`Waiting for approval of device ${id}`);
       waiting = true;
-      if (Date.now() + everyMs > end) throw new Error(`device ${id} was not approved in time. If it is approved later, remove it`);
+      if (Date.now() + everyMs >= end) {
+        tell(`If device ${id} is approved later, remove it`);
+        throw new Error('Not approved in time');
+      }
       await sleep(everyMs);
     }
   }
@@ -50,8 +64,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     for await (const chunk of process.stdin) code += chunk;
     process.stdout.write(`${await pair(code, process.argv[2], { tell: text => process.stdout.write(`${text}\n`) })}\n`);
   } catch (error) {
-    // The gateway's own reason code only. Never the code, the key or the token.
-    process.stdout.write(`Not paired: ${error?.details?.code ?? error?.message ?? 'unknown'}\n`);
+    process.stdout.write(`Not paired: ${reason(error)}\n`);
     process.exitCode = 1;
   }
 }

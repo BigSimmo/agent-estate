@@ -286,11 +286,16 @@ function Test-PairAgain {
         Replace('D:\Temp\handover-run\one-yes',$run)
     [IO.File]::WriteAllText("$run\run.ps1",$script)
     $begin={ Start-Process -FilePath powershell.exe -ArgumentList '-NoProfile','-ExecutionPolicy','Bypass','-File',"$run\run.ps1" -PassThru -WindowStyle Hidden }
-    $read={ [IO.File]::ReadAllText("$run\pair-status.txt") }
+    $read={ [IO.File]::ReadAllText((Get-ChildItem 'C:\Program Files\SwitchboardTrial-pair-*\status.txt' | Where-Object { $_.CreationTime -gt $since } | Select-Object -Last 1).FullName) }
+    # Any program of the owner's can set this. It must not reach the administrator's Node.
+    [IO.File]::WriteAllText("$run\planted.cjs","require('fs').writeFileSync('$("$run\planted.txt".Replace('\','/'))','ran')")
+    $env:NODE_OPTIONS="--require $("$run\planted.cjs".Replace('\','/'))"
+    $since=Get-Date
     $process=& $begin
     Wait-Until { (& $read) -match 'FINISHED' } 'the one-off script refused a second login'
     Assert-True ((& $read) -match 'already an OpenClaw login') 'an existing login is left alone'
     $process.WaitForExit()
+    $since=Get-Date
     Move-Item -LiteralPath $device -Destination "$work\moved-device.json"
     [IO.File]::WriteAllText("$run\start.go",'left over')
     $process=& $begin
@@ -305,7 +310,9 @@ function Test-PairAgain {
         Assert-True ((& $read) -notmatch 'START Start') 'a signal from an earlier run starts nothing'
         [IO.File]::WriteAllText("$run\start.go",'go')
         Wait-Until { (& $read) -match 'FINISHED' } 'the one-off script finished' 180
-    } finally { Write-Host (& $read) }
+    } finally { $env:NODE_OPTIONS=$null; Write-Host (& $read) }
+    Assert-True (!(Test-Path -LiteralPath "$run\planted.txt")) "the owner's Node settings did not reach it"
+    Assert-True ((& $read) -match 'Waiting for approval of device [0-9a-f]{64}') 'it waited for the approval too'
     Assert-True ((& $read) -match 'RUNNING messaging' -and (& $read) -notmatch 'own-token|synthetic-one') 'it started the service and showed no secret'
     $process.WaitForExit()
     $null=Invoke-Service Stop
@@ -314,9 +321,10 @@ function Test-PairAgain {
 Step 'Its own OpenClaw login, from a made-up gateway'
 [IO.File]::WriteAllText("$work\gateway.mjs",@'
 import { startGateway } from './vm/switchboard/test-gateway.mjs'
-let held = 2
+let held = 4 // Two for each login below.
+let tries = 0
 // The first two tries are turned away until "the owner approves", as at a real gateway.
-await startGateway(() => undefined, { port: 18889, refuse: ({ auth }) => auth.bootstrapToken && held-- > 0 ? { error: { code: 'NOT_PAIRED', details: { code: 'PAIRING_REQUIRED' } } } : undefined, auth: params => ({ role: 'operator', scopes: params.scopes, ...params.auth.bootstrapToken ? { deviceToken: 'own-token' } : {} }) })
+await startGateway(() => undefined, { port: 18889, refuse: ({ auth }) => auth.bootstrapToken && ++tries % 3 && held-- > 0 ? { error: { code: 'NOT_PAIRED', details: { code: 'PAIRING_REQUIRED' } } } : undefined, auth: params => ({ role: 'operator', scopes: params.scopes, ...params.auth.bootstrapToken ? { deviceToken: 'own-token' } : {} }) })
 '@)
 $gateway=Start-Process -FilePath 'C:\Program Files\nodejs\node.exe' -ArgumentList "$work\gateway.mjs" -PassThru -WindowStyle Hidden
 $device="$profilePath\AppData\Local\switchboard\openclaw-device.json"

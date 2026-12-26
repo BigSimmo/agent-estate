@@ -3,12 +3,25 @@
 # by fingerprint) with the installed service's own reviewed functions, and changes no installed file.
 # Run by an administrator Windows PowerShell 5.1 that has checked this script's fingerprint first.
 $ErrorActionPreference='Stop'
-$env:PSModulePath="$env:ProgramFiles\WindowsPowerShell\Modules;$env:SystemRoot\System32\WindowsPowerShell\v1.0\Modules"
-$env:Path="$env:SystemRoot\System32;$env:SystemRoot;$env:SystemRoot\System32\Wbem;$env:SystemRoot\System32\WindowsPowerShell\v1.0;$env:SystemRoot\System32\OpenSSH;$env:ProgramFiles\nodejs"
+# Start from a short list of Windows' own settings. The rest, such as Node's start-up options, can be set by any program of
+# the owner's and would otherwise reach the programs run here.
+$windows=[Environment]::GetFolderPath('Windows')
+$programs=[Environment]::GetFolderPath('ProgramFiles')
+$set=@{
+    SystemRoot=$windows; windir=$windows; SystemDrive=$windows.Substring(0,2); ComSpec="$windows\System32\cmd.exe"; OS='Windows_NT'; PATHEXT='.COM;.EXE;.BAT;.CMD'
+    ProgramFiles=$programs; ProgramW6432=$programs; ProgramData=[Environment]::GetFolderPath('CommonApplicationData')
+    USERPROFILE=[Environment]::GetFolderPath('UserProfile'); LOCALAPPDATA=[Environment]::GetFolderPath('LocalApplicationData'); APPDATA=[Environment]::GetFolderPath('ApplicationData')
+    TEMP="$windows\Temp"; TMP="$windows\Temp"
+    PSModulePath="$programs\WindowsPowerShell\Modules;$windows\System32\WindowsPowerShell\v1.0\Modules"
+    Path="$windows\System32;$windows;$windows\System32\Wbem;$windows\System32\WindowsPowerShell\v1.0;$windows\System32\OpenSSH;$programs\nodejs"
+}
+$keep='USERNAME','USERDOMAIN','COMPUTERNAME','NUMBER_OF_PROCESSORS','PROCESSOR_ARCHITECTURE','HERMES_ESTOP_PATH','HERMES_AGENT_PAUSE_DIR','ESTOP_EDGE_REQUIRED','HARDSTOPS_STRICT'
+foreach ($name in @([Environment]::GetEnvironmentVariables().Keys)) { if ($name -notin $keep) { [Environment]::SetEnvironmentVariable($name,$null) } }
+foreach ($name in $set.Keys) { [Environment]::SetEnvironmentVariable($name,$set[$name]) }
 $Service='D:\Worktrees\switchboard-standing-cc17dda5\pc\scripts\switchboard-service.ps1'
 $ServiceHash='3DE91DBD74312A363D43F70ABC2EC09E31E184C770AB5505B2206D00EE0C200C'
 $Run='D:\Temp\handover-run\one-yes'
-$PairHash='80BD916781BAC8166FB246FC29B255110AFDE7E38ED14C10C3494C743AFB4869'
+$PairHash='0BFC274A753091AC4B987632C7A53C545098A3B4A3B24B372A40326067E90DD1'
 $PairText=@'
 // Pairs this service's own OpenClaw device, once, from a one-time code. Run by the service script's Pair.
 // The code comes from the gateway's owner ("openclaw qr --limited --setup-code-only") and lasts ten minutes.
@@ -22,6 +35,15 @@ import { pathToFileURL } from 'node:url';
 import { SCOPES, connectGateway, publicPart } from './openclaw-line.mjs';
 
 export const RELAY = 'ws://127.0.0.1:18889';
+const DROPPED = ['Gateway closed', 'Gateway timeout', 'Gateway unavailable'];
+const KNOWN = ['Already paired', 'Invalid code', 'Not paired', 'Unexpected arguments', 'Unexpected gateway access', 'Gateway refused', 'Invalid challenge', 'Not approved in time', ...DROPPED];
+
+// Only the gateway's own reason code or one of the fixed texts above. Anything else could quote what it was given.
+export function reason(error) {
+  const code = error?.details?.code;
+  if (typeof code === 'string' && /^[A-Z_]{3,60}$/.test(code)) return code;
+  return KNOWN.includes(error?.message) ? error.message : 'unexpected error';
+}
 
 export async function pair(code, file, { url = RELAY, connect = connectGateway, tell = () => {}, waitMs = 240_000, everyMs = 3_000 } = {}) {
   if (existsSync(file)) throw new Error('Already paired');
@@ -35,13 +57,18 @@ export async function pair(code, file, { url = RELAY, connect = connectGateway, 
   let first;
   let waiting = false;
   while (!first) {
-    try { first = await connect({ url, privateKey, bootstrapToken }); } catch (error) {
-      const code = error?.details?.code;
-      // Only a wait for approval is worth another try, or a dropped line during one. Any other refusal is final.
-      if (code ? code !== 'PAIRING_REQUIRED' : !waiting) throw error;
+    const connectTimeoutMs = Math.min(15_000, end - Date.now());
+    try { first = await connect({ url, privateKey, bootstrapToken }, { connectTimeoutMs }); } catch (error) {
+      // Only a wait for approval is worth another try, or a line that dropped during one. Any other refusal is final.
+      const held = error?.details?.code === 'PAIRING_REQUIRED';
+      const dropped = waiting && !error?.code && !error?.details && DROPPED.includes(error?.message);
+      if (!held && !dropped) throw error;
       if (!waiting) tell(`Waiting for approval of device ${id}`);
       waiting = true;
-      if (Date.now() + everyMs > end) throw new Error(`device ${id} was not approved in time. If it is approved later, remove it`);
+      if (Date.now() + everyMs >= end) {
+        tell(`If device ${id} is approved later, remove it`);
+        throw new Error('Not approved in time');
+      }
       await sleep(everyMs);
     }
   }
@@ -62,40 +89,65 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     for await (const chunk of process.stdin) code += chunk;
     process.stdout.write(`${await pair(code, process.argv[2], { tell: text => process.stdout.write(`${text}\n`) })}\n`);
   } catch (error) {
-    // The gateway's own reason code only. Never the code, the key or the token.
-    process.stdout.write(`Not paired: ${error?.details?.code ?? error?.message ?? 'unknown'}\n`);
+    process.stdout.write(`Not paired: ${reason(error)}\n`);
     process.exitCode = 1;
   }
 }
 
 '@
-$Status="$Run\pair-status.txt"
 $Began=Get-Date
+$Me=[Security.Principal.WindowsIdentity]::GetCurrent().User
+$Folder="$programs\SwitchboardTrial-pair-$(Get-Date -Format yyyyMMddHHmmss)"
+$Status="$Folder\status.txt"
+
+# Only an administrator can change what is in this folder. The owner's ordinary programs may read it, to follow the steps.
+function New-PairAcl($Acl) {
+    $Acl.SetAccessRuleProtection($true,$false)
+    $Acl.SetOwner((New-Object Security.Principal.SecurityIdentifier('S-1-5-32-544')))
+    foreach ($sid in 'S-1-5-18','S-1-5-32-544') { $Acl.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule((New-Object Security.Principal.SecurityIdentifier($sid)),'FullControl','Allow'))) }
+    $Acl.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule($Me,'ReadAndExecute','Allow')))
+    $Acl
+}
+if (Test-Path -LiteralPath $Folder) { throw 'The folder already exists' }
+$null=[IO.Directory]::CreateDirectory($Folder,(New-PairAcl (New-Object Security.AccessControl.DirectorySecurity)))
+([IO.FileStream]::new($Status,[IO.FileMode]::CreateNew,[Security.AccessControl.FileSystemRights]::Write,[IO.FileShare]::None,4096,[IO.FileOptions]::None,(New-PairAcl (New-Object Security.AccessControl.FileSecurity)))).Dispose()
 
 function Note([string]$Text) { $line="$(Get-Date -Format HH:mm:ss) $Text"; Write-Host $line; [IO.File]::AppendAllText($Status,"$line`r`n") }
-# A signal left from an earlier run doesn't count.
+# A signal only says when to run the reviewed Start, or to leave it. One left from an earlier run doesn't count.
 function Test-Signal([string]$Name) { (Test-Path -LiteralPath "$Run\$Name") -and (Get-Item -LiteralPath "$Run\$Name").LastWriteTime -gt $Began }
 # The code comes through memory, never a file. Only this Windows account can open the pipe.
 function Read-PairingCode([int]$Minutes) {
     $security=New-Object IO.Pipes.PipeSecurity
-    $security.AddAccessRule((New-Object IO.Pipes.PipeAccessRule([Security.Principal.WindowsIdentity]::GetCurrent().User,'FullControl','Allow')))
+    $security.AddAccessRule((New-Object IO.Pipes.PipeAccessRule($Me,'FullControl','Allow')))
     $pipe=New-Object IO.Pipes.NamedPipeServerStream('ai-system-pairing-20261226','In',1,'Byte','Asynchronous',8192,8192,$security)
     try {
         Note 'WAITING pairing'
         $wait=$pipe.BeginWaitForConnection($null,$null)
         if (!$wait.AsyncWaitHandle.WaitOne($Minutes*60000)) { throw 'No pairing code came' }
         $pipe.EndWaitForConnection($wait)
-        $line="$((New-Object IO.StreamReader($pipe)).ReadLine())".Trim()
+        $read=(New-Object IO.StreamReader($pipe)).ReadLineAsync()
+        if (!$read.Wait(30000)) { throw 'No pairing code came' }
+        $line="$($read.Result)".Trim()
     } finally { $pipe.Dispose() }
     if ($line -cnotmatch '\A[A-Za-z0-9_-]{40,4000}\z') { throw 'That is not a pairing code' }
     $line
+}
+# The code goes only to a program of the owner's own account, where the code was made, or of Windows itself.
+function Assert-Relay([string]$Owner) {
+    $listeners=@(Get-NetTCPConnection -State Listen -LocalPort 18889 -ErrorAction SilentlyContinue)
+    if (!$listeners.Count) { throw 'The line to OpenClaw is not open' }
+    foreach ($id in @($listeners.OwningProcess | Sort-Object -Unique)) {
+        $found=Get-CimInstance Win32_Process -Filter "ProcessId=$id"
+        $sid=(Invoke-CimMethod -InputObject $found -MethodName GetOwnerSid).Sid
+        if ($sid -notin $Owner,'S-1-5-18') { throw 'Another account holds the line to OpenClaw' }
+        Note "Line to OpenClaw: $($found.Name)"
+    }
 }
 
 $held=@()
 $lock=$null
 $mine=$false
 $paired=$false
-[IO.File]::WriteAllText($Status,'')
 try {
     # Held open until this ends, so nothing can be swapped after its check.
     $held+=[IO.File]::Open($Service,'Open','Read','Read')
@@ -114,17 +166,13 @@ try {
 
     $config=Read-StandingConfig
     if (Test-Path -LiteralPath "$(Get-StandingProfile $config.account)\AppData\Local\switchboard\openclaw-device.json") { throw 'There is already an OpenClaw login. Nothing was changed' }
-    # The corrected step and the installed connection file it uses, in a new folder that only an administrator can change.
+    # The corrected step and the installed connection file it uses, in the locked folder.
     $installed="$TrialRoot\release1\vm\switchboard\openclaw-line.mjs"
     Assert-SessionReleaseObject $installed (New-SessionReleaseAcl (@(Get-TrialSids) + $config.account)) $SourcePins['release1\vm\switchboard\openclaw-line.mjs']
-    $name="SwitchboardTrial-pair-$(Get-Date -Format yyyyMMddHHmmss)"
-    $folder="$([IO.Path]::GetDirectoryName($TrialRoot))\$name"
-    if (Test-Path -LiteralPath $folder) { throw 'The folder already exists' }
-    $null=[IO.Directory]::CreateDirectory($folder,(New-TrialAcl 'S-1-5-19' -Directory))
-    New-ReaderFile "$folder\openclaw-pair.mjs" (New-TrialAcl 'S-1-5-19') ([Text.Encoding]::UTF8.GetBytes($PairText))
-    New-ReaderFile "$folder\openclaw-line.mjs" (New-TrialAcl 'S-1-5-19') ([IO.File]::ReadAllBytes($installed))
-    Assert-SessionReleaseObject "$folder\openclaw-pair.mjs" (New-TrialAcl 'S-1-5-19') $PairHash
-    Assert-SessionReleaseObject "$folder\openclaw-line.mjs" (New-TrialAcl 'S-1-5-19') $SourcePins['release1\vm\switchboard\openclaw-line.mjs']
+    New-ReaderFile "$Folder\openclaw-pair.mjs" (New-TrialAcl $Me.Value) ([Text.Encoding]::UTF8.GetBytes($PairText))
+    New-ReaderFile "$Folder\openclaw-line.mjs" (New-TrialAcl $Me.Value) ([IO.File]::ReadAllBytes($installed))
+    Assert-SessionReleaseObject "$Folder\openclaw-pair.mjs" (New-TrialAcl $Me.Value) $PairHash
+    Assert-SessionReleaseObject "$Folder\openclaw-line.mjs" (New-TrialAcl $Me.Value) $SourcePins['release1\vm\switchboard\openclaw-line.mjs']
 
     $code=Read-PairingCode 10
     # The emergency stop, read with the locked copies of the shared rules, as Start does.
@@ -133,9 +181,10 @@ try {
         foreach ($name2 in $laterPins.Keys) { $pins[$name2]=$laterPins[$name2] }
     }
     Assert-OwnerStopClear
+    Assert-Relay $config.owner
     Note 'START pairing'
     # The installed function makes the login file with its usual owner and access. It shows the device's name, never the login.
-    Add-StandingLogin "..\..\..\..\$name\openclaw-pair.mjs" 'switchboard\openclaw-device.json' $code | ForEach-Object { Note "$_" }
+    Add-StandingLogin "..\..\..\..\$([IO.Path]::GetFileName($Folder))\openclaw-pair.mjs" 'switchboard\openclaw-device.json' $code | ForEach-Object { Note "$_" }
     $code=$null
     $paired=$true
     Note 'PAIRED'
@@ -156,7 +205,7 @@ try {
         else {
             Note 'START Start'
             $ErrorActionPreference='Continue'
-            $said=@(& "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -ExecutionPolicy Bypass -File $Service -ServiceAction Start 2>&1 | ForEach-Object { "$_" })
+            $said=@(& "$windows\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -ExecutionPolicy Bypass -File $Service -ServiceAction Start 2>&1 | ForEach-Object { "$_" })
             $exit=$LASTEXITCODE
             $ErrorActionPreference='Stop'
             $said | Write-Host
