@@ -26,7 +26,7 @@ $LibraryPins=[ordered]@{
 $KeyPins=[ordered]@{
     # BEGIN KEY PINS
     'switchboard-provision.ps1'='B3E83D1588E844B2DF930508B01EDD4D2D05A10FFFC774CAE89C1A1743C79880'
-    'switchboard-key.ps1'='148081D7BC306636987EB102C21B092287F8021BB4137DCF5A0009714C180422'
+    'switchboard-key.ps1'='925C9CE0411F7616C596BAD77F6F7FA6C97628F3D7656507EEA01C4EFB2AA067'
     # END KEY PINS
 }
 $OpPin='09626037AF4AAA71703185447E111DC69761AA863E52EAAFC3E0B6238F9FD1F0'
@@ -91,6 +91,23 @@ function Get-StandingProcess {
         $line="$($_.CommandLine)".TrimEnd()
         if ($_.Name -eq 'powershell.exe') { $line.Contains('\SwitchboardTrial\standing\switchboard-service.ps1') -and $line.EndsWith(' -ServiceAction Answer') }
         else { $_.ExecutablePath -ieq $StandingSession -and $line.EndsWith(' desktop',[StringComparison]::Ordinal) }
+    }
+}
+
+# Off, and nothing left that could still start. The process list alone misses the pause between two sessions.
+function Assert-StandingIdle {
+    $folder=Get-StandingScheduler
+    foreach ($name in $StandingTasks) {
+        $task=Get-StandingNamedTask $folder $name
+        if ($task -and ($task.Enabled -or @($task.GetInstances(0)).Count)) { throw 'Stop everyday answering first' }
+    }
+    if (@(Get-StandingProcess).Count) { throw 'Stop everyday answering first' }
+}
+
+# The installed copies are checked separately. This decides only which of the owner's own rules $pins must match.
+function Use-LaterRules {
+    if (!@($laterPins.Keys | Where-Object { (Get-FileHash -LiteralPath "$RulesRoot\$_").Hash -cne $laterPins[$_] }).Count) {
+        foreach ($name in $laterPins.Keys) { $pins[$name]=$laterPins[$name] }
     }
 }
 
@@ -528,28 +545,28 @@ try {
     elseif ($ServiceAction -eq 'Start') {
         $config=Read-StandingConfig
         Assert-StandingRelease $ids $config
-        # The installed copies are checked above. From here $pins is only what the owner's own rules must match.
-        if (!@($laterPins.Keys | Where-Object { (Get-FileHash -LiteralPath "$RulesRoot\$_").Hash -cne $laterPins[$_] }).Count) {
-            foreach ($name in $laterPins.Keys) { $pins[$name]=$laterPins[$name] }
-        }
+        Use-LaterRules
         Start-StandingService $ids $config $me
         'Everyday answering is on.'
     }
     elseif ($ServiceAction -in 'NewKey','RestoreKey') {
         $null=Read-StandingConfig
-        Assert-ReaderSetup $ids # Fails while answering is on.
-        if (@(Get-StandingProcess).Count) { throw 'Stop everyday answering first' }
-        if ($ServiceAction -eq 'RestoreKey') { Restore-StandingReader $ids; 'The last key is back. The exchange must have its fingerprint too.' }
+        Add-Type -AssemblyName System.Security,System.Web.Extensions -ErrorAction Stop
+        Use-LaterRules
+        Assert-KeyStep $ids
+        $op="$TrialRoot\cli-v3\op.exe"
+        Assert-TrialPath $op
+        $held+=[IO.File]::Open($op,'Open','Read','Read')
+        if ((Get-FileHash -LiteralPath $op).Hash -cne $OpPin) { throw 'Unexpected 1Password program' }
+        if ($ServiceAction -eq 'RestoreKey') { Restore-StandingReader $op $ids }
         else {
-            if (!$Record -or (Test-Path -LiteralPath $Record)) { throw 'Give a new file for the record: -Record <file>' }
-            $op="$TrialRoot\cli-v3\op.exe"
-            Assert-TrialPath $op
-            $held+=[IO.File]::Open($op,'Open','Read','Read')
-            if ((Get-FileHash -LiteralPath $op).Hash -cne $OpPin) { throw 'Unexpected 1Password program' }
-            $new=New-StandingKey $op
-            # Written first: if the swap fails, the key in use still matches the exchange.
-            [IO.File]::WriteAllText($Record,(ConvertTo-Json -Compress -InputObject ([ordered]@{ agent='pc'; sha256=$new.sha256 })))
-            "The new key is in place and lasts $KeyDays days. Give the exchange $Record before Start. The last key is kept: $(Set-StandingReader $new $ids)"
+            if (!$Record) { throw 'Give a new file for the record: -Record <file>' }
+            $recordPath=$ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Record)
+            if (Test-Path -LiteralPath $recordPath) { throw 'Give a new file for the record: -Record <file>' }
+            if ((Test-Path -LiteralPath (Get-KeyNote)) -or !(Test-Path -LiteralPath "$TrialRoot\reader-0.bin")) { throw 'An earlier change was cut off. Run RestoreKey first' }
+            $new=New-StandingKey $op $ids
+            $kept=Set-StandingReader $new $ids $recordPath
+            "The new key is in place and lasts $KeyDays days. Give the exchange $recordPath before Start. The last key is kept: $kept"
         }
     }
     elseif ($ServiceAction -eq 'ClearHold') { Clear-StandingHold }
