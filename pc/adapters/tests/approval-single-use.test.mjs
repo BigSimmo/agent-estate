@@ -8,7 +8,7 @@ import os from "node:os";
 import path from "node:path";
 import { after, test } from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { canonicalV2, claimOwnerApproval, claimOwnerApprovalOnTask, findOwnerApprovalForRun, loadRunLedger, MARKER_V2, NO_APPROVAL_TEXT, usedDocumentKey } from "../owner-approval.mjs";
+import { canonicalV2, claimOwnerApproval, claimOwnerApprovalOnTask, findOwnerApprovalForRun, loadRunLedger, MARKER_V2, NO_APPROVAL_TEXT, usedDocumentKey, withOwnerApprovalLine } from "../owner-approval.mjs";
 
 const ADAPTERS = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const root = mkdtempSync(path.join(os.tmpdir(), "single-use-"));
@@ -34,7 +34,9 @@ function board() {
     docs.set(key, body);
     return { status: 201, body: { key, latestRevisionNumber: 1 } };
   };
-  return { docs, put, fetchApi: async (route, { body }) => put(route.split("/documents/")[1], body) };
+  const get = key => (docs.has(key) ? { status: 200, body: { key, body: docs.get(key).body } } : { status: 404, body: {} });
+  const fetchApi = async (route, { method, body } = {}) => { const key = route.split("/documents/")[1]; return method === "PUT" ? put(key, body) : get(key); };
+  return { docs, put, get, fetchApi };
 }
 
 test("an approval used by one worker is refused by another worker with its own ledger", async () => {
@@ -60,13 +62,36 @@ test("anything but a clear first create on the task is refused, and leaves the l
     async () => ({ status: 403, body: {} }), async () => ({ status: 201, body: null }),
     async () => ({ status: 200, body: { key, latestRevisionNumber: 2 } })];
   for (const fetchApi of answers) {
-    assert.deepEqual(await claimOwnerApprovalOnTask(m, { issueId: "i1", fetchApi }), { ok: false, reason: "task-record-unavailable" });
+    assert.deepEqual(await claimOwnerApprovalOnTask(m, { issueId: "i1", fetchApi }), { ok: false, reason: "task-record-unavailable", stop: true });
   }
   assert.equal((await claimOwnerApprovalOnTask(m, { fetchApi: board().fetchApi })).ok, false);
   assert.equal((await claimOwnerApprovalOnTask(m, { issueId: "i1" })).ok, false);
   assert.equal((await claimOwnerApprovalOnTask({}, { issueId: "i1", fetchApi: board().fetchApi })).reason, "no-claim-key");
   assert.equal(existsSync(l), false);
   assert.equal((await claimOwnerApprovalOnTask(m, { issueId: "i1", fetchApi: board().fetchApi })).ok, true);
+});
+
+test("a lost reply is settled by reading the record back: ours counts, another run's does not", async () => {
+  const l = path.join(dir(), "l"), m = find(l), b = board();
+  const lost = async (route, o) => { const r = await b.fetchApi(route, o); return o.method === "PUT" ? { status: 500, body: null } : r; };
+  assert.equal((await claimOwnerApprovalOnTask(m, { issueId: "i1", fetchApi: lost })).ok, true);
+  const refusedWrite = async (route, o) => (o.method === "PUT" ? { status: 500, body: null } : b.fetchApi(route, o));
+  assert.deepEqual(await claimOwnerApprovalOnTask(find(path.join(dir(), "l")), { issueId: "i1", fetchApi: refusedWrite }), { ok: false, reason: "already-used" });
+});
+
+test("a local folder that cannot be written is found before the approval is used up", async () => {
+  const l = path.join(dir(), "l"), m = find(l), b = board();
+  writeFileSync(`${l}.claims`, "a file where the folder belongs");
+  assert.deepEqual(await claimOwnerApprovalOnTask(m, { issueId: "i1", fetchApi: b.fetchApi }), { ok: false, reason: "ledger-unwritable", stop: true });
+  assert.equal(b.docs.size, 0);
+});
+
+test("a yes that is not for the disk command in the task is explained in the prompt, with the line that will work", () => {
+  const out = withOwnerApprovalLine("Clear-Disk -Number 9", comments, { issue: { identifier: "JOSA-1" }, target: "cloud", publicKeys: keys, now, ledgerPath: path.join(dir(), "l") });
+  assert.equal(out.line, null);
+  assert.ok(out.prompt.includes(NO_APPROVAL_TEXT));
+  assert.match(out.prompt, /\nApproval ref: target=JOSA-1 step=openclaw-run hard=unrecoverable-delete\n/);
+  assert.doesNotMatch(withOwnerApprovalLine("Clear-Disk -Number 9", [], { issue: { identifier: "JOSA-1" }, publicKeys: keys, now }).prompt, /Approval ref/);
 });
 
 test("the task document key fits Paperclip's rule and differs per approval", () => {
@@ -107,7 +132,7 @@ test("a half-written ledger line refuses and is reported once", () => {
 
 // The real adapter, twice, as two computers (own home folder each) against one stand-in Paperclip. The gateway helper is
 // replaced by a stub that saves the prompt it was given.
-test("run-openclaw: only the first computer's run carries the approval", { skip: process.platform === "win32" }, async () => {
+test("run-openclaw: one approval across computers, and across a failed recording", { skip: process.platform === "win32" }, async () => {
   const live = path.join(dir(), "adapters");
   mkdirSync(live);
   for (const f of readdirSync(ADAPTERS)) if (f.endsWith(".mjs") && !f.startsWith("test-")) cpSync(path.join(ADAPTERS, f), path.join(live, f));
@@ -119,12 +144,13 @@ test("run-openclaw: only the first computer's run carries the approval", { skip:
   const secret = path.join(dir(), "stub"); writeFileSync(secret, "made-up");
   const issue = { id: "i1", identifier: "JOSA-1", companyId: "co", assigneeAgentId: "me", status: "in_progress", statusVersion: 1,
     executionRunId: "run1", checkoutRunId: "run1", title: "t", description: "Tidy the made-up folder." };
-  const b = board(), log = [];
+  let b = board(), putsDown = false;
+  const log = [];
   const server = createServer((req, res) => {
     let raw = ""; req.on("data", x => { raw += x; }); req.on("end", () => {
       const url = req.url; log.push(`${req.method} ${url}`);
       let r = { status: 404, body: {} };
-      if (req.method === "PUT") r = b.put(url.split("/documents/")[1], JSON.parse(raw));
+      if (req.method === "PUT") r = putsDown ? { status: 500, body: {} } : b.put(url.split("/documents/")[1], JSON.parse(raw));
       else if (req.method !== "GET") r = { status: 200, body: { id: "x" } };
       else if (url.includes("/heartbeat-runs/")) r = { status: 200, body: { id: "run1", contextSnapshot: { issueId: "i1", wakeReason: "issue_assigned" } } };
       else if (url.includes("/comments")) r = { status: 200, body: comments };
@@ -135,8 +161,7 @@ test("run-openclaw: only the first computer's run carries the approval", { skip:
   });
   await new Promise(r => server.listen(0, "127.0.0.1", r));
   try {
-    const run = async () => {
-      const home = dir();
+    const run = async ({ home = dir(), sent = true } = {}) => {
       const env = { PATH: process.env.PATH, HOME: home, PAPERCLIP_API_URL: `http://127.0.0.1:${server.address().port}`, PAPERCLIP_API_KEY: "made-up",
         PAPERCLIP_RUN_ID: "run1", PAPERCLIP_AGENT_ID: "me", PAPERCLIP_COMPANY_ID: "co", PAPERCLIP_OPENCLAW_NO_REWAKE: "1", OWNER_APPROVAL_PUBKEYS_PATH: keyFile,
         OPENCLAW_DEVICE_KEY_FILE: secret, OPENCLAW_CLOUD_TOKEN_FILE: secret };
@@ -144,13 +169,20 @@ test("run-openclaw: only the first computer's run carries the approval", { skip:
         const c = spawn(process.execPath, [path.join(live, "run-openclaw.mjs"), "--target", "cloud"], { env }); let o = "";
         c.stdout.on("data", x => { o += x; }); c.stderr.on("data", x => { o += x; }); c.on("close", () => res(o));
       });
-      assert.ok(existsSync(path.join(home, "prompt")), `nothing sent: ${out}\n${log.join("\n")}`);
-      return { out, prompt: readFileSync(path.join(home, "prompt"), "utf8") };
+      assert.equal(existsSync(path.join(home, "prompt")), sent, `${out}\n${log.join("\n")}`);
+      return !sent ? { out } : { out, prompt: readFileSync(path.join(home, "prompt"), "utf8") };
     };
     const first = await run(), second = await run();
     assert.match(first.prompt, /owner approval already given: made-up-1/);
     assert.ok(second.prompt.includes(NO_APPROVAL_TEXT));
     assert.doesNotMatch(second.prompt, /owner approval already given/);
     assert.match(second.out, /not claimed: already-used/);
+    // The use cannot be recorded: nothing is sent, and the same computer can still deliver the approval later.
+    b = board(); putsDown = true;
+    const home = dir();
+    assert.match((await run({ home, sent: false })).out, /task-record-unavailable; nothing sent/);
+    assert.ok(log.some(l => l.startsWith("PATCH ")), log.join("\n"));
+    putsDown = false;
+    assert.match((await run({ home })).prompt, /owner approval already given: made-up-1/);
   } finally { server.close(); }
 });

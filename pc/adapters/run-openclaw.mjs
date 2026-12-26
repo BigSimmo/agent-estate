@@ -659,6 +659,15 @@ function reserveDispatch(file, record) {
   } finally { rmSync(tmp, { force: true }); }
 }
 
+// Undo this run's own reservation. Only for a run that has certainly sent nothing.
+function releaseDispatch(file, token) {
+  try {
+    if (JSON.parse(readFileSync(file, "utf8")).token !== token) return;
+    rmSync(file, { force: true });
+    syncDirectory(path.dirname(file));
+  } catch { /* the reservation stays, and a later wake asks for reconciliation */ }
+}
+
 /** Point this run's own dispatch record at its follow-up message, so a later wake waits for that one. */
 function moveReservation(file, fromToken, record) {
   if (readRunRecord(file)?.token !== fromToken) return false;
@@ -1373,11 +1382,26 @@ if (reservationFile) {
     process.exit(0);
   }
 }
-// Spend the approval only now, on the real new-dispatch path. If it cannot be claimed (already used here or by
-// another worker, task record or ledger not writable),
-// send the task without the approval line: the run then asks again, exactly as when no approval exists.
+// Spend the approval only now, on the real new-dispatch path. If it was used before (here or by another worker), send the
+// task without the approval line: the run then asks again, exactly as when no approval exists. If its use could not be
+// recorded, send nothing: give up this run's own reservation so that a later wake can try again, and say so on the task.
 if (approvalMatch) {
   const claim = await claimOwnerApprovalOnTask(approvalMatch, { issueId, fetchApi: paperclipFetch });
+  if (claim.stop) {
+    process.stderr.write(`[run-openclaw] owner approval not claimed: ${claim.reason}; nothing sent\n`);
+    if (reservationFile) releaseDispatch(reservationFile, runToken);
+    const reported = await reportRunResult(
+      brief.issue,
+      `[openclaw-${target}] Josh's approval for this task could not be recorded as used (${claim.reason}), so nothing was sent. The task can be tried again.`,
+      "blocked",
+      {
+        wakeReason: brief.wakeReason,
+        agentName: `openclaw-${target}`,
+        unblockAction: "Move the task back to todo to try again. Josh is asked again only if the approval has since been used or has expired.",
+      },
+    );
+    process.exit(reported ? 0 : 1);
+  }
   if (!claim.ok) {
     process.stderr.write(`[run-openclaw] owner approval not claimed: ${claim.reason}; dispatching without it\n`);
     prompt = noRecord();
