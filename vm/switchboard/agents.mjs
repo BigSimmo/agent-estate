@@ -53,8 +53,8 @@ export const AGENT_DISPLAY_NAMES = Object.freeze({
 // answered by OpenClaw Cloud and says so. grok-bot answers with Grok's own model through Hermes, on
 // the Grok plan's own login (Josh, 26 Dec 2026: use the agents' own plans). antigravity answers
 // through Antigravity itself (agy-answer.mjs), on its own plan and login, with every tool that can act switched off.
-// claude-cli answers through a stateless paid API call (api-answer.mjs) that refuses with 'signed out' while no key exists, never the Claude Code CLI, because
-// built-in CLI mods keep running under --safe-mode and disableAllHooks (Josh's card, 24 Dec 2026).
+// claude-cli answers through Claude Code itself (claude-answer.mjs), on the Claude plan's own login, with no tools. Six parts
+// built into the program still load with hooks off, so it needs the owner's yes, which replaces the rule of 24 Dec 2026.
 export const SAFE_WAKE_RECIPES = Object.freeze({
   'openclaw-cloud': 'openclaw',
   'openclaw-local': 'openclaw',
@@ -63,7 +63,7 @@ export const SAFE_WAKE_RECIPES = Object.freeze({
   codex: 'hermes',
   antigravity: 'antigravity',
   'grok-bot': 'grok',
-  'claude-cli': 'anthropic',
+  'claude-cli': 'claude',
 })
 
 export const SAFE_WAKE_AGENTS = Object.freeze(Object.keys(SAFE_WAKE_RECIPES))
@@ -102,7 +102,7 @@ export const ANSWER_LABELS = Object.freeze({
   'openclaw-local': '[OpenClaw Local, answered by OpenClaw Cloud, text only] ',
   antigravity: '[Antigravity, answered by Gemini 4 Neon on its own plan, text only] ',
   'grok-bot': '[Grok Bot, answered by Grok 4.6 on its own plan, text only] ',
-  'claude-cli': '[Claude, answered by the Anthropic API, text only] ',
+  'claude-cli': '[Claude, answered by Claude Sonnet 5.6 on its own plan, text only] ',
 })
 
 export function answerLabel(id) {
