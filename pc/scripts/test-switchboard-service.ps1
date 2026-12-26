@@ -152,7 +152,16 @@ foreach ($name in 'isolation','store','owner','release','trial-tasks','desktop-t
     $file="switchboard-$name.ps1"
     $text=[regex]::Replace($text,"'$file'='[0-9A-F]{64}'","'$file'='$((Get-FileHash -LiteralPath "$work\pc\scripts\$file").Hash)'")
 }
-foreach ($file in 'switchboard-provision.ps1','switchboard-key.ps1') {
+# The three files that an update changes, as made-up earlier ones.
+$updated='agents.mjs','api-answer.mjs','pc-line.mjs'
+$null=New-Item -ItemType Directory -Force "$work\earlier"
+$text2=[IO.File]::ReadAllText("$work\pc\scripts\switchboard-update.ps1")
+foreach ($leaf in $updated) {
+    [IO.File]::WriteAllText("$work\earlier\$leaf",[IO.File]::ReadAllText("$work\vm\switchboard\$leaf") + "`n// earlier`n")
+    $text2=[regex]::Replace($text2,"'release1\\vm\\switchboard\\$leaf'='[0-9A-F]{64}'","'release1\vm\switchboard\$leaf'='$((Get-FileHash "$work\earlier\$leaf").Hash)'")
+}
+[IO.File]::WriteAllText("$work\pc\scripts\switchboard-update.ps1",$text2)
+foreach ($file in 'switchboard-provision.ps1','switchboard-key.ps1','switchboard-update.ps1') {
     $text=[regex]::Replace($text,"'$file'='[0-9A-F]{64}'","'$file'='$((Get-FileHash -LiteralPath "$work\pc\scripts\$file").Hash)'")
 }
 $text=$text.Replace('09626037AF4AAA71703185447E111DC69761AA863E52EAAFC3E0B6238F9FD1F0',$harmless)
@@ -394,6 +403,60 @@ Assert-True (Test-Said (Invoke-Service RestoreKey) $sum) 'and the last key can s
 Assert-Unchanged 'unfinished record'
 Get-ChildItem "$bin.*" | Remove-Item # So that Undo can be compared with the start.
 Assert-ReaderSetup $ids
+
+Step 'New answering files over an earlier release, and back'
+$release="$root\release1\vm\switchboard"
+function Get-Release { (Get-ChildItem -Recurse -File "$root\release1" | ForEach-Object { "$($_.FullName) $((Get-FileHash -LiteralPath $_.FullName).Hash) $((Get-Acl -LiteralPath $_.FullName).Sddl)" }) -join "`n" }
+$wanted=Get-Release
+foreach ($leaf in $updated) { [IO.File]::WriteAllText("$release\$leaf",[IO.File]::ReadAllText("$work\earlier\$leaf")) }
+$first=Get-Release
+Assert-True ($first -cne $wanted) 'an earlier release is in place'
+Assert-True ((Invoke-Service Start -Fails) -match 'installed release bytes') 'this version will not start the earlier files'
+$null=Invoke-Service Stop
+$null=$answering | Enable-ScheduledTask
+foreach ($name in 'Update','RestoreUpdate','PaidKey') { Assert-True (Test-Said (Invoke-Service $name -Fails -Typed ('sk-or-v1-'+'a'*40)) 'Stop everyday answering first') "$name is refused while answering could start" }
+$null=Invoke-Service Stop
+Assert-Off
+[IO.File]::WriteAllText("$hermes\ESTOP",'synthetic stop')
+foreach ($name in 'Update','RestoreUpdate','PaidKey') { $null=Invoke-Service $name -Fails -Typed ('sk-or-v1-'+'a'*40) }
+Remove-Item -LiteralPath "$hermes\ESTOP"
+Assert-True (Test-Said (Invoke-Service RestoreUpdate -Fails) 'There is no earlier release') 'nothing to put back yet'
+[IO.File]::AppendAllText("$release\agents.mjs",'// unknown')
+Assert-True (Test-Said (Invoke-Service Update -Fails) 'Not a known release file') 'an unknown file is never replaced'
+[IO.File]::WriteAllText("$release\agents.mjs",[IO.File]::ReadAllText("$work\earlier\agents.mjs"))
+Assert-True ((Get-Release) -ceq $first) 'every refusal left the earlier release as it was'
+# A stop that appears after the first file has been swapped.
+$library2="$work\pc\scripts\switchboard-update.ps1"
+$whole=[IO.File]::ReadAllText($library2); $main=[IO.File]::ReadAllText($service)
+$bad=$whole.Replace('[IO.File]::Move($new,$path)','[IO.File]::Move($new,$path); if ($Check) { [IO.File]::WriteAllText("$env:LOCALAPPDATA\hermes\ESTOP","synthetic stop") }')
+[IO.File]::WriteAllText($library2,$bad)
+[IO.File]::WriteAllText($service,[regex]::Replace($main,"'switchboard-update.ps1'='[0-9A-F]{64}'","'switchboard-update.ps1'='$((Get-FileHash $library2).Hash)'"))
+Assert-True (Test-Said (Invoke-Service Update -Fails) 'The earlier files are back') 'a stop part-way undoes the update'
+[IO.File]::WriteAllText($library2,$whole); [IO.File]::WriteAllText($service,$main)
+Remove-Item -LiteralPath "$hermes\ESTOP"
+Assert-True ((Get-Release) -ceq $first) 'and leaves the earlier release whole'
+$null=Invoke-Service Update
+Assert-True ((Get-Release) -ceq $wanted) 'the update gives exactly what a new install gives'
+$null=Invoke-Service Update
+Assert-True ((Get-Release) -ceq $wanted) 'a second update changes nothing'
+Move-Item -LiteralPath "$release\agents.mjs" -Destination "$work\agents.cut" # As if the power went between the two renames.
+$null=Invoke-Service RestoreUpdate
+Assert-True ((Get-Release) -ceq $first) 'the way back works, even after a cut-off swap'
+$null=Invoke-Service Update
+Assert-True ((Get-Release) -ceq $wanted) 'and the update can be made again'
+
+Step 'The key for the paid answers'
+$paid="$profilePath\AppData\Local\switchboard\keys\openrouter.key"
+$null=Invoke-Service PaidKey -Fails -Typed 'not a key'
+Assert-True (!(Test-Path -LiteralPath $paid)) 'a wrong key keeps nothing'
+$said=Invoke-Service PaidKey -Typed ('sk-or-v1-'+'a'*40)
+Assert-True ([IO.File]::ReadAllText($paid) -ceq ('sk-or-v1-'+'a'*40) -and $said -notmatch 'sk-or-v1') 'the key is kept and never shown'
+$acl=Get-Acl -LiteralPath $paid
+$who=@($acl.GetAccessRules($true,$true,[Security.Principal.SecurityIdentifier]) | ForEach-Object { $_.IdentityReference.Value } | Sort-Object -Unique)
+Assert-True ($acl.GetOwner([Security.Principal.SecurityIdentifier]).Value -eq 'S-1-5-32-544' -and $account -in $who -and !@($who | Where-Object { $_ -notin 'S-1-5-18','S-1-5-32-544',$account }).Count) "only this account and Windows' administrators can open the key"
+$null=Invoke-Service PaidKey -Typed 'remove'
+Assert-True (!(Test-Path -LiteralPath $paid)) 'and it can be removed'
+Remove-Item -Recurse -LiteralPath "$root\earlier-release" # So that Undo can be compared with the start.
 
 Step 'Its own OpenClaw login, from a made-up gateway'
 [IO.File]::WriteAllText("$work\gateway.mjs",@'

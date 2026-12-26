@@ -101,7 +101,7 @@ export function createRecipes(source, launch = spawn, kill = spawnSync, reportCl
       [fileURLToPath(new URL('./hermes-cloud-ssh.mjs', import.meta.url))]]],
     ...['gemini', 'xai', 'anthropic'].map(provider => [provider, [path.join(env.ProgramFiles, 'nodejs/node.exe'),
       [fileURLToPath(new URL('./api-answer.mjs', import.meta.url)), provider,
-        path.join(env.LOCALAPPDATA, 'switchboard/keys', provider + '.key'), path.join(env.LOCALAPPDATA, 'switchboard/spend')]]]),
+        path.join(env.LOCALAPPDATA, 'switchboard/keys/openrouter.key'), path.join(env.LOCALAPPDATA, 'switchboard/spend')]]]),
   ])
   // The recipe set outlives a socket. A reconnect cannot clear unconfirmed cancellation.
   let cancelling = false

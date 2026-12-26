@@ -98,9 +98,9 @@ export const ANSWER_LABELS = Object.freeze({
   'hermes-cloud': '[Hermes Cloud, answered by gpt-6.2-sol on its own login, text only] ',
   codex: '[Codex, answered by the Hermes model, text only] ',
   'openclaw-local': '[OpenClaw Local, answered by OpenClaw Cloud, text only] ',
-  antigravity: '[Antigravity, answered by the Gemini API, text only] ',
-  'grok-bot': '[Grok Bot, answered by the xAI Grok API, text only] ',
-  'claude-cli': '[Claude, answered by the Anthropic API, text only] ',
+  antigravity: '[Antigravity, answered by Gemini through OpenRouter, text only] ',
+  'grok-bot': '[Grok Bot, answered by Grok through OpenRouter, text only] ',
+  'claude-cli': '[Claude, answered by Claude through OpenRouter, text only] ',
 })
 
 export function answerLabel(id) {

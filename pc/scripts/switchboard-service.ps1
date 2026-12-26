@@ -3,9 +3,11 @@
 # SignIn and Pair give the account its own Hermes and OpenClaw logins, so it never uses the owner's.
 # Undo puts the earlier release back. ClearHold sets aside the record of an answer whose end the gateway can't confirm.
 # NewKey replaces the key this PC answers with, and RestoreKey puts the last one back. Both need answering off.
+# Update swaps in this version's changed answering files, and RestoreUpdate puts the earlier ones back. PaidKey stores the
+# OpenRouter key for the three paid agents. They need answering off too.
 # Nothing here reads a key of the owner's or deletes a file.
 [CmdletBinding()]
-param([ValidateSet('Preview','Install','Start','Stop','Undo','ClearHold','SignIn','Pair','NewKey','RestoreKey','Answer')][string]$ServiceAction='Preview',
+param([ValidateSet('Preview','Install','Start','Stop','Undo','ClearHold','SignIn','Pair','NewKey','RestoreKey','Update','RestoreUpdate','PaidKey','Answer')][string]$ServiceAction='Preview',
     # NewKey only: a new file for the key's fingerprint, which merge-verifiers.mjs needs.
     [string]$Record)
 $ErrorActionPreference='Stop'
@@ -22,11 +24,12 @@ $LibraryPins=[ordered]@{
     'switchboard-standing.ps1'='649B8F03ACFC405E57542C5F498038FF9E5722B1D41A0D37AFA8B8E7F7B53161'
     # END LIBRARY PINS
 }
-# Loaded only to change the key.
+# Loaded only to change a key or the answering files.
 $KeyPins=[ordered]@{
     # BEGIN KEY PINS
     'switchboard-provision.ps1'='B3E83D1588E844B2DF930508B01EDD4D2D05A10FFFC774CAE89C1A1743C79880'
     'switchboard-key.ps1'='8F42FE78C2E2FE8EB32E444B41EEEEBE2C820B05A5EAB552C8A6A93AF7E6FB4C'
+    'switchboard-update.ps1'='88B655A6D39EE313026110E7D23B68516E5CC699ADAA47CF77BC4A27C976FD76'
     # END KEY PINS
 }
 $OpPin='09626037AF4AAA71703185447E111DC69761AA863E52EAAFC3E0B6238F9FD1F0'
@@ -44,16 +47,16 @@ $laterPins=@{
 }
 $SourcePins=[ordered]@{
     # BEGIN SOURCE PINS
-    'release1\vm\switchboard\agents.mjs'='FA6C058CA6E0B9C8E83787F92BADEAA213DB04C9B75566BD42995CD4C9F6F00B'
+    'release1\vm\switchboard\agents.mjs'='7C48D7DA05E4BC96A8BEA3B1D90067C956E2BCBBEA84F2F72AF1497D8CE4E141'
     'release1\vm\switchboard\pc-session.mjs'='06BA1F6A1A3B12BC9C077531A12A174FE482DBD0AF3AC777D8D31EDD2FA8ABD2'
-    'release1\vm\switchboard\pc-line.mjs'='A0D5B7B3BC46C9348E3213AA067328CD1C8CAA75BFF6FC0B6B97ADB05DB1E443'
+    'release1\vm\switchboard\pc-line.mjs'='410818ED62D959B5E6D5BAAE09926D87BA70BC2A38C83FBA472A714A5AC674B9'
     'release1\vm\switchboard\pc-pipe.mjs'='907C0468DB4CEF33B60D93077FA9561548E79BE98ED998072B94CF8F0D0F1A24'
     'release1\vm\switchboard\host.mjs'='7861778A25055A70B87EF5C7B42FF040EE4E00CCEA47E1ECD92D4B5A6666AC55'
     'release1\vm\switchboard\openclaw-answer.mjs'='CC18494C9C63D892137AC062635ABCDB0418D97492040A19CDDAD44C6C0610D0'
     'release1\vm\switchboard\hermes-answer.py'='E9A541AA6DFAA36B098B06664C1C7E0E81F878A3373AE6A2770C6FBBB8ABB455'
     'release1\vm\switchboard\hermes-cloud-ssh.mjs'='C5EF0146E1EF8693D6F2DC6A5D0EC9504CB1CAEC3BEA284E1E519BE6A3E25C3F'
     'release1\vm\switchboard\hermes-cloud-answer.py'='0739BF4CBD0FB9262CA9CECF79AACDCFB5A45CDBED916D6426F64253724E8241'
-    'release1\vm\switchboard\api-answer.mjs'='07099F7C8AD55418B1C9BE3E56478041FCA3FE2593B7D34A5064F3991044A742'
+    'release1\vm\switchboard\api-answer.mjs'='8382BA4CEB45209526BB486E7AC7D9D66BD7553E5DFA7808A7CBF3E167851287'
     'release1\vm\switchboard\pc-send.mjs'='C8E9AB00535F3709289F37D930DC97F64C9B162364C3CA06ECB9E6CE265E3205'
     'release1\vm\switchboard\trial-sender.mjs'='2555934C25ED1F04556A5145227FE952AB561F9FD7E76D6C8CBB2AEB5E3DBE4B'
     'release1\vm\switchboard\trial.mjs'='7723246461D21A9730D0391FA61A23A841CB68EBD83A362D01DE375CD14EFF4A'
@@ -503,6 +506,8 @@ if ($ServiceAction -eq 'Preview') {
     'SignIn: gives the account its own Hermes login. Pair: gives it its own OpenClaw login, which can only ask and stop its own questions.'
     'Start: turns everyday answering on. Stop: turns it off. Undo: stops, puts the earlier release back and disables the account.'
     'NewKey: with answering off, makes a new key for this PC in its own 1Password vault. RestoreKey puts the last one back.'
+    'Update: with answering off, swaps in the answering files that changed. RestoreUpdate puts the earlier ones back.'
+    'PaidKey: with answering off, stores the OpenRouter key for the paid agents, or removes it if you type remove.'
     'ClearHold: with answering off, sets aside the record of an answer whose end the gateway cannot confirm.'
     return
 }
@@ -523,7 +528,8 @@ try {
     $libraries=@{}
     $order=@($LibraryPins.Keys)
     foreach ($name in $order) { $libraries[$name]=$LibraryPins[$name] }
-    if ($ServiceAction -in 'NewKey','RestoreKey') { foreach ($name in $KeyPins.Keys) { $order+=$name; $libraries[$name]=$KeyPins[$name] } }
+    $changes='NewKey','RestoreKey','Update','RestoreUpdate','PaidKey'
+    if ($ServiceAction -in $changes) { foreach ($name in $KeyPins.Keys) { $order+=$name; $libraries[$name]=$KeyPins[$name] } }
     foreach ($name in $order) {
         $file="$PSScriptRoot\$name"
         $held+=[IO.File]::Open($file,'Open','Read','Read')
@@ -571,6 +577,19 @@ try {
             $kept=Set-StandingReader $new $ids $recordPath
             "The new key is in place and lasts $KeyDays days. Give the exchange $recordPath before Start. The last key is kept: $kept"
         }
+    }
+    elseif ($ServiceAction -in 'Update','RestoreUpdate') {
+        $config=Read-StandingConfig
+        Use-LaterRules
+        Update-StandingRelease $ids $config -Back:($ServiceAction -eq 'RestoreUpdate')
+        if ($ServiceAction -eq 'Update') { 'The new answering files are in place. Start will use them.' }
+        else { 'The earlier answering files are back. Start them with the earlier version of this script.' }
+    }
+    elseif ($ServiceAction -eq 'PaidKey') {
+        $config=Read-StandingConfig
+        Use-LaterRules
+        Write-Host 'Paste the OpenRouter key, then press Enter:'
+        Set-PaidKey $ids $config "$([Console]::In.ReadLine())".Trim()
     }
     elseif ($ServiceAction -eq 'ClearHold') { Clear-StandingHold }
     elseif ($ServiceAction -eq 'SignIn') { Add-StandingLogin 'hermes-signin.mjs' 'hermes\auth.json'; 'Hermes is signed in for this account.' }

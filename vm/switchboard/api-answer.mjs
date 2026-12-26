@@ -1,7 +1,8 @@
-// Stateless, text-only answer through a paid model API (Gemini for antigravity, xAI for grok-bot,
-// Anthropic for claude-cli).
+// Stateless, text-only answer through OpenRouter: Gemini for antigravity, Grok for grok-bot, Claude for claude-cli.
+// One key serves all three. Each request allows only hosts that neither store nor train on it, and the reply must
+// come from the named model. If no such host is free, the question fails: it never goes somewhere looser.
 // No tools are offered, nothing is stored, and a monthly call cap is reserved before every call.
-// Exit codes follow the host: 0 answered (one JSON line), 75 limited (cap reached or 429),
+// Exit codes follow the host: 0 answered (one JSON line), 75 limited (cap reached, 402 or 429),
 // 77 signed out (no key yet, or the key is refused), anything else failed.
 import { mkdirSync, openSync, closeSync, readFileSync, writeFileSync, renameSync, unlinkSync } from 'node:fs'
 import { join } from 'node:path'
@@ -21,13 +22,12 @@ const INSTRUCTIONS = [
 // checked on 24 Dec 2026 (Gemini 3.8 Flash US$1.50/US$7.50 per million tokens from 1 Jan 2027,
 // Grok 4.3 US$1.25/US$2.50). The worst case is the full 4 KB input, plus 1,000 output tokens
 // counted twice to allow for reasoning tokens. Confirm the model names and prices when the key is made.
+// OpenRouter adds no markup to these prices; its fee is on top-ups. `price` refuses a dearer host.
 export const PROVIDERS = Object.freeze({
-  gemini: Object.freeze({ model: 'gemini-3.8-flash', monthlyCalls: 500 }),
-  xai: Object.freeze({ model: 'grok-4.3', monthlyCalls: 800 }),
-  // Sonnet 5.6 at US$2/US$10 per million tokens (claude.com/pricing, 24 Dec 2026). Its thinking can't
-  // be turned off, so effort is set to low and thinking shares the 1,000-token output limit. Worst case
-  // is 4,096 input tokens plus 1,000 output tokens, about US$0.0182 a call, so 540 calls stay under US$10.
-  anthropic: Object.freeze({ model: 'claude-sonnet-5-6', monthlyCalls: 540 }),
+  gemini: Object.freeze({ model: 'google/gemini-3.8-flash', monthlyCalls: 500, price: { prompt: 1.5, completion: 7.5 } }),
+  xai: Object.freeze({ model: 'x-ai/grok-4.3', monthlyCalls: 800, price: { prompt: 1.25, completion: 2.5 } }),
+  // Thinking can't be turned off, so effort is low and it shares the 1,000-token output limit: about US$0.0182 a call.
+  anthropic: Object.freeze({ model: 'anthropic/claude-sonnet-5.6', monthlyCalls: 540, price: { prompt: 2, completion: 10 }, effort: 'low' }),
 })
 
 export class Exit extends Error {
@@ -35,65 +35,28 @@ export class Exit extends Error {
 }
 
 function request(provider, key, text) {
-  const { model } = PROVIDERS[provider]
-  if (provider === 'gemini') {
-    return {
-      url: `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`,
-      headers: { 'content-type': 'application/json', 'x-goog-api-key': key },
-      body: {
-        systemInstruction: { parts: [{ text: INSTRUCTIONS }] },
-        contents: [{ role: 'user', parts: [{ text }] }],
-        generationConfig: { maxOutputTokens: MAX_OUTPUT_TOKENS, candidateCount: 1 },
-      },
-    }
-  }
-  if (provider === 'anthropic') {
-    return {
-      url: 'https://api.anthropic.com/v1/messages',
-      headers: { 'content-type': 'application/json', 'x-api-key': key, 'anthropic-version': '2023-06-01' },
-      body: {
-        model,
-        system: INSTRUCTIONS,
-        messages: [{ role: 'user', content: text }],
-        max_tokens: MAX_OUTPUT_TOKENS,
-        output_config: { effort: 'low' },
-        stream: false,
-      },
-    }
-  }
+  const { model, price, effort } = PROVIDERS[provider]
   return {
-    url: 'https://api.x.ai/v1/chat/completions',
+    url: 'https://openrouter.ai/api/v1/chat/completions',
     headers: { 'content-type': 'application/json', authorization: `Bearer ${key}` },
     body: {
       model,
       messages: [{ role: 'system', content: INSTRUCTIONS }, { role: 'user', content: text }],
       max_tokens: MAX_OUTPUT_TOKENS,
-      n: 1,
+      ...(effort && { reasoning: { effort } }),
+      provider: { zdr: true, data_collection: 'deny', max_price: price },
       stream: false,
     },
   }
 }
 
 function extract(provider, data) {
-  if (provider === 'gemini') {
-    const parts = data?.candidates?.[0]?.content?.parts
-    if (!Array.isArray(parts) || parts.some(p => !p || typeof p.text !== 'string' || Object.keys(p).some(k => k !== 'text' && k !== 'thought' && k !== 'thoughtSignature'))) {
-      throw new Exit(1, 'unexpected reply')
-    }
-    return parts.filter(p => !p.thought).map(p => p.text).join('')
-  }
-  if (provider === 'anthropic') {
-    // Thinking blocks (empty by default) are skipped. Any other non-text block, a tool use or a refusal fails.
-    const blocks = data?.content
-    const thinking = b => b?.type === 'thinking' || b?.type === 'redacted_thinking'
-    if (data?.type !== 'message' || data?.stop_reason === 'tool_use' || data?.stop_reason === 'refusal' || !Array.isArray(blocks)
-      || blocks.some(b => !thinking(b) && (!b || b.type !== 'text' || typeof b.text !== 'string'))) {
-      throw new Exit(1, 'unexpected reply')
-    }
-    return blocks.filter(b => !thinking(b)).map(b => b.text).join('')
-  }
-  const message = data?.choices?.[0]?.message
-  if (!message || typeof message.content !== 'string' || !(message.tool_calls == null || (Array.isArray(message.tool_calls) && message.tool_calls.length === 0)) || message.function_call != null) {
+  const { model } = PROVIDERS[provider]
+  const choice = data?.choices?.[0], message = choice?.message
+  // OpenRouter may add a date to the name. Anything else means another model answered.
+  const named = typeof data?.model === 'string' && (data.model === model || /^-\d{8}$/.test(data.model.slice(model.length)) && data.model.startsWith(model))
+  if (!named || data.error || !choice || choice.error || choice.finish_reason === 'content_filter' || typeof message?.content !== 'string' || message.refusal ||
+      !(message.tool_calls == null || (Array.isArray(message.tool_calls) && message.tool_calls.length === 0)) || message.function_call != null) {
     throw new Exit(1, 'unexpected reply')
   }
   return message.content
@@ -139,7 +102,7 @@ export async function answer({ provider, keyFile, ledgerDir, text, fetchImpl = f
   try {
     response = await fetchImpl(url, { method: 'POST', headers, body: JSON.stringify(body), redirect: 'error', signal: AbortSignal.timeout(60_000) })
   } catch { throw new Exit(1, 'network') }
-  if (response.status === 429) throw new Exit(75, 'provider limit')
+  if (response.status === 402 || response.status === 429) throw new Exit(75, 'provider limit')
   if (response.status === 401 || response.status === 403) throw new Exit(77, 'key refused')
   if (!response.ok) throw new Exit(1, 'provider error')
   let data
