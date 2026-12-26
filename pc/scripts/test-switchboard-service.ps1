@@ -648,7 +648,9 @@ public static class Window {
 function Wait-Screen([string]$Text) { foreach ($n in 1..100) { $screen=[Window]::Read(); if (($screen -replace '\s','').Contains(($Text -replace '\s',''))) { return $screen }; Start-Sleep -Milliseconds 200 }; throw "Not on the screen: $Text. $($screen.Trim())" }
 try {
     [Window]::Join($Id)
-    foreach ($step in @(Get-Content -Raw 'C:\switchboard-test\talk.json' | ConvertFrom-Json)) {
+    # Windows PowerShell passes a JSON list on as one object, so it is unpacked first.
+    $steps=Get-Content -Raw 'C:\switchboard-test\talk.json' | ConvertFrom-Json
+    foreach ($step in $steps) {
         $said=Wait-Screen $step.wait
         if ($step.type) { [Window]::Type("$($step.type)`r") }
     }
