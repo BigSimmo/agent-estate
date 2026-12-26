@@ -114,10 +114,10 @@ export function createHost({
     let child
     try { child = start(agent) } catch { return refuse('did not start') }
     // The exchange stores 'host unavailable' for a run that started and then failed.
-    const failed = () => finish('unresolved', spawnedAt === undefined ? 'did not start' : 'host unavailable')
+    const failed = exit => finish('unresolved', spawnedAt === undefined ? 'did not start' : 'host unavailable', undefined, exit)
     const began = last
     let output = '', inputFailed = false, spawnedAt
-    function finish(status, reason, answer) {
+    function finish(status, reason, answer, exit) {
       if (!active.delete(id)) return
       if (child.pid && child.exitCode === null && child.signalCode === null) {
         terminate(child, agent)
@@ -125,7 +125,7 @@ export function createHost({
       report(status === 'answered' ? { id, status, text: answer } : { id, status, reason })
       const elapsed = Math.max(0, clock() - began)
       record({
-        ...base, status, reason: reason ?? undefined, elapsed_ms: Number.isFinite(elapsed) ? elapsed : undefined,
+        ...base, status, reason: reason ?? undefined, exit: Number.isInteger(exit) ? exit : undefined, elapsed_ms: Number.isFinite(elapsed) ? elapsed : undefined,
         spawned_ms: spawnedAt, ...(status === 'answered' ? { answered_ms: elapsed, answer_chars: answer.length } : {}),
       })
     }
@@ -149,7 +149,7 @@ export function createHost({
     child.once('close', code => {
       if (!poll() || !active.has(id)) return
       if (code === 75 || code === 77) return finish('unresolved', code === 75 ? 'limited' : 'signed out')
-      if (code !== 0 || inputFailed) return failed()
+      if (code !== 0 || inputFailed) return failed(code)
       let result
       try { result = JSON.parse(output) } catch { return failed() }
       if (!Array.isArray(result?.tools) || result.tools.length || typeof result.text !== 'string' ||

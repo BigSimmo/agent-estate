@@ -164,13 +164,13 @@ foreach ($name in 'isolation','store','owner','release','trial-tasks','desktop-t
 }
 # The files that an update changes, as two made-up earlier releases. Neither has the Antigravity files.
 $added='agy-answer.mjs','agy-signin.mjs'
-$earlierSets=[ordered]@{'earlier-release-grok'=@('agents.mjs','pc-line.mjs');'earlier-release'=@('agents.mjs','hermes-answer.py','hermes-signin.mjs','pc-line.mjs')}
+$earlierSets=[ordered]@{'earlier-release-grok'=@('agents.mjs','hermes-answer.py','host.mjs','pc-line.mjs');'earlier-release'=@('agents.mjs','hermes-answer.py','hermes-signin.mjs','host.mjs','pc-line.mjs')}
 $text2=[IO.File]::ReadAllText("$work\pc\scripts\switchboard-update.ps1")
 $start=0
 foreach ($set in $earlierSets.Keys) {
     $null=New-Item -ItemType Directory -Force "$work\$set"
     $start=$text2.IndexOf("'$set'=@{",$start)
-    foreach ($leaf in 'agents.mjs','hermes-answer.py','hermes-signin.mjs','pc-line.mjs') {
+    foreach ($leaf in 'agents.mjs','hermes-answer.py','hermes-signin.mjs','host.mjs','pc-line.mjs') {
         $extra=if ($leaf -in $earlierSets[$set]) { "`n$(if ($leaf -like '*.py') { '#' } else { '//' }) $set`n" }
         [IO.File]::WriteAllText("$work\$set\$leaf",[IO.File]::ReadAllText("$work\vm\switchboard\$leaf") + $extra)
         $at=$text2.IndexOf("'release1\vm\switchboard\$leaf'='",$start) + "'release1\vm\switchboard\$leaf'='".Length
