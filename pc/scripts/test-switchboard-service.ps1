@@ -152,7 +152,16 @@ foreach ($name in 'isolation','store','owner','release','trial-tasks','desktop-t
     $file="switchboard-$name.ps1"
     $text=[regex]::Replace($text,"'$file'='[0-9A-F]{64}'","'$file'='$((Get-FileHash -LiteralPath "$work\pc\scripts\$file").Hash)'")
 }
-foreach ($file in 'switchboard-provision.ps1','switchboard-key.ps1') {
+# The four files that an update changes, as made-up earlier ones.
+$updated='agents.mjs','hermes-answer.py','hermes-signin.mjs','pc-line.mjs'
+$null=New-Item -ItemType Directory -Force "$work\earlier"
+$text2=[IO.File]::ReadAllText("$work\pc\scripts\switchboard-update.ps1")
+foreach ($leaf in $updated) {
+    [IO.File]::WriteAllText("$work\earlier\$leaf",[IO.File]::ReadAllText("$work\vm\switchboard\$leaf") + "`n$(if ($leaf -like '*.py') { '#' } else { '//' }) earlier`n")
+    $text2=[regex]::Replace($text2,"'release1\\vm\\switchboard\\$leaf'='[0-9A-F]{64}'","'release1\vm\switchboard\$leaf'='$((Get-FileHash "$work\earlier\$leaf").Hash)'")
+}
+[IO.File]::WriteAllText("$work\pc\scripts\switchboard-update.ps1",$text2)
+foreach ($file in 'switchboard-provision.ps1','switchboard-key.ps1','switchboard-update.ps1') {
     $text=[regex]::Replace($text,"'$file'='[0-9A-F]{64}'","'$file'='$((Get-FileHash -LiteralPath "$work\pc\scripts\$file").Hash)'")
 }
 $text=$text.Replace('09626037AF4AAA71703185447E111DC69761AA863E52EAAFC3E0B6238F9FD1F0',$harmless)
@@ -227,6 +236,7 @@ Wait-Until { (Get-Seen).hermesRun } 'Hermes finished' 100
 $run=(Get-Seen).hermesRun
 Step ($run | ConvertTo-Json -Compress)
 Assert-True ($run.answer -ceq 'Synthetic answer.' -and $run.renewed) 'the real Hermes copy answered as this account, and renewed and kept its own login'
+Assert-True ($run.grok.answer -ceq 'Synthetic answer.' -and $run.grok.renewed -and $run.grok.apart -and "$($run.grok.model)" -ceq 'grok-4.6' -and "$($run.grok.stored)" -ceq 'False' -and @($run.grok.sent | ForEach-Object { $_ }) -notcontains 'tools') 'and answered as Grok on a separate login, with no tools and nothing kept'
 Assert-True ($view.hermes -eq $false -and $view.openclaw -eq $false) 'clear while no stop is set'
 $tasks=@{}
 foreach ($name in $TrialNames) { $tasks[$name]=(Get-ScheduledTask -TaskPath '\' -TaskName $name).State }
@@ -395,6 +405,83 @@ Assert-Unchanged 'unfinished record'
 Get-ChildItem "$bin.*" | Remove-Item # So that Undo can be compared with the start.
 Assert-ReaderSetup $ids
 
+Step 'New answering files over an earlier release, and back'
+$release="$root\release1\vm\switchboard"
+function Get-Release { (Get-ChildItem -Recurse -File "$root\release1" | ForEach-Object { "$($_.FullName) $((Get-FileHash -LiteralPath $_.FullName).Hash) $((Get-Acl -LiteralPath $_.FullName).Sddl)" }) -join "`n" }
+$wanted=Get-Release
+foreach ($leaf in $updated) { [IO.File]::WriteAllText("$release\$leaf",[IO.File]::ReadAllText("$work\earlier\$leaf")) }
+$first=Get-Release
+Assert-True ($first -cne $wanted) 'an earlier release is in place'
+Assert-True ((Invoke-Service Start -Fails) -match 'installed release bytes') 'this version will not start the earlier files'
+$null=Invoke-Service Stop
+$null=$answering | Enable-ScheduledTask
+foreach ($name in 'Update','RestoreUpdate') { Assert-True (Test-Said (Invoke-Service $name -Fails) 'Stop everyday answering first') "$name is refused while answering could start" }
+$null=Invoke-Service Stop
+Assert-Off
+[IO.File]::WriteAllText("$hermes\ESTOP",'synthetic stop')
+foreach ($name in 'Update','RestoreUpdate') { $null=Invoke-Service $name -Fails }
+Remove-Item -LiteralPath "$hermes\ESTOP"
+Assert-True (Test-Said (Invoke-Service RestoreUpdate -Fails) 'There is no earlier release') 'nothing to put back yet'
+[IO.File]::AppendAllText("$release\agents.mjs",'// unknown')
+Assert-True (Test-Said (Invoke-Service Update -Fails) 'Not a known release file') 'an unknown file is never replaced'
+[IO.File]::WriteAllText("$release\agents.mjs",[IO.File]::ReadAllText("$work\earlier\agents.mjs"))
+Assert-True ((Get-Release) -ceq $first) 'every refusal left the earlier release as it was'
+# A stop that appears after the first file has been swapped.
+$library2="$work\pc\scripts\switchboard-update.ps1"
+$whole=[IO.File]::ReadAllText($library2); $main=[IO.File]::ReadAllText($service)
+$bad=$whole.Replace('[IO.File]::Move($new,$path)','[IO.File]::Move($new,$path); if ($Check) { [IO.File]::WriteAllText("$env:LOCALAPPDATA\hermes\ESTOP","synthetic stop") }')
+function Use-Library([string]$Text) {
+    [IO.File]::WriteAllText($library2,$Text)
+    [IO.File]::WriteAllText($service,[regex]::Replace($main,"'switchboard-update.ps1'='[0-9A-F]{64}'","'switchboard-update.ps1'='$((Get-FileHash $library2).Hash)'"))
+}
+Use-Library $bad
+Assert-True (Test-Said (Invoke-Service Update -Fails) 'The earlier files are in place') 'a stop part-way undoes the update'
+Remove-Item -LiteralPath "$hermes\ESTOP"
+Assert-True ((Get-Release) -ceq $first) 'and leaves the earlier release whole'
+Use-Library $whole
+# A power cut while the first backup is written, then a clean run.
+Remove-Item -Recurse -LiteralPath "$root\earlier-release"
+Use-Library ($whole.Replace('            Assert-SessionReleaseObject $part $acl $EarlierSourcePins[$name]','            [IO.File]::WriteAllText($part,"cut"); [Environment]::Exit(9)'))
+$null=Invoke-Service Update -Fails
+Assert-True (@(Get-ChildItem "$root\earlier-release\*.part-*").Count -eq 1 -and (Get-Release) -ceq $first) 'a cut-off backup changed nothing'
+Use-Library $whole
+$null=Invoke-Service Update
+Assert-True ((Get-Release) -ceq $wanted) 'the update gives exactly what a new install gives'
+$null=Invoke-Service Update
+Assert-True ((Get-Release) -ceq $wanted) 'a second update changes nothing'
+# A stop part-way through going back, and one during the very last swap of an update.
+Use-Library $bad
+Assert-True (Test-Said (Invoke-Service RestoreUpdate -Fails) 'The earlier files are in place') 'a stop while going back is reported'
+Remove-Item -LiteralPath "$hermes\ESTOP"
+Assert-True ((Get-Release) -ceq $first) 'and still leaves one whole release'
+$count='$script:swaps++; if ($Check -and $script:swaps -eq 4)'
+Use-Library ($bad.Replace('if ($Check) { [IO.File]::WriteAllText',"$count { [IO.File]::WriteAllText"))
+Assert-True (Test-Said (Invoke-Service Update -Fails) 'The new files are in place') 'a stop during the last swap is reported'
+Remove-Item -LiteralPath "$hermes\ESTOP"
+Assert-True ((Get-Release) -ceq $wanted) 'with the new release whole'
+Use-Library $whole
+# The stop files are the ones the service watches, whatever this window's own settings say.
+[IO.File]::WriteAllText("$hermes\ESTOP",'synthetic stop')
+$env:HERMES_ESTOP_PATH="$work\no-such-stop"
+$null=Invoke-Service RestoreUpdate -Fails
+$env:HERMES_ESTOP_PATH=$null
+Remove-Item -LiteralPath "$hermes\ESTOP"
+Assert-True ((Get-Release) -ceq $wanted) 'another stop path in the window is ignored'
+Move-Item -LiteralPath "$release\agents.mjs" -Destination "$work\agents.cut" # As if the power went between the two renames.
+$null=Invoke-Service RestoreUpdate
+Assert-True ((Get-Release) -ceq $first) 'the way back works, even after a cut-off swap'
+$null=Invoke-Service Update
+Assert-True ((Get-Release) -ceq $wanted) 'and the update can be made again'
+
+Remove-Item -Recurse -LiteralPath "$root\earlier-release" # So that Undo can be compared with the start.
+
+Step 'A Grok login that is already there is never replaced'
+$grokLogin="$profilePath\AppData\Local\hermes-grok\auth.json"
+$null=New-Item -ItemType Directory -Force (Split-Path $grokLogin)
+[IO.File]::WriteAllText($grokLogin,'synthetic')
+Assert-True (Test-Said (Invoke-Service GrokSignIn -Fails) 'No login was made') 'a second Grok sign-in is refused'
+Assert-True ([IO.File]::ReadAllText($grokLogin) -ceq 'synthetic') 'and the first login is untouched'
+
 Step 'Its own OpenClaw login, from a made-up gateway'
 [IO.File]::WriteAllText("$work\gateway.mjs",@'
 import { startGateway } from './vm/switchboard/test-gateway.mjs'
@@ -456,6 +543,7 @@ Invoke-Service Start | Write-Host
 $undone=Invoke-Service Undo
 Write-Host $undone
 Assert-True ($undone -match "openclaw devices remove $id") 'undo names the login that is left to cancel'
+Assert-True ($undone -match 'its own Grok login') 'and the Grok one'
 $after=(Get-ChildItem -Recurse $root | ForEach-Object { "$($_.FullName) $((Get-Acl -LiteralPath $_.FullName).Sddl)" }) -join "`n"
 Assert-True ($after -ceq $before) 'the earlier release is back exactly as it was'
 Assert-True (!(Get-LocalUser SwitchboardHost).Enabled) 'the account is disabled'

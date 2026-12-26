@@ -3,9 +3,11 @@
 # SignIn and Pair give the account its own Hermes and OpenClaw logins, so it never uses the owner's.
 # Undo puts the earlier release back. ClearHold sets aside the record of an answer whose end the gateway can't confirm.
 # NewKey replaces the key this PC answers with, and RestoreKey puts the last one back. Both need answering off.
+# Update swaps in this version's changed answering files, and RestoreUpdate puts the earlier ones back. Both need answering off.
+# GrokSignIn gives the account its own Grok login, so Grok Bot answers on the owner's Grok plan.
 # Nothing here reads a key of the owner's or deletes a file.
 [CmdletBinding()]
-param([ValidateSet('Preview','Install','Start','Stop','Undo','ClearHold','SignIn','Pair','NewKey','RestoreKey','Answer')][string]$ServiceAction='Preview',
+param([ValidateSet('Preview','Install','Start','Stop','Undo','ClearHold','SignIn','Pair','NewKey','RestoreKey','Update','RestoreUpdate','GrokSignIn','Answer')][string]$ServiceAction='Preview',
     # NewKey only: a new file for the key's fingerprint, which merge-verifiers.mjs needs.
     [string]$Record)
 $ErrorActionPreference='Stop'
@@ -22,11 +24,12 @@ $LibraryPins=[ordered]@{
     'switchboard-standing.ps1'='649B8F03ACFC405E57542C5F498038FF9E5722B1D41A0D37AFA8B8E7F7B53161'
     # END LIBRARY PINS
 }
-# Loaded only to change the key.
+# Loaded only to change a key or the answering files.
 $KeyPins=[ordered]@{
     # BEGIN KEY PINS
     'switchboard-provision.ps1'='B3E83D1588E844B2DF930508B01EDD4D2D05A10FFFC774CAE89C1A1743C79880'
     'switchboard-key.ps1'='8F42FE78C2E2FE8EB32E444B41EEEEBE2C820B05A5EAB552C8A6A93AF7E6FB4C'
+    'switchboard-update.ps1'='89ED3610DDC15BAA2AAAF1CD90212993474496E92DD3958230DCB47F9D854460'
     # END KEY PINS
 }
 $OpPin='09626037AF4AAA71703185447E111DC69761AA863E52EAAFC3E0B6238F9FD1F0'
@@ -44,13 +47,13 @@ $laterPins=@{
 }
 $SourcePins=[ordered]@{
     # BEGIN SOURCE PINS
-    'release1\vm\switchboard\agents.mjs'='FA6C058CA6E0B9C8E83787F92BADEAA213DB04C9B75566BD42995CD4C9F6F00B'
+    'release1\vm\switchboard\agents.mjs'='F102084F8ABE4E3B0A7F549F8F9ED048BA588FDFB4C05BEB83C43D037241BD27'
     'release1\vm\switchboard\pc-session.mjs'='06BA1F6A1A3B12BC9C077531A12A174FE482DBD0AF3AC777D8D31EDD2FA8ABD2'
-    'release1\vm\switchboard\pc-line.mjs'='A0D5B7B3BC46C9348E3213AA067328CD1C8CAA75BFF6FC0B6B97ADB05DB1E443'
+    'release1\vm\switchboard\pc-line.mjs'='25959AA4F1D0717E648012BC50FB4A108B15868939149B8CA7C622F0F0221595'
     'release1\vm\switchboard\pc-pipe.mjs'='907C0468DB4CEF33B60D93077FA9561548E79BE98ED998072B94CF8F0D0F1A24'
     'release1\vm\switchboard\host.mjs'='7861778A25055A70B87EF5C7B42FF040EE4E00CCEA47E1ECD92D4B5A6666AC55'
     'release1\vm\switchboard\openclaw-answer.mjs'='CC18494C9C63D892137AC062635ABCDB0418D97492040A19CDDAD44C6C0610D0'
-    'release1\vm\switchboard\hermes-answer.py'='E9A541AA6DFAA36B098B06664C1C7E0E81F878A3373AE6A2770C6FBBB8ABB455'
+    'release1\vm\switchboard\hermes-answer.py'='520B57737CC5BD9CB8D7378EAA05E6F2324B64D2AF8037A10D44C3F07021B583'
     'release1\vm\switchboard\hermes-cloud-ssh.mjs'='C5EF0146E1EF8693D6F2DC6A5D0EC9504CB1CAEC3BEA284E1E519BE6A3E25C3F'
     'release1\vm\switchboard\hermes-cloud-answer.py'='0739BF4CBD0FB9262CA9CECF79AACDCFB5A45CDBED916D6426F64253724E8241'
     'release1\vm\switchboard\api-answer.mjs'='07099F7C8AD55418B1C9BE3E56478041FCA3FE2593B7D34A5064F3991044A742'
@@ -61,7 +64,7 @@ $SourcePins=[ordered]@{
     'release1\pc\worker\vendor\sensitive-patterns.json'='DB7BA99793BFDE18262912D8CC696CACA51942668217FA1961C85DE26F44F2D5'
     'release1\vm\switchboard\openclaw-line.mjs'='5D3205ADE298CEFC78D9BF4879555DFC5082C8113BCD29339A47055B6624F0FD'
     'release1\vm\switchboard\openclaw-pair.mjs'='49F173C111EB1E8016462BBE84320BEE618E3817F53D1A63BDE905475A805ED9'
-    'release1\vm\switchboard\hermes-signin.mjs'='89E29A600A86C1E52D880D33E1998591383134378D4F0998DC5E282A7D4322FC'
+    'release1\vm\switchboard\hermes-signin.mjs'='1EC6C726FD81C8DFA66B4AD3B7386B2DC749658D4D4522FA43A529BB223DECBE'
     # END SOURCE PINS
 }
 $ProgramPins=@{
@@ -323,7 +326,7 @@ function Assert-StandingHermes([string]$Sid) {
 
 # Runs one reviewed file from the installed release and gives the account the login that it writes. The account's own
 # programs are never run as administrator. The login goes only into the account's profile.
-function Add-StandingLogin([string]$Script,[string]$Name,[string]$Text) {
+function Add-StandingLogin([string]$Script,[string]$Name,[string]$Text,[string[]]$More=@()) {
     $config=Read-StandingConfig
     $release="$TrialRoot\release1\vm\switchboard"
     foreach ($file in $SourcePins.Keys) { Assert-SessionReleaseObject "$TrialRoot\$file" (New-SessionReleaseAcl (@(Get-TrialSids) + $config.account)) $SourcePins[$file] }
@@ -333,7 +336,7 @@ function Add-StandingLogin([string]$Script,[string]$Name,[string]$Text) {
     $null=New-Item -ItemType Directory -Force -Path $folder
     Assert-TrialPath $folder
     Invoke-StandingIcacls @($folder,'/setowner','*S-1-5-32-544')
-    if ($Text) { $Text | & $ProbeNode --no-addons "$release\$Script" $file } else { & $ProbeNode --no-addons "$release\$Script" $file }
+    if ($Text) { $Text | & $ProbeNode --no-addons "$release\$Script" $file } else { & $ProbeNode --no-addons "$release\$Script" $file @More }
     if ($LASTEXITCODE) { throw 'No login was made' }
     Invoke-StandingIcacls @($file,'/reset')
     Invoke-StandingIcacls @($file,'/setowner','*S-1-5-32-544')
@@ -343,6 +346,7 @@ function Add-StandingLogin([string]$Script,[string]$Name,[string]$Text) {
 function Get-StandingLoginNotes([string]$Sid) {
     $local="$(Get-StandingProfile $Sid)\AppData\Local"
     if (Test-Path -LiteralPath "$local\hermes\auth.json") { 'Hermes: this service has its own ChatGPT login. To cancel it, sign that device out in ChatGPT''s security settings.' }
+    if (Test-Path -LiteralPath "$local\hermes-grok\auth.json") { 'Grok: this service has its own Grok login. To cancel it, remove Hermes or Grok CLI from the connected apps in your xAI account.' }
     if (Test-Path -LiteralPath "$local\switchboard\openclaw-device.json") {
         "OpenClaw: to cancel this service's login, run this at the gateway: openclaw devices remove $(([IO.File]::ReadAllText("$local\switchboard\openclaw-device.json") | ConvertFrom-Json).id)"
     }
@@ -503,6 +507,8 @@ if ($ServiceAction -eq 'Preview') {
     'SignIn: gives the account its own Hermes login. Pair: gives it its own OpenClaw login, which can only ask and stop its own questions.'
     'Start: turns everyday answering on. Stop: turns it off. Undo: stops, puts the earlier release back and disables the account.'
     'NewKey: with answering off, makes a new key for this PC in its own 1Password vault. RestoreKey puts the last one back.'
+    'Update: with answering off, swaps in the answering files that changed. RestoreUpdate puts the earlier ones back.'
+    'GrokSignIn: gives the account its own Grok login, for Grok Bot''s answers on your Grok plan. It needs no key.'
     'ClearHold: with answering off, sets aside the record of an answer whose end the gateway cannot confirm.'
     return
 }
@@ -523,7 +529,8 @@ try {
     $libraries=@{}
     $order=@($LibraryPins.Keys)
     foreach ($name in $order) { $libraries[$name]=$LibraryPins[$name] }
-    if ($ServiceAction -in 'NewKey','RestoreKey') { foreach ($name in $KeyPins.Keys) { $order+=$name; $libraries[$name]=$KeyPins[$name] } }
+    $changes='NewKey','RestoreKey','Update','RestoreUpdate'
+    if ($ServiceAction -in $changes) { foreach ($name in $KeyPins.Keys) { $order+=$name; $libraries[$name]=$KeyPins[$name] } }
     foreach ($name in $order) {
         $file="$PSScriptRoot\$name"
         $held+=[IO.File]::Open($file,'Open','Read','Read')
@@ -541,6 +548,13 @@ try {
     Assert-ReaderAdmin
     $ids=@(Get-TrialSids)
     $me=[Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+    if ($ServiceAction -in $changes) {
+        # The same stop and pause files that the installed service watches, even if this window belongs to another administrator.
+        $config=Read-StandingConfig
+        if ($me -cne $config.owner) { throw 'Only the owner changes the standing host' }
+        $env:HERMES_ESTOP_PATH=$config.estop
+        $env:HERMES_AGENT_PAUSE_DIR=$config.pauses
+    }
     if ($ServiceAction -eq 'Install') { Install-StandingService $ids $me; 'Installed. Everyday answering is off.' }
     elseif ($ServiceAction -eq 'Start') {
         $config=Read-StandingConfig
@@ -550,7 +564,6 @@ try {
         'Everyday answering is on.'
     }
     elseif ($ServiceAction -in 'NewKey','RestoreKey') {
-        $null=Read-StandingConfig
         Add-Type -AssemblyName System.Security,System.Web.Extensions -ErrorAction Stop
         Use-LaterRules
         Assert-KeyStep $ids
@@ -572,8 +585,15 @@ try {
             "The new key is in place and lasts $KeyDays days. Give the exchange $recordPath before Start. The last key is kept: $kept"
         }
     }
+    elseif ($ServiceAction -in 'Update','RestoreUpdate') {
+        Use-LaterRules
+        Update-StandingRelease $ids $config -Back:($ServiceAction -eq 'RestoreUpdate')
+        if ($ServiceAction -eq 'Update') { 'The new answering files are in place. Start will use them.' }
+        else { 'The earlier answering files are back. Start them with the earlier version of this script.' }
+    }
     elseif ($ServiceAction -eq 'ClearHold') { Clear-StandingHold }
     elseif ($ServiceAction -eq 'SignIn') { Add-StandingLogin 'hermes-signin.mjs' 'hermes\auth.json'; 'Hermes is signed in for this account.' }
+    elseif ($ServiceAction -eq 'GrokSignIn') { Add-StandingLogin 'hermes-signin.mjs' 'hermes-grok\auth.json' -More 'grok'; 'Grok is signed in for this account.' }
     elseif ($ServiceAction -eq 'Pair') {
         # From "openclaw qr --limited --setup-code-only" at the gateway. It works once, for ten minutes.
         Write-Host 'Paste the one-time OpenClaw code, then press Enter:'

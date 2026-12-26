@@ -1,5 +1,5 @@
-"""Practice run of the installed Hermes copy: its real code, a made-up login that is about to run out, and a local
-stand-in for OpenAI. Run by test-switchboard-service.ps1 as the answering account, with the copied Python.
+"""Practice run of the installed Hermes copy: its real code, made-up logins that are about to run out, and a local
+stand-in for OpenAI and xAI. Run by test-switchboard-service.ps1 as the answering account, with the copied Python.
 
 usage: python hermes-login-check.py <hermes-answer.py>. Prints one line of JSON.
 """
@@ -24,6 +24,7 @@ def token(seconds, tag):
 
 FRESH = token(864_000, "new")
 seen = []
+grok_sent = []
 
 
 class StandIn(BaseHTTPRequestHandler):
@@ -31,7 +32,9 @@ class StandIn(BaseHTTPRequestHandler):
         pass
 
     def do_POST(self):
-        self.rfile.read(int(self.headers.get("content-length", 0)))
+        sent = self.rfile.read(int(self.headers.get("content-length", 0)))
+        if self.path == "/grok/responses":
+            grok_sent.append(json.loads(sent))
         seen.append((self.path, self.headers.get("authorization") == f"Bearer {FRESH}"))
         if self.path == "/token":
             kind, body = "application/json", json.dumps({"access_token": FRESH, "refresh_token": "second"})
@@ -57,6 +60,12 @@ login = local / "hermes" / "auth.json"
 login.parent.mkdir()
 login.write_text(json.dumps({"version": 1, "active_provider": "openai-codex", "providers": {"openai-codex": {
     "tokens": {"access_token": token(30, "old"), "refresh_token": "first"}, "auth_mode": "chatgpt"}}}))
+# Both are written first, because answering turns file changes off for good.
+grok_login = local / "hermes-grok" / "auth.json"
+grok_login.parent.mkdir()
+grok_login.write_text(json.dumps({"version": 1, "active_provider": "xai-oauth", "providers": {"xai-oauth": {
+    "tokens": {"access_token": token(30, "old"), "refresh_token": "first", "token_type": "Bearer"},
+    "auth_mode": "oauth_device_code", "discovery": {"token_endpoint": f"{url}/token"}}}}))
 os.environ["LOCALAPPDATA"] = str(local)
 spec = importlib.util.spec_from_file_location("hermes_answer", sys.argv[1])
 recipe = importlib.util.module_from_spec(spec)
@@ -71,4 +80,22 @@ auth_codex.DEFAULT_CODEX_BASE_URL = f"{url}/codex"
 auth_codex._codex_base_url = lambda: f"{url}/codex"
 answer = recipe.installed_answer("Synthetic question?")
 kept = json.loads(login.read_text())["providers"]["openai-codex"]["tokens"]
-print(json.dumps({"answer": answer, "asked": seen, "renewed": kept == {"access_token": FRESH, "refresh_token": "second"}}))
+chatgpt_asked = seen.copy()
+seen.clear()
+
+from hermes_cli import auth_xai  # noqa: E402
+
+# Only the addresses change. xAI's own address check would refuse this stand-in.
+auth_xai._xai_validate_oauth_endpoint = lambda address, **kwargs: address
+auth_xai.DEFAULT_XAI_OAUTH_BASE_URL = recipe.GROK_ENDPOINT = f"{url}/grok"
+auth_xai._xai_oauth_inference_base_url = lambda: f"{url}/grok"
+chatgpt_before = login.read_bytes()
+grok_answer = recipe.installed_answer("Synthetic question?", grok=True)
+grok_kept = json.loads(grok_login.read_text())["providers"]["xai-oauth"]["tokens"]
+print(json.dumps({
+    "answer": answer, "asked": chatgpt_asked, "renewed": kept == {"access_token": FRESH, "refresh_token": "second"},
+    "grok": {"answer": grok_answer, "asked": seen, "sent": [sorted(body) for body in grok_sent],
+             "model": [body.get("model") for body in grok_sent], "stored": [body.get("store") for body in grok_sent],
+             "renewed": (grok_kept["access_token"], grok_kept["refresh_token"]) == (FRESH, "second"),
+             "apart": login.read_bytes() == chatgpt_before},
+}))

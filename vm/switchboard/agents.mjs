@@ -50,8 +50,9 @@ export const AGENT_DISPLAY_NAMES = Object.freeze({
 // Codex transport as hermes-local: Codex is that model and login. These are text-only model answers,
 // not full agent runs. Another agent's model never answers under a different agent's name.
 // openclaw-local has no runtime of its own (openclaw.cmd wraps the cloud gateway), so it is
-// answered by OpenClaw Cloud and says so. antigravity and grok-bot answer through a stateless
-// paid API call (api-answer.mjs) that refuses with 'signed out' until Josh's key exists.
+// answered by OpenClaw Cloud and says so. grok-bot answers with Grok's own model through Hermes, on
+// the Grok plan's own login (Josh, 26 Dec 2026: use the agents' own plans). antigravity answers through a
+// stateless paid API call (api-answer.mjs) that refuses with 'signed out' while no key exists.
 // claude-cli answers the same way through the Anthropic API, never the Claude Code CLI, because
 // built-in CLI mods keep running under --safe-mode and disableAllHooks (Josh's card, 24 Dec 2026).
 export const SAFE_WAKE_RECIPES = Object.freeze({
@@ -61,7 +62,7 @@ export const SAFE_WAKE_RECIPES = Object.freeze({
   'hermes-cloud': 'hermes-cloud',
   codex: 'hermes',
   antigravity: 'gemini',
-  'grok-bot': 'xai',
+  'grok-bot': 'grok',
   'claude-cli': 'anthropic',
 })
 
@@ -80,7 +81,8 @@ const EXTRA_STOP_ALIASES = Object.freeze({
   'claude-cli': ['claude'],
   // codex answers through Hermes's runtime and login, so a Hermes stop also stops it.
   codex: ['hermes', 'hermes-local'],
-  'grok-bot': ['grok', 'grokbot'],
+  // grok-bot answers through Hermes's program with its own login, so a Hermes stop also stops it.
+  'grok-bot': ['grok', 'grokbot', 'hermes', 'hermes-local'],
   'hermes-cloud': ['hermes'],
   'hermes-local': ['hermes'],
   'openclaw-cloud': ['openclaw'],
@@ -99,7 +101,7 @@ export const ANSWER_LABELS = Object.freeze({
   codex: '[Codex, answered by the Hermes model, text only] ',
   'openclaw-local': '[OpenClaw Local, answered by OpenClaw Cloud, text only] ',
   antigravity: '[Antigravity, answered by the Gemini API, text only] ',
-  'grok-bot': '[Grok Bot, answered by the xAI Grok API, text only] ',
+  'grok-bot': '[Grok Bot, answered by Grok 4.6 on its own plan, text only] ',
   'claude-cli': '[Claude, answered by the Anthropic API, text only] ',
 })
 
