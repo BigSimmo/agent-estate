@@ -86,9 +86,10 @@ test('createRecipes fails closed with explicit reason for all unverified/unsafe 
   assert.match(byAgent.codex, /python\.exe$/)
   // openclaw-local is the OpenClaw Cloud gateway route, labelled as such.
   assert.equal(byAgent['openclaw-local'], byAgent['openclaw-cloud'])
-  // antigravity and grok-bot run the stateless API script under plain Node, never agy.exe or grok.exe.
+  // grok-bot runs Hermes's own Grok route, never grok.exe, which kept 20 tools on when every tool was turned off (26 Dec 2026).
+  // antigravity runs the stateless API script under plain Node, never agy.exe.
   assert.match(byAgent.antigravity, /nodejs[\\/]node\.exe$/)
-  assert.match(byAgent['grok-bot'], /nodejs[\\/]node\.exe$/)
+  assert.equal(byAgent['grok-bot'], byAgent['hermes-local'])
   // claude-cli runs the Anthropic API under plain Node, never claude.exe.
   assert.match(byAgent['claude-cli'], /nodejs[\\/]node\.exe$/)
   // hermes-cloud runs its own SSH script under plain Node, never this PC's Hermes.
@@ -229,21 +230,23 @@ test('codex uses the hermes recipe and is killed as a local process, never as a 
   assert.match(answerLabel('hermes-cloud'), /gpt-6\.2-sol on its own login, text only/)
   assert.equal(wakeRecipe('openclaw-local'), 'openclaw')
   assert.equal(wakeRecipe('antigravity'), 'gemini')
-  assert.equal(wakeRecipe('grok-bot'), 'xai')
+  assert.equal(wakeRecipe('grok-bot'), 'grok')
   assert.equal(wakeRecipe('claude-cli'), 'anthropic')
   assert.equal(wakeRecipe('dot'), null)
   assert.equal(wakeRecipe('not-an-agent'), null)
 })
 
-test('a Hermes stop also stops codex, which shares its runtime', () => {
-  const aliases = agentStopAliases('codex')
-  assert.ok(aliases.includes('codex') && aliases.includes('hermes') && aliases.includes('hermes-local'))
+test('a Hermes stop also stops codex and grok-bot, which share its runtime', () => {
+  for (const id of ['codex', 'grok-bot']) {
+    const aliases = agentStopAliases(id)
+    assert.ok(aliases.includes(id) && aliases.includes('hermes') && aliases.includes('hermes-local'))
+  }
 })
 
 test('borrowed-model agents carry an honest label, and a stop on OpenClaw Cloud stops OpenClaw Local', () => {
   assert.match(answerLabel('openclaw-local'), /answered by OpenClaw Cloud, text only/)
   assert.match(answerLabel('antigravity'), /answered by the Gemini API, text only/)
-  assert.match(answerLabel('grok-bot'), /answered by the xAI Grok API, text only/)
+  assert.match(answerLabel('grok-bot'), /answered by Grok 4\.6 on its own plan, text only/)
   assert.equal(answerLabel('openclaw-cloud'), '')
   assert.equal(answerLabel('__proto__'), '')
   assert.ok(agentStopAliases('openclaw-local').includes('openclaw-cloud'))

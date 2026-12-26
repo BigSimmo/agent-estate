@@ -1,4 +1,8 @@
-"""One stateless request through the installed Hermes Codex transport, without AIAgent."""
+"""One stateless request through the installed Hermes transport, without AIAgent.
+
+No argument: OpenAI, with this account's ChatGPT login. "grok": xAI, with this account's own Grok login, which xAI
+allows inside Hermes (x.ai/news/grok-hermes). It uses the Grok plan and never an API key.
+"""
 
 from contextlib import redirect_stderr, redirect_stdout
 import json
@@ -13,6 +17,10 @@ PROVIDER = "openai-codex"
 MAX_PROMPT = 16_384
 MAX_ANSWER = 16_384
 SUBSCRIPTION_LIMIT_EXIT = 75
+SIGNED_OUT_EXIT = 77
+GROK_MODEL = "grok-4.6"
+GROK_ENDPOINT = "https://api.x.ai/v1"
+GROK_PAYLOAD_FIELDS = {"model", "store", "instructions", "input", "reasoning", "include"}
 PAYLOAD_FIELDS = {
     "model", "store", "instructions", "input", "reasoning", "text", "stream",
     "include", "prompt_cache_key", "extra_headers", "parallel_tool_calls", "service_tier",
@@ -26,6 +34,10 @@ def require(condition):
 
 
 class SubscriptionLimit(Exception):
+    pass
+
+
+class SignedOut(Exception):
     pass
 
 
@@ -59,6 +71,38 @@ def answer_once(prompt, transport, create_client, runtime, endpoint):
     payload.pop("tool_choice", None)
     payload.pop("timeout", None)
     payload["stream"] = True
+    return ask(create_client, credential, endpoint, payload, is_subscription_limit, lambda error: False)
+
+
+def is_grok_limit(error):
+    status, detail = getattr(error, "status_code", None), str(getattr(error, "body", None)).lower()
+    return status == 429 or (status in (402, 403) and "spending-limit" in detail)
+
+
+def is_grok_signed_out(error):
+    """No usable login, or a plan that xAI doesn't open to Hermes. A new sign-in or another plan is needed."""
+    return getattr(error, "status_code", None) in (401, 403)
+
+
+def answer_grok(prompt, transport, create_client, runtime):
+    require(runtime.get("provider") == "xai-oauth" and runtime.get("base_url") == GROK_ENDPOINT)
+    credential = runtime.get("api_key")
+    require(isinstance(credential, str) and credential.strip())
+    payload = transport.build_kwargs(
+        model=GROK_MODEL, provider="xai-oauth", base_url=GROK_ENDPOINT, is_xai_responses=True,
+        replay_encrypted_reasoning=False, tools=[], messages=[
+            {"role": "system", "content": "Answer only. No tools or actions."},
+            {"role": "user", "content": prompt},
+        ],
+    )
+    # No tools, search, saved conversation or cache name may be sent.
+    require(set(payload) <= GROK_PAYLOAD_FIELDS and payload.get("model") == GROK_MODEL)
+    require(payload.get("store") is False)
+    payload["stream"] = True
+    return ask(create_client, credential, GROK_ENDPOINT, payload, is_grok_limit, is_grok_signed_out)
+
+
+def ask(create_client, credential, endpoint, payload, limited, signed_out):
     client = create_client(api_key=credential, base_url=endpoint, max_retries=0, timeout=40)
     require(str(client.base_url).rstrip("/") == endpoint.rstrip("/"))
     response = None
@@ -73,8 +117,10 @@ def answer_once(prompt, transport, create_client, runtime, endpoint):
                     require(response is None)
                     response = event.response
     except Exception as error:
-        if is_subscription_limit(error):
+        if limited(error):
             raise SubscriptionLimit from None
+        if signed_out(error):
+            raise SignedOut from None
         raise
     require(response is not None and response.status == "completed" and not response.tools)
     require(all(item.type in {"message", "reasoning"} for item in response.output))
@@ -110,13 +156,21 @@ def prevent_mutations(event, args):
         raise PermissionError("Hermes answer is read-only")
 
 
-def installed_answer(prompt, root=None):
+def installed_answer(prompt, root=None, grok=False):
     """Runs the locked copy that the service installed, with this account's own login and nobody else's."""
     global renewing
-    home = (Path(os.environ["LOCALAPPDATA"]) / "hermes").resolve()
+    # Each login has its own folder, so renewing one can't touch the other.
+    home = (Path(os.environ["LOCALAPPDATA"]) / ("hermes-grok" if grok else "hermes")).resolve()
     root = root or Path(sys.executable).resolve().parent.parent
     install = root / "app"
-    require((install / "run_agent.py").is_file() and (home / "auth.json").is_file())
+    require((install / "run_agent.py").is_file())
+    if grok:
+        if not (home / "auth.json").is_file():
+            raise SignedOut
+        os.environ["HERMES_HOME"] = str(home)
+        for name in ("HERMES_XAI_BASE_URL", "XAI_BASE_URL", "XAI_API_KEY"):
+            os.environ.pop(name, None)
+    require((home / "auth.json").is_file())
     # Plain paths: a package folder's own start-up files could lead back to the folder it was copied from.
     sys.path[:0] = [str(install), str(root / "packages")]
     sys.dont_write_bytecode = True
@@ -130,6 +184,9 @@ def installed_answer(prompt, root=None):
     from hermes_cli.plugins_discovery import suppress_plugin_discovery
 
     require(get_hermes_home().resolve() == home)
+    if grok:
+        with installs_held(), suppress_plugin_discovery():
+            return installed_grok(prompt, home, get_hermes_home)
     with installs_held(), suppress_plugin_discovery():
         from agent.codex_headers import codex_cloudflare_headers
         from agent.transports.codex import ResponsesApiTransport
@@ -150,18 +207,46 @@ def installed_answer(prompt, root=None):
         return answer_once(prompt, ResponsesApiTransport(), create_client, runtime, DEFAULT_CODEX_BASE_URL)
 
 
+def installed_grok(prompt, home, get_hermes_home):
+    global renewing
+    from agent.transports.codex import ResponsesApiTransport
+    from hermes_cli.auth import AuthError
+    from hermes_cli.auth_xai import resolve_xai_oauth_runtime_credentials
+    from openai import DefaultHttpxClient, OpenAI
+    from tools.xai_http import hermes_xai_default_headers
+
+    def create_client(**kwargs):
+        # The question may go to this one address only, so a redirect is a failure.
+        return OpenAI(**kwargs, default_headers=hermes_xai_default_headers(), http_client=DefaultHttpxClient(follow_redirects=False))
+
+    require(get_hermes_home().resolve() == home)
+    # A Grok login lasts hours, so most answers renew it. Only one answer runs at a time.
+    renewing = True
+    try:
+        runtime = resolve_xai_oauth_runtime_credentials()
+    except AuthError as error:
+        if error.relogin_required or error.code == "xai_oauth_tier_denied":
+            raise SignedOut from None
+        raise
+    finally:
+        renewing = False
+    return answer_grok(prompt, ResponsesApiTransport(), create_client, runtime)
+
+
 def main(argv, stdin, stdout, answer=installed_answer):
-    if argv:
+    if list(argv) not in ([], ["grok"]):
         return 1
     try:
         prompt = stdin.read(MAX_PROMPT + 1)
         require(len(prompt) <= MAX_PROMPT and prompt.strip())
         with open(os.devnull, "w") as quiet, redirect_stdout(quiet), redirect_stderr(quiet):
-            text = answer(prompt)
+            text = answer(prompt, grok=True) if argv else answer(prompt)
         print(json.dumps({"text": text, "tools": []}), file=stdout)
         return 0
     except SubscriptionLimit:
         return SUBSCRIPTION_LIMIT_EXIT
+    except SignedOut:
+        return SIGNED_OUT_EXIT
     except (Exception, SystemExit):
         return 1
 
