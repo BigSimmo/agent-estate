@@ -192,7 +192,7 @@ function Get-StandingParents($Access,[string]$OwnerProfile) {
 }
 
 function Grant-StandingAccess([string]$Sid,$Access,[string]$OwnerProfile) {
-    foreach ($path in Get-StandingParents $Access $OwnerProfile) { Invoke-StandingIcacls @($path,'/grant',"*${Sid}:(RA,X)") }
+    foreach ($path in Get-StandingParents $Access $OwnerProfile) { Invoke-StandingIcacls @($path,'/grant',"*${Sid}:(S,RA,X)") }
     foreach ($entry in $Access) {
         if ($entry.Kind -eq 'Tree') { Invoke-StandingIcacls @($entry.Path,'/grant',"*${Sid}:(OI)(CI)(RX)") }
         elseif ($entry.Kind -eq 'Link') { Invoke-StandingIcacls @($entry.Path,'/L','/grant',"*${Sid}:(RX)") }
