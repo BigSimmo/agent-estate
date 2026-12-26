@@ -104,7 +104,7 @@ function Set-StandingReader($Reader,[string[]]$Ids,[string]$RecordPath) {
     $stamp=[DateTime]::UtcNow.ToString('yyyyMMddHHmmss')
     $file=[IO.FileStream]::new($RecordPath,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::Read)
     try {
-        Write-KeyRecord $file '{"pending":"This key is not in use. Do not give it to the exchange."}'
+        Write-KeyRecord $file '{"pending":"This record was not finished. Do not give it to the exchange."}'
         New-ReaderFile (Get-KeyNote) (New-TrialAcl $Ids[0]) ([Text.Encoding]::ASCII.GetBytes($stamp))
         try {
             $text='{"token":"'+$Reader['token']+'","vault":"'+$Reader['vault']+'","item":"'+$Reader['item']+'","sha256":"'+$Reader['sha256']+'"}'
