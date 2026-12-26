@@ -40,6 +40,14 @@ function New-StandingKey([string]$OpPath) {
     [ordered]@{ token=$token; vault=$vault.id; item=$item.id; sha256=$digest }
 }
 
+# Puts one reader file in another's place. Plain renames, so each file keeps exactly the access it was made with.
+function Switch-StandingReader([string]$From,[string]$Aside) {
+    $path="$TrialRoot\reader-0.bin"
+    if (Test-Path -LiteralPath $path) { [IO.File]::Move($path,$Aside) } # Missing only if a swap was cut off here.
+    try { [IO.File]::Move($From,$path) }
+    catch { if (Test-Path -LiteralPath $Aside) { [IO.File]::Move($Aside,$path) }; throw }
+}
+
 # Swaps the relay's reader file. The earlier one is kept beside it and its path returned.
 function Set-StandingReader($Record,[string[]]$Ids) {
     Add-Type -AssemblyName System.Security -ErrorAction Stop
@@ -50,9 +58,7 @@ function Set-StandingReader($Record,[string[]]$Ids) {
     try { New-ReaderFile "$path.new-$stamp" (New-TrialAcl $Ids[0]) ([Security.Cryptography.ProtectedData]::Protect($plain,$null,'LocalMachine')) }
     finally { [Array]::Clear($plain,0,$plain.Length) }
     if (!(Test-TrialAcl (Get-Acl -LiteralPath "$path.new-$stamp") $Ids[0])) { throw 'Unexpected reader access' }
-    # One step for Windows: the old file takes the second name as the new one takes its place.
-    [IO.File]::Replace("$path.new-$stamp",$path,"$path.before-$stamp",$true)
-    if (!(Test-TrialAcl (Get-Acl -LiteralPath $path) $Ids[0])) { throw "Unexpected reader access. The earlier file is $path.before-$stamp" }
+    Switch-StandingReader "$path.new-$stamp" "$path.before-$stamp"
     "$path.before-$stamp"
 }
 
@@ -63,5 +69,5 @@ function Restore-StandingReader([string[]]$Ids) {
     if (!$earlier) { throw 'There is no earlier key to put back' }
     Assert-TrialPath $earlier.FullName
     if (!(Test-TrialAcl (Get-Acl -LiteralPath $earlier.FullName) $Ids[0])) { throw 'Unexpected reader access' }
-    [IO.File]::Replace($earlier.FullName,$path,"$path.after-$([DateTime]::UtcNow.ToString('yyyyMMddHHmmss'))",$true)
+    Switch-StandingReader $earlier.FullName "$path.after-$([DateTime]::UtcNow.ToString('yyyyMMddHHmmss'))"
 }

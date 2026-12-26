@@ -314,6 +314,8 @@ $kept=[Text.Encoding]::UTF8.GetString([Security.Cryptography.ProtectedData]::Unp
 Assert-True ($record.agent -ceq 'pc' -and $record.sha256 -cmatch '\A[0-9a-f]{64}\z' -and $kept.sha256 -ceq $record.sha256 -and $kept.token -ceq 'ops_synthetic') 'the relay has the new key, and its fingerprint is on record'
 Assert-True ((Get-Acl -LiteralPath $bin).Sddl -ceq $access -and $said -notmatch 'ops_synthetic') 'only the relay can read it, and nothing secret was shown'
 $null=Invoke-Service NewKey -Fails -More '-Record',"$work\pc.json" # A record is never overwritten.
+# As if the power went just before the last key was put back.
+Rename-Item -LiteralPath $bin -NewName 'reader-0.bin.cut'
 $null=Invoke-Service RestoreKey
 Assert-True ((Get-Item $bin).Length -eq 3 -and (Get-Acl -LiteralPath $bin).Sddl -ceq $access) 'the last key is back'
 $null=Invoke-Service RestoreKey -Fails
