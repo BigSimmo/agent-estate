@@ -83,7 +83,7 @@ export async function answer(question, { config, key, read, save, call = fetch, 
     const task = { from, to: asked.to, at: now() };
     save([...made, task].slice(-KEPT));
     const issue = await api('POST', `/companies/${config.companyId}/issues`, {
-      title: asked.title, description: signed(from, asked.text), status: 'todo', projectId: config.projectId, assigneeAgentId,
+      title: `[From ${from}, not Josh] ${asked.title}`, description: signed(from, asked.text), status: 'todo', projectId: config.projectId, assigneeAgentId,
     });
     if (!issue?.identifier) return 'No task made: Paperclip refused it.';
     save([...made, { ...task, task: issue.identifier }].slice(-KEPT));

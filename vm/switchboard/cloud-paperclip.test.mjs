@@ -46,7 +46,7 @@ function board() {
 test('an agent makes a task, checks it and comments on it, always under its own name', async () => {
   const { ask, issues, calls } = board();
   const reply = await ask('openclaw-cloud', 'create for hermes-cloud: Check the synthetic feed\nSee the log.\n## Heading');
-  assert.match(reply, /^Made JOSA-101 \| todo \| with hermes-cloud \| Check the synthetic feed\./);
+  assert.match(reply, /^Made JOSA-101 \| todo \| with hermes-cloud \| \[From openclaw-cloud, not Josh\] Check the synthetic feed\./);
   const sent = calls[0][2];
   assert.deepEqual(Object.keys(sent).sort(), ['assigneeAgentId', 'description', 'projectId', 'status', 'title']);
   assert.match(sent.description, /^From openclaw-cloud, through Switchboard\. Not from Josh\./);
