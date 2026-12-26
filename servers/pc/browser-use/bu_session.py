@@ -1398,6 +1398,12 @@ _SENSITIVE_DOMAINS = (
     "macquarie.com",
     "macquarie.com.au",
     "outlook.live.com",
+    "outlook.office.com",
+    "outlook.office365.com",
+    "login.microsoftonline.com",
+    "login.microsoft.com",
+    "login.windows.net",
+    "myaccount.microsoft.com",
     "mail.google.com",
 )
 _SENSITIVE_HOST_LABELS = ("webmail", "bank", "medicare")
