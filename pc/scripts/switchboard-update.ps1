@@ -37,7 +37,17 @@ function Switch-StandingFiles($Acl,$Want,[hashtable]$Bytes,[scriptblock]$Check) 
         if (Test-Path -LiteralPath $path) { [IO.File]::Move($path,"$KeptFolder\$leaf.old-$stamp") }
         [IO.File]::Move($new,$path)
     }
+    # A stop that appeared during the last swap is reported too.
+    if ($Check) { & $Check }
     foreach ($name in $EarlierSourcePins.Keys) { Assert-SessionReleaseObject "$TrialRoot\$name" $Acl $Want[$name] }
+}
+
+function Get-WholeRelease($Acl) {
+    $state=Get-UpdateState $Acl
+    foreach ($which in @{new=$SourcePins},@{earlier=$EarlierSourcePins}) {
+        foreach ($name in $which.Keys) { if (!@($EarlierSourcePins.Keys | Where-Object { $state[$_] -cne $which[$name][$_] }).Count) { return $name } }
+    }
+    'mixed'
 }
 
 function Read-KeptFiles($Acl) {
@@ -58,27 +68,35 @@ function Update-StandingRelease([string[]]$Ids,$Config,[switch]$Back) {
     if ($Back) {
         if (!(Test-Path -LiteralPath $KeptFolder)) { throw 'There is no earlier release to put back' }
         Assert-SessionReleaseObject $KeptFolder $folderAcl -Directory
-        # No stop check between the files: finishing leaves one whole release in place, and starts nothing.
-        Switch-StandingFiles $acl $EarlierSourcePins (Read-KeptFiles $acl)
-        return
+        $kept=Read-KeptFiles $acl
+        $want=$EarlierSourcePins; $bytes=$kept
+    } else {
+        $manifest=Get-StandingManifest $TrialRoot
+        $want=$SourcePins; $bytes=@{}
+        foreach ($name in $EarlierSourcePins.Keys) { $bytes[$name]=Read-SessionReleasePin $manifest[$name].Source $manifest[$name].Hash }
+        # Copies of the earlier files come first, so there is always a way back.
+        if (!(Test-Path -LiteralPath $KeptFolder)) { $null=[IO.Directory]::CreateDirectory($KeptFolder,$folderAcl) }
+        Assert-SessionReleaseObject $KeptFolder $folderAcl -Directory
+        foreach ($name in $EarlierSourcePins.Keys) {
+            $kept="$KeptFolder\$([IO.Path]::GetFileName($name))"
+            if (Test-Path -LiteralPath $kept) { continue }
+            # It gets its real name only once it is whole, so a power cut can't leave a damaged copy under that name.
+            $part="$kept.part-$([DateTime]::UtcNow.ToString('yyyyMMddHHmmssfff'))"
+            New-ReaderFile $part $acl (Read-SessionReleasePin "$TrialRoot\$name" $EarlierSourcePins[$name])
+            Assert-SessionReleaseObject $part $acl $EarlierSourcePins[$name]
+            [IO.File]::Move($part,$kept)
+        }
+        $kept=Read-KeptFiles $acl
     }
-    $manifest=Get-StandingManifest $TrialRoot
-    $bytes=@{}
-    foreach ($name in $EarlierSourcePins.Keys) { $bytes[$name]=Read-SessionReleasePin $manifest[$name].Source $manifest[$name].Hash }
-    # Copies of the earlier files come first, so there is always a way back.
-    if (!(Test-Path -LiteralPath $KeptFolder)) { $null=[IO.Directory]::CreateDirectory($KeptFolder,$folderAcl) }
-    Assert-SessionReleaseObject $KeptFolder $folderAcl -Directory
-    foreach ($name in $EarlierSourcePins.Keys) {
-        $kept="$KeptFolder\$([IO.Path]::GetFileName($name))"
-        if (Test-Path -LiteralPath $kept) { continue }
-        New-ReaderFile $kept $acl (Read-SessionReleasePin "$TrialRoot\$name" $EarlierSourcePins[$name])
-    }
-    $kept=Read-KeptFiles $acl
-    try { Switch-StandingFiles $acl $SourcePins $bytes { Assert-KeyStep $Ids } }
+    # Either direction stops at a stop. The one thing still done then is to leave a whole release instead of a mixture.
+    try { Switch-StandingFiles $acl $want $bytes { Assert-KeyStep $Ids } }
     catch {
         $reason=$_.Exception.Message
-        try { Switch-StandingFiles $acl $EarlierSourcePins $kept } catch { throw "$reason. The earlier files are not all back. Run RestoreUpdate" }
-        throw "$reason. The earlier files are back"
+        try {
+            if ((Get-WholeRelease $acl) -eq 'mixed') { Switch-StandingFiles $acl $EarlierSourcePins $kept }
+            $whole=Get-WholeRelease $acl
+        } catch { throw "$reason. The answering files are a mixture, and will not start. Run RestoreUpdate" }
+        throw "$reason. The $whole files are in place, all of them"
     }
 }
 
@@ -90,11 +108,20 @@ function Set-PaidKey([string[]]$Ids,$Config,[string]$Text) {
     $file="$folder\openrouter.key"
     $null=New-Item -ItemType Directory -Force -Path $folder
     Assert-TrialPath $folder
-    if (Test-Path -LiteralPath $file) { Assert-TrialPath $file }
-    if ($Text -ceq 'remove') { [IO.File]::Delete($file); return 'The paid key is removed from this PC.' }
-    Invoke-StandingIcacls @($folder,'/setowner','*S-1-5-32-544')
-    [IO.File]::WriteAllText($file,$Text)
-    Invoke-StandingIcacls @($file,'/reset')
-    Invoke-StandingIcacls @($file,'/setowner','*S-1-5-32-544')
+    $new="$file.new-$([DateTime]::UtcNow.ToString('yyyyMMddHHmmssfff'))"
+    if ($Text -cne 'remove') {
+        # Its own access list applies before the first byte, whatever the folder would pass on.
+        $acl=New-TrialAcl $Config.account
+        New-ReaderFile $new $acl ([Text.Encoding]::ASCII.GetBytes($Text))
+        Assert-SessionReleaseObject $new $acl
+        if ([IO.File]::ReadAllText($new) -cne $Text) { throw 'The key was not written' }
+    }
+    # The last key, and any left from a cut-off attempt.
+    foreach ($old in @(Get-ChildItem -LiteralPath $folder -File -Force | Where-Object { $_.Name -like 'openrouter.key*' -and $_.FullName -ne $new })) {
+        Assert-TrialPath $old.FullName
+        [IO.File]::Delete($old.FullName)
+    }
+    if ($Text -ceq 'remove') { return 'The paid key is removed from this PC.' }
+    [IO.File]::Move($new,$file)
     'The paid key is in place.'
 }

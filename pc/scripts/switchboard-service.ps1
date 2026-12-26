@@ -29,7 +29,7 @@ $KeyPins=[ordered]@{
     # BEGIN KEY PINS
     'switchboard-provision.ps1'='B3E83D1588E844B2DF930508B01EDD4D2D05A10FFFC774CAE89C1A1743C79880'
     'switchboard-key.ps1'='8F42FE78C2E2FE8EB32E444B41EEEEBE2C820B05A5EAB552C8A6A93AF7E6FB4C'
-    'switchboard-update.ps1'='88B655A6D39EE313026110E7D23B68516E5CC699ADAA47CF77BC4A27C976FD76'
+    'switchboard-update.ps1'='C616B88DFA3B6EDE8C8AB774C93DE4BA901E11BC891ADC482DBF9843DCE4E382'
     # END KEY PINS
 }
 $OpPin='09626037AF4AAA71703185447E111DC69761AA863E52EAAFC3E0B6238F9FD1F0'
@@ -508,6 +508,7 @@ if ($ServiceAction -eq 'Preview') {
     'NewKey: with answering off, makes a new key for this PC in its own 1Password vault. RestoreKey puts the last one back.'
     'Update: with answering off, swaps in the answering files that changed. RestoreUpdate puts the earlier ones back.'
     'PaidKey: with answering off, stores the OpenRouter key for the paid agents, or removes it if you type remove.'
+    'Before PaidKey: in OpenRouter, Input & Output Logging, Broadcast and OpenRouter Use of Inputs/Outputs must be off. The program cannot check this.'
     'ClearHold: with answering off, sets aside the record of an answer whose end the gateway cannot confirm.'
     return
 }
@@ -547,6 +548,13 @@ try {
     Assert-ReaderAdmin
     $ids=@(Get-TrialSids)
     $me=[Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+    if ($ServiceAction -in $changes) {
+        # The same stop and pause files that the installed service watches, even if this window belongs to another administrator.
+        $config=Read-StandingConfig
+        if ($me -cne $config.owner) { throw 'Only the owner changes the standing host' }
+        $env:HERMES_ESTOP_PATH=$config.estop
+        $env:HERMES_AGENT_PAUSE_DIR=$config.pauses
+    }
     if ($ServiceAction -eq 'Install') { Install-StandingService $ids $me; 'Installed. Everyday answering is off.' }
     elseif ($ServiceAction -eq 'Start') {
         $config=Read-StandingConfig
@@ -556,7 +564,6 @@ try {
         'Everyday answering is on.'
     }
     elseif ($ServiceAction -in 'NewKey','RestoreKey') {
-        $null=Read-StandingConfig
         Add-Type -AssemblyName System.Security,System.Web.Extensions -ErrorAction Stop
         Use-LaterRules
         Assert-KeyStep $ids
@@ -579,14 +586,12 @@ try {
         }
     }
     elseif ($ServiceAction -in 'Update','RestoreUpdate') {
-        $config=Read-StandingConfig
         Use-LaterRules
         Update-StandingRelease $ids $config -Back:($ServiceAction -eq 'RestoreUpdate')
         if ($ServiceAction -eq 'Update') { 'The new answering files are in place. Start will use them.' }
         else { 'The earlier answering files are back. Start them with the earlier version of this script.' }
     }
     elseif ($ServiceAction -eq 'PaidKey') {
-        $config=Read-StandingConfig
         Use-LaterRules
         $text=if ([Console]::IsInputRedirected) { "$([Console]::In.ReadLine())" }
             else { [Net.NetworkCredential]::new('',(Read-Host 'Paste the OpenRouter key (it shows as stars), then press Enter' -AsSecureString)).Password }

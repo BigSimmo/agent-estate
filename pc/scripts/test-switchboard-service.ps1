@@ -429,16 +429,43 @@ Assert-True ((Get-Release) -ceq $first) 'every refusal left the earlier release 
 $library2="$work\pc\scripts\switchboard-update.ps1"
 $whole=[IO.File]::ReadAllText($library2); $main=[IO.File]::ReadAllText($service)
 $bad=$whole.Replace('[IO.File]::Move($new,$path)','[IO.File]::Move($new,$path); if ($Check) { [IO.File]::WriteAllText("$env:LOCALAPPDATA\hermes\ESTOP","synthetic stop") }')
-[IO.File]::WriteAllText($library2,$bad)
-[IO.File]::WriteAllText($service,[regex]::Replace($main,"'switchboard-update.ps1'='[0-9A-F]{64}'","'switchboard-update.ps1'='$((Get-FileHash $library2).Hash)'"))
-Assert-True (Test-Said (Invoke-Service Update -Fails) 'The earlier files are back') 'a stop part-way undoes the update'
-[IO.File]::WriteAllText($library2,$whole); [IO.File]::WriteAllText($service,$main)
+function Use-Library([string]$Text) {
+    [IO.File]::WriteAllText($library2,$Text)
+    [IO.File]::WriteAllText($service,[regex]::Replace($main,"'switchboard-update.ps1'='[0-9A-F]{64}'","'switchboard-update.ps1'='$((Get-FileHash $library2).Hash)'"))
+}
+Use-Library $bad
+Assert-True (Test-Said (Invoke-Service Update -Fails) 'The earlier files are in place') 'a stop part-way undoes the update'
 Remove-Item -LiteralPath "$hermes\ESTOP"
 Assert-True ((Get-Release) -ceq $first) 'and leaves the earlier release whole'
+Use-Library $whole
+# A power cut while the first backup is written, then a clean run.
+Remove-Item -Recurse -LiteralPath "$root\earlier-release"
+Use-Library ($whole.Replace('            Assert-SessionReleaseObject $part $acl $EarlierSourcePins[$name]','            [IO.File]::WriteAllText($part,"cut"); [Environment]::Exit(9)'))
+$null=Invoke-Service Update -Fails
+Assert-True (@(Get-ChildItem "$root\earlier-release\*.part-*").Count -eq 1 -and (Get-Release) -ceq $first) 'a cut-off backup changed nothing'
+Use-Library $whole
 $null=Invoke-Service Update
 Assert-True ((Get-Release) -ceq $wanted) 'the update gives exactly what a new install gives'
 $null=Invoke-Service Update
 Assert-True ((Get-Release) -ceq $wanted) 'a second update changes nothing'
+# A stop part-way through going back, and one during the very last swap of an update.
+Use-Library $bad
+Assert-True (Test-Said (Invoke-Service RestoreUpdate -Fails) 'The earlier files are in place') 'a stop while going back is reported'
+Remove-Item -LiteralPath "$hermes\ESTOP"
+Assert-True ((Get-Release) -ceq $first) 'and still leaves one whole release'
+$count='$script:swaps++; if ($Check -and $script:swaps -eq 3)'
+Use-Library ($bad.Replace('if ($Check) { [IO.File]::WriteAllText',"$count { [IO.File]::WriteAllText"))
+Assert-True (Test-Said (Invoke-Service Update -Fails) 'The new files are in place') 'a stop during the last swap is reported'
+Remove-Item -LiteralPath "$hermes\ESTOP"
+Assert-True ((Get-Release) -ceq $wanted) 'with the new release whole'
+Use-Library $whole
+# The stop files are the ones the service watches, whatever this window's own settings say.
+[IO.File]::WriteAllText("$hermes\ESTOP",'synthetic stop')
+$env:HERMES_ESTOP_PATH="$work\no-such-stop"
+$null=Invoke-Service RestoreUpdate -Fails
+$env:HERMES_ESTOP_PATH=$null
+Remove-Item -LiteralPath "$hermes\ESTOP"
+Assert-True ((Get-Release) -ceq $wanted) 'another stop path in the window is ignored'
 Move-Item -LiteralPath "$release\agents.mjs" -Destination "$work\agents.cut" # As if the power went between the two renames.
 $null=Invoke-Service RestoreUpdate
 Assert-True ((Get-Release) -ceq $first) 'the way back works, even after a cut-off swap'
@@ -449,7 +476,12 @@ Step 'The key for the paid answers'
 $paid="$profilePath\AppData\Local\switchboard\keys\openrouter.key"
 $null=Invoke-Service PaidKey -Fails -Typed 'not a key'
 Assert-True (!(Test-Path -LiteralPath $paid)) 'a wrong key keeps nothing'
+$null=Invoke-Service PaidKey -Typed ('sk-or-v1-'+'b'*40)
+# A folder that would pass read access on to every user, and a file left from a cut-off attempt.
+$null=& icacls.exe (Split-Path $paid) /grant '*S-1-5-32-545:(OI)(CI)RX'
+[IO.File]::WriteAllText("$paid.new-1",'cut')
 $said=Invoke-Service PaidKey -Typed ('sk-or-v1-'+'a'*40)
+Assert-True (@(Get-ChildItem (Split-Path $paid)).Count -eq 1) 'only the newest key is kept'
 Assert-True ([IO.File]::ReadAllText($paid) -ceq ('sk-or-v1-'+'a'*40) -and $said -notmatch 'sk-or-v1') 'the key is kept and never shown'
 $acl=Get-Acl -LiteralPath $paid
 $who=@($acl.GetAccessRules($true,$true,[Security.Principal.SecurityIdentifier]) | ForEach-Object { $_.IdentityReference.Value } | Sort-Object -Unique)
