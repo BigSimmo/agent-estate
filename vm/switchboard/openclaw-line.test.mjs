@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { connectGateway, readDevice } from './openclaw-line.mjs';
-import { pair, reason } from './openclaw-pair.mjs';
+import { heldBy, pair, reason } from './openclaw-pair.mjs';
 import { startGateway } from './test-gateway.mjs';
 
 const key = () => generateKeyPairSync('ed25519').privateKey;
@@ -102,6 +102,7 @@ test('a device that must be approved first keeps its key and asks again with the
   gateway.connects.length = 0;
   await assert.rejects(pair(code, other, options), error => error.details.code === refusal);
   assert.equal(gateway.connects.length, 1, 'any other refusal is final');
+  assert.equal(reason({ details: { code: 'LOOKS_LIKE_A_CODE_BUT_ISNT' } }), 'unexpected error');
   assert.equal(reason({ details: { code: 'secret-code' }, message: `Unexpected token in "${code}"` }), 'unexpected error');
 
   // During the wait a dropped line is tried again. Wider access, or a refusal without a reason code, ends it.
@@ -120,4 +121,35 @@ test('a device that must be approved first keeps its key and asks again with the
     assert.equal(count, tries, failure.message);
   }
   assert.equal(existsSync(other), false);
+});
+
+test('no try starts after the time is up, however late the program wakes', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: 1_000_000 });
+  let tries = 0;
+  const connect = async () => {
+    tries += 1;
+    t.mock.timers.setTime(1_000_000 + 5_000);
+    throw Object.assign(new Error('Gateway refused'), { details: { code: 'PAIRING_REQUIRED' } });
+  };
+  const code = Buffer.from(JSON.stringify({ bootstrapToken: 'synthetic-one-time-code-000' })).toString('base64url');
+  await assert.rejects(pair(code, join(tmpdir(), 'never-written.json'), { connect, everyMs: 1, waitMs: 1_000 }), /Not approved in time/);
+  assert.equal(tries, 1);
+});
+
+test('the code is sent only on a line whose far end is the checked process', () => {
+  const relay = '127.0.0.1:18889';
+  const lines = (server, more = '') => `
+Active Connections
+
+  Proto  Local Address          Foreign Address        State           PID
+  TCP    ${relay}        0.0.0.0:0              LISTENING       70
+  TCP    ${relay}        127.0.0.1:50001        ESTABLISHED     ${server}
+  TCP    127.0.0.1:50001        ${relay}        ESTABLISHED     9
+  TCP    127.0.0.1:50002        ${relay}        ESTABLISHED     8
+${more}`.replaceAll('\n', '\r\n');
+  const mine = { self: 9, relay };
+  assert.equal(heldBy(lines(70), 70, mine), true);
+  assert.equal(heldBy(lines(71), 70, mine), false, 'another program took the line, even with the old one still listening');
+  assert.equal(heldBy(lines(70, `  TCP    127.0.0.1:50003        ${relay}        ESTABLISHED     9`), 70, mine), false, 'a line with no known far end');
+  assert.equal(heldBy('', 70, mine), false);
 });

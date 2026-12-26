@@ -290,27 +290,47 @@ function Test-PairAgain {
     # Any program of the owner's can set this. It must not reach the administrator's Node.
     [IO.File]::WriteAllText("$run\planted.cjs","require('fs').writeFileSync('$("$run\planted.txt".Replace('\','/'))','ran')")
     $env:NODE_OPTIONS="--require $("$run\planted.cjs".Replace('\','/'))"
+    # A stop path that points elsewhere must not hide the real stop.
+    $env:HERMES_ESTOP_PATH="$run\no-such-stop"
     $since=Get-Date
     $process=& $begin
     Wait-Until { (& $read) -match 'FINISHED' } 'the one-off script refused a second login'
     Assert-True ((& $read) -match 'already an OpenClaw login') 'an existing login is left alone'
     $process.WaitForExit()
-    $since=Get-Date
     Move-Item -LiteralPath $device -Destination "$work\moved-device.json"
+    $send={
+        $pipe=[IO.Pipes.NamedPipeClientStream]::new('.','ai-system-pairing-20261226',[IO.Pipes.PipeDirection]::Out)
+        $pipe.Connect(20000)
+        $writer=[IO.StreamWriter]::new($pipe); $writer.WriteLine($code); $writer.Flush(); $pipe.WaitForPipeDrain(); $writer.Dispose()
+    }
+    [IO.File]::WriteAllText("$hermes\ESTOP",'synthetic stop')
+    $since=Get-Date
+    $process=& $begin
+    Wait-Until { (& $read) -match 'WAITING pairing' } 'the one-off script asked for the code'
+    & $send
+    Wait-Until { (& $read) -match 'FINISHED' } 'the one-off script obeyed the real stop'
+    Assert-True ((& $read) -match 'FAILED pairing: Stop or unavailable' -and !(Test-Path -LiteralPath $device)) 'a stop in force prevents the login'
+    Remove-Item -LiteralPath "$hermes\ESTOP"
+    $process.WaitForExit()
+    # With any other process named, nothing is sent on the line.
+    $env:SWITCHBOARD_RELAY_PID='4'; $env:NODE_OPTIONS=$null
+    $said=$code | & 'C:\Program Files\nodejs\node.exe' "$work\vm\switchboard\openclaw-pair.mjs" "$run\refused.json"
+    Assert-True ($LASTEXITCODE -eq 1 -and "$said" -ceq 'Not paired: Gateway unavailable' -and !(Test-Path -LiteralPath "$run\refused.json")) 'the wrong process at the far end gets no code'
+    $env:SWITCHBOARD_RELAY_PID=$null
+    $env:NODE_OPTIONS="--require $("$run\planted.cjs".Replace('\','/'))"
+    $since=Get-Date
     [IO.File]::WriteAllText("$run\start.go",'left over')
     $process=& $begin
     try {
         Wait-Until { (& $read) -match 'WAITING pairing' } 'the one-off script asked for the code'
-        $pipe=[IO.Pipes.NamedPipeClientStream]::new('.','ai-system-pairing-20261226',[IO.Pipes.PipeDirection]::Out)
-        $pipe.Connect(20000)
-        $writer=[IO.StreamWriter]::new($pipe); $writer.WriteLine($code); $writer.Flush(); $pipe.WaitForPipeDrain(); $writer.Dispose()
+        & $send
         Wait-Until { (& $read) -match 'WAITING start' } 'the one-off script made the login'
         Assert-True ((Get-Acl -LiteralPath $device).Sddl -ceq (Get-Acl -LiteralPath "$work\moved-device.json").Sddl) 'its login has the same owner and access'
         Start-Sleep -Seconds 3
         Assert-True ((& $read) -notmatch 'START Start') 'a signal from an earlier run starts nothing'
         [IO.File]::WriteAllText("$run\start.go",'go')
         Wait-Until { (& $read) -match 'FINISHED' } 'the one-off script finished' 180
-    } finally { $env:NODE_OPTIONS=$null; Write-Host (& $read) }
+    } finally { $env:NODE_OPTIONS=$null; $env:HERMES_ESTOP_PATH=$null; Write-Host (& $read) }
     Assert-True (!(Test-Path -LiteralPath "$run\planted.txt")) "the owner's Node settings did not reach it"
     Assert-True ((& $read) -match 'Waiting for approval of device [0-9a-f]{64}') 'it waited for the approval too'
     Assert-True ((& $read) -match 'RUNNING messaging' -and (& $read) -notmatch 'own-token|synthetic-one') 'it started the service and showed no secret'
