@@ -21,7 +21,7 @@ import {
   setIssueMonitor,
 } from "./paperclip-run-helper.mjs";
 import { PENDING_UNBLOCK_ACTION } from "./openclaw-rewake.mjs";
-import { claimOwnerApproval, detectHeldCommandReason, loadOwnerPublicKeys, neutraliseApprovalClaims, withOwnerApprovalLine } from "./owner-approval.mjs";
+import { claimOwnerApprovalOnTask, defaultRunLedgerPath, detectHardLine, detectHeldCommandReason, loadOwnerPublicKeys, neutraliseApprovalClaims, withOwnerApprovalLine } from "./owner-approval.mjs";
 
 // 13 Dec 2026 (Josh, decision card 03:49Z "Yes, all four"; replaces the blanket refusal from earlier that day):
 // work marked as not Josh's (PC_TASK_ORIGIN / HERMES_TASK_ORIGIN, set by the PC worker or the Hermes bridge) now
@@ -659,6 +659,15 @@ function reserveDispatch(file, record) {
   } finally { rmSync(tmp, { force: true }); }
 }
 
+// Undo this run's own reservation. Only for a run that has certainly sent nothing.
+function releaseDispatch(file, token) {
+  try {
+    if (JSON.parse(readFileSync(file, "utf8")).token !== token) return;
+    rmSync(file, { force: true });
+    syncDirectory(path.dirname(file));
+  } catch { /* the reservation stays, and a later wake asks for reconciliation */ }
+}
+
 /** Point this run's own dispatch record at its follow-up message, so a later wake waits for that one. */
 function moveReservation(file, fromToken, record) {
   if (readRunRecord(file)?.token !== fromToken) return false;
@@ -1021,13 +1030,14 @@ const BOARD_NOTE = "[Paperclip adapter] Your reply is posted to this task and th
 // Board text (issue description and comments are inside the prompt) must not be able to forge the approval line.
 const rawPrompt = neutraliseApprovalClaims(brief.prompt || parsed.extraArgs.join(" ").trim());
 const heldCommandReason = detectHeldCommandReason(rawPrompt) || null;
+const hard_line = detectHardLine(rawPrompt); // disk, boot or restore-point task: only Josh's typed hard-line record counts
 const boardPrompt = rawPrompt && brief.issue ? `${BOARD_NOTE}${keepGoingLimit(brief.issue) > 0 ? `\n${BLOCKER_NOTE}` : ""}\n\n${rawPrompt}` : rawPrompt;
 // JOSA-1110: a verified relayed v2 owner approval record on the issue is Josh's approval; tell OpenClaw so it does not
 // ask again. Invalid or absent record → no line, the run asks as before. Keys come from OWNER_APPROVAL_PUBKEYS_PATH.
 // The prompt ALWAYS ends with a per-run nonce adapter section (verified line, or "no verified approval").
 // Lookup only: the approval is claimed (single use) just before the task is really sent, see below.
 let approvalMatch = null;
-const noRecord = () => withOwnerApprovalLine(boardPrompt, [], { issue: brief.issue, target, publicKeys: new Map(), heldCommandReason }).prompt;
+const noRecord = () => withOwnerApprovalLine(boardPrompt, [], { issue: brief.issue, target, publicKeys: new Map(), heldCommandReason, hard_line }).prompt;
 let prompt = await (async () => {
   if (!boardPrompt) return boardPrompt;
   if (!brief.issue?.id) return noRecord();
@@ -1038,8 +1048,9 @@ let prompt = await (async () => {
     const res = await paperclipFetch(`/issues/${encodeURIComponent(brief.issue.id)}/comments?order=desc&limit=100`);
     const list = res.ok ? (Array.isArray(res.body) ? res.body : res.body?.comments) : null;
     const out = withOwnerApprovalLine(boardPrompt, list, {
-      issue: brief.issue, target, publicKeys: keys, heldCommandReason,
-      onRefusal: (code, id) => process.stderr.write(`[run-openclaw] owner approval refused: ${code} (record ${id || "?"})\n`),
+      issue: brief.issue, target, publicKeys: keys, heldCommandReason, hard_line,
+      onRefusal: (code, id) => process.stderr.write(`[run-openclaw] owner approval refused: ${code} (record ${id || "?"})${code === "ledger-unreadable"
+        ? `; every approval on this computer is refused until this file is readable, one JSON object per line: ${defaultRunLedgerPath()}` : ""}\n`),
     });
     approvalMatch = out.match;
     return out.prompt;
@@ -1371,10 +1382,26 @@ if (reservationFile) {
     process.exit(0);
   }
 }
-// Spend the approval only now, on the real new-dispatch path. If it cannot be claimed (already used, ledger unwritable),
-// send the task without the approval line: the run then asks again, exactly as when no approval exists.
+// Spend the approval only now, on the real new-dispatch path. If it was used before (here or by another worker), send the
+// task without the approval line: the run then asks again, exactly as when no approval exists. If its use could not be
+// recorded, send nothing: give up this run's own reservation so that a later wake can try again, and say so on the task.
 if (approvalMatch) {
-  const claim = claimOwnerApproval(approvalMatch);
+  const claim = await claimOwnerApprovalOnTask(approvalMatch, { issueId, fetchApi: paperclipFetch });
+  if (claim.stop) {
+    process.stderr.write(`[run-openclaw] owner approval not claimed: ${claim.reason}; nothing sent\n`);
+    if (reservationFile) releaseDispatch(reservationFile, runToken);
+    const reported = await reportRunResult(
+      brief.issue,
+      `[openclaw-${target}] Josh's approval for this task could not be recorded as used (${claim.reason}), so nothing was sent. The task can be tried again.`,
+      "blocked",
+      {
+        wakeReason: brief.wakeReason,
+        agentName: `openclaw-${target}`,
+        unblockAction: "Move the task back to todo to try again. Josh is asked again only if the approval has since been used or has expired.",
+      },
+    );
+    process.exit(reported ? 0 : 1);
+  }
   if (!claim.ok) {
     process.stderr.write(`[run-openclaw] owner approval not claimed: ${claim.reason}; dispatching without it\n`);
     prompt = noRecord();
@@ -1394,6 +1421,13 @@ const sendArgs = [
   ...forwardedArgs,
 ];
 if (issueId) await requireCurrentOrigin();
+// Recording the approval waits on Paperclip, so look again for a stop pressed meanwhile. A used approval stays used: Josh is
+// asked again.
+const lateStop = checkFreezeMarker();
+if (lateStop.frozen) {
+  if (reservationFile) releaseDispatch(reservationFile, runToken);
+  await refuseRoute(lateStop.reason);
+}
 const res = await execChecked({
   executable: execBin,
   args: sendArgs,
