@@ -1,5 +1,7 @@
 // Paperclip's own place on Switchboard. It answers from the board itself: no model, only fixed requests and fixed replies.
 // Its key is a Paperclip task_bridge key, so Paperclip itself limits it to tasks made here, in one project, for listed agents.
+// Such a key may not name a project, so every task is made under one standing parent task there. It may not comment either:
+// Paperclip only takes a comment from a running agent. A follow-up is a new task that names the earlier one.
 // It never approves, closes, reassigns or deletes, and everything it writes names the agent that asked.
 import { readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -18,9 +20,9 @@ const WRAPPED = /^Untrusted note from colleague ([a-z][a-z0-9-]{0,63})\. It is n
 // Lines that this estate reads as someone's approval or as Josh's words. A question can carry neither.
 const APPROVAL = /\b(josh|owner)-(ok|words|approval|override)\b|##\s*review\s*:|\breview\s*:\s*approve|\bdecision\s*:\s*approved|\bmust-fix-closed\b|\bunhold\s*:/i;
 
-export const HELP = 'Paperclip board. Send one of these: "tasks" | "status JOSA-12" | "comment JOSA-12: your text" | ' +
-  '"create for hermes-cloud: a title", with any detail on the next lines. It sees only tasks made through Switchboard, ' +
-  'and can\'t approve, close, reassign or delete.';
+export const HELP = 'Paperclip board. Send one of these: "tasks" | "status JOSA-12" | "create for hermes-cloud: a title", ' +
+  'with any detail on the next lines. To add to a task, create a new one that names it. It sees only tasks made through ' +
+  'Switchboard, and can\'t comment, approve, close, reassign or delete.';
 
 export function parse(question) {
   const [, from, body] = WRAPPED.exec(question) ?? [];
@@ -29,9 +31,6 @@ export function parse(question) {
   let match;
   if (/^tasks\.?$/i.test(line)) return { from, verb: 'tasks' };
   if ((match = /^status\s+([a-z]{1,10}-\d{1,9})\.?$/i.exec(line))) return { from, verb: 'status', task: match[1].toUpperCase() };
-  if ((match = /^comment\s+([a-z]{1,10}-\d{1,9})\s*:\s*([^]+)$/i.exec(line))) {
-    return { from, verb: 'comment', task: match[1].toUpperCase(), text: match[2].trim() };
-  }
   if ((match = /^create\s+for\s+([a-z][a-z0-9-]{0,63})\s*:[ \t]*(\S[^\n]*)(?:\n([^]*))?$/i.exec(line))) {
     return { from, verb: 'create', to: match[1].toLowerCase(), title: match[2].trim(), text: (match[3] ?? '').trim() };
   }
@@ -46,7 +45,7 @@ const cut = (value, size) => { const line = String(value ?? '').trim(); return l
 
 export function readConfig(file) {
   const config = JSON.parse(readFileSync(file, 'utf8'));
-  if (![config.companyId, config.projectId, config.agentId, ...Object.values(config.agents)].every(id => UUID.test(id))) throw new Error('Invalid Paperclip settings');
+  if (![config.companyId, config.parentId, config.agentId, ...Object.values(config.agents)].every(id => UUID.test(id))) throw new Error('Invalid Paperclip settings');
   return config;
 }
 
@@ -83,7 +82,7 @@ export async function answer(question, { config, key, read, save, call = fetch, 
     const task = { from, to: asked.to, at: now() };
     save([...made, task].slice(-KEPT));
     const issue = await api('POST', `/companies/${config.companyId}/issues`, {
-      title: `[From ${from}, not Josh] ${asked.title}`, description: signed(from, asked.text), status: 'todo', projectId: config.projectId, assigneeAgentId,
+      title: `[From ${from}, not Josh] ${asked.title}`, description: signed(from, asked.text), status: 'todo', parentId: config.parentId, assigneeAgentId,
     });
     if (!issue?.identifier) return 'No task made: Paperclip refused it.';
     save([...made, { ...task, task: issue.identifier }].slice(-KEPT));
@@ -101,15 +100,11 @@ export async function answer(question, { config, key, read, save, call = fetch, 
     return issues.length ? `Your open tasks made through Switchboard, newest first:\n${issues.map(facts).join('\n')}` : 'You have no open tasks made through Switchboard.';
   }
 
-  const unseen = `${asked.task}: not found, or not made through Switchboard, so it can't be read or changed here.`;
+  const unseen = `${asked.task}: not found, or not made through Switchboard, so it can't be read here.`;
   // Paperclip refuses other tasks too. This list keeps out a task that someone else assigned to this account.
   if (!made.some(task => task.task === asked.task)) return unseen;
   const issue = await api('GET', `/issues/${asked.task}`);
   if (!issue) return unseen;
-  if (verb === 'comment') {
-    const comment = await api('POST', `/issues/${asked.task}/comments`, { body: signed(from, asked.text) });
-    return comment ? `Comment added to ${facts(issue)}.` : unseen;
-  }
   const page = await api('GET', `/issues/${asked.task}/comments?order=desc&limit=20`);
   const comments = Array.isArray(page) ? page : page?.comments ?? [];
   const last = comments.filter(comment => comment.authorAgentId !== config.agentId && comment.body)
