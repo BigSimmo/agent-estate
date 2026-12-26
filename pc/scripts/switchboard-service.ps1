@@ -2,9 +2,12 @@
 # Install creates the separate Windows account and its copy of the release. Start and Stop turn answering on and off.
 # SignIn and Pair give the account its own Hermes and OpenClaw logins, so it never uses the owner's.
 # Undo puts the earlier release back. ClearHold sets aside the record of an answer whose end the gateway can't confirm.
+# NewKey replaces the key this PC answers with, and RestoreKey puts the last one back. Both need answering off.
 # Nothing here reads a key of the owner's or deletes a file.
 [CmdletBinding()]
-param([ValidateSet('Preview','Install','Start','Stop','Undo','ClearHold','SignIn','Pair','Answer')][string]$ServiceAction='Preview')
+param([ValidateSet('Preview','Install','Start','Stop','Undo','ClearHold','SignIn','Pair','NewKey','RestoreKey','Answer')][string]$ServiceAction='Preview',
+    # NewKey only: a new file for the key's fingerprint, which merge-verifiers.mjs needs.
+    [string]$Record)
 $ErrorActionPreference='Stop'
 $AccountName='SwitchboardHost'
 $AccountTag='Everyday Switchboard answering account v1'
@@ -19,6 +22,14 @@ $LibraryPins=[ordered]@{
     'switchboard-standing.ps1'='649B8F03ACFC405E57542C5F498038FF9E5722B1D41A0D37AFA8B8E7F7B53161'
     # END LIBRARY PINS
 }
+# Loaded only to change the key.
+$KeyPins=[ordered]@{
+    # BEGIN KEY PINS
+    'switchboard-provision.ps1'='B3E83D1588E844B2DF930508B01EDD4D2D05A10FFFC774CAE89C1A1743C79880'
+    'switchboard-key.ps1'='8F42FE78C2E2FE8EB32E444B41EEEEBE2C820B05A5EAB552C8A6A93AF7E6FB4C'
+    # END KEY PINS
+}
+$OpPin='09626037AF4AAA71703185447E111DC69761AA863E52EAAFC3E0B6238F9FD1F0'
 # Shared rules at ai-rules 249d1097. Update these together with the PC's copy.
 $pins=@{
     'hardstops.mjs'='BBB5249F81E7FCF8081DAF8E0556F66823047C800A11672CCE1541175032A7E0'
@@ -80,6 +91,23 @@ function Get-StandingProcess {
         $line="$($_.CommandLine)".TrimEnd()
         if ($_.Name -eq 'powershell.exe') { $line.Contains('\SwitchboardTrial\standing\switchboard-service.ps1') -and $line.EndsWith(' -ServiceAction Answer') }
         else { $_.ExecutablePath -ieq $StandingSession -and $line.EndsWith(' desktop',[StringComparison]::Ordinal) }
+    }
+}
+
+# Off, and nothing left that could still start. The process list alone misses the pause between two sessions.
+function Assert-StandingIdle {
+    $folder=Get-StandingScheduler
+    foreach ($name in $StandingTasks) {
+        $task=Get-StandingNamedTask $folder $name
+        if ($task -and ($task.Enabled -or @($task.GetInstances(0)).Count)) { throw 'Stop everyday answering first' }
+    }
+    if (@(Get-StandingProcess).Count) { throw 'Stop everyday answering first' }
+}
+
+# The installed copies are checked separately. This decides only which of the owner's own rules $pins must match.
+function Use-LaterRules {
+    if (!@($laterPins.Keys | Where-Object { (Get-FileHash -LiteralPath "$RulesRoot\$_").Hash -cne $laterPins[$_] }).Count) {
+        foreach ($name in $laterPins.Keys) { $pins[$name]=$laterPins[$name] }
     }
 }
 
@@ -474,6 +502,7 @@ if ($ServiceAction -eq 'Preview') {
     'Copies the Hermes program to a locked folder for it and installs the reviewed release. The earlier release is moved aside. Nothing starts.'
     'SignIn: gives the account its own Hermes login. Pair: gives it its own OpenClaw login, which can only ask and stop its own questions.'
     'Start: turns everyday answering on. Stop: turns it off. Undo: stops, puts the earlier release back and disables the account.'
+    'NewKey: with answering off, makes a new key for this PC in its own 1Password vault. RestoreKey puts the last one back.'
     'ClearHold: with answering off, sets aside the record of an answer whose end the gateway cannot confirm.'
     return
 }
@@ -491,10 +520,14 @@ try {
         if ($ServiceAction -in 'Stop','Undo') { $unsure=@(Stop-StandingByName) }
         if (!$mine) { throw 'Another change to everyday answering is running' }
     }
-    foreach ($name in $LibraryPins.Keys) {
+    $libraries=@{}
+    $order=@($LibraryPins.Keys)
+    foreach ($name in $order) { $libraries[$name]=$LibraryPins[$name] }
+    if ($ServiceAction -in 'NewKey','RestoreKey') { foreach ($name in $KeyPins.Keys) { $order+=$name; $libraries[$name]=$KeyPins[$name] } }
+    foreach ($name in $order) {
         $file="$PSScriptRoot\$name"
         $held+=[IO.File]::Open($file,'Open','Read','Read')
-        if ((Get-FileHash -LiteralPath $file).Hash -cne $LibraryPins[$name]) { throw 'Unreviewed dependency' }
+        if ((Get-FileHash -LiteralPath $file).Hash -cne $libraries[$name]) { throw 'Unreviewed dependency' }
         . $file
     }
     # The stop check in the owner library runs the guards from here.
@@ -512,12 +545,32 @@ try {
     elseif ($ServiceAction -eq 'Start') {
         $config=Read-StandingConfig
         Assert-StandingRelease $ids $config
-        # The installed copies are checked above. From here $pins is only what the owner's own rules must match.
-        if (!@($laterPins.Keys | Where-Object { (Get-FileHash -LiteralPath "$RulesRoot\$_").Hash -cne $laterPins[$_] }).Count) {
-            foreach ($name in $laterPins.Keys) { $pins[$name]=$laterPins[$name] }
-        }
+        Use-LaterRules
         Start-StandingService $ids $config $me
         'Everyday answering is on.'
+    }
+    elseif ($ServiceAction -in 'NewKey','RestoreKey') {
+        $null=Read-StandingConfig
+        Add-Type -AssemblyName System.Security,System.Web.Extensions -ErrorAction Stop
+        Use-LaterRules
+        Assert-KeyStep $ids
+        $openOp={
+            $op="$TrialRoot\cli-v3\op.exe"
+            Assert-TrialPath $op
+            $script:held+=[IO.File]::Open($op,'Open','Read','Read')
+            if ((Get-FileHash -LiteralPath $op).Hash -cne $OpPin) { throw 'Unexpected 1Password program' }
+            $op
+        }
+        if ($ServiceAction -eq 'RestoreKey') { Restore-StandingReader $openOp $ids }
+        else {
+            if (!$Record) { throw 'Give a new file for the record: -Record <file>' }
+            $recordPath=$ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Record)
+            if (Test-Path -LiteralPath $recordPath) { throw 'Give a new file for the record: -Record <file>' }
+            if ((Test-Path -LiteralPath (Get-KeyNote)) -or !(Test-Path -LiteralPath "$TrialRoot\reader-0.bin")) { throw 'An earlier change was cut off. Run RestoreKey first' }
+            $new=New-StandingKey (& $openOp) $ids
+            $kept=Set-StandingReader $new $ids $recordPath
+            "The new key is in place and lasts $KeyDays days. Give the exchange $recordPath before Start. The last key is kept: $kept"
+        }
     }
     elseif ($ServiceAction -eq 'ClearHold') { Clear-StandingHold }
     elseif ($ServiceAction -eq 'SignIn') { Add-StandingLogin 'hermes-signin.mjs' 'hermes\auth.json'; 'Hermes is signed in for this account.' }

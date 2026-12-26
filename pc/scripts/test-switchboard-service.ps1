@@ -21,9 +21,9 @@ function Wait-Until([scriptblock]$Check,[string]$What,[int]$Seconds=60) {
     if ($log -and (Test-Path -LiteralPath $log)) { Get-Content -LiteralPath $log | Write-Host }
     throw "Did not happen: $What"
 }
-function Invoke-Service([string]$Name,[switch]$Fails,[string]$Typed) {
+function Invoke-Service([string]$Name,[switch]$Fails,[string]$Typed,[string[]]$More=@()) {
     $ErrorActionPreference='Continue'
-    $output=$Typed | & powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$work\pc\scripts\switchboard-service.ps1" -ServiceAction $Name 2>&1 | Out-String
+    $output=$Typed | & powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$work\pc\scripts\switchboard-service.ps1" -ServiceAction $Name @More 2>&1 | Out-String
     $ErrorActionPreference='Stop'
     if (($LASTEXITCODE -ne 0) -ne [bool]$Fails) {
         if ($log -and (Test-Path -LiteralPath $log)) { Get-Content -LiteralPath $log | Write-Host }
@@ -122,6 +122,22 @@ foreach ($file in Get-ChildItem "$work\pc\scripts\switchboard-*.ps1") {
         Replace('3602F2BB1A10F2CBAB4C36886218A33C1AB3DB87290E73B033C46C77147D0237',$node)
     if ($new -cne $text) { [IO.File]::WriteAllText($file.FullName,$new) }
 }
+# A made-up 1Password: it keeps one item, and its reader sees one vault and that item.
+[IO.File]::AppendAllText("$work\pc\scripts\switchboard-provision.ps1",@'
+
+function Invoke-SwitchboardProvisionOp([string]$OpPath,[string[]]$Arguments,[string]$Payload,[string]$Reader) {
+    $vault='a'*26; $item='b'*26
+    if ($Reader -ceq 'ops_earlier' -and $Arguments[0] -ceq 'read') { if ($env:MADE_UP_EXPIRED) { throw 'Expired' }; return 'earlier key' }
+    if ($Reader -and $Reader -cne 'ops_synthetic') { throw 'Wrong reader' }
+    switch ("$($Arguments[0..1])") {
+        'vault get' { "{`"id`":`"$vault`",`"name`":`"Switchboard - PC Host`"}" }
+        'item create' { $sent=$Payload | ConvertFrom-Json; $script:madeUpKey=$sent.fields[0].value; if ($env:MADE_UP_STOP) { [IO.File]::WriteAllText($env:MADE_UP_STOP,'synthetic stop') }; if ($env:MADE_UP_ODD) { return "{`"value`":`"$madeUpKey" }; "{`"id`":`"$item`",`"title`":`"$($sent.title)`",`"vault`":{`"id`":`"$vault`"}}" }
+        'service-account create' { if ($Arguments -notcontains '--expires-in=90d' -or $Arguments -notcontains "${vault}:read_items") { throw 'Wrong access' }; "ops_synthetic`n" }
+        'vault list' { if (!$Reader) { throw 'Not the reader' }; $other=if ($env:MADE_UP_WIDE) { ",{`"id`":`"other`"}" }; "[{`"id`":`"$vault`"}$other]" }
+        default { if (!$Reader -or $Arguments[1] -cne "op://$vault/$item/password") { throw 'Wrong item' }; $madeUpKey }
+    }
+}
+'@)
 # Made-up stand-ins for the next shared rules, put in place later while the service runs.
 $live='C:\Users\joshs\ai-rules'
 foreach ($name in 'protect-ward-flow.mjs','save-before-delete.mjs') {
@@ -136,6 +152,10 @@ foreach ($name in 'isolation','store','owner','release','trial-tasks','desktop-t
     $file="switchboard-$name.ps1"
     $text=[regex]::Replace($text,"'$file'='[0-9A-F]{64}'","'$file'='$((Get-FileHash -LiteralPath "$work\pc\scripts\$file").Hash)'")
 }
+foreach ($file in 'switchboard-provision.ps1','switchboard-key.ps1') {
+    $text=[regex]::Replace($text,"'$file'='[0-9A-F]{64}'","'$file'='$((Get-FileHash -LiteralPath "$work\pc\scripts\$file").Hash)'")
+}
+$text=$text.Replace('09626037AF4AAA71703185447E111DC69761AA863E52EAAFC3E0B6238F9FD1F0',$harmless)
 [IO.File]::WriteAllText($service,$text)
 
 . "$work\pc\scripts\switchboard-isolation.ps1"
@@ -148,6 +168,13 @@ $null=[IO.Directory]::CreateDirectory($root,(New-TrialAcl 'S-1-5-19' -Directory)
 $program=[IO.File]::ReadAllBytes("$work\harmless.exe")
 New-ReaderFile "$root\switchboard-isolation.ps1" (New-TrialAcl 'S-1-5-19') ([IO.File]::ReadAllBytes("$work\pc\scripts\switchboard-isolation.ps1"))
 New-ReaderFile $ProbePath (New-TrialAcl 'S-1-5-19') $program
+Add-Type -AssemblyName System.Security
+$sum=[BitConverter]::ToString([Security.Cryptography.SHA256]::Create().ComputeHash([Text.Encoding]::UTF8.GetBytes('earlier key'))).Replace('-','').ToLowerInvariant()
+$earlier='{"token":"ops_earlier","vault":"'+'a'*26+'","item":"'+'b'*26+'","sha256":"'+$sum+'"}'
+New-ReaderFile "$root\reader-0.bin" (New-TrialAcl $ids[0]) ([Security.Cryptography.ProtectedData]::Protect([Text.Encoding]::UTF8.GetBytes($earlier),$null,'LocalMachine'))
+$first0=(Get-FileHash -LiteralPath "$root\reader-0.bin").Hash
+$null=[IO.Directory]::CreateDirectory("$root\cli-v3",(New-TrialAcl 'S-1-5-19' -Directory))
+New-ReaderFile "$root\cli-v3\op.exe" (New-TrialAcl 'S-1-5-19') $program
 foreach ($n in 0..2) { New-ReaderFile "$root\reader-$n.marker" (New-TrialAcl $ids[$n]) ([byte[]]@(1)) }
 foreach ($name in 'SwitchboardDesktop.exe','SwitchboardSession.exe','SwitchboardSend.exe','SwitchboardGuard.exe') {
     New-ReaderFile "$root\$name" (New-SessionReleaseAcl @($ids[0],$owner)) $program
@@ -252,6 +279,8 @@ Start-ScheduledTask -TaskPath '\' -TaskName $session
 Wait-Until { $now=@(Get-Content -LiteralPath $log); $now.Count -gt $lines -and $now[-1] -match 'not confirmed ended' } 'the hold survived a new supervisor' 90
 Assert-True (!@(Get-TrialDesktopProcess 'SwitchboardSession.exe' ' desktop').Count) 'nothing started while held'
 $null=Invoke-Service ClearHold -Fails
+$null=Invoke-Service NewKey -Fails -More '-Record',"$work\early.json"
+Assert-True (!(Test-Path "$work\early.json") -and (Get-FileHash "$root\reader-0.bin").Hash -ceq $first0) 'the key is not changed while answering is on'
 Assert-True (Test-Path -LiteralPath $hold) 'a held answer is not cleared while answering is on'
 Remove-Item -LiteralPath $hold
 Wait-Until { @(Get-TrialDesktopProcess 'SwitchboardSession.exe' ' desktop').Count -eq 1 } 'it started once the hold cleared' 90
@@ -275,6 +304,96 @@ Assert-True ((Invoke-Service Stop) -match 'answering is off') 'a second stop is 
 Assert-True ((Invoke-Service ClearHold) -match 'set aside' -and !(Test-Path -LiteralPath $hold)) 'the owner cleared a held answer'
 Assert-True (@(Get-ChildItem "$hold.cleared-*").Count -eq 1) 'its record was kept'
 Assert-True ((Invoke-Service ClearHold) -match 'No answer is held') 'nothing left to clear'
+
+Step 'A new key for this PC, from a made-up 1Password'
+$bin="$root\reader-0.bin"
+$access=(Get-Acl -LiteralPath $bin).Sddl
+# Windows wraps error text anywhere, so it is compared without spaces.
+function Test-Said([string]$Text,[string]$Words) { ($Text -replace '\s','').Contains(($Words -replace '\s','')) }
+function Assert-Unchanged([string]$What) {
+    Assert-True ((Get-FileHash $bin).Hash -ceq $first0 -and (Get-Acl -LiteralPath $bin).Sddl -ceq $access) "${What}: the key in use is unchanged"
+}
+$answering=Get-ScheduledTask -TaskPath '\' -TaskName $session
+$null=$answering | Enable-ScheduledTask
+foreach ($name in 'NewKey','RestoreKey') { Assert-True (Test-Said (Invoke-Service $name -Fails -More $(if ($name -eq 'NewKey') { '-Record',"$work\idle.json" } else { @() })) 'Stop everyday answering first') "$name is refused while answering could start" }
+$null=Invoke-Service Stop # Its own schedule may have started it meanwhile.
+Assert-Off
+[IO.File]::WriteAllText("$hermes\ESTOP",'synthetic stop')
+$null=Invoke-Service NewKey -Fails -More '-Record',"$work\stop.json"
+$null=Invoke-Service RestoreKey -Fails
+Remove-Item -LiteralPath "$hermes\ESTOP"
+$env:MADE_UP_STOP="$hermes\ESTOP"
+$said=Invoke-Service NewKey -Fails -More '-Record',"$work\stop.json"
+$env:MADE_UP_STOP=$null
+Remove-Item -LiteralPath "$hermes\ESTOP"
+Assert-True (Test-Said $said '1Password holds an unused item named') 'a stop part-way ends it before a login is made, and says what is left over'
+$env:MADE_UP_ODD='1'
+$said=Invoke-Service NewKey -Fails -More '-Record',"$work\stop.json"
+$env:MADE_UP_ODD=$null
+Assert-True ((Test-Said $said 'Unexpected 1Password answer') -and $said -notmatch '"value"') 'a damaged answer is not quoted'
+$env:MADE_UP_WIDE='1'
+$null=Invoke-Service NewKey -Fails -More '-Record',"$work\stop.json"
+$env:MADE_UP_WIDE=$null
+Assert-True (!(Test-Path "$work\stop.json") -and !(Test-Path "$work\idle.json")) 'a refused change leaves no record'
+Assert-Unchanged 'refusals'
+
+$said=Invoke-Service NewKey -More '-Record',"$work\pc.json"
+$record=[IO.File]::ReadAllText("$work\pc.json") | ConvertFrom-Json
+$kept=[Text.Encoding]::UTF8.GetString([Security.Cryptography.ProtectedData]::Unprotect([IO.File]::ReadAllBytes($bin),$null,'LocalMachine')) | ConvertFrom-Json
+Assert-True ($record.agent -ceq 'pc' -and $record.sha256 -cmatch '\A[0-9a-f]{64}\z' -and $kept.sha256 -ceq $record.sha256 -and $kept.token -ceq 'ops_synthetic') 'the relay has the new key, and its fingerprint is on record'
+Assert-True ((Get-Acl -LiteralPath $bin).Sddl -ceq $access) 'only the relay can read it'
+Assert-True (!(Test-Said $said 'ops_synthetic')) 'nothing secret was shown'
+$null=Invoke-Service NewKey -Fails -More '-Record',"$work\pc.json" # A record is never overwritten.
+$new=(Get-FileHash $bin).Hash
+$env:MADE_UP_EXPIRED='1'
+Assert-True (Test-Said (Invoke-Service RestoreKey -Fails) 'did not confirm') 'a key that no longer works is not put back'
+$env:MADE_UP_EXPIRED=$null
+Assert-True ((Get-FileHash $bin).Hash -ceq $new) 'the working key stays'
+Assert-True ((Invoke-Service RestoreKey) -match $sum) 'the last key is back, with its fingerprint'
+Assert-Unchanged 'restore'
+$null=Invoke-Service RestoreKey -Fails
+
+# The swap itself, run directly: a failure after the renames, a power cut between them, then a record that can't be finished.
+$direct=@"
+`$ErrorActionPreference='Stop'
+Add-Type -AssemblyName System.Security,System.Web.Extensions
+. '$work\pc\scripts\switchboard-isolation.ps1'
+. '$work\pc\scripts\switchboard-store.ps1'
+. '$work\pc\scripts\switchboard-key.ps1'
+function Assert-KeyStep {}
+if (`$args[0] -eq 'full') {
+    `$write=`${function:Write-KeyRecord}
+    function Write-KeyRecord(`$File,`$Text) { if (`$Text -match 'sha256') { throw 'Synthetic full disk' }; & `$write `$File `$Text }
+} else {
+    `$switch=`${function:Switch-StandingReader}
+    `$script:broken=`$false
+    function Switch-StandingReader(`$From,`$Aside) { & `$switch `$From `$Aside; if (!`$script:broken) { `$script:broken=`$true; throw 'Synthetic failure' } }
+}
+if (`$args[0] -eq 'cut') { function Undo-KeyChange { throw 'Synthetic power cut' } }
+`$reader=@{token='ops_synthetic';vault='a'*26;item='b'*26;sha256='0'*64}
+try { Set-StandingReader `$reader @(Get-TrialSids) `$args[1] } catch { `$_.Exception.Message }
+"@
+[IO.File]::WriteAllText("$work\direct.ps1",$direct)
+$said=& powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$work\direct.ps1" failed "$work\failed.json" | Out-String
+Assert-True ((Test-Said $said 'The earlier key is still in use') -and [IO.File]::ReadAllText("$work\failed.json") -match 'pending') 'a failed swap is undone and its record stays pending'
+Assert-Unchanged 'failed swap'
+Start-Sleep -Seconds 1 # Names are by the second.
+$said=& powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$work\direct.ps1" cut "$work\cut.json" | Out-String
+Assert-True ($said -match 'Run RestoreKey') 'an unfinished swap says so'
+Rename-Item -LiteralPath $bin -NewName 'reader-0.bin.cut' # As if the power went between the two renames.
+Assert-True (Test-Said (Invoke-Service NewKey -Fails -More '-Record',"$work\next.json") 'Run RestoreKey first') 'no new key while a swap is unfinished'
+Rename-Item -LiteralPath "$root\cli-v3\op.exe" -NewName 'op.away'
+Assert-True (Test-Said (Invoke-Service RestoreKey) 'did not confirm') 'the unfinished swap is undone even without the 1Password program, and says the key is unconfirmed'
+Rename-Item -LiteralPath "$root\cli-v3\op.away" -NewName 'op.exe'
+Assert-Unchanged 'cut-off swap'
+Assert-True ([IO.File]::ReadAllText("$work\cut.json") -match 'pending') 'the record of an undone swap can never be used'
+Start-Sleep -Seconds 1
+$said=& powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$work\direct.ps1" full "$work\full.json" | Out-String
+Assert-True ((Test-Said $said 'The new key is in place') -and (Test-Said $said ('0'*64)) -and (Get-FileHash $bin).Hash -cne $first0) 'an unfinished record gives the fingerprint instead'
+Assert-True (Test-Said (Invoke-Service RestoreKey) $sum) 'and the last key can still be put back'
+Assert-Unchanged 'unfinished record'
+Get-ChildItem "$bin.*" | Remove-Item # So that Undo can be compared with the start.
+Assert-ReaderSetup $ids
 
 Step 'Its own OpenClaw login, from a made-up gateway'
 [IO.File]::WriteAllText("$work\gateway.mjs",@'
