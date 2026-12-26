@@ -1,4 +1,5 @@
-// The always-on server's answering line. It answers for the cloud agents only, so they reply with the PC busy, asleep or off.
+// The always-on server's answering line. It answers for the cloud agents and for the Paperclip board only, so they reply with the
+// PC busy, asleep or off.
 // host.mjs applies the same patient filter, limits and answer rules here as on the PC, which stays the backup.
 import { spawn } from 'node:child_process';
 import { statSync } from 'node:fs';
@@ -11,10 +12,12 @@ import { readSecret } from './cloud-openclaw.mjs';
 import { runLine } from './host.mjs';
 import { createDial, createPressure } from './pc-line.mjs';
 
-export const CLOUD_AGENTS = Object.freeze(['hermes-cloud', 'openclaw-cloud', 'openclaw-local']);
+export const CLOUD_AGENTS = Object.freeze(['hermes-cloud', 'openclaw-cloud', 'openclaw-local', 'paperclip']);
 const EXCHANGE = 'https://switchboard-test.joshsimpson.workers.dev';
-const PROGRAMS = { 'hermes-cloud': 'cloud-hermes.mjs', openclaw: 'cloud-openclaw.mjs' };
-const PASSED = /^(PATH|LANG|HOME|SWITCHBOARD_STATE|HERMES_CLOUD_SSH_\w+|OPENCLAW_(UPSTREAM_HOST|CLOUD_CONFIG|CLOUD_TOKEN_FILE))$/;
+const PROGRAMS = { 'hermes-cloud': 'cloud-hermes.mjs', openclaw: 'cloud-openclaw.mjs', paperclip: 'cloud-paperclip.mjs' };
+// The board isn't an agent, so the PC's list of agents doesn't have it.
+const kindOf = agent => agent === 'paperclip' ? agent : wakeRecipe(agent);
+const PASSED = /^(PATH|LANG|HOME|SWITCHBOARD_(STATE|RUN|PAPERCLIP_KEY_FILE)|HERMES_CLOUD_SSH_\w+|OPENCLAW_(UPSTREAM_HOST|CLOUD_CONFIG|CLOUD_TOKEN_FILE))$/;
 const CANCEL_MS = 1500;
 
 export function createCloudRecipes(source, launch = spawn, programs = PROGRAMS) {
@@ -24,7 +27,7 @@ export function createCloudRecipes(source, launch = spawn, programs = PROGRAMS) 
   return {
     // One answer at a time for each real agent. A second one is refused before it starts, so the PC may take it.
     start(agent) {
-      const kind = CLOUD_AGENTS.includes(agent) && wakeRecipe(agent);
+      const kind = CLOUD_AGENTS.includes(agent) && kindOf(agent);
       if (!kind || busy.has(kind)) throw new Error('unavailable');
       const child = launch(process.execPath, [fileURLToPath(new URL(programs[kind], import.meta.url))], {
         env, shell: false, detached: true, stdio: ['pipe', 'pipe', 'ignore'],
@@ -38,7 +41,7 @@ export function createCloudRecipes(source, launch = spawn, programs = PROGRAMS) 
     // OpenClaw's run is on its own server, so its program gets a moment to cancel it there. If it can't, the next question
     // finds the record it left and starts nothing until that run has ended.
     terminate(child, agent) {
-      if (wakeRecipe(agent) !== 'openclaw') return endGroup(child);
+      if (kindOf(agent) !== 'openclaw') return endGroup(child);
       child.kill('SIGTERM');
       const timer = setTimeout(endGroup, CANCEL_MS, child);
       child.once('exit', () => clearTimeout(timer));
@@ -74,7 +77,7 @@ export function startCloudLine({
   const timer = setInterval(sample, 1000);
   const line = runLine({
     ...createCloudRecipes(env), dial, stopped, agents: [...CLOUD_AGENTS], loaded: pressure.loaded, load: pressure.load, onRecord,
-    safe: text => text.isWellFormed(), maxRuns: 2, ...options,
+    safe: text => text.isWellFormed(), maxRuns: 3, ...options,
     onRefused(reason) { clearInterval(timer); onRefused(reason); },
   });
   return { close() { clearInterval(timer); line.close(); } };
