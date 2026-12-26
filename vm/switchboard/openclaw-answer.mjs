@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
-import { join } from 'node:path';
+import { closeSync, fsyncSync, mkdirSync, openSync, readFileSync, unlinkSync, writeSync } from 'node:fs';
+import { dirname, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
 const MAX_BYTES = 4096;
@@ -87,6 +88,36 @@ export async function confirmEnded(run, connect = connectInstalled) {
   } finally {
     await client.stop();
   }
+}
+
+// The ids of a gateway run whose end is not yet known. They are on disk before the gateway can start the run,
+// so a crash or a restart of the PC can't forget it. No new run starts until the held one is confirmed ended.
+export function runHold(folder = process.env.LOCALAPPDATA) {
+  const file = join(folder ?? '', 'switchboard', 'openclaw-run.json');
+  const clear = () => unlinkSync(file);
+  return {
+    clear,
+    save(run) {
+      if (!folder) throw new Error('No place to record the run');
+      mkdirSync(dirname(file), { recursive: true });
+      const handle = openSync(file, 'wx', 0o600); // An existing hold is never overwritten.
+      try {
+        writeSync(handle, JSON.stringify(run));
+        fsyncSync(handle);
+      } finally { closeSync(handle); }
+    },
+    // True when nothing is held. An unreadable or damaged hold stays until the owner removes it.
+    async release(connect = connectInstalled) {
+      let text;
+      try { text = readFileSync(file, 'utf8'); }
+      catch (error) { return error?.code === 'ENOENT'; }
+      try {
+        if (!await confirmEnded(JSON.parse(text), connect)) return false;
+        clear();
+        return true;
+      } catch { return false; }
+    },
+  };
 }
 
 export async function answerOpenClaw(peerText, connect = connectInstalled, {
@@ -189,7 +220,9 @@ async function readInput() {
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   const controller = new AbortController();
+  const hold = runHold();
   let uncertain = false;
+  let held = false;
   const cancel = () => {
     controller.abort();
     if (!process.stdin.readableEnded) process.stdin.destroy();
@@ -202,14 +235,21 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   }
   try {
     if (process.argv.length === 3 && process.argv[2] === 'confirm') {
-      process.exit(await confirmEnded(JSON.parse(await readInput())) ? 0 : 1);
+      const ended = await confirmEnded(JSON.parse(await readInput()));
+      // One answer runs at a time, so the record on disk is this run's.
+      if (ended) try { hold.clear(); } catch {}
+      process.exit(ended ? 0 : 1);
     }
+    if (process.argv.length === 3 && process.argv[2] === 'confirm-held') process.exit(await hold.release() ? 0 : 1);
     if (process.argv.length !== 2) throw new Error('Unexpected arguments');
     controller.signal.throwIfAborted();
-    const answer = await answerOpenClaw(await readInput(), connectInstalled, {
+    const question = await readInput();
+    if (!await hold.release()) throw new Error('An earlier run may still be active');
+    const answer = await answerOpenClaw(question, connectInstalled, {
       signal: controller.signal,
       onUnconfirmed: () => { uncertain = true; },
       onDispatch: run => new Promise((resolve, reject) => {
+        if (run) { hold.save(run); held = true; }
         if (!process.send) return resolve();
         if (!process.connected) return reject(new Error('Host unavailable'));
         process.send({ run }, error => error ? reject(error) : resolve());
@@ -221,6 +261,8 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   } catch (error) {
     process.exitCode = uncertain ? 78 : error instanceof SubscriptionFailure ? error.exitCode : 1;
   } finally {
+    // Every certain ending clears the record. If that fails, the next question asks the gateway instead.
+    if (held && !uncertain) try { hold.clear(); } catch {}
     process.off('message', onMessage);
     process.off('disconnect', cancel);
     if (process.connected) process.disconnect();

@@ -45,9 +45,13 @@ function Set-ScheduledTask($InputObject,$ErrorAction) {
 function Enable-ScheduledTask($InputObject,$ErrorAction) {
     if ($script:failEnable) { throw 'Fixture enable failure' }
     $script:tasks[$InputObject.TaskName].State='Ready'
+    if ($script:onEnable) { & $script:onEnable }
 }
-function Disable-ScheduledTask($InputObject,$ErrorAction) { $script:tasks[$InputObject.TaskName].State='Disabled' }
-function Stop-ScheduledTask($InputObject,$ErrorAction) {}
+function Disable-ScheduledTask($InputObject,$TaskPath,$TaskName,$ErrorAction) {
+    $name=if ($TaskName) { $TaskName } else { $InputObject.TaskName }
+    $script:tasks[$name].State='Disabled'
+}
+function Stop-ScheduledTask($InputObject,$TaskPath,$TaskName,$ErrorAction) {}
 function Reset-FixtureTasks {
     $script:tasks=@{}
     foreach ($n in 0..2) {
@@ -89,35 +93,62 @@ $stopped=$false
 Assert-Refused { Register-StandingRelay @($Ids[1],$Ids[0],$Ids[2]) } 'Incorrect reader identity'
 
 # A changed schedule is disabled and reported, never overwritten.
-Register-StandingRelay $Ids
-$tasks[$TrialNames[0]].Triggers[0].Repetition.Interval='PT5M'
-Assert-Refused { Restore-StandingRelay $Ids } 'Unexpected standing relay action or schedule'
-if ($tasks[$TrialNames[0]].State -ne 'Disabled' -or $tasks[$TrialNames[0]].Triggers[0].Repetition.Interval -ne 'PT5M') { throw 'Foreign schedule recovery failed' }
+foreach ($change in { $args[0].Repetition.Interval='PT5M' },{ $args[0].Enabled=$false },{ $args[0].EndBoundary='2027-01-01T00:00:00Z' },
+    { $args[0].StartBoundary='2099-01-01T00:00:00Z' },{ $args[0].StartBoundary='2026-12-26T00:00:00' },{ $args[0].RandomDelay='PT10M' }) {
+    Reset-FixtureTasks
+    Register-StandingRelay $Ids
+    & $change $tasks[$TrialNames[0]].Triggers[0]
+    Assert-Refused { Restore-StandingRelay $Ids } 'Unexpected standing relay action or schedule'
+    if ($tasks[$TrialNames[0]].State -ne 'Disabled') { throw 'Foreign schedule recovery failed' }
+}
+# Something else changes a task while it is being turned on. The whole start is undone.
+Reset-FixtureTasks
+$onEnable={ $script:tasks[$TrialNames[1]].State='Ready' }
+Assert-Refused { Register-StandingRelay $Ids } 'A sender task is not disabled'
+Assert-ReaderSetup $Ids
+$onEnable={ $script:tasks[$TrialNames[0]].Actions=@(Get-TrialExec 0 $Ids);$script:tasks[$TrialNames[0]].Triggers=$null }
+Assert-Refused { Register-StandingRelay $Ids } 'The standing relay was replaced'
+if ($tasks[$TrialNames[0]].State -ne 'Disabled') { throw 'Replaced relay left on' }
+$onEnable=$null
 
-$waits=@(1..8 | ForEach-Object { Get-StandingWait $_ 1 })
-if (($waits -join ',') -cne '15,30,60,120,240,480,900,900' -or (Get-StandingWait 1 78) -ne 120) { throw "Unexpected waits: $($waits -join ',')" }
+$waits=@(1..13 | ForEach-Object { Get-StandingWait $_ })
+if (($waits -join ',') -cne '15,30,60,120,240,480,900,900,900,900,900,900,3600') { throw "Unexpected waits: $($waits -join ',')" }
 
 $own='S-1-5-21-1-2-3-1001';$other='S-1-5-21-1-2-3-1002'
-Assert-StandingAccount $other $own $other $false
-Assert-Refused { Assert-StandingAccount $own $own $own $false } 'The standing host needs its own account'
-Assert-Refused { Assert-StandingAccount $other $own $own $false } 'Run the standing host as its own standard account'
-Assert-Refused { Assert-StandingAccount $other $own $other $true } 'Run the standing host as its own standard account'
-Assert-Refused { Assert-StandingAccount 'S-1-5-19' $own 'S-1-5-19' $false } 'Invalid standing account'
+$config=New-StandingConfig $own $other 'C:\Users\sample\AppData\Local\hermes\ESTOP' 'C:\Users\sample\AppData\Local\hermes\agent-pauses' | ConvertFrom-Json
+Assert-StandingAccount $config $other @('S-1-5-32-545')
+Assert-Refused { Assert-StandingAccount $config $own @() } 'Run the standing host as its own account'
+Assert-Refused { Assert-StandingAccount $config $other @('S-1-1-0','S-1-5-32-544') } 'The standing account must not be an administrator'
+Assert-Refused { New-StandingConfig $own $own $config.estop $config.pauses } 'The standing host needs its own account'
+Assert-Refused { New-StandingConfig $own 'S-1-5-19' $config.estop $config.pauses } 'Invalid standing account'
+foreach ($bad in '','ESTOP','C:ESTOP','\\server\share\ESTOP','C:\x\','C:\a:b') {
+    Assert-Refused { New-StandingConfig $own $other $bad $config.pauses } 'Invalid standing stop path'
+}
 
+# The restart loop. Each round uses the next scripted condition.
+$env:LOCALAPPDATA=Join-Path ([IO.Path]::GetTempPath()) ([Guid]::NewGuid())
 $slept=New-Object Collections.ArrayList
 $starts=0
 function Assert-StandingAccount {}
-function Start-Sleep($Seconds) { [void]$slept.Add($Seconds) }
+function Start-Sleep($Seconds) { [void]$slept.Add($Seconds);$script:round++ }
+function Get-TrialDesktopProcess { if ($script:rounds[$script:round] -eq 'leftover') { 1 } }
+function Test-StandingHoldClear { $script:rounds[$script:round] -ne 'held' }
 function Start-TrialDesktop([switch]$SuperviseGuard) {
-    if (!$SuperviseGuard) { throw 'Started without its guard' }
+    if ($SuperviseGuard) { throw 'Started with the trial guard' }
     if (Get-Variable -Name TrialDesktopLaunchAttempted -Scope Script -ErrorAction SilentlyContinue) { throw 'Launch flag not cleared' }
+    if ($env:HERMES_ESTOP_PATH -cne $config.estop -or $env:HERMES_AGENT_PAUSE_DIR -cne $config.pauses) { throw 'Stop files not bound' }
     $script:TrialDesktopLaunchAttempted=$true
     $script:starts++
-    if ($script:starts -eq 2) { throw 'Trial guard exited before desktop shutdown' }
-    if ($script:starts -eq 4) { throw 'Forced desktop stop. Remote cancellation unconfirmed. Do not retry.' }
-    if ($script:starts -eq 3) { return 78 }
-    0
+    if ($script:rounds[$script:round] -eq 'throw') { throw 'Fixture launch failure' }
+    $session=[pscustomobject]@{Handle=1;ExitCode=$script:rounds[$script:round]}
+    $session | Add-Member ScriptMethod WaitForExit {}
+    $session | Add-Member ScriptMethod Dispose {} -PassThru
 }
-Assert-Refused { Invoke-StandingDesktop $other $own } 'Forced desktop stop. Remote cancellation unconfirmed. Do not retry.'
-if ($starts -ne 4 -or ($slept -join ',') -cne '15,30,120') { throw "Unexpected restarts: $starts, $($slept -join ',')" }
-'PASS standing relay start, stop, refusal and rollback, account rule, and restart waits.'
+$rounds=0,'throw',78,'held','leftover',1,0
+$round=0
+Invoke-StandingDesktop $config $rounds.Count
+$log=@(Get-Content -LiteralPath "$env:LOCALAPPDATA/switchboard/standing.log")
+if ($starts -ne 5 -or ($slept -join ',') -cne '15,30,60,120,240,480,900' -or
+    @($log -match 'not confirmed ended').Count -ne 1 -or @($log -match 'still running').Count -ne 1) { throw "Unexpected restarts: $starts, $($slept -join ',')" }
+Remove-Item -Recurse -LiteralPath $env:LOCALAPPDATA
+'PASS standing relay start, stop, refusal and rollback, account and stop file rules, and restart holds.'

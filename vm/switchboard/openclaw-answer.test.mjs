@@ -1,6 +1,9 @@
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import { once } from 'node:events';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { answerOpenClaw, confirmEnded } from './openclaw-answer.mjs';
@@ -291,4 +294,75 @@ test('confirms only an exact abort or a terminal result for that run', async () 
     assert(stopped);
   }
   assert.equal(await confirmEnded({ runId: 'run-1' }, () => assert.fail('unexpected connection')), false);
+});
+
+// The real command against a made-up gateway module in an empty profile. Each reply comes from the scenario file.
+const gateway = `
+import { appendFileSync, existsSync, readFileSync } from 'node:fs';
+const say = JSON.parse(readFileSync(process.env.SCENARIO, 'utf8'));
+const hold = process.env.LOCALAPPDATA + '/switchboard/openclaw-run.json';
+export async function connectOpenClawGateway() {
+  if (say.offline) throw new Error('offline');
+  return { stop() {}, async request(method, params) {
+    appendFileSync(process.env.SCENARIO + '.log', JSON.stringify([method, params.runId ?? params.idempotencyKey ?? null, existsSync(hold)]) + '\\n');
+    if (method === 'config.get') return { config: say.config };
+    if (method === 'agents.list') return { defaultId: 'main' };
+    if (method === 'chat.abort') return { aborted: say.abort === true, runIds: [params.runId] };
+    if (method === 'agent.wait') return { runId: params.runId, status: say.wait ?? 'timeout' };
+    if (say.crash) process.kill(process.pid, 'SIGKILL');
+    if (say.lost) throw new Error('connection lost');
+    return say.response;
+  } };
+}`;
+
+test('a run whose end is unknown survives a crash and blocks the next one until it is confirmed ended', { timeout: 60_000 }, async t => {
+  const root = mkdtempSync(join(tmpdir(), 'openclaw-hold-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const module = join(root, 'Tools', 'OpenClaw', 'Integrations', 'gateway', 'gateway_identity.mjs');
+  mkdirSync(dirname(module), { recursive: true });
+  writeFileSync(module, gateway);
+  const scenario = join(root, 'scenario.json');
+  const hold = join(root, 'switchboard', 'openclaw-run.json');
+  const script = fileURLToPath(new URL('./openclaw-answer.mjs', import.meta.url));
+  const { response } = fixture();
+  const config = { agents: { defaults: { model: { primary: 'openai/gpt-6.2-sol', fallbacks: [] } } },
+    auth: { profiles: { a: { provider: 'openai', mode: 'oauth' } } } };
+  const run = (say, ...args) => {
+    writeFileSync(scenario, JSON.stringify({ config, response, ...say }));
+    rmSync(scenario + '.log', { force: true });
+    const { status, signal } = spawnSync(process.execPath, [script, ...args], { input: 'synthetic question',
+      env: { ...process.env, USERPROFILE: root, LOCALAPPDATA: root, SCENARIO: scenario }, timeout: 20_000 });
+    const log = existsSync(scenario + '.log') ? readFileSync(scenario + '.log', 'utf8').trim().split('\n').map(line => JSON.parse(line)) : [];
+    return { status, signal, held: existsSync(hold), asked: log.filter(([method]) => method === 'agent') };
+  };
+
+  let r = run({});
+  assert.deepEqual([r.status, r.held], [0, false]);
+  assert.equal(r.asked[0][2], true, 'the ids were on disk before the gateway could start the run');
+  r = run({ response: { status: 'accepted' } });
+  assert.deepEqual([r.status, r.held], [1, false], 'a final but invalid answer has ended');
+  r = run({ lost: true, abort: true });
+  assert.deepEqual([r.status, r.held], [1, false], 'an exact abort has ended');
+  assert.equal(run({}, 'confirm-held').status, 0, 'nothing is held');
+
+  // A lost connection, and a killed program, both leave the record behind.
+  for (const fault of [{ lost: true }, { crash: true }]) {
+    r = run(fault);
+    assert.equal(r.held, true);
+    const id = JSON.parse(readFileSync(hold, 'utf8')).runId;
+    for (const say of [{}, { offline: true }]) {
+      r = run(say);
+      assert.deepEqual([r.status, r.held, r.asked.length], [1, true, 0], 'no new run while the old one is unknown');
+      assert.equal(run(say, 'confirm-held').status, 1);
+    }
+    assert.equal(JSON.parse(readFileSync(hold, 'utf8')).runId, id);
+    r = run({ wait: 'ok' }, 'confirm-held');
+    assert.deepEqual([r.status, r.held], [0, false]);
+    r = run({});
+    assert.deepEqual([r.status, r.asked.length, r.held], [0, 1, false]);
+  }
+  // A damaged record can't be confirmed, so it stays.
+  writeFileSync(hold, '{');
+  r = run({ wait: 'ok', abort: true });
+  assert.deepEqual([r.status, r.held, r.asked.length], [1, true, 0]);
 });

@@ -84,3 +84,13 @@ test('the entry modules load from the installed list alone', t => {
     assert.equal(run.status, 0, run.stderr)
   }
 })
+
+test('the everyday host pins every installed file and script as committed', () => {
+  const service = read('pc/scripts/switchboard-service.ps1')
+  const pinned = [...service.matchAll(/^\s*'release1\\([^']+)'='([0-9A-F]{64})'/gm)]
+  assert.deepEqual(pinned.map(([, name]) => name.replaceAll('\\', '/')).sort(), [...files].sort())
+  for (const [, name, hash] of pinned) assert.equal(sha(name.replaceAll('\\', '/')), hash, name)
+  const scripts = [...service.matchAll(/^\s*'(switchboard-[a-z-]+\.ps1)'='([0-9A-F]{64})'/gm)]
+  assert.equal(scripts.length, 7)
+  for (const [, name, hash] of scripts) assert.equal(sha('pc/scripts/' + name), hash, name)
+})

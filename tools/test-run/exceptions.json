@@ -44,6 +44,7 @@
     { "file": "pc/scripts/test-switchboard-session-task.ps1", "reason": "Windows PowerShell with made-up accounts and Windows permissions; no automatic check runs it yet. Run it on the PC before a Switchboard install." },
     { "file": "pc/scripts/test-switchboard-store.ps1", "reason": "Windows PowerShell with made-up accounts and Windows permissions; no automatic check runs it yet. Run it on the PC before a Switchboard install." },
     { "file": "pc/scripts/test-switchboard-standing.ps1", "reason": "PowerShell; run by the Windows job in estate-snapshot.yml." },
+    { "file": "pc/scripts/test-switchboard-service.ps1", "reason": "PowerShell; run by the Windows job in estate-snapshot.yml." },
     { "file": "pc/scripts/test-switchboard-trial-tasks.ps1", "reason": "Windows PowerShell with made-up accounts and Windows permissions; no automatic check runs it yet. Run it on the PC before a Switchboard install." },
     { "file": "pc/scripts/test-switchboard-9agents.cs", "reason": "C# test program for Windows; no automatic check builds or runs it yet. Run it on the PC before a Switchboard install." },
     { "file": "pc/scripts/test-switchboard-digest.cs", "reason": "C# test program for Windows; no automatic check builds or runs it yet. Run it on the PC before a Switchboard install." },
