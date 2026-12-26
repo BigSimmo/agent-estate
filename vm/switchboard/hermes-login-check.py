@@ -1,7 +1,7 @@
 """Practice run of the installed Hermes copy: its real code, a made-up login that is about to run out, and a local
 stand-in for OpenAI. Run by test-switchboard-service.ps1 as the answering account, with the copied Python.
 
-usage: python test-hermes-login.py <hermes-answer.py>. Prints one line of JSON.
+usage: python hermes-login-check.py <hermes-answer.py>. Prints one line of JSON.
 """
 
 import base64

@@ -86,7 +86,7 @@ const facts = {
   added: attempt(() => writeFileSync(copy + 'packages\\added.py', 'changed')),
   settings: existsSync(copy + 'app\\.env'),
 }
-execFile(copy + 'python\\python.exe', ['-I', '-B', '-X', 'utf8', 'C:\\switchboard-test\\vm\\switchboard\\test-hermes-login.py',
+execFile(copy + 'python\\python.exe', ['-I', '-B', '-X', 'utf8', 'C:\\switchboard-test\\vm\\switchboard\\hermes-login-check.py',
   'C:\\Program Files\\SwitchboardTrial\\release1\\vm\\switchboard\\hermes-answer.py'], { timeout: 90_000 }, (error, stdout, stderr) => {
   try { facts.hermesRun = JSON.parse(stdout) } catch { facts.hermesRun = { failed: String(error?.code), why: stderr.slice(-1500) } }
 })
