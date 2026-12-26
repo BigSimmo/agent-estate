@@ -31,7 +31,7 @@ try {
   @{
     schema = 'new-pc-kit/v1'
     signIns = @('1Password Desktop')
-    wingetPackages = @(@{ id = 'NonExistent.SyntheticPkg'; purpose = 'test' })
+    wingetPackages = @(@{ id = 'NonExistent.SyntheticPkg'; version = '1.2.3'; purpose = 'test' })
     repositories = @(@{ name = 'syn-repo'; remote = 'https://example.invalid/repo.git'; branch = 'main'; target = (Join-Path $tmp 'syn-repo') })
     configDirectories = @(@{ name = 'syn-cfg'; target = (Join-Path $tmp 'syn-cfg'); source = 'bundle' })
     scheduledTaskGroups = @(@{ group = 'syn'; tasks = @('NonExistent_Synthetic_Task'); source = 'xml' })
@@ -39,6 +39,7 @@ try {
 
   $out1 = powershell -NoProfile -ExecutionPolicy Bypass -File $script -ManifestPath $synManifest -SkipSystemProbe -Json | Out-String | ConvertFrom-Json
   if ($out1.mode -ne 'dry-run') { throw "Expected dry-run mode, got $($out1.mode)" }
+  if (-not ($out1.steps | Where-Object { $_.action -like '*NonExistent.SyntheticPkg --exact --version 1.2.3' })) { throw 'Pinned version missing from the dry-run step' }
   if ($out1.pendingOwner -ne 1) { throw "Expected 1 pendingOwner, got $($out1.pendingOwner)" }
   if ($out1.failed -ne 0) { throw "Expected 0 failed, got $($out1.failed)" }
   if (Test-Path -LiteralPath (Join-Path $tmp 'syn-repo')) { throw 'Dry-run created syn-repo!' }

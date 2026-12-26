@@ -10,7 +10,7 @@
   ],
   "wingetPackages": [
     { "id": "Git.Git", "purpose": "Git for Windows" },
-    { "id": "OpenJS.NodeJS.24", "purpose": "Node.js 24 runtime (the LTS id now installs Node 26)" },
+    { "id": "OpenJS.NodeJS.24", "version": "24.19.0", "purpose": "Node.js 24 runtime, exact version the PC messaging service accepts (the LTS id now installs Node 26)" },
     { "id": "GitHub.cli", "purpose": "GitHub CLI (gh) for the GitHub sign-in" },
     { "id": "AgileBits.1Password", "purpose": "1Password desktop app" },
     { "id": "Google.GoogleDrive", "purpose": "Google Drive desktop client" },
@@ -19,7 +19,9 @@
     { "id": "AgileBits.1Password.CLI", "purpose": "1Password CLI (op)" },
     { "id": "Tailscale.Tailscale", "purpose": "Private mesh networking" },
     { "id": "Cloudflare.cloudflared", "purpose": "Cloudflare tunnel client" },
-    { "id": "FiloSottile.age", "purpose": "Encrypted backup tool (age)" }
+    { "id": "FiloSottile.age", "purpose": "Encrypted backup tool (age)" },
+    { "id": "Microsoft.PowerShell", "purpose": "PowerShell 7 (the hub backup script needs pwsh)" },
+    { "id": "Amazon.AWSCLI", "purpose": "AWS CLI (nightly storage download)" }
   ],
   "repositories": [
     { "name": "ai-rules", "remote": "https://github.com/BigSimmo/ai-rules.git", "branch": "main", "target": "%USERPROFILE%\\ai-rules" },
@@ -32,7 +34,7 @@
   "scheduledTaskGroups": [
     { "group": "paperclip-cloud-pc", "tasks": ["Paperclip_PC_Worker", "Paperclip_Cloud_Watch", "Paperclip_Cloudflared", "Paperclip_Board_Review", "Paperclip_PC_Load_Alert"], "source": "Exported XML in clean recovery bundle (scheduled-tasks/)" },
     { "group": "backups-and-drills", "tasks": ["Estate_Cloudflare_Export_Weekly", "Estate_Exit_Copy_Yearly_DryRun", "Estate monthly restore drill", "Estate monthly real restore drill"], "source": "Repo installer scripts under pc/scripts/" },
-    { "group": "rules-and-health", "tasks": ["Estate_Drift_Check_Daily", "Estate_MCP_Auth_Watch", "Estate_Maintain_Agent_Stores"], "source": "Clean recovery bundle (scheduled-tasks/)" }
+    { "group": "rules-and-health", "tasks": ["Estate_Drift_Check_Daily", "Estate_MCP_Auth_Watch", "Estate_Maintain_Agent_Stores", "Estate monthly PC care"], "source": "Clean recovery bundle (scheduled-tasks/)" }
   ],
   "configDirectories": [
     { "name": "tools", "target": "%USERPROFILE%\\Tools", "source": "Clean recovery bundle configs/tools/" },
