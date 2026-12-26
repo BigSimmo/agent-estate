@@ -5,7 +5,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'nod
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import { newestDatedFolder, run } from './drive-copy-restore-test.mjs';
+import { newestDatedFolder, run } from './drive-copy-restore.mjs';
 
 function fixture(t) {
   const root = mkdtempSync(path.join(tmpdir(), 'dc-fixture-'));

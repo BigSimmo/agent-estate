@@ -68,7 +68,7 @@ export async function run(root, { folder } = {}) {
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   const [root, ...rest] = process.argv.slice(2);
   if (!root || (rest.length && rest[0] !== '--folder')) {
-    console.error('usage: node drive-copy-restore-test.mjs <Estate Backups folder> [--folder <one dated folder>]');
+    console.error('usage: node drive-copy-restore.mjs <Estate Backups folder> [--folder <one dated folder>]');
     process.exit(2);
   }
   const result = await run(root, { folder: rest[1] });
