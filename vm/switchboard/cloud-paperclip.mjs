@@ -91,8 +91,13 @@ export async function answer(question, { config, key, read, save, call = fetch, 
   }
 
   if (verb === 'tasks') {
-    const mine = made.filter(task => task.task && (task.from === from || task.to === from)).slice(-20).reverse();
-    const issues = (await Promise.all(mine.map(task => api('GET', `/issues/${task.task}`)))).filter(issue => OPEN.has(issue?.status)).slice(0, 10);
+    const mine = made.filter(task => task.task && (task.from === from || task.to === from)).reverse();
+    let issues = [];
+    // Finished tasks don't count towards the ten, so an old task that is still open is always found.
+    for (let at = 0; at < mine.length && issues.length < 10; at += 20) {
+      issues.push(...(await Promise.all(mine.slice(at, at + 20).map(task => api('GET', `/issues/${task.task}`)))).filter(issue => OPEN.has(issue?.status)));
+    }
+    issues = issues.slice(0, 10);
     return issues.length ? `Your open tasks made through Switchboard, newest first:\n${issues.map(facts).join('\n')}` : 'You have no open tasks made through Switchboard.';
   }
 

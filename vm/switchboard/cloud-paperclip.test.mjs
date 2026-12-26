@@ -64,6 +64,19 @@ test('an agent makes a task, checks it and comments on it, always under its own 
   assert.ok(calls.every(([method, path]) => ['GET', 'POST'].includes(method) && !/approv|DELETE/i.test(path)));
 });
 
+test('an old open task is listed however many newer ones are finished, and ten at most', async () => {
+  const { ask, issues, calls, tick } = board();
+  for (let n = 0; n < 45; n++) { tick(3_600_000); await ask('codex', 'create for codex: x'); }
+  const tasks = [...issues.values()].slice(1);
+  for (const issue of tasks.slice(1)) issue.status = 'done';
+  assert.match(await ask('codex', 'tasks'), /newest first:\nJOSA-101 \| todo[^\n]*$/);
+  for (const issue of tasks) issue.status = 'todo';
+  calls.length = 0;
+  const lines = (await ask('codex', 'tasks')).split('\n').slice(1);
+  assert.deepEqual(lines.map(line => line.split(' ')[0]), tasks.slice(-10).reverse().map(issue => issue.identifier));
+  assert.equal(calls.length, 20, 'it stops once it has ten');
+});
+
 test('it can\'t see or change any other task', async () => {
   const { ask, calls, issues } = board();
   for (const words of ['status JOSA-1', 'comment JOSA-1: hello', 'status JOSA-999']) assert.match(await ask('codex', words), /not made through Switchboard/);
