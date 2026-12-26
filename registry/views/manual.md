@@ -83,7 +83,10 @@ Credentials and renewals are shown as counts only.
 | Claude scheduled task m1blni | - | 2026-12-22 |
 | Claude scheduled task lrrgtx | - | 2026-12-22 |
 | Claude scheduled task mky7av | - | 2026-12-22 |
+| Claude scheduled task uyjwoi | - | 2026-12-26 |
+| Claude scheduled task 4wtlrt | - | 2026-12-26 |
 | Claude scheduled task q9lc55 | - | 2026-12-22 |
+| Claude scheduled task h27tvd | - | 2026-12-26 |
 | Claude scheduled task ankk7w | - | 2026-12-22 |
 | Claude scheduled task rhv3mr | - | 2026-12-22 |
 | Claude scheduled task uyou97 | - | 2026-12-22 |
@@ -334,7 +337,7 @@ Credentials and renewals are shown as counts only.
 | purge-teaching-audit-events | - | not checked |
 | worker-auto-toggle-by-backlog | - | not checked |
 | purge-rag-answer-feedback-notes | - | not checked |
-| Weekly shared memory check | - | not checked |
+| Weekly shared memory check | claude | not checked |
 
 ## connections
 

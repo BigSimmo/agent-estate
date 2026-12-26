@@ -12,13 +12,15 @@
       "cron": "13 9 * * 1",
       "tz": "Australia/Perth"
     },
-    "purpose": "Read-only weekly recall check of shared memory rules through the Supermemory connector; no new cost; reports only on failure",
+    "purpose": "Retired 26 Dec 2026: switched off when its project was handed over; the weekly memory recall test claude-routine-trig_01vv3x3hs8ddubw3v5ankk7w does the same kind of check.",
     "maxGapMinutes": 11520,
-    "firstEvidenceDueAt": "2026-12-28T12:00:00+08:00",
     "evidence": "Claude scheduled task last run read by the cloud schedule census; a passing run posts nothing",
-    "status": "active",
+    "status": "retired",
     "undo": "Delete the Claude scheduled task, then set this record to retired",
     "source": "ai-rules scripts/memory_recall_test.py"
   },
-  "checkerOrder": 40
+  "checkerOrder": 40,
+  "owner": "claude",
+  "removeOn": "2027-01-26",
+  "deletion": "needs-you"
 }

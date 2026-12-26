@@ -1,7 +1,7 @@
 {
-  "generatedAt": "2026-12-25",
+  "generatedAt": "2026-12-26",
   "counts": {
-    "total": 628,
+    "total": 631,
     "expiring30": 9,
     "expiring14": 4,
     "expired": 0,
@@ -85,6 +85,15 @@
       "id": "automations:paperclip-morning-brief",
       "kind": "automations",
       "owner": "paperclip-ops",
+      "expectedVersion": null,
+      "expiresOn": null,
+      "checkedOn": null,
+      "stale": true
+    },
+    {
+      "id": "automations:weekly-shared-memory-check",
+      "kind": "automations",
+      "owner": "claude",
       "expectedVersion": null,
       "expiresOn": null,
       "checkedOn": null,

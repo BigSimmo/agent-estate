@@ -1,4 +1,11 @@
 {
+  "startFirst": [
+    "pc/adapters/tests/cloud-dispatch-journal.test.mjs",
+    "vm/verification/cloud-cutover-gate.test.mjs",
+    "pc/adapters/test-paperclip-run-helper.mjs",
+    "pc/adapters/test-wrapper-outcomes.mjs",
+    "pc/adapters/tests/codex-github-job.test.mjs"
+  ],
   "pythonFlags": {
     "tools/deployment-receipt/test_verify.py": ["-W", "error"]
   },

@@ -120,7 +120,7 @@ Two parts, both alert only. Nothing here stops or blocks an agent.
 
 ## Sweeper outside watch (deploy day)
 
-Create the `paperclip-sweeper` check in Healthchecks.io. Set the period to the sweeper interval (5 minutes) and the grace period to three times that interval (15 minutes). Route alerts to Josh's existing Telegram integration.
+Create the `paperclip-sweeper` check in Healthchecks.io. Set the period to the sweeper timer's interval on the VM (30 minutes as of 26 Dec 2026) and the grace period to a little over one more interval (35 minutes). Route alerts to Josh's existing Telegram integration.
 
 Set `HEALTHCHECKS_SWEEPER_PING_URL` in the sweeper service's private environment to the check's HTTPS ping URL on `hc-ping.com`. Keep the URL out of git. When set, completed CLI sweeps, including previews, send a success ping, or a `/fail` ping if the pass throws. Leave the variable unset to disable pings.
 
