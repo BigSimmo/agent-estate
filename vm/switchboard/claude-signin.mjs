@@ -11,7 +11,9 @@ import { LOGIN_SHAPE } from './claude-answer.mjs'
 
 // This runs as administrator, so everything it writes goes beside the locked program, where the service's own account
 // can't put anything in its way.
-export async function signInClaude(file, program, { show = console.log, input = process.stdin, source = process.env, launch = spawn, limitMs = 15 * 60_000 } = {}) {
+export async function signInClaude(file, program, { show = console.log, input = process.stdin, screen = process.stdout, source = process.env, launch = spawn, limitMs = 15 * 60_000 } = {}) {
+  // The program shows the login, so nothing may record it, and the window can be cleared.
+  if (!input.isTTY || !screen.isTTY) throw new Error('This needs a real window')
   const home = mkdtempSync(path.join(path.dirname(file), 'sign-in-'))
   try {
     const work = path.join(home, 'empty')
@@ -30,9 +32,8 @@ export async function signInClaude(file, program, { show = console.log, input = 
     })
     show('Copy the long code above that starts with sk-ant-oat, paste it here and press Enter. What you paste stays hidden:')
     writeFileSync(file, await readLogin(input, show, limitMs), { flag: 'wx' })
-    // The program showed the login, so it is cleared from the window.
-    if (input.isTTY) process.stdout.write('\x1b[2J\x1b[3J\x1b[H')
   } finally {
+    screen.write('\x1b[2J\x1b[3J\x1b[H') // Also after a sign-in that was given up.
     rmSync(home, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 })
   }
 }

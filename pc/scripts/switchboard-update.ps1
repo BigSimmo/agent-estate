@@ -2,11 +2,12 @@
 # keeps the earlier ones, so an update needs no new install, sign-in or pairing. Runs with everyday answering off.
 # Each earlier release that this version can be put over, newest first, and the folder that keeps its files. '' means no such file.
 $EarlierReleases=[ordered]@{
-    # Antigravity on its own plan (7f0b8a45), 26 December 2026.
+    # Antigravity and Grok on their own plans (89ccfe51), 26 December 2026.
     'earlier-release-antigravity'=@{
         'release1\vm\switchboard\agents.mjs'='B3DCB4234439CD7036E81E7C63B73892D0DFE359D62033F0EA8197FDD2223555'
-        'release1\vm\switchboard\hermes-answer.py'='E72935325A9ABFE19EAF3E7D350D4FFE7EDEDF605A8DEAF500296BFE6AB21A53'
+        'release1\vm\switchboard\hermes-answer.py'='D188B400AD0C6EFC10FB36D0428F3ECA5A59523E3C78F02B911F7E58854D855F'
         'release1\vm\switchboard\hermes-signin.mjs'='999E43F6E8D62114E244209E9FB4D04F6DB3AFE1DC1C2E28D582042EA1810BDE'
+        'release1\vm\switchboard\host.mjs'='A8BD7432828E8F2D891C03A447B6A30F1D835CB7477BC8B3197DFEF8A0DFEFDC'
         'release1\vm\switchboard\pc-line.mjs'='17738343CA9AEBECE08398F535AC0784074581115406E4172A022DC88B686624'
         'release1\vm\switchboard\agy-answer.mjs'='07562BC88F6E1A9BA3D96C3C71D9753524552329645EE0DEC36CA2AEF92F2705'
         'release1\vm\switchboard\agy-signin.mjs'='CBFB57CFE168DE9906A0C91D25C8EBA8F9E02A76B4CEDCC11084721869DA1CC7'
@@ -18,6 +19,7 @@ $EarlierReleases=[ordered]@{
         'release1\vm\switchboard\agents.mjs'='F102084F8ABE4E3B0A7F549F8F9ED048BA588FDFB4C05BEB83C43D037241BD27'
         'release1\vm\switchboard\hermes-answer.py'='E72935325A9ABFE19EAF3E7D350D4FFE7EDEDF605A8DEAF500296BFE6AB21A53'
         'release1\vm\switchboard\hermes-signin.mjs'='999E43F6E8D62114E244209E9FB4D04F6DB3AFE1DC1C2E28D582042EA1810BDE'
+        'release1\vm\switchboard\host.mjs'='7861778A25055A70B87EF5C7B42FF040EE4E00CCEA47E1ECD92D4B5A6666AC55'
         'release1\vm\switchboard\pc-line.mjs'='25959AA4F1D0717E648012BC50FB4A108B15868939149B8CA7C622F0F0221595'
         'release1\vm\switchboard\agy-answer.mjs'=''
         'release1\vm\switchboard\agy-signin.mjs'=''
@@ -29,6 +31,7 @@ $EarlierReleases=[ordered]@{
         'release1\vm\switchboard\agents.mjs'='FA6C058CA6E0B9C8E83787F92BADEAA213DB04C9B75566BD42995CD4C9F6F00B'
         'release1\vm\switchboard\hermes-answer.py'='E9A541AA6DFAA36B098B06664C1C7E0E81F878A3373AE6A2770C6FBBB8ABB455'
         'release1\vm\switchboard\hermes-signin.mjs'='89E29A600A86C1E52D880D33E1998591383134378D4F0998DC5E282A7D4322FC'
+        'release1\vm\switchboard\host.mjs'='7861778A25055A70B87EF5C7B42FF040EE4E00CCEA47E1ECD92D4B5A6666AC55'
         'release1\vm\switchboard\pc-line.mjs'='A0D5B7B3BC46C9348E3213AA067328CD1C8CAA75BFF6FC0B6B97ADB05DB1E443'
         'release1\vm\switchboard\agy-answer.mjs'=''
         'release1\vm\switchboard\agy-signin.mjs'=''
@@ -83,6 +86,15 @@ function Get-ReplacedNote {
     $kept | ForEach-Object { Get-ChildItem -File -Force -LiteralPath $_ } | Where-Object { $_.Name -match '\Areplaced-\d{6}\z' } | Sort-Object Name | Select-Object -Last 1
 }
 
+# Where a file of an earlier release is: in the kept folder or, if the update that made the folder didn't change that file
+# and so kept no copy, still in place.
+function Get-KeptFile([string]$Folder,[string]$Name,$Release) {
+    $kept="$Folder\$([IO.Path]::GetFileName($Name))"
+    if (Test-Path -LiteralPath $kept) { return $kept }
+    $path="$TrialRoot\$Name"
+    if ((Test-Path -LiteralPath $path) -and (Get-FileHash -LiteralPath $path).Hash -ceq $Release[$Name]) { return $path }
+}
+
 # The release that is in place. After a cut-off swap, the one that the last update here started from, which it noted before
 # its first swap. An update by an earlier version of this script left no note, and kept only one release.
 function Get-EarlierRelease($State) {
@@ -91,7 +103,7 @@ function Get-EarlierRelease($State) {
     if ($note) { return $note.Directory.Name }
     foreach ($folder in $EarlierReleases.Keys) {
         $release=$EarlierReleases[$folder]
-        if (!@($ChangedFiles | Where-Object { $release[$_] -and !(Test-Path -LiteralPath "$TrialRoot\$folder\$([IO.Path]::GetFileName($_))") }).Count) { return $folder }
+        if ((Test-Path -LiteralPath "$TrialRoot\$folder") -and !@($ChangedFiles | Where-Object { $release[$_] -and !(Get-KeptFile "$TrialRoot\$folder" $_ $release) }).Count) { return $folder }
     }
 }
 
@@ -99,7 +111,8 @@ function Read-KeptFiles($Acl,[string]$Folder,$Release) {
     $bytes=@{}
     foreach ($name in $ChangedFiles) {
         if (!$Release[$name]) { continue }
-        $kept="$Folder\$([IO.Path]::GetFileName($name))"
+        $kept=Get-KeptFile $Folder $name $Release
+        if (!$kept) { throw "The kept release has no $([IO.Path]::GetFileName($name))" }
         Assert-SessionReleaseObject $kept $Acl $Release[$name]
         $bytes[$name]=Read-SessionReleasePin $kept $Release[$name]
     }

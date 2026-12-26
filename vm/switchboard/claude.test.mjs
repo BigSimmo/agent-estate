@@ -5,9 +5,10 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { PassThrough } from 'node:stream'
 import test from 'node:test'
-import { BUILT_IN, LOGIN, answerClaude, readAnswer } from './claude-answer.mjs'
+import { BUILT_IN, LOGIN, answerClaude as answer, hasPolicy, readAnswer } from './claude-answer.mjs'
 import { signInClaude } from './claude-signin.mjs'
 
+const answerClaude = (question, options) => answer(question, { policy: () => false, ...options })
 // A stand-in for the program. The real one is tested on Windows by test-switchboard-service.ps1.
 const standIn = body => (program, args, options) => spawn(process.execPath, ['--input-type=module', '-e', body, '--', ...args], options)
 const made = `sk-ant-oat01-${'synthetic-'.repeat(10)}`
@@ -85,14 +86,31 @@ test('no login, or an API key in its place, means signed out and nothing is star
   }
 })
 
+test('a policy on this computer, or one that can\'t be ruled out, means nothing is started', async t => {
+  const missing = { exists: () => false, run: () => ({ status: 1 }) }
+  assert.equal(hasPolicy(missing), false)
+  for (const name of ['managed-settings.json', 'managed-settings.d', 'managed-mcp.json']) {
+    assert.equal(hasPolicy({ ...missing, exists: path => path === `C:\\Program Files\\ClaudeCode\\${name}` }), true)
+  }
+  for (const root of ['HKLM', 'HKCU']) for (const status of [0, null]) {
+    assert.equal(hasPolicy({ ...missing, run: (program, [, key]) => ({ status: key === `${root}\\SOFTWARE\\Policies\\ClaudeCode` ? status : 1 }) }), true)
+  }
+  const root = folder(t)
+  await assert.rejects(answerClaude('Q', { program: join(root, 'claude'), folder: root, policy: () => true, launch: () => assert.fail('started') }), /policy/)
+})
+
 test('a sign-in keeps only a finished login, never shows it, and leaves nothing else', async t => {
   const root = folder(t, null)
   const file = join(root, LOGIN)
   const shown = []
   const run = async (answers, body = '') => {
-    const input = new PassThrough()
-    const show = text => { shown.push(text); answers.length ? input.write(`${answers.shift()}\n`) : input.end() }
-    await signInClaude(file, 'claude', { show, input, launch: standIn(body), limitMs: 5000 })
+    const input = Object.assign(new PassThrough(), { isTTY: true })
+    const screen = { isTTY: true, write: text => shown.push(text) }
+    const show = text => { shown.push(text); setImmediate(() => answers.length ? input.write(`${answers.shift()}\n`) : input.end()) }
+    try { await signInClaude(file, 'claude', { show, input, screen, launch: standIn(body), limitMs: 5000 }) } finally { assert.match(shown.at(-1), /\x1b\[2J/) }
+  }
+  for (const [input, screen] of [[{}, { isTTY: true }], [{ isTTY: true }, {}]]) {
+    await assert.rejects(signInClaude(file, 'claude', { input, screen, launch: () => assert.fail('started') }), /real window/)
   }
   await assert.rejects(run([made], 'process.exitCode = 1'), /not finished/)
   await assert.rejects(run([]), /Nothing was entered/)

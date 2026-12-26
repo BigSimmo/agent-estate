@@ -3,8 +3,8 @@
 // Every run gets a new home folder that is deleted afterwards, so no memory, setting, plugin or connector carries over.
 // Hooks are off, but six parts built into the program still load (BUILT_IN). With this exact version none of them gives
 // the model a tool. A different list, any tool or any connector ends the run without an answer.
-import { spawn } from 'node:child_process'
-import { mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { spawn, spawnSync } from 'node:child_process'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import path from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { clearRuns } from './agy-answer.mjs'
@@ -59,9 +59,19 @@ export function readAnswer(output, code = 0) {
   return text
 }
 
-export async function answerClaude(question, { program, folder, login: file = path.join(path.dirname(program), LOGIN), source = process.env, extra = {}, timeoutMs = 42_000, launch = spawn }) {
+// A policy set for the whole computer or this account wins over every setting here, and its hooks still run. Where Claude Code
+// looks for one: https://code.claude.com/docs/en/managed-settings#where-each-mechanism-stores-the-policy
+export function hasPolicy({ exists = existsSync, run = spawnSync, folder = 'C:\\Program Files\\ClaudeCode', system = 'C:\\Windows\\System32' } = {}) {
+  if (['managed-settings.json', 'managed-settings.d', 'managed-mcp.json'].some(name => exists(path.win32.join(folder, name)))) return true
+  // reg.exe gives 1 for a key that isn't there. Anything else, a key that is there included, counts as a policy.
+  return ['HKLM', 'HKCU'].some(root => run(path.win32.join(system, 'reg.exe'), ['query', `${root}\\SOFTWARE\\Policies\\ClaudeCode`],
+    { stdio: 'ignore', windowsHide: true, timeout: 5000 }).status !== 1)
+}
+
+export async function answerClaude(question, { program, folder, login: file = path.join(path.dirname(program), LOGIN), source = process.env, extra = {}, timeoutMs = 42_000, launch = spawn, policy = hasPolicy }) {
   if (typeof question !== 'string' || !question.trim() || Buffer.byteLength(question) > MAX_BYTES) throw new Stop('Invalid question')
   clearRuns(folder)
+  if (policy()) throw new Stop('A policy is set')
   let login
   try { login = readFileSync(file, 'utf8').trim() } catch { throw new Stop('Signed out', SIGNED_OUT) }
   if (!LOGIN_SHAPE.test(login)) throw new Stop('Signed out', SIGNED_OUT)

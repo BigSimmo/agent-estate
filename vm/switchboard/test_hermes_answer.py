@@ -127,7 +127,7 @@ class HermesAnswerTest(unittest.TestCase):
         ):
             with self.subTest(change=change):
                 code, output, fake = self.invoke(change)
-                self.assertEqual(code, 1)
+                self.assertIn(code, (1, 5))
                 self.assertEqual(output, "")
                 self.assertEqual(len(fake.requests), 1)
 
@@ -136,11 +136,11 @@ class HermesAnswerTest(unittest.TestCase):
             (429, {"error": {"type": "usage_limit_reached"}}, None, 75),
             (429, {"code": "usage_limit_reached"}, None, 75),
             (429, None, "usage_limit_reached", 75),
-            (429, {"error": {"code": "rate_limit_exceeded"}}, None, 1),
-            (429, {"error": {"message": "usage_limit_reached"}}, None, 1),
-            (429, "usage_limit_reached", None, 1),
-            (401, {"code": "usage_limit_reached"}, None, 1),
-            (503, None, None, 1),
+            (429, {"error": {"code": "rate_limit_exceeded"}}, None, 3),
+            (429, {"error": {"message": "usage_limit_reached"}}, None, 3),
+            (429, "usage_limit_reached", None, 3),
+            (401, {"code": "usage_limit_reached"}, None, 3),
+            (503, None, None, 4),
         ):
             with self.subTest(status=status, body=body, sdk_code=sdk_code):
                 code, output, fake = self.invoke(
@@ -198,7 +198,10 @@ class GrokAnswerTest(unittest.TestCase):
         self.assertEqual(fake.build_options["tools"], [])
         self.assertTrue(fake.build_options["is_xai_responses"])
         self.assertNotIn("session_id", fake.build_options)
-        self.assertEqual(fake.client_calls[0]["base_url"], "https://api.x.ai/v1")
+        # A plan's login is always asked where the plan counts, whichever address this Hermes names.
+        for address in ("https://api.x.ai/v1", "https://cli-chat-proxy.grok.com/v1"):
+            _, _, fake = self.invoke(runtime={"base_url": address})
+            self.assertEqual(fake.client_calls[0]["base_url"], "https://cli-chat-proxy.grok.com/v1")
         self.assertEqual(fake.requests, [{"model": "grok-4.6", "store": False, "stream": True}])
 
     def test_refuses_another_login_address_model_or_any_tool_before_asking(self):
@@ -224,11 +227,20 @@ class GrokAnswerTest(unittest.TestCase):
         for status, body, expected in (
             (429, None, 75), (402, {"code": "personal-team-blocked:spending-limit"}, 75),
             (403, {"code": "personal-team-blocked:spending-limit"}, 75), (403, {"error": "not allowed"}, 77), (401, None, 77),
-            (400, None, 1), (500, None, 1),
+            (None, {"error": "You have either run out of available resources"}, 75), (400, None, 3), (426, None, 3), (500, None, 4),
         ):
             with self.subTest(status=status, body=body):
                 code, output, fake = self.invoke(lambda f: setattr(f, "error", HttpError(status, body)))
                 self.assertEqual((code, output, len(fake.requests)), (expected, "", 1))
+
+    def test_an_answer_that_breaks_off_says_why_by_number_only(self):
+        for message, expected in (("", 5), ("personal-team-blocked:spending-limit", 75)):
+            with self.subTest(message=message):
+                event = SimpleNamespace(type="error", code="x", message=message)
+                code, output, _ = self.invoke(lambda f: f.events_before_completion.append(event))
+                self.assertEqual((code, output), (expected, ""))
+        for name, expected in (("APITimeoutError", 6), ("APIConnectionError", 6), ("APIError", 5), ("Other", 1)):
+            self.assertEqual(RECIPE.failure_code(type(name, (Exception,), {})()), expected)
 
     def test_no_grok_login_says_signed_out(self):
         with tempfile.TemporaryDirectory() as folder, unittest.mock.patch.dict(os.environ, {"LOCALAPPDATA": folder}):

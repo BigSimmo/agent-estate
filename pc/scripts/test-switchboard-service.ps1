@@ -122,6 +122,7 @@ process.stdin.on('end', () => process.exit(0)).resume()
 $code=@"
 using System;using System.Diagnostics;
 class Harmless { static int Main(string[] a) {
+  if (a.Length == 1 && a[0] == "setup-token") Console.WriteLine("sk-ant-oat01-" + string.Concat(System.Linq.Enumerable.Repeat("synthetic-", 10)));
   if (a.Length != 1 || a[0] != "desktop") return 0;
   var s = new ProcessStartInfo(@"C:\Program Files\nodejs\node.exe", "\"$($work.Replace('\','\\'))\\report.mjs\" \"$("$env:USERPROFILE\Private\note.txt".Replace('\','\\'))\" \"$($hermes.Replace('\','\\'))\" \"$("$env:APPDATA\OpenClawTray".Replace('\','\\'))\"");
   s.UseShellExecute = false; s.RedirectStandardInput = true;
@@ -173,13 +174,13 @@ foreach ($name in 'isolation','store','owner','release','trial-tasks','desktop-t
 }
 # The files that an update changes, as three made-up earlier releases. Only the newest has the Antigravity files, and none has Claude's.
 $added='agy-answer.mjs','agy-signin.mjs','claude-answer.mjs','claude-signin.mjs'
-$earlierSets=[ordered]@{'earlier-release-antigravity'=@('agents.mjs','pc-line.mjs');'earlier-release-grok'=@('agents.mjs','pc-line.mjs');'earlier-release'=@('agents.mjs','hermes-answer.py','hermes-signin.mjs','pc-line.mjs')}
+$earlierSets=[ordered]@{'earlier-release-antigravity'=@('agents.mjs','pc-line.mjs');'earlier-release-grok'=@('agents.mjs','hermes-answer.py','host.mjs','pc-line.mjs');'earlier-release'=@('agents.mjs','hermes-answer.py','hermes-signin.mjs','host.mjs','pc-line.mjs')}
 $text2=[IO.File]::ReadAllText("$work\pc\scripts\switchboard-update.ps1")
 $start=0
 foreach ($set in $earlierSets.Keys) {
     $null=New-Item -ItemType Directory -Force "$work\$set"
     $start=$text2.IndexOf("'$set'=@{",$start)
-    foreach ($leaf in 'agents.mjs','hermes-answer.py','hermes-signin.mjs','pc-line.mjs') {
+    foreach ($leaf in 'agents.mjs','hermes-answer.py','hermes-signin.mjs','host.mjs','pc-line.mjs') {
         $extra=if ($leaf -in $earlierSets[$set]) { "`n$(if ($leaf -like '*.py') { '#' } else { '//' }) $set`n" }
         [IO.File]::WriteAllText("$work\$set\$leaf",[IO.File]::ReadAllText("$work\vm\switchboard\$leaf") + $extra)
         $at=$text2.IndexOf("'release1\vm\switchboard\$leaf'='",$start) + "'release1\vm\switchboard\$leaf'='".Length
@@ -484,7 +485,7 @@ Use-Library $bad
 Assert-True (Test-Said (Invoke-Service RestoreUpdate -Fails) 'The earlier files are in place') 'a stop while going back is reported'
 Remove-Item -LiteralPath "$hermes\ESTOP"
 Assert-True ((Get-Release) -ceq $first) 'and still leaves one whole release'
-$count='$script:swaps++; if ($Check -and $script:swaps -eq 8)'
+$count='$script:swaps++; if ($Check -and $script:swaps -eq 9)'
 Use-Library ($bad.Replace('if ($Check) { [IO.File]::WriteAllText',"$count { [IO.File]::WriteAllText"))
 Assert-True (Test-Said (Invoke-Service Update -Fails) 'The new files are in place') 'a stop during the last swap is reported'
 Remove-Item -LiteralPath "$hermes\ESTOP"
@@ -539,6 +540,16 @@ foreach ($set in 'earlier-release','earlier-release-grok','earlier-release') {
 $null=Invoke-Service Update
 $notes=@(Get-ChildItem "$root\earlier-release*\replaced-*" | Sort-Object Name)
 Assert-True ($notes.Count -gt 6 -and $notes[0].Name -ceq 'replaced-000001' -and $notes[-1].Name -ceq "replaced-$($notes.Count.ToString('D6'))") 'every update is numbered in order, whatever the clock says'
+
+# An earlier version of the update kept no host.mjs and left no note. If it was cut off, the way back still works.
+Set-Earlier 'earlier-release'
+$from=Get-Release
+Remove-Item -Path "$root\earlier-release*\replaced-*","$root\earlier-release*\host.mjs"
+[IO.File]::WriteAllText("$release\agents.mjs",[IO.File]::ReadAllText("$work\vm\switchboard\agents.mjs"))
+$null=Invoke-Service RestoreUpdate
+Assert-True ((Get-Release) -ceq $from) 'a cut-off update by the earlier version goes back too'
+$null=Invoke-Service Update
+Assert-True ((Get-Release) -ceq $wanted -and (Test-Path -LiteralPath "$root\earlier-release\host.mjs")) 'and the next update completes the kept files'
 
 Remove-Item -Recurse -LiteralPath "$root\earlier-release","$root\earlier-release-grok","$root\earlier-release-antigravity" # So that Undo can be compared with the start.
 
@@ -616,6 +627,45 @@ $acl=Get-Acl -LiteralPath $agyLogin
 $who=@($acl.GetAccessRules($true,$true,[Security.Principal.SecurityIdentifier]) | ForEach-Object { $_.IdentityReference.Value } | Sort-Object -Unique)
 Assert-True ($acl.GetOwner([Security.Principal.SecurityIdentifier]).Value -eq 'S-1-5-32-544' -and $account -in $who -and !@($who | Where-Object { $_ -notin 'S-1-5-18','S-1-5-32-544',$account }).Count) "only this account and Windows' administrators can open the Antigravity login"
 
+[IO.File]::WriteAllText("$work\console.ps1",@'
+param([uint32]$Id)
+$ErrorActionPreference='Stop'
+Add-Type -TypeDefinition @"
+using System; using System.Runtime.InteropServices; using System.Text;
+[StructLayout(LayoutKind.Explicit,Size=20)] public struct Key { [FieldOffset(0)] public ushort Type; [FieldOffset(4)] public int Down; [FieldOffset(8)] public ushort Times; [FieldOffset(10)] public ushort Virtual; [FieldOffset(14)] public ushort Letter; }
+public static class Window {
+  [DllImport("kernel32.dll")] static extern bool FreeConsole();
+  [DllImport("kernel32.dll",SetLastError=true)] static extern bool AttachConsole(uint id);
+  [DllImport("kernel32.dll",SetLastError=true,CharSet=CharSet.Unicode)] static extern IntPtr CreateFileW(string name,uint access,uint share,IntPtr security,uint how,uint flags,IntPtr template);
+  [DllImport("kernel32.dll",SetLastError=true)] static extern bool WriteConsoleInputW(IntPtr handle,Key[] keys,uint count,out uint written);
+  [DllImport("kernel32.dll",SetLastError=true,CharSet=CharSet.Unicode)] static extern bool ReadConsoleOutputCharacterW(IntPtr handle,[Out] char[] text,uint count,uint at,out uint read);
+  static IntPtr Open(string name) { var h=CreateFileW(name,0xC0000000,3,IntPtr.Zero,3,0,IntPtr.Zero); if (h==new IntPtr(-1)) throw new Exception(name+" "+Marshal.GetLastWin32Error()); return h; }
+  public static void Join(uint id) { FreeConsole(); if (!AttachConsole(id)) throw new Exception("attach "+Marshal.GetLastWin32Error()); }
+  public static void Type(string text) { var keys=new Key[text.Length*2]; for (int i=0;i<keys.Length;i++) keys[i]=new Key{Type=1,Down=1-i%2,Times=1,Virtual=(ushort)(text[i/2]=='\r'?13:0),Letter=text[i/2]}; uint n; if (!WriteConsoleInputW(Open("CONIN$"),keys,(uint)keys.Length,out n)) throw new Exception("type "+Marshal.GetLastWin32Error()); }
+  public static string Read() { var text=new char[20000]; uint n; if (!ReadConsoleOutputCharacterW(Open("CONOUT$"),text,(uint)text.Length,0,out n)) throw new Exception("read "+Marshal.GetLastWin32Error()); return new string(text,0,(int)n); }
+}
+"@
+function Wait-Screen([string]$Text) { foreach ($n in 1..100) { $screen=[Window]::Read(); if (($screen -replace '\s','').Contains(($Text -replace '\s',''))) { return $screen }; Start-Sleep -Milliseconds 200 }; throw "Not on the screen: $Text. $($screen.Trim())" }
+try {
+    [Window]::Join($Id)
+    foreach ($step in @(Get-Content -Raw 'C:\switchboard-test\talk.json' | ConvertFrom-Json)) {
+        $said=Wait-Screen $step.wait
+        if ($step.type) { [Window]::Type("$($step.type)`r") }
+    }
+} catch { $said="FAILED $_" }
+[IO.File]::WriteAllText('C:\switchboard-test\console.txt',$said)
+'@)
+# Runs a program in its own real window: waits for each text, types the reply to it, and gives back what the window shows at the end.
+function Use-Window([string]$Program,[string[]]$With,$Talk) {
+    [IO.File]::WriteAllText("$work\talk.json",(ConvertTo-Json @($Talk)))
+    $window=Start-Process -FilePath $Program -ArgumentList $With -PassThru
+    Start-Process -FilePath powershell.exe -ArgumentList '-NoProfile','-ExecutionPolicy','Bypass','-File',"$work\console.ps1",$window.Id -WindowStyle Hidden -Wait
+    if (!$window.HasExited) { Stop-Process -Id $window.Id -Force }
+    $screen=[IO.File]::ReadAllText("$work\console.txt") -replace '\s',''
+    Step $screen
+    $screen
+}
+
 Step 'Its own Claude login, with the real program'
 $claude="$work\claude.exe"
 $null=& curl.exe --silent --show-error --fail --retry 3 --output $claude 'https://storage.googleapis.com/claude-code-dist-86c565f3-f756-42ad-8dfa-d59b1c096819/claude-code-releases/2.1.358/win32-x64/claude.exe'
@@ -628,11 +678,13 @@ $realPin='3AA9DA6362BA934B2FD096415918AAB8281AA8C9D0FD03341477DE9FBFAF5454'
 Assert-True ($main.Contains($realPin)) 'the pin was found'
 [IO.File]::WriteAllText($service,$main.Replace($realPin,$harmless))
 $token='sk-ant-oat01-'+'synthetic-'*10
-$null=Invoke-Service ClaudeSignIn -Fails -Typed 'sk-ant-api03-synthetic' -More '-Program',"$work\harmless.exe"
-Assert-True (!(Test-Path -LiteralPath $claudeLogin)) 'an API key is refused'
-$said=Invoke-Service ClaudeSignIn -Typed $token
-$said+=Invoke-Service ClaudeSignIn -Typed $token
-Assert-True ($said -match 'Claude is signed in' -and $said -notmatch 'synthetic-' -and [IO.File]::ReadAllText($claudeLogin) -ceq $token) 'signed in twice, and the login was not shown'
+Assert-True (Test-Said (Invoke-Service ClaudeSignIn -Fails -Typed $token -More '-Program',"$work\harmless.exe") 'needs a real window') 'the login is never shown where it could be recorded'
+Assert-True (!(Test-Path -LiteralPath $claudeLogin)) 'and no login was made there'
+foreach ($n in 1,2) {
+    $screen=Use-Window 'powershell.exe' ('-NoProfile','-NoExit','-ExecutionPolicy','Bypass','-File',$service,'-ServiceAction','ClaudeSignIn') @(@{wait='sk-ant-oat01-synthetic'},@{wait='What you paste stays hidden:';type='sk-ant-api03-synthetic'},@{wait='That was not it';type=$token},@{wait='Claude is signed in'})
+    Assert-True ($screen -match 'Claudeissignedin' -and $screen -notmatch 'synthetic-') 'signed in from a real window, and the login is cleared from it'
+    Assert-True ([IO.File]::ReadAllText($claudeLogin) -ceq $token) 'and it was kept'
+}
 [IO.File]::WriteAllText($service,$main)
 Remove-Item -LiteralPath "$root\standing\claude\claude.exe"
 # Now the real program, copied by the same step that ClaudeSignIn uses.
@@ -664,40 +716,7 @@ try {
 createInterface({ input: process.stdin }).on('line', () => console.log('All done'))
 setTimeout(() => process.exit(), 30_000)
 '@)
-[IO.File]::WriteAllText("$work\console.ps1",@'
-param([uint32]$Id)
-$ErrorActionPreference='Stop'
-Add-Type -TypeDefinition @"
-using System; using System.Runtime.InteropServices; using System.Text;
-[StructLayout(LayoutKind.Explicit,Size=20)] public struct Key { [FieldOffset(0)] public ushort Type; [FieldOffset(4)] public int Down; [FieldOffset(8)] public ushort Times; [FieldOffset(10)] public ushort Virtual; [FieldOffset(14)] public ushort Letter; }
-public static class Window {
-  [DllImport("kernel32.dll")] static extern bool FreeConsole();
-  [DllImport("kernel32.dll",SetLastError=true)] static extern bool AttachConsole(uint id);
-  [DllImport("kernel32.dll",SetLastError=true,CharSet=CharSet.Unicode)] static extern IntPtr CreateFileW(string name,uint access,uint share,IntPtr security,uint how,uint flags,IntPtr template);
-  [DllImport("kernel32.dll",SetLastError=true)] static extern bool WriteConsoleInputW(IntPtr handle,Key[] keys,uint count,out uint written);
-  [DllImport("kernel32.dll",SetLastError=true,CharSet=CharSet.Unicode)] static extern bool ReadConsoleOutputCharacterW(IntPtr handle,[Out] char[] text,uint count,uint at,out uint read);
-  static IntPtr Open(string name) { var h=CreateFileW(name,0xC0000000,3,IntPtr.Zero,3,0,IntPtr.Zero); if (h==new IntPtr(-1)) throw new Exception(name+" "+Marshal.GetLastWin32Error()); return h; }
-  public static void Join(uint id) { FreeConsole(); if (!AttachConsole(id)) throw new Exception("attach "+Marshal.GetLastWin32Error()); }
-  public static void Type(string text) { var keys=new Key[text.Length*2]; for (int i=0;i<keys.Length;i++) keys[i]=new Key{Type=1,Down=1-i%2,Times=1,Virtual=(ushort)(text[i/2]=='\r'?13:0),Letter=text[i/2]}; uint n; if (!WriteConsoleInputW(Open("CONIN$"),keys,(uint)keys.Length,out n)) throw new Exception("type "+Marshal.GetLastWin32Error()); }
-  public static string Read() { var text=new char[20000]; uint n; if (!ReadConsoleOutputCharacterW(Open("CONOUT$"),text,(uint)text.Length,0,out n)) throw new Exception("read "+Marshal.GetLastWin32Error()); return new string(text,0,(int)n); }
-}
-"@
-function Wait-Screen([string]$Text) { foreach ($n in 1..100) { $screen=[Window]::Read(); if (($screen -replace '\s','').Contains(($Text -replace '\s',''))) { return $screen }; Start-Sleep -Milliseconds 200 }; throw "Not on the screen: $Text. $($screen.Trim())" }
-try {
-    [Window]::Join($Id)
-    $null=Wait-Screen 'It stays hidden:'
-    [Window]::Type("4/made-up-typed-code`r")
-    $null=Wait-Screen 'Now without hiding:'
-    [Window]::Type("shown-on-purpose`r")
-    $said=Wait-Screen 'All done'
-} catch { $said="FAILED $_" }
-[IO.File]::WriteAllText('C:\switchboard-test\console.txt',$said)
-'@)
-$window=Start-Process -FilePath 'C:\Program Files\nodejs\node.exe' -ArgumentList "$work\console.mjs" -PassThru
-Start-Process -FilePath powershell.exe -ArgumentList '-NoProfile','-ExecutionPolicy','Bypass','-File',"$work\console.ps1",$window.Id -WindowStyle Hidden -Wait
-if (!$window.HasExited) { Stop-Process -Id $window.Id -Force }
-$screen=[IO.File]::ReadAllText("$work\console.txt") -replace '\s',''
-Step $screen
+$screen=Use-Window 'C:\Program Files\nodejs\node.exe' "$work\console.mjs" @(@{wait='It stays hidden:';type='4/made-up-typed-code'},@{wait='Now without hiding:';type='shown-on-purpose'},@{wait='All done'})
 Assert-True ($screen -match 'accounts\.google\.com' -and $screen -match 'shown-on-purpose' -and $screen -notmatch 'made-up-typed') 'the window showed the link, and not the code'
 Assert-True ([IO.File]::ReadAllText("$work\console-login") -match '4/made-up-typed-code') 'and the program got the code'
 
