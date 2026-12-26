@@ -112,12 +112,15 @@ test('one approved Grok sign-in is kept in the form Hermes reads, and is never s
   if (process.platform !== 'win32') assert.equal(statSync(file).mode & 0o777, 0o600)
   assert.match(shown.at(-1), /accounts\.x\.ai\/device\?user_code=WXYZ-9876 .* WXYZ-9876/)
   assert.ok(!shown.join().includes('synthetic-'))
-  await assert.rejects(run([login]), /Already signed in/)
-  // A login that Hermes emptied, because xAI ended it, can be replaced.
-  writeFileSync(file, JSON.stringify({ providers: { 'xai-oauth': { tokens: { token_type: 'Bearer' } } } }))
-  await assert.rejects(run(['access_denied']), /Refused/)
-  await run([{ ...login, refresh_token: 'synthetic-next' }])
-  assert.match(readFileSync(file, 'utf8'), /synthetic-next/)
+  // xAI may have ended this login while it still looks good, or the file may be damaged. Only a finished sign-in replaces it.
+  for (const earlier of [readFileSync(file, 'utf8'), '{"refresh_token":"synthetic-damaged']) {
+    writeFileSync(file, earlier)
+    await assert.rejects(run(['access_denied']), { message: 'Refused (400)' })
+    assert.equal(readFileSync(file, 'utf8'), earlier)
+    await run([{ ...login, refresh_token: 'synthetic-next' }])
+    assert.match(readFileSync(file, 'utf8'), /synthetic-next/)
+  }
+  assert.ok(!shown.join().includes('synthetic-'))
   assert.deepEqual(readdirSync(join(root, 'hermes-grok')), ['auth.json'])
 
   let now = 0

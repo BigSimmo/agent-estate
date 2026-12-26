@@ -236,7 +236,7 @@ Wait-Until { (Get-Seen).hermesRun } 'Hermes finished' 100
 $run=(Get-Seen).hermesRun
 Step ($run | ConvertTo-Json -Compress)
 Assert-True ($run.answer -ceq 'Synthetic answer.' -and $run.renewed) 'the real Hermes copy answered as this account, and renewed and kept its own login'
-Assert-True ($run.grok.answer -ceq 'Synthetic answer.' -and $run.grok.renewed -and $run.grok.apart -and "$($run.grok.model)" -ceq 'grok-4.6' -and "$($run.grok.stored)" -ceq 'False' -and @($run.grok.sent | ForEach-Object { $_ }) -notcontains 'tools') 'and answered as Grok on a separate login, with no tools and nothing kept'
+Assert-True ($run.grok.answer -ceq 'Synthetic answer.' -and $run.grok.renewed -and $run.grok.apart -and "$($run.grok.model)" -ceq 'grok-4.6' -and "$($run.grok.stored)" -ceq 'False' -and @($run.grok.sent | ForEach-Object { $_ }) -notcontains 'tools' -and $run.grok.moved -eq 307 -and "$($run.grok.afterMoved)" -ceq '/moved/responses') 'and answered as Grok on a separate login, with no tools and nothing kept, and never follows a redirect'
 Assert-True ($view.hermes -eq $false -and $view.openclaw -eq $false) 'clear while no stop is set'
 $tasks=@{}
 foreach ($name in $TrialNames) { $tasks[$name]=(Get-ScheduledTask -TaskPath '\' -TaskName $name).State }
@@ -475,12 +475,36 @@ Assert-True ((Get-Release) -ceq $wanted) 'and the update can be made again'
 
 Remove-Item -Recurse -LiteralPath "$root\earlier-release" # So that Undo can be compared with the start.
 
-Step 'A Grok login that is already there is never replaced'
+Step 'Its own Grok login, from a made-up xAI'
+[IO.File]::WriteAllText("$work\xai.mjs",@'
+let asked = 0
+globalThis.fetch = async (url, { body } = {}) => {
+  if (!new URL(url).hostname.endsWith('.x.ai')) throw new Error('Wrong address')
+  if (url.endsWith('/openid-configuration')) return Response.json({ token_endpoint: 'https://auth.x.ai/token' })
+  if (url.endsWith('/device/code')) return Response.json({ device_code: 'd', user_code: 'WXYZ-9876', verification_uri: 'https://accounts.x.ai/device', expires_in: 60, interval: 1 })
+  if (process.env.MADE_UP_REFUSED) return Response.json({ error: 'access_denied' }, { status: 400 })
+  return asked++ ? Response.json({ access_token: 'synthetic-access', refresh_token: 'synthetic-refresh' }) : Response.json({ error: 'authorization_pending' }, { status: 400 })
+}
+'@)
 $grokLogin="$profilePath\AppData\Local\hermes-grok\auth.json"
-$null=New-Item -ItemType Directory -Force (Split-Path $grokLogin)
-[IO.File]::WriteAllText($grokLogin,'synthetic')
-Assert-True (Test-Said (Invoke-Service GrokSignIn -Fails) 'No login was made') 'a second Grok sign-in is refused'
-Assert-True ([IO.File]::ReadAllText($grokLogin) -ceq 'synthetic') 'and the first login is untouched'
+$env:NODE_OPTIONS="--import=file:///$("$work\xai.mjs".Replace('\','/'))"
+try {
+    $env:MADE_UP_REFUSED='1'
+    Assert-True ((Test-Said (Invoke-Service GrokSignIn -Fails) 'No login was made') -and !(Test-Path -LiteralPath $grokLogin)) 'a refused Grok sign-in keeps nothing'
+    $env:MADE_UP_REFUSED=$null
+    $said=Invoke-Service GrokSignIn
+    # An earlier login, even a damaged one, is replaced only by a finished sign-in.
+    [IO.File]::WriteAllText($grokLogin,'{"refresh_token":"synthetic-damaged')
+    $env:MADE_UP_REFUSED='1'
+    $said+=Invoke-Service GrokSignIn -Fails
+    Assert-True ([IO.File]::ReadAllText($grokLogin) -match 'damaged') 'a refused sign-in leaves the earlier login'
+    $env:MADE_UP_REFUSED=$null
+    $said+=Invoke-Service GrokSignIn
+} finally { $env:NODE_OPTIONS=$null; $env:MADE_UP_REFUSED=$null }
+Assert-True ($said -match 'WXYZ-9876' -and $said -notmatch 'synthetic-' -and [IO.File]::ReadAllText($grokLogin) -match 'synthetic-refresh') 'a new Grok sign-in works, and only its code was shown'
+$acl=Get-Acl -LiteralPath $grokLogin
+$who=@($acl.GetAccessRules($true,$true,[Security.Principal.SecurityIdentifier]) | ForEach-Object { $_.IdentityReference.Value } | Sort-Object -Unique)
+Assert-True ($acl.GetOwner([Security.Principal.SecurityIdentifier]).Value -eq 'S-1-5-32-544' -and $account -in $who -and !@($who | Where-Object { $_ -notin 'S-1-5-18','S-1-5-32-544',$account }).Count) "only this account and Windows' administrators can open the Grok login"
 
 Step 'Its own OpenClaw login, from a made-up gateway'
 [IO.File]::WriteAllText("$work\gateway.mjs",@'

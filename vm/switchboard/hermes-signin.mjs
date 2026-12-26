@@ -2,7 +2,7 @@
 // SignIn and GrokSignIn. Grok's is the sign-in that xAI offers inside Hermes (x.ai/news/grok-hermes), on the Grok plan.
 // It uses the same device sign-in and the same login file as Hermes, so Hermes renews the login by itself. The login is
 // separate from the owner's: signing it out in ChatGPT's settings leaves every other login working.
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, renameSync, writeFileSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
@@ -61,9 +61,9 @@ const onGrok = value => {
   } catch { return false; }
 };
 
+// A finished sign-in replaces any earlier Grok login, which may have been ended at xAI. Until then that one is left alone
+// and never read, so nothing from it can be shown.
 export async function signInGrok(file, { show = console.log, request = fetch, pause = ms => new Promise(done => setTimeout(done, ms)), clock = Date.now } = {}) {
-  // Hermes empties a login that xAI has ended. Only such a dead login may be replaced.
-  if (existsSync(file) && text(JSON.parse(readFileSync(file, 'utf8'))?.providers?.['xai-oauth']?.tokens?.refresh_token)) throw new Error('Already signed in');
   const send = async (url, form) => {
     const response = await request(url, {
       method: form ? 'POST' : 'GET', redirect: 'error', signal: AbortSignal.timeout(15_000),
@@ -83,8 +83,8 @@ export async function signInGrok(file, { show = console.log, request = fetch, pa
   let wait = Math.max(3, Number(interval) || 5) * 1000;
   let tokens;
   for (let blips = 0; !tokens;) {
-    if (clock() >= end) throw new Error('The code ran out');
     await pause(wait);
+    if (clock() >= end) throw new Error('The code ran out');
     let poll;
     try {
       poll = await send(token_endpoint, { grant_type: 'urn:ietf:params:oauth:grant-type:device_code', client_id: GROK_CLIENT_ID, device_code });

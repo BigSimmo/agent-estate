@@ -36,6 +36,12 @@ class StandIn(BaseHTTPRequestHandler):
         if self.path == "/grok/responses":
             grok_sent.append(json.loads(sent))
         seen.append((self.path, self.headers.get("authorization") == f"Bearer {FRESH}"))
+        if self.path == "/moved/responses":
+            self.send_response(307)
+            self.send_header("location", f"{url}/elsewhere")
+            self.send_header("content-length", "0")
+            self.end_headers()
+            return
         if self.path == "/token":
             kind, body = "application/json", json.dumps({"access_token": FRESH, "refresh_token": "second"})
         else:
@@ -92,9 +98,18 @@ auth_xai._xai_oauth_inference_base_url = lambda: f"{url}/grok"
 chatgpt_before = login.read_bytes()
 grok_answer = recipe.installed_answer("Synthetic question?", grok=True)
 grok_kept = json.loads(grok_login.read_text())["providers"]["xai-oauth"]["tokens"]
+grok_asked = seen.copy()
+seen.clear()
+auth_xai.DEFAULT_XAI_OAUTH_BASE_URL = recipe.GROK_ENDPOINT = f"{url}/moved"
+auth_xai._xai_oauth_inference_base_url = lambda: f"{url}/moved"
+try:
+    recipe.installed_answer("Synthetic question?", grok=True)
+    moved = "answered"
+except Exception as error:
+    moved = getattr(error, "status_code", None)
 print(json.dumps({
     "answer": answer, "asked": chatgpt_asked, "renewed": kept == {"access_token": FRESH, "refresh_token": "second"},
-    "grok": {"answer": grok_answer, "asked": seen, "sent": [sorted(body) for body in grok_sent],
+    "grok": {"answer": grok_answer, "asked": grok_asked, "moved": moved, "afterMoved": [path for path, _ in seen], "sent": [sorted(body) for body in grok_sent],
              "model": [body.get("model") for body in grok_sent], "stored": [body.get("store") for body in grok_sent],
              "renewed": (grok_kept["access_token"], grok_kept["refresh_token"]) == (FRESH, "second"),
              "apart": login.read_bytes() == chatgpt_before},

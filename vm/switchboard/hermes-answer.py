@@ -212,11 +212,12 @@ def installed_grok(prompt, home, get_hermes_home):
     from agent.transports.codex import ResponsesApiTransport
     from hermes_cli.auth import AuthError
     from hermes_cli.auth_xai import resolve_xai_oauth_runtime_credentials
-    from openai import OpenAI
+    from openai import DefaultHttpxClient, OpenAI
     from tools.xai_http import hermes_xai_default_headers
 
     def create_client(**kwargs):
-        return OpenAI(**kwargs, default_headers=hermes_xai_default_headers())
+        # The question may go to this one address only, so a redirect is a failure.
+        return OpenAI(**kwargs, default_headers=hermes_xai_default_headers(), http_client=DefaultHttpxClient(follow_redirects=False))
 
     require(get_hermes_home().resolve() == home)
     # A Grok login lasts hours, so most answers renew it. Only one answer runs at a time.
