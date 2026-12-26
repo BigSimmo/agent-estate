@@ -146,7 +146,7 @@ $seen="$profilePath\AppData\Local\switchboard\seen.json"
 $hold="$profilePath\AppData\Local\switchboard\openclaw-run.json"
 $ssh=[IO.File]::ReadAllText("$profilePath\.ssh\config")
 Assert-True ($ssh -match 'hostname synthetic\.example' -and $ssh -notmatch 'IdentityFile|private') 'the server entry was copied without a key'
-Assert-True (!(Get-ScheduledTask -TaskPath '\' | Where-Object TaskName -EQ $session)) 'install starts nothing'
+Assert-True ((Get-ScheduledTask -TaskPath '\' -TaskName $session).State -eq 'Disabled') 'install starts nothing'
 $null=Invoke-Service Install -Fails
 
 # --- Start ---
@@ -245,6 +245,7 @@ Invoke-Service Undo | Write-Host
 $after=(Get-ChildItem -Recurse $root | ForEach-Object { "$($_.FullName) $((Get-Acl -LiteralPath $_.FullName).Sddl)" }) -join "`n"
 Assert-True ($after -ceq $before) 'the earlier release is back exactly as it was'
 Assert-True (!(Get-LocalUser SwitchboardHost).Enabled) 'the account is disabled'
+Assert-True (!(Get-ScheduledTask -TaskPath '\' | Where-Object TaskName -EQ $session)) 'the task is gone'
 foreach ($path in $hermes,"$env:USERPROFILE\Tools\OpenClaw",$env:USERPROFILE) {
     Assert-True ((Get-Acl -LiteralPath $path).Sddl -notmatch [regex]::Escape($account)) 'its access was removed'
 }

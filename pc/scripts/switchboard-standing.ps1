@@ -255,10 +255,12 @@ function Invoke-StandingDesktop($Config,[int]$Rounds=0) {
 
 # --- The answering half's own scheduled task ---
 
-function New-StandingTaskPlan([string]$AccountSid,[DateTimeOffset]$Start) {
+function New-StandingTaskPlan([string]$AccountSid) {
     # Starts with Windows. The five-minute repeat restarts it after a crash and does nothing while it runs.
-    $repeat=New-ScheduledTaskTrigger -Once -At $Start.UtcDateTime -RepetitionInterval (New-TimeSpan -Minutes 5)
-    $repeat.StartBoundary=ConvertTo-StandingBoundary $Start
+    # A fixed first time lets every later check compare the whole definition exactly.
+    $start=[DateTimeOffset]::new(2026,12,26,0,0,0,[TimeSpan]::Zero)
+    $repeat=New-ScheduledTaskTrigger -Once -At $start.UtcDateTime -RepetitionInterval (New-TimeSpan -Minutes 5)
+    $repeat.StartBoundary=ConvertTo-StandingBoundary $start
     [pscustomobject]@{
         Account=$AccountSid;Boundary=$repeat.StartBoundary
         Arguments="-NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File `"$StandingRoot\switchboard-service.ps1`" -ServiceAction Answer"
@@ -279,7 +281,7 @@ function Get-StandingTask($Plan) {
         $starts=@($task.Triggers | Where-Object { $_.CimClass.CimClassName -eq 'MSFT_TaskBootTrigger' -and $_.Enabled -eq $true })
         $repeats=@($task.Triggers | Where-Object { Test-StandingTrigger $_ 'PT5M' $Plan.Boundary })
         if ($task.Actions.Count -ne 1 -or $task.Actions[0].Execute -ine $TrialShell -or $task.Actions[0].Arguments -cne $Plan.Arguments -or
-            (ConvertTo-StandingSid $task.Principal.UserId) -cne $Plan.Account -or $task.Principal.LogonType -ne 'S4U' -or
+            (ConvertTo-StandingSid $task.Principal.UserId) -cne $Plan.Account -or $task.Principal.LogonType -ne 'Password' -or
             $task.Principal.RunLevel -ne 'Limited' -or @($task.Triggers).Count -ne 2 -or $starts.Count -ne 1 -or $repeats.Count -ne 1 -or
             $task.Settings.MultipleInstances -ne 'IgnoreNew' -or $task.Settings.DisallowStartIfOnBatteries -or $task.Settings.StopIfGoingOnBatteries -or
             !(Test-TrialTaskLimit $task.Settings 'PT0S')) { throw 'Unexpected answering task settings' }
@@ -287,18 +289,13 @@ function Get-StandingTask($Plan) {
     $task
 }
 
-function Register-StandingTask($Plan) {
-    $earlier=Get-StandingTask
-    if ($earlier) {
-        if ($earlier.State -ne 'Disabled') { throw 'The answering task is already on' }
-        Unregister-ScheduledTask -TaskPath '\' -TaskName $StandingName -Confirm:$false -ErrorAction Stop
-    }
-    # S4U stores no password. It gives the account no Windows network identity, which these programs do not use.
-    $principal=New-ScheduledTaskPrincipal -UserId $Plan.Account -LogonType S4U -RunLevel Limited
+# Called once by the install, and leaves the task off. Windows keeps the account's random password in its own
+# protected store, because an administrator can't register a task for another account without one.
+function Register-StandingTask($Plan,[string]$Name,[securestring]$Password) {
     $settings=New-ScheduledTaskSettingsSet -Disable -MultipleInstances IgnoreNew -ExecutionTimeLimit ([TimeSpan]::Zero) -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
     $action=New-ScheduledTaskAction -Execute $TrialShell -Argument $Plan.Arguments
     Register-ScheduledTask -TaskPath '\' -TaskName $StandingName -Description $StandingTag -Action $action -Trigger $Plan.Triggers `
-        -Principal $principal -Settings $settings -ErrorAction Stop | Out-Null
+        -Settings $settings -User $Name -Password ([Net.NetworkCredential]::new('',$Password).Password) -RunLevel Limited -ErrorAction Stop | Out-Null
     if ((Get-StandingTask $Plan).State -ne 'Disabled') { throw 'Unverified answering task' }
 }
 
@@ -325,10 +322,14 @@ function Start-StandingService([string[]]$Ids,$Config,[string]$CurrentSid) {
     if ($CurrentSid -cne $Config.owner) { throw 'Only the owner starts the standing host' }
     Invoke-StandingLocked {
         if (@(Get-TrialDesktopProcess 'SwitchboardSession.exe' ' desktop').Count) { throw 'An answering program is already running' }
+        $plan=New-StandingTaskPlan $Config.account
+        $task=Get-StandingTask $plan
+        if (!$task) { throw 'Not installed' }
+        if ($task.State -ne 'Disabled') { throw 'Everyday answering is already on' }
         try {
-            Register-StandingTask (New-StandingTaskPlan $Config.account ([DateTimeOffset]::UtcNow.AddMinutes(5)))
             Register-StandingRelay $Ids
             Enable-ScheduledTask -TaskPath '\' -TaskName $StandingName -ErrorAction Stop | Out-Null
+            if ((Get-StandingTask $plan).State -notin 'Ready','Running') { throw 'Unverified answering task' }
             Start-ScheduledTask -TaskPath '\' -TaskName $StandingName -ErrorAction Stop
             $clock=[Diagnostics.Stopwatch]::StartNew()
             while (!@(Get-TrialDesktopProcess 'SwitchboardSession.exe' ' desktop').Count) {

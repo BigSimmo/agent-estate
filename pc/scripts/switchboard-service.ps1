@@ -15,7 +15,7 @@ $LibraryPins=[ordered]@{
     'switchboard-release.ps1'='F21751127CADB3BA90C2B3BD39A8D0CD7665BC82EACCA650D225FBC77463F6CC'
     'switchboard-trial-tasks.ps1'='D1DAD0EDA9981A85F804459D4C12D3704260D44EDB268E28EBD22EC122AFE898'
     'switchboard-desktop-trial.ps1'='D0FEEEF3C88B25AE8D049A03C76E7CBF93EFBC0847BF02678C631D0478F086FC'
-    'switchboard-standing.ps1'='DD23EB44CFEF02B879E8194348D48002551D7F5496648247CC882EDBF4F09B98'
+    'switchboard-standing.ps1'='123502B5F4903F7470D58D4F6461D91E86E11F8E487C4B5206EF10ED669868DB'
     # END LIBRARY PINS
 }
 # Shared rules at ai-rules 249d1097. Update these together with the PC's copy.
@@ -66,17 +66,18 @@ function New-StandingFolder([string]$Path,$Acl) {
     Assert-SessionReleaseObject $Path $Acl -Directory
 }
 
-# A standard account of its own. It is in no group, and nobody knows its random password.
+# A standard account of its own. It is in no group, and its random password is kept only by Windows' task scheduler.
 function New-StandingAccount {
+    $bytes=[byte[]]::new(36)
+    $random=[Security.Cryptography.RandomNumberGenerator]::Create()
+    try { $random.GetBytes($bytes) } finally { $random.Dispose() }
+    $password=ConvertTo-SecureString ('aA1!' + [Convert]::ToBase64String($bytes)) -AsPlainText -Force
     $account=Get-LocalUser -Name $AccountName -ErrorAction SilentlyContinue
     if ($account) {
         if ($account.Description -cne $AccountTag) { throw 'Another account already uses this name' }
+        Set-LocalUser -SID $account.SID -Password $password
         Enable-LocalUser -SID $account.SID
     } else {
-        $bytes=[byte[]]::new(36)
-        $random=[Security.Cryptography.RandomNumberGenerator]::Create()
-        try { $random.GetBytes($bytes) } finally { $random.Dispose() }
-        $password=ConvertTo-SecureString ('aA1!' + [Convert]::ToBase64String($bytes)) -AsPlainText -Force
         $account=New-LocalUser -Name $AccountName -Description $AccountTag -Password $password -PasswordNeverExpires -UserMayNotChangePassword
     }
     $sid=$account.SID.Value
@@ -84,7 +85,7 @@ function New-StandingAccount {
         $members=@(try { Get-LocalGroupMember -SID $group.SID -ErrorAction Stop } catch { if ($group.SID.Value -eq 'S-1-5-32-544') { throw } })
         if (@($members | Where-Object { $_.SID.Value -eq $sid }).Count) { throw 'The standing account must be in no group' }
     }
-    $sid
+    [pscustomobject]@{Sid=$sid;Password=$password}
 }
 
 function Get-StandingProfile([string]$Sid) {
@@ -203,7 +204,8 @@ function Install-StandingService([string[]]$Ids,[string]$OwnerSid) {
     if ((Get-FileHash -LiteralPath $ProbeNode).Hash -cne $NodePin) { throw 'Unexpected Node runtime' }
 
     try {
-        $account=New-StandingAccount
+        $made=New-StandingAccount
+        $account=$made.Sid
         $hostProfile=Get-StandingProfile $account
         New-StandingFolder $StandingRoot (New-TrialAcl $account -Directory)
         $acl=New-TrialAcl $account
@@ -223,6 +225,7 @@ function Install-StandingService([string[]]$Ids,[string]$OwnerSid) {
         New-ReaderFile "$TrialRoot\SwitchboardDesktop.exe" (New-SessionReleaseAcl @($Ids[0],$account)) ([IO.File]::ReadAllBytes("$EarlierRoot\SwitchboardDesktop.exe"))
         Install-SessionRelease $Ids $account (Get-StandingManifest $EarlierRoot)
         Assert-StandingRelease $Ids (Read-StandingConfig)
+        Register-StandingTask (New-StandingTaskPlan $account) $AccountName $made.Password
         Assert-ReaderSetup $Ids
     } catch {
         $reason=$_
@@ -234,6 +237,8 @@ function Install-StandingService([string[]]$Ids,[string]$OwnerSid) {
 # Works after a full or a partial install. Moves files aside and never deletes them.
 function Undo-StandingService {
     Stop-StandingService
+    # Removing our own task also removes the password that Windows kept for it.
+    if (Get-StandingTask) { Unregister-ScheduledTask -TaskPath '\' -TaskName $StandingName -Confirm:$false -ErrorAction Stop }
     $stamp=[DateTime]::UtcNow.ToString('yyyyMMdd-HHmmss')
     if (Test-Path -LiteralPath $EarlierRoot) {
         $removed="$TrialRoot-standing-$stamp"
