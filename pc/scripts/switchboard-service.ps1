@@ -25,6 +25,12 @@ $pins=@{
     'protect-ward-flow.mjs'='71BD8380E1E1CF2F4CC5AF36A04E52EF6E5704F6C2E2A107F17396517CFAC155'
     'save-before-delete.mjs'='B20A56A001FC1D3D07125A68F227202AEA4AE23EF7957237AE07BE4E33E84DBE'
 }
+# The next shared rules, delete guard e4fe155f. Their stop checks are the same. Start accepts them beside the locked
+# copies of the version above; Install doesn't, because they need two more files.
+$laterPins=@{
+    'protect-ward-flow.mjs'='C7D6C43515AE6513D39B6E42C613174992128A780C0029FF1179F8456F9EE7AA'
+    'save-before-delete.mjs'='A0A0A78BC87DC7017B600C95E23DDAA274E6ECF5C17B97BC2364C12AE44109CD'
+}
 $SourcePins=[ordered]@{
     # BEGIN SOURCE PINS
     'release1\vm\switchboard\agents.mjs'='FA6C058CA6E0B9C8E83787F92BADEAA213DB04C9B75566BD42995CD4C9F6F00B'
