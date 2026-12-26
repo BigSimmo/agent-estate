@@ -490,7 +490,7 @@ const gaveUp = { id: "gave-up", authorType: "system", body: "Paperclip exhausted
 const ownReceipt = { id: "own", authorAgentId: "synthetic-agent", body: "Still waiting for a decision.", createdAt: "2026-12-21T17:16:00Z" };
 for (const [name, comments, expected] of [
   ["the second time Paperclip gives up blocks the task", [ownReceipt, gaveUp], ["blocked"]],
-  ["the first repair writes nothing", [ownReceipt], []],
+  ["the first repair without a result blocks the task", [ownReceipt], ["blocked"]],
   ["a person's later comment gives it a fresh try", [{ id: "p", authorUserId: "person", body: "Go on", createdAt: "2026-12-21T17:20:00Z" }, ownReceipt, gaveUp], []],
 ]) {
   test(`repair wake: ${name}, and never sends work`, { skip: process.platform === "win32" }, async t => {

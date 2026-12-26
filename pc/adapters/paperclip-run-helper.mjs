@@ -1216,6 +1216,17 @@ function repairAlreadyExhausted(comments, agentId) {
   return Boolean(newest) && gaveUp(newest);
 }
 
+const NO_RESULT_NOTICE = "[paperclip-wrapper] The last run ended without a usable result";
+// Paperclip gives a finished run two repair wakes, then hands the task to "board", which nobody watches. So say what is
+// needed on the first one. Leave it alone when someone else wrote last (their comment may have its own wake coming), or
+// when a long run is saved to be collected later: a status change now would stop that collection.
+function repairNeedsAnswer(comments, agentId, issue) {
+  if (["scheduled", "triggered"].includes(issue?.executionState?.monitor?.status)) return false;
+  const newest = comments.find((c) => !c?.deletedAt && c?.authorType !== "system");
+  return !newest || (!newest.authorUserId && (newest.derivedAuthorAgentId ?? newest.authorAgentId) === agentId &&
+    !String(newest.body ?? "").startsWith(NO_RESULT_NOTICE)); // said once already
+}
+
 function trackingOnly(issue) {
   return String(issue?.kvLabels?.['tracking-only']) === 'true' ||
     /tracking only, no automatic dispatch, retry or closure/i.test(issue?.description ?? '');
@@ -1422,10 +1433,12 @@ export async function resolvePaperclipTaskBrief({ parsedArgs, isLegacyResult, su
     // (JOSA-432, JOSA-317). Nothing was recorded or re-run; the next ordinary wake dispatches.
     // Second time round: when Paperclip gives up it sets the block itself, so its own backstop wakes the task again once
     // every blocker is finished (JOSA-1214, 80 runs). It leaves alone a block the assignee set, so set that here.
-    if (repairAlreadyExhausted(cmts, agentId) && await reportRunResult(full,
-      "[paperclip-wrapper] Stopped here: automatic repair already ran out once, and nothing new has been added since.",
+    const exhausted = repairAlreadyExhausted(cmts, agentId);
+    if ((exhausted || repairNeedsAnswer(cmts, agentId, full)) && await reportRunResult(full,
+      exhausted ? "[paperclip-wrapper] Stopped here: automatic repair already ran out once, and nothing new has been added since."
+        : `${NO_RESULT_NOTICE}, so this task is waiting. The job was not run again.`,
       "blocked", { wakeReason, unblockAction: "Read the last result, then close this task, ask for a review, or say what to do next." })) {
-      recordBridgeTelemetry({ adapter: "paperclip-wrapper", outcome: "repair_exhausted_blocked", exitCode: 0 });
+      recordBridgeTelemetry({ adapter: "paperclip-wrapper", outcome: exhausted ? "repair_exhausted_blocked" : "repair_no_receipt_blocked", exitCode: 0 });
       return { issue: full, prompt: null, dispositionRecorded: true, repairSkipped: true, wakeReason };
     }
     process.stderr.write("[paperclip-wrapper] Repair wake found no result receipt; not re-running the job.\n");
