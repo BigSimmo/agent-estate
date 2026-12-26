@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
-"""Dead-man ping. Usage: ping.py hermes-cloud|pc. Silent on success; never prints a URL."""
+"""Dead-man ping. Usage: ping.py hermes-cloud|pc|paperclip-sweeper. Silent on success; never prints a URL."""
 import json, sys, time, urllib.request
 
 SECRETS = "/opt/data/secrets/outside-alarm.json"
 HEALTH = "/opt/data/cf-route/health.json"
 PREFIX = "https://hc-ping.com/"
 MAX_AGE = 12 * 60
+PAPERCLIP = "https://paperclip-mcp.joshsimpson.me/api/health"
 
 
 def send(url):
@@ -28,9 +29,20 @@ def pc_ok(health_path, now):
     return None if up else "all routes down"
 
 
-def main(argv, secrets=SECRETS, health=HEALTH, sender=send, now=None):
-    if len(argv) != 1 or argv[0] not in ("hermes-cloud", "pc"):
-        print("usage: ping.py hermes-cloud|pc")
+def paperclip_ok(url=PAPERCLIP):
+    """Paperclip itself must say ok. A sign-in page or an error page does not count."""
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": "hermes-cloud-outside-alarm"})
+        with urllib.request.urlopen(req, timeout=15) as r:
+            body = json.loads(r.read(20000))
+            return None if r.status == 200 and body.get("status") == "ok" else "Paperclip not ok"
+    except (OSError, ValueError, AttributeError):
+        return "Paperclip did not answer"
+
+
+def main(argv, secrets=SECRETS, health=HEALTH, sender=send, now=None, paperclip=paperclip_ok):
+    if len(argv) != 1 or argv[0] not in ("hermes-cloud", "pc", "paperclip-sweeper"):
+        print("usage: ping.py hermes-cloud|pc|paperclip-sweeper")
         return 2
     name = argv[0]
     try:
@@ -48,6 +60,11 @@ def main(argv, secrets=SECRETS, health=HEALTH, sender=send, now=None):
         why = pc_ok(health, time.time() if now is None else now)
         if why:
             print("outside-alarm: pc ping withheld (%s)" % why)
+            return 1
+    if name == "paperclip-sweeper":
+        why = paperclip()
+        if why:
+            print("outside-alarm: paperclip ping withheld (%s)" % why)
             return 1
     try:
         sender(url)

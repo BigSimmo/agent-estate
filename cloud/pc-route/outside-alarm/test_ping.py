@@ -66,5 +66,24 @@ class T(unittest.TestCase):
         self.assertEqual(len(self.sent), 1)
 
 
+class Paperclip(unittest.TestCase):
+    def run_it(self, why):
+        import contextlib, io, tempfile
+        with tempfile.NamedTemporaryFile("w", suffix=".json") as f:
+            json.dump({"paperclip-sweeper": GOOD}, f)
+            f.flush()
+            sent = []
+            with contextlib.redirect_stdout(io.StringIO()):
+                rc = ping.main(["paperclip-sweeper"], secrets=f.name, sender=sent.append, paperclip=lambda: why)
+        return rc, sent
+
+    def test_sent_only_when_paperclip_answers(self):
+        self.assertEqual(self.run_it(None), (0, [GOOD]))
+        self.assertEqual(self.run_it("down"), (1, []))
+
+    def test_unreachable_is_not_ok(self):
+        self.assertIsNotNone(ping.paperclip_ok("http://127.0.0.1:9/none"))
+
+
 if __name__ == "__main__":
     unittest.main()

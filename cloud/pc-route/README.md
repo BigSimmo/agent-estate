@@ -15,7 +15,7 @@
 - `pc_tunnel.sh` (live at `/opt/data/scripts/`) keeps the Hermes API link to the PC open. It uses Tailscale, or Cloudflare when Tailscale is not ready or `health.py` has marked it down. The safety check, lock, login key and pinned PC identity are the same on both.
 - `pc_route_health.py` (live at `/opt/data/scripts/`) is the five-minute job. It pings the outside alarm, runs `health.py`, rebuilds the API link if it does not answer, adds a line to `watch.log`, then runs `vm_health.py`.
 - `vm_health.py` checks the Cloudflare route to the Paperclip VM by reading the login greeting only. No login, no command.
-- `outside-alarm/ping.py` tells Healthchecks.io that Hermes Cloud is alive. If the pings stop, Healthchecks.io messages Josh. Links live in `/opt/data/secrets/outside-alarm.json`, mode 600, never in the repo. Paperclip is watched by the sweeper's own ping (see the main README).
+- `outside-alarm/ping.py` tells Healthchecks.io that Hermes Cloud is alive. If the pings stop, Healthchecks.io messages Josh. Links live in `/opt/data/secrets/outside-alarm.json`, mode 600, never in the repo. It also sends the `paperclip-sweeper` ping, but only when Paperclip's own health page answers `ok`. So that check watches the Paperclip server, not each sweep. If the sweeper is ever given its own ping (see the main README), remove this one first or it will hide a stuck sweeper.
 
 ## Files on Hermes Cloud
 

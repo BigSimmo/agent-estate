@@ -4,8 +4,9 @@ import glob, os, runpy, time
 # Tell the outside alarm this machine is alive. If these stop, Healthchecks.io messages Josh.
 try:
     import subprocess
-    subprocess.run(["python3", "-B", "/opt/data/cf-route/outside-alarm/ping.py", "hermes-cloud"], stdin=subprocess.DEVNULL,
-                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=20)
+    for name in ("hermes-cloud", "paperclip-sweeper"):  # the second is sent only if Paperclip answers
+        subprocess.run(["python3", "-B", "/opt/data/cf-route/outside-alarm/ping.py", name], stdin=subprocess.DEVNULL,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30)
 except (OSError, subprocess.SubprocessError):
     pass
 # Tidy after killed calls: only folders over 15 minutes old with no open link in them.
