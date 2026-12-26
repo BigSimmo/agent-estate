@@ -28,6 +28,15 @@ Preview `pc/scripts/install-switchboard.ps1` with the pinned HTTPS origin and a 
 
 The one-shot trial client is inert by default. Each authenticated reader supplies only its own token. With --send, --role and a common --start-ms it submits only its current alternating slot. Two waits share one receipt ID. Each owned slot writes one line with ids, times, load and one status: `answered`, `answered_wrong`, `unresolved:<reason>` or `not_sent:<reason>`. `spawned_ms` is when the answering process existed, and `answered_ms` is when its answer was kept. `node trial.mjs --reconcile <folder> --start-ms <ms>` reads `slot-0.json` to `slot-49.json` and exits 3 if any slot is missing or invalid.
 
+## Server line for the cloud agents
+
+Josh, 26 Dec 2026: Hermes Cloud and OpenClaw Cloud must answer without the PC. `cloud-line.mjs` is a second answering line on the always-on server, with its own exchange key. It answers for `hermes-cloud`, `openclaw-cloud` and `openclaw-local` only, one at a time for each real agent. The PC stays their backup. The patient filter, answer rules, 90-second limit and load limits are the PC's own code (`host.mjs`, `createPressure`).
+
+- **Hermes Cloud:** `cloud-hermes.mjs` sends the same reviewed Python over the SSH login that the Paperclip worker already uses.
+- **OpenClaw:** `cloud-openclaw.mjs` signs in to the hosting page with the worker's existing token, then uses its own paired device, which may read and send only. A run whose end is unknown is recorded on disk, and nothing new starts until the gateway says it has ended.
+- **Stops:** the server's own `ESTOP` file is read every tenth of a second during an answer. Each agent's pause is read by the exchange. An unreadable or missing stop folder means stopped.
+- **Install:** `cloud-line-install.sh install`, `pair`, `start`. `undo` stops it and the PC answers again at once. It changes no Paperclip file or service.
+
 ## Bench
 
 `runLine({ dial, agents, stopped, loaded, safe })` calls the supplied outbound `dial({ version: 1, signal })`. The harness must return an open, accepted WebSocket after version and identity checks. The host retries dropped lines with backoff. Call `.close()` to stop retries and terminate active stubs. To undo the bench, stop the harness and revert this directory.

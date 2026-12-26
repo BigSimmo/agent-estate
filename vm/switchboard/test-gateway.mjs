@@ -11,9 +11,11 @@ const frame = text => {
 // answer(method, params, socket) returns { payload } or { error, payload }, or undefined to stay silent.
 export async function startGateway(answer, { auth = params => ({ role: params.role, scopes: params.scopes }), ts = Date.now(), port = 0 } = {}) {
   const connects = [];
+  const upgrades = [];
   const sockets = new Set();
   const server = createServer().on('upgrade', (request, socket) => {
     sockets.add(socket);
+    upgrades.push(request.headers);
     socket.on('close', () => sockets.delete(socket)).on('error', () => {});
     const accept = createHash('sha1').update(request.headers['sec-websocket-key'] + '258EAFA5-E914-47DA-95CA-C5AB0DC85B11').digest('base64');
     socket.write(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`);
@@ -50,7 +52,7 @@ export async function startGateway(answer, { auth = params => ({ role: params.ro
   });
   await new Promise(resolve => server.listen(port, '127.0.0.1', resolve));
   return {
-    url: `ws://127.0.0.1:${server.address().port}`, connects,
+    url: `ws://127.0.0.1:${server.address().port}`, connects, upgrades,
     close() { for (const socket of sockets) socket.destroy(); server.close(); },
   };
 }
