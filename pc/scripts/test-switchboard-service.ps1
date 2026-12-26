@@ -276,10 +276,75 @@ Assert-True ((Invoke-Service ClearHold) -match 'set aside' -and !(Test-Path -Lit
 Assert-True (@(Get-ChildItem "$hold.cleared-*").Count -eq 1) 'its record was kept'
 Assert-True ((Invoke-Service ClearHold) -match 'No answer is held') 'nothing left to clear'
 
+# The one-off script that makes only this login on an installed service, then starts it.
+function Test-PairAgain {
+    $run="$work\pair-again"
+    $null=New-Item -ItemType Directory -Path $run
+    $script=[IO.File]::ReadAllText("$repo\pc\scripts\switchboard-pair-again.ps1").
+        Replace('D:\Worktrees\switchboard-standing-cc17dda5\pc\scripts\switchboard-service.ps1',$service).
+        Replace('3DE91DBD74312A363D43F70ABC2EC09E31E184C770AB5505B2206D00EE0C200C',(Get-FileHash -LiteralPath $service).Hash).
+        Replace('D:\Temp\handover-run\one-yes',$run)
+    [IO.File]::WriteAllText("$run\run.ps1",$script)
+    $begin={ Start-Process -FilePath powershell.exe -ArgumentList '-NoProfile','-ExecutionPolicy','Bypass','-File',"$run\run.ps1" -PassThru -WindowStyle Hidden }
+    $read={ [IO.File]::ReadAllText((Get-ChildItem 'C:\Program Files\SwitchboardTrial-pair-*\status.txt' | Where-Object { $_.CreationTime -gt $since } | Select-Object -Last 1).FullName) }
+    # Any program of the owner's can set this. It must not reach the administrator's Node.
+    [IO.File]::WriteAllText("$run\planted.cjs","require('fs').writeFileSync('$("$run\planted.txt".Replace('\','/'))','ran')")
+    $env:NODE_OPTIONS="--require $("$run\planted.cjs".Replace('\','/'))"
+    # A stop path that points elsewhere must not hide the real stop.
+    $env:HERMES_ESTOP_PATH="$run\no-such-stop"
+    $since=Get-Date
+    $process=& $begin
+    Wait-Until { (& $read) -match 'FINISHED' } 'the one-off script refused a second login'
+    Assert-True ((& $read) -match 'already an OpenClaw login') 'an existing login is left alone'
+    $process.WaitForExit()
+    Move-Item -LiteralPath $device -Destination "$work\moved-device.json"
+    $send={
+        $pipe=[IO.Pipes.NamedPipeClientStream]::new('.','ai-system-pairing-20261226',[IO.Pipes.PipeDirection]::Out)
+        $pipe.Connect(20000)
+        $writer=[IO.StreamWriter]::new($pipe); $writer.WriteLine($code); $writer.Flush(); $pipe.WaitForPipeDrain(); $writer.Dispose()
+    }
+    [IO.File]::WriteAllText("$hermes\ESTOP",'synthetic stop')
+    $since=Get-Date
+    $process=& $begin
+    Wait-Until { (& $read) -match 'WAITING pairing' } 'the one-off script asked for the code'
+    & $send
+    Wait-Until { (& $read) -match 'FINISHED' } 'the one-off script obeyed the real stop'
+    Assert-True ((& $read) -match 'FAILED pairing: Stop or unavailable' -and !(Test-Path -LiteralPath $device)) 'a stop in force prevents the login'
+    Remove-Item -LiteralPath "$hermes\ESTOP"
+    $process.WaitForExit()
+    # With any other process named, nothing is sent on the line.
+    $env:SWITCHBOARD_RELAY_PID='4'; $env:NODE_OPTIONS=$null
+    $said=$code | & 'C:\Program Files\nodejs\node.exe' "$work\vm\switchboard\openclaw-pair.mjs" "$run\refused.json"
+    Assert-True ($LASTEXITCODE -eq 1 -and "$said" -ceq 'Not paired: Gateway unavailable' -and !(Test-Path -LiteralPath "$run\refused.json")) 'the wrong process at the far end gets no code'
+    $env:SWITCHBOARD_RELAY_PID=$null
+    $env:NODE_OPTIONS="--require $("$run\planted.cjs".Replace('\','/'))"
+    $since=Get-Date
+    [IO.File]::WriteAllText("$run\start.go",'left over')
+    $process=& $begin
+    try {
+        Wait-Until { (& $read) -match 'WAITING pairing' } 'the one-off script asked for the code'
+        & $send
+        Wait-Until { (& $read) -match 'WAITING start' } 'the one-off script made the login'
+        Assert-True ((Get-Acl -LiteralPath $device).Sddl -ceq (Get-Acl -LiteralPath "$work\moved-device.json").Sddl) 'its login has the same owner and access'
+        Start-Sleep -Seconds 3
+        Assert-True ((& $read) -notmatch 'START Start') 'a signal from an earlier run starts nothing'
+        [IO.File]::WriteAllText("$run\start.go",'go')
+        Wait-Until { (& $read) -match 'FINISHED' } 'the one-off script finished' 180
+    } finally { $env:NODE_OPTIONS=$null; $env:HERMES_ESTOP_PATH=$null; Write-Host (& $read) }
+    Assert-True (!(Test-Path -LiteralPath "$run\planted.txt")) "the owner's Node settings did not reach it"
+    Assert-True ((& $read) -match 'Waiting for approval of device [0-9a-f]{64}') 'it waited for the approval too'
+    Assert-True ((& $read) -match 'RUNNING messaging' -and (& $read) -notmatch 'own-token|synthetic-one') 'it started the service and showed no secret'
+    $process.WaitForExit()
+    $null=Invoke-Service Stop
+}
+
 Step 'Its own OpenClaw login, from a made-up gateway'
 [IO.File]::WriteAllText("$work\gateway.mjs",@'
 import { startGateway } from './vm/switchboard/test-gateway.mjs'
-await startGateway(() => undefined, { port: 18889, auth: params => ({ role: 'operator', scopes: params.scopes, ...params.auth.bootstrapToken ? { deviceToken: 'own-token' } : {} }) })
+let held = 4 // Two for each login below.
+let tries = 0
+// The first two tries are turned away until "the owner approves", as at a real gateway.
+await startGateway(() => undefined, { port: 18889, refuse: ({ auth }) => auth.bootstrapToken && ++tries % 3 && held-- > 0 ? { error: { code: 'NOT_PAIRED', details: { code: 'PAIRING_REQUIRED' } } } : undefined, auth: params => ({ role: 'operator', scopes: params.scopes, ...params.auth.bootstrapToken ? { deviceToken: 'own-token' } : {} }) })
 '@)
 $gateway=Start-Process -FilePath 'C:\Program Files\nodejs\node.exe' -ArgumentList "$work\gateway.mjs" -PassThru -WindowStyle Hidden
 $device="$profilePath\AppData\Local\switchboard\openclaw-device.json"
@@ -289,9 +354,12 @@ try {
     Assert-True (!(Test-Path -LiteralPath $device)) 'a wrong code keeps nothing'
     $code=[Convert]::ToBase64String([Text.Encoding]::ASCII.GetBytes('{"bootstrapToken":"synthetic-one-time-code-000"}')).TrimEnd('=')
     $paired=Invoke-Service Pair -Typed $code
+    Assert-True ($paired -match 'Waiting for approval of device [0-9a-f]{64}') 'it waited for the approval with the same device'
+    Copy-Item -LiteralPath $device -Destination "$work\first-device.json"
+    Test-PairAgain
 } finally { Stop-Process -Id $gateway.Id -Force }
 $id=([IO.File]::ReadAllText($device) | ConvertFrom-Json).id
-Assert-True ($id -cmatch '\A[0-9a-f]{64}\z' -and $paired -match $id -and $paired -notmatch 'own-token|synthetic-one') 'paired, and only its name was shown'
+Assert-True ($id -cmatch '\A[0-9a-f]{64}\z' -and $paired -match ([IO.File]::ReadAllText("$work\first-device.json") | ConvertFrom-Json).id -and $paired -notmatch 'own-token|synthetic-one') 'paired, and only its name was shown'
 $acl=Get-Acl -LiteralPath $device
 $who=@($acl.GetAccessRules($true,$true,[Security.Principal.SecurityIdentifier]) | ForEach-Object { $_.IdentityReference.Value } | Sort-Object -Unique)
 Assert-True ($acl.GetOwner([Security.Principal.SecurityIdentifier]).Value -eq 'S-1-5-32-544' -and !@($who | Where-Object { $_ -notin 'S-1-5-18','S-1-5-32-544',$account }).Count) "only this account and Windows' administrators can open its login"

@@ -8,8 +8,9 @@ const frame = text => {
   return Buffer.concat([head, body]);
 };
 
+// refuse(params) may return { error } to turn a connection away, as a real gateway does before a device is approved.
 // answer(method, params, socket) returns { payload } or { error, payload }, or undefined to stay silent.
-export async function startGateway(answer, { auth = params => ({ role: params.role, scopes: params.scopes }), ts = Date.now(), port = 0 } = {}) {
+export async function startGateway(answer, { auth = params => ({ role: params.role, scopes: params.scopes }), ts = Date.now(), port = 0, refuse = () => undefined } = {}) {
   const connects = [];
   const sockets = new Set();
   const server = createServer().on('upgrade', (request, socket) => {
@@ -42,7 +43,7 @@ export async function startGateway(answer, { auth = params => ({ role: params.ro
           const signed = ['v2', device.id, client.id, client.mode, role, scopes.join(','), ts, given.token ?? given.bootstrapToken ?? '', nonce].join('|');
           const key = createPublicKey({ key: Buffer.concat([Buffer.from('302a300506032b6570032100', 'hex'), Buffer.from(device.publicKey, 'base64url')]), format: 'der', type: 'spki' });
           reply = verify(null, Buffer.from(signed), key, Buffer.from(device.signature, 'base64url'))
-            ? { payload: { type: 'hello-ok', auth: auth(params) } } : { error: { code: 'INVALID_REQUEST' } };
+            ? refuse(params) ?? { payload: { type: 'hello-ok', auth: auth(params) } } : { error: { code: 'INVALID_REQUEST' } };
         } else reply = await answer(method, params, socket);
         for (const { payload, error } of [reply ?? []].flat()) send({ type: 'res', id, ok: !error, payload, error });
       }

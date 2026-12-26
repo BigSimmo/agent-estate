@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { connectGateway, readDevice } from './openclaw-line.mjs';
-import { pair } from './openclaw-pair.mjs';
+import { heldBy, pair, reason } from './openclaw-pair.mjs';
 import { startGateway } from './test-gateway.mjs';
 
 const key = () => generateKeyPairSync('ed25519').privateKey;
@@ -58,7 +58,7 @@ test('a one-time code pairs a new device once, and only its own token is kept', 
   const file = join(root, 'switchboard', 'openclaw-device.json');
   const bootstrapToken = 'synthetic-one-time-code-000';
   const code = Buffer.from(JSON.stringify({ url: 'ws://elsewhere.invalid', bootstrapToken })).toString('base64url');
-  await assert.rejects(pair('nonsense', file, gateway));
+  await assert.rejects(pair('nonsense', file, gateway), /^Error: Invalid code$/);
   scopes = ['operator.read'];
   await assert.rejects(pair(code, file, gateway), /Not paired/);
   assert.equal(existsSync(file), false, 'a failed pairing keeps nothing');
@@ -72,4 +72,84 @@ test('a one-time code pairs a new device once, and only its own token is kept', 
   await assert.rejects(pair(code, file, gateway), /Already paired/);
   writeFileSync(file, JSON.stringify({ url: 'ws://elsewhere.invalid:1', token: 'x' }));
   assert.throws(() => readDevice(file), /Invalid device/);
+});
+
+test('a device that must be approved first keeps its key and asks again with the same code', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'openclaw-wait-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  let refusals = 2;
+  let refusal = 'PAIRING_REQUIRED';
+  const gateway = await startGateway(() => undefined, {
+    refuse: () => refusals-- > 0 ? { error: { code: 'NOT_PAIRED', details: { code: refusal } } } : undefined,
+    auth: params => ({ role: 'operator', scopes: params.scopes, ...params.auth.bootstrapToken ? { deviceToken: 'own-token' } : {} }),
+  });
+  t.after(() => gateway.close());
+  const file = join(root, 'device.json');
+  const bootstrapToken = 'synthetic-one-time-code-000';
+  const code = Buffer.from(JSON.stringify({ bootstrapToken })).toString('base64url');
+  const told = [];
+  const options = { url: gateway.url, tell: text => told.push(text), everyMs: 5, waitMs: 5_000 };
+  const id = await pair(code, file, options);
+  assert.deepEqual(gateway.connects.map(({ auth }) => auth), [{ bootstrapToken }, { bootstrapToken }, { bootstrapToken }, { token: 'own-token' }]);
+  assert.ok(gateway.connects.every(({ device }) => device.id === id));
+  assert.deepEqual(told, [`Waiting for approval of device ${id}`]);
+  assert.equal(readDevice(file).token, 'own-token');
+
+  const other = join(root, 'other.json');
+  refusals = Infinity;
+  await assert.rejects(pair(code, other, { ...options, waitMs: 20 }), /Not approved in time/);
+  refusal = 'AUTH_BOOTSTRAP_TOKEN_INVALID';
+  gateway.connects.length = 0;
+  await assert.rejects(pair(code, other, options), error => error.details.code === refusal);
+  assert.equal(gateway.connects.length, 1, 'any other refusal is final');
+  assert.equal(reason({ details: { code: 'LOOKS_LIKE_A_CODE_BUT_ISNT' } }), 'unexpected error');
+  assert.equal(reason({ details: { code: 'secret-code' }, message: `Unexpected token in "${code}"` }), 'unexpected error');
+
+  // During the wait a dropped line is tried again. Wider access, or a refusal without a reason code, ends it.
+  for (const [failure, tries] of [
+    [new Error('Gateway closed'), 3], [new Error('Unexpected gateway access'), 2],
+    [Object.assign(new Error('Gateway refused'), { code: 'INVALID_REQUEST' }), 2],
+  ]) {
+    let count = 0;
+    const connect = async (_, { connectTimeoutMs }) => {
+      assert.ok(connectTimeoutMs > 0 && connectTimeoutMs <= 1_000, 'a try never outlasts the time that is left');
+      count += 1;
+      if (count === 2) throw failure;
+      throw Object.assign(new Error('Gateway refused'), { details: { code: count === 1 ? 'PAIRING_REQUIRED' : 'AUTH_EXPIRED' } });
+    };
+    await assert.rejects(pair(code, other, { url: gateway.url, connect, everyMs: 5, waitMs: 1_000 }));
+    assert.equal(count, tries, failure.message);
+  }
+  assert.equal(existsSync(other), false);
+});
+
+test('no try starts after the time is up, however late the program wakes', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: 1_000_000 });
+  let tries = 0;
+  const connect = async () => {
+    tries += 1;
+    t.mock.timers.setTime(1_000_000 + 5_000);
+    throw Object.assign(new Error('Gateway refused'), { details: { code: 'PAIRING_REQUIRED' } });
+  };
+  const code = Buffer.from(JSON.stringify({ bootstrapToken: 'synthetic-one-time-code-000' })).toString('base64url');
+  await assert.rejects(pair(code, join(tmpdir(), 'never-written.json'), { connect, everyMs: 1, waitMs: 1_000 }), /Not approved in time/);
+  assert.equal(tries, 1);
+});
+
+test('the code is sent only on a line whose far end is the checked process', () => {
+  const relay = '127.0.0.1:18889';
+  const lines = (server, more = '') => `
+Active Connections
+
+  Proto  Local Address          Foreign Address        State           PID
+  TCP    ${relay}        0.0.0.0:0              LISTENING       70
+  TCP    ${relay}        127.0.0.1:50001        ESTABLISHED     ${server}
+  TCP    127.0.0.1:50001        ${relay}        ESTABLISHED     9
+  TCP    127.0.0.1:50002        ${relay}        ESTABLISHED     8
+${more}`.replaceAll('\n', '\r\n');
+  const mine = { self: 9, relay };
+  assert.equal(heldBy(lines(70), 70, mine), true);
+  assert.equal(heldBy(lines(71), 70, mine), false, 'another program took the line, even with the old one still listening');
+  assert.equal(heldBy(lines(70, `  TCP    127.0.0.1:50003        ${relay}        ESTABLISHED     9`), 70, mine), false, 'a line with no known far end');
+  assert.equal(heldBy('', 70, mine), false);
 });
