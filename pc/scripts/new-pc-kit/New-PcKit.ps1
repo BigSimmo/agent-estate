@@ -98,6 +98,8 @@ if ($hasWinget) {
 foreach ($pkg in @($manifest.wingetPackages)) {
   $id = [string]$pkg.id
   $installed = $false
+  $ver = @()
+  if ($pkg.PSObject.Properties['version'] -and $pkg.version) { $ver = @('--version', [string]$pkg.version) }
   if ($hasWinget -and $wingetSnapshot) {
     $escapedId = [regex]::Escape($id)
     $installed = ($wingetSnapshot -match "(?im)\s$escapedId\s")
@@ -105,7 +107,7 @@ foreach ($pkg in @($manifest.wingetPackages)) {
   if ($installed) {
     $steps.Add([ordered]@{ stage = 'winget'; item = $id; action = 'skip-already-installed'; status = 'ok' })
   } elseif (-not $Apply) {
-    $steps.Add([ordered]@{ stage = 'winget'; item = $id; action = "dry-run: winget install --id $id --exact"; status = 'planned' })
+    $steps.Add([ordered]@{ stage = 'winget'; item = $id; action = ("dry-run: winget install --id $id --exact $ver").TrimEnd(); status = 'planned' })
   } elseif (-not $hasWinget) {
     $steps.Add([ordered]@{ stage = 'winget'; item = $id; action = 'winget-missing'; status = 'blocked' })
   } else {
@@ -114,7 +116,7 @@ foreach ($pkg in @($manifest.wingetPackages)) {
     $wingetOut = $null
     $rc = 1
     try {
-      $wingetOut = & winget install --id $id --exact --silent --accept-package-agreements --accept-source-agreements 2>&1
+      $wingetOut = & winget install --id $id --exact @ver --silent --accept-package-agreements --accept-source-agreements 2>&1
       $rc = $LASTEXITCODE
     } finally {
       $ErrorActionPreference = $prevEap

@@ -30,6 +30,13 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\New-PcKit.ps1 -Json
 powershell -NoProfile -ExecutionPolicy Bypass -File .\New-PcKit.ps1 -Apply
 ```
 
+## Not covered by the kit (do by hand)
+- Check that the disk-encryption (BitLocker) recovery key is listed in the Microsoft account before relying on the PC.
+- Create the D: Dev Drive and the "Attach DevDrive at startup" task.
+- Desktop apps and agent command-line tools (Claude, Codex, Gemini, Zotero).
+- Scheduled tasks not listed in the manifest.
+- Node is pinned to one exact version in `manifest.example.json`; change it in the same pull request that moves the messaging service's Node lock.
+
 ## Test
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File .\test-new-pc-kit.ps1
