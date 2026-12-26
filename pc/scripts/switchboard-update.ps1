@@ -70,6 +70,15 @@ function Get-ReplacedNote {
     $kept | ForEach-Object { Get-ChildItem -File -Force -LiteralPath $_ } | Where-Object { $_.Name -match '\Areplaced-\d{6}\z' } | Sort-Object Name | Select-Object -Last 1
 }
 
+# Where a file of an earlier release is: in the kept folder or, if the update that made the folder didn't change that file
+# and so kept no copy, still in place.
+function Get-KeptFile([string]$Folder,[string]$Name,$Release) {
+    $kept="$Folder\$([IO.Path]::GetFileName($Name))"
+    if (Test-Path -LiteralPath $kept) { return $kept }
+    $path="$TrialRoot\$Name"
+    if ((Test-Path -LiteralPath $path) -and (Get-FileHash -LiteralPath $path).Hash -ceq $Release[$Name]) { return $path }
+}
+
 # The release that is in place. After a cut-off swap, the one that the last update here started from, which it noted before
 # its first swap. An update by an earlier version of this script left no note, and kept only one release.
 function Get-EarlierRelease($State) {
@@ -78,7 +87,7 @@ function Get-EarlierRelease($State) {
     if ($note) { return $note.Directory.Name }
     foreach ($folder in $EarlierReleases.Keys) {
         $release=$EarlierReleases[$folder]
-        if (!@($ChangedFiles | Where-Object { $release[$_] -and !(Test-Path -LiteralPath "$TrialRoot\$folder\$([IO.Path]::GetFileName($_))") }).Count) { return $folder }
+        if ((Test-Path -LiteralPath "$TrialRoot\$folder") -and !@($ChangedFiles | Where-Object { $release[$_] -and !(Get-KeptFile "$TrialRoot\$folder" $_ $release) }).Count) { return $folder }
     }
 }
 
@@ -86,7 +95,8 @@ function Read-KeptFiles($Acl,[string]$Folder,$Release) {
     $bytes=@{}
     foreach ($name in $ChangedFiles) {
         if (!$Release[$name]) { continue }
-        $kept="$Folder\$([IO.Path]::GetFileName($name))"
+        $kept=Get-KeptFile $Folder $name $Release
+        if (!$kept) { throw "The kept release has no $([IO.Path]::GetFileName($name))" }
         Assert-SessionReleaseObject $kept $Acl $Release[$name]
         $bytes[$name]=Read-SessionReleasePin $kept $Release[$name]
     }

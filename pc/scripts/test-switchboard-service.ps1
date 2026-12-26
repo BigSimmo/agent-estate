@@ -523,6 +523,16 @@ $null=Invoke-Service Update
 $notes=@(Get-ChildItem "$root\earlier-release*\replaced-*" | Sort-Object Name)
 Assert-True ($notes.Count -gt 6 -and $notes[0].Name -ceq 'replaced-000001' -and $notes[-1].Name -ceq "replaced-$($notes.Count.ToString('D6'))") 'every update is numbered in order, whatever the clock says'
 
+# An earlier version of the update kept no host.mjs and left no note. If it was cut off, the way back still works.
+Set-Earlier 'earlier-release'
+$from=Get-Release
+Remove-Item -Path "$root\earlier-release*\replaced-*","$root\earlier-release*\host.mjs"
+[IO.File]::WriteAllText("$release\agents.mjs",[IO.File]::ReadAllText("$work\vm\switchboard\agents.mjs"))
+$null=Invoke-Service RestoreUpdate
+Assert-True ((Get-Release) -ceq $from) 'a cut-off update by the earlier version goes back too'
+$null=Invoke-Service Update
+Assert-True ((Get-Release) -ceq $wanted -and (Test-Path -LiteralPath "$root\earlier-release\host.mjs")) 'and the next update completes the kept files'
+
 Remove-Item -Recurse -LiteralPath "$root\earlier-release","$root\earlier-release-grok" # So that Undo can be compared with the start.
 
 Step 'Its own Grok login, from a made-up xAI'
