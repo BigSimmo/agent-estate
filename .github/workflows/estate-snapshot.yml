@@ -90,8 +90,11 @@ jobs:
       - name: Hermes' own packages, without running its installer
         shell: powershell
         run: |
-          python -c "import tomllib;print('\n'.join(tomllib.load(open('hermes-pinned/pyproject.toml','rb'))['project']['dependencies']))" | Set-Content -Encoding ascii requirements.txt
-          python -m pip install --quiet --only-binary :all: --target hermes-packages -r requirements.txt
+          python -m pip install --quiet uv==0.11.32
+          uv export --quiet --project hermes-pinned --frozen --no-emit-project --output-file requirements.txt
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          uv pip install --quiet --python 3.14 --only-binary :all: --require-hashes --target hermes-packages -r requirements.txt
+          exit $LASTEXITCODE
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
         with:
           node-version: 24.19.0
