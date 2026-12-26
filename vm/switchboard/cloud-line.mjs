@@ -14,10 +14,7 @@ import { createDial, createPressure } from './pc-line.mjs';
 
 export const CLOUD_AGENTS = Object.freeze(['hermes-cloud', 'openclaw-cloud', 'openclaw-local', 'paperclip']);
 const EXCHANGE = 'https://switchboard-test.joshsimpson.workers.dev';
-const PROGRAMS = { 'hermes-cloud': 'cloud-hermes.mjs', openclaw: 'cloud-openclaw.mjs', paperclip: 'cloud-paperclip.mjs' };
-// The board isn't an agent, so the PC's list of agents doesn't have it.
-const kindOf = agent => agent === 'paperclip' ? agent : wakeRecipe(agent);
-const PASSED = /^(PATH|LANG|HOME|SWITCHBOARD_(STATE|PAPERCLIP_KEY_FILE)|HERMES_CLOUD_SSH_\w+|OPENCLAW_(UPSTREAM_HOST|CLOUD_CONFIG|CLOUD_TOKEN_FILE))$/;
+const PASSED = /^(PATH|LANG|HOME|SWITCHBOARD_(STATE|RUN|PAPERCLIP_KEY_FILE)|HERMES_CLOUD_SSH_\w+|OPENCLAW_(UPSTREAM_HOST|CLOUD_CONFIG|CLOUD_TOKEN_FILE))$/;
 const CANCEL_MS = 1500;
 
 export function createCloudRecipes(source, launch = spawn, programs = PROGRAMS) {

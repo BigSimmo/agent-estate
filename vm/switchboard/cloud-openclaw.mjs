@@ -3,7 +3,7 @@
 //   node cloud-openclaw.mjs         one question on stdin, one answer on stdout
 //   node cloud-openclaw.mjs pair    a one-time code on stdin, once
 // SIGTERM cancels. The run's ids are on disk before it can start, so the next question first proves that it ended.
-import { readFileSync, statSync } from 'node:fs';
+import { readFileSync, renameSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { createPrivateKey } from 'node:crypto';
@@ -12,7 +12,8 @@ import { connectGateway } from './openclaw-line.mjs';
 import { pair } from './openclaw-pair.mjs';
 
 const MAX_BYTES = 4096;
-const PAGE_TIMEOUT_MS = 10_000;
+// The page often takes over 12 seconds. The Paperclip worker allows it 25 too. The limit covers both of its steps together.
+const PAGE_TIMEOUT_MS = 25_000;
 
 // Refuses a secret that another user could read.
 export function readSecret(file) {
@@ -38,27 +39,58 @@ async function pageCookie(origin, token, get) {
     }
     return [...jar].map(([name, value]) => `${name}=${value}`).join('; ');
   };
-  const options = () => ({ redirect: 'manual', signal: AbortSignal.timeout(PAGE_TIMEOUT_MS) });
-  const first = await get(`${origin}/?token=${encodeURIComponent(token)}`, options());
+  const options = { redirect: 'manual', signal: AbortSignal.timeout(PAGE_TIMEOUT_MS) };
+  const first = await get(`${origin}/?token=${encodeURIComponent(token)}`, options);
   const cookie = keep(first);
   await first.body?.cancel();
   if (![200, 302, 303].includes(first.status) || !cookie) throw new Error('Gateway page refused');
   try {
     const second = await get(`${origin}/confirm-no-model-keys`, {
-      ...options(), method: 'POST', headers: { Cookie: cookie, Origin: origin }, body: new URLSearchParams({ next: '/' }),
+      ...options, method: 'POST', headers: { Cookie: cookie, Origin: origin }, body: new URLSearchParams({ next: '/' }),
     });
     await second.body?.cancel();
     return keep(second);
   } catch { return cookie; } // The page may not ask. The gateway itself still decides.
 }
 
-export function openGateway({ origin, token, get = fetch }) {
+// The page's cookie, kept in a private folder in memory until the line stops, because getting one can take 12 seconds.
+export function cookieStore(folder) {
+  const file = folder && join(folder, 'page-cookie.json');
+  return {
+    read(origin) {
+      try { const kept = JSON.parse(readSecret(file)); return kept.origin === origin ? kept.cookie : undefined; } catch { return undefined; }
+    },
+    save(origin, cookie) {
+      if (file) try { writeFileSync(`${file}.new`, JSON.stringify({ origin, cookie }), { mode: 0o600 }); renameSync(`${file}.new`, file); } catch {}
+    },
+  };
+}
+
+export function openGateway({ origin, token, get = fetch, store = cookieStore() }) {
+  let cookie = store.read(origin);
+  let fresh = false;
+  const sign = async () => {
+    cookie = await pageCookie(origin, token, get);
+    fresh = true;
+    store.save(origin, cookie);
+  };
   return async (device, options = {}) => {
-    const Cookie = await pageCookie(origin, token, get);
-    class Socket extends WebSocket {
-      constructor(url) { super(url, { headers: { Cookie, Origin: origin } }); }
+    if (!cookie) await sign();
+    const connect = () => {
+      const Cookie = cookie;
+      class Socket extends WebSocket {
+        constructor(url) { super(url, { headers: { Cookie, Origin: origin } }); }
+      }
+      return connectGateway(device, { ...options, Socket });
+    };
+    try { return await connect(); }
+    catch (error) {
+      // The gateway's own refusal stands. Otherwise a kept cookie may have run out, so get a new one and try once more.
+      // Nothing has been asked yet, and a one-time code is never sent twice.
+      if (fresh || error.code || error.details || device.bootstrapToken) throw error;
+      await sign();
+      return connect();
     }
-    return connectGateway(device, { ...options, Socket });
   };
 }
 
@@ -81,9 +113,15 @@ async function readInput() {
 
 async function main(mode, env = process.env) {
   const origin = gatewayOrigin(env);
-  const open = openGateway({ origin, token: readSecret(env.OPENCLAW_CLOUD_TOKEN_FILE || '/run/paperclip-secrets/openclaw-cloud.token') });
+  const open = openGateway({ origin, token: readSecret(env.OPENCLAW_CLOUD_TOKEN_FILE || '/run/paperclip-secrets/openclaw-cloud.token'), store: cookieStore(env.SWITCHBOARD_RUN) });
   const file = join(env.SWITCHBOARD_STATE, 'openclaw-device.json');
-  if (mode === 'pair') return process.stdout.write(`${await pair(await readInput(), file, { url: origin.replace(/^http/, 'ws'), connect: open })}\n`);
+  if (mode === 'pair') {
+    // Both sign-ins share one page cookie. The second only proves the new login, so it may be tried again.
+    const connect = async device => {
+      for (let left = device.token ? 3 : 1; ; left--) try { return await open(device); } catch (error) { if (left < 2 || error.code || error.details) throw error; }
+    };
+    return process.stdout.write(`${await pair(await readInput(), file, { url: origin.replace(/^http/, 'ws'), connect })}\n`);
+  }
 
   const controller = new AbortController();
   process.once('SIGTERM', () => {

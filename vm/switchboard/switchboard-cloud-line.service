@@ -19,6 +19,10 @@ Environment=CLOUD_SECRETS_MAP=/etc/paperclip/switchboard-secrets.map
 Environment=CLOUD_SECRETS_DIR=/run/switchboard-secrets
 StateDirectory=switchboard-line
 StateDirectoryMode=0700
+# In memory only, and removed when the line stops.
+Environment=SWITCHBOARD_RUN=/run/switchboard-line
+RuntimeDirectory=switchboard-line
+RuntimeDirectoryMode=0700
 ExecStartPre=+/opt/paperclip/worker/fetch-cloud-secrets.sh
 ExecStart=/usr/bin/node /opt/switchboard-line/vm/switchboard/cloud-line.mjs
 Restart=always
