@@ -9,8 +9,9 @@ import { pathToFileURL } from 'node:url'
 
 const LIMIT_MS = 15 * 60_000
 
-export async function signInAgy(file, program, { show = console.log, input = process.stdin, source = process.env, launch = spawn, limitMs = LIMIT_MS } = {}) {
-  const folder = path.dirname(path.dirname(file))
+// This runs as administrator, so the program's temporary home goes beside its locked copy, where the service's own
+// account can't put anything in its way.
+export async function signInAgy(file, program, { show = console.log, input = process.stdin, source = process.env, launch = spawn, folder = path.dirname(program), limitMs = LIMIT_MS } = {}) {
   mkdirSync(path.dirname(file), { recursive: true })
   const home = mkdtempSync(path.join(folder, 'sign-in-'))
   const typed = createInterface({ input })

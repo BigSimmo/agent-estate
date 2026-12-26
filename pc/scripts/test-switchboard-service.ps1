@@ -560,6 +560,7 @@ $said=Invoke-Service AntigravitySignIn -Typed '4/made-up-code' -More '-Program',
 Assert-True ($said -match 'https://accounts\.google\.com/' -and $said -notmatch 'made-up-(code|access|refresh)' -and [IO.File]::ReadAllText($agyLogin) -match 'made-up-refresh') 'signed in, and only the link was shown'
 $null=Invoke-Service AntigravitySignIn -Typed '4/made-up-code' # Again, with the locked copy already there.
 Assert-True (!(Test-Path "$env:USERPROFILE\.gemini") -and "$(& cmdkey.exe /list)" -notmatch 'antigravity|gemini') "nothing went into the owner's own folder or credential store"
+Assert-True ("$((Get-ChildItem "$root\standing\antigravity").Name)" -ceq 'agy.exe' -and "$((Get-ChildItem "$profilePath\AppData\Local\antigravity").Name)" -ceq 'login') 'the sign-in left nothing else behind'
 $acl=Get-Acl -LiteralPath $agyLogin
 $who=@($acl.GetAccessRules($true,$true,[Security.Principal.SecurityIdentifier]) | ForEach-Object { $_.IdentityReference.Value } | Sort-Object -Unique)
 Assert-True ($acl.GetOwner([Security.Principal.SecurityIdentifier]).Value -eq 'S-1-5-32-544' -and $account -in $who -and !@($who | Where-Object { $_ -notin 'S-1-5-18','S-1-5-32-544',$account }).Count) "only this account and Windows' administrators can open the Antigravity login"

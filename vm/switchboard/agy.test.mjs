@@ -101,7 +101,7 @@ test('a sign-in is kept in one file, replaces an earlier one only when finished,
   const run = async (options, answers) => {
     const input = new PassThrough()
     const show = text => { shown.push(text); if (/:$/.test(text)) answers.length ? input.write(`${answers.shift()}\n`) : input.end() }
-    await signInAgy(file, 'agy', { show, input, launch: program(options), limitMs: 5000 })
+    await signInAgy(file, 'agy', { show, input, folder: root, launch: program(options), limitMs: 5000 })
     return JSON.parse(readFileSync(file, 'utf8')).typed
   }
   await assert.rejects(run({ exit: 1 }, ['4/synthetic-code']), /Refused/)
