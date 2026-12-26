@@ -2,6 +2,7 @@ pc/worker/vendor/patient-filter.mjs
 pc/worker/vendor/sensitive-patterns.json
 vm/services/paperclip-ops-common.mjs
 vm/switchboard/agents.mjs
+vm/switchboard/agy-answer.mjs
 vm/switchboard/cloud-hermes.mjs
 vm/switchboard/cloud-line.mjs
 vm/switchboard/cloud-openclaw.mjs

@@ -94,6 +94,7 @@ from hermes_cli import auth_xai  # noqa: E402
 # Only the addresses change. xAI's own address check would refuse this stand-in.
 auth_xai._xai_validate_oauth_endpoint = lambda address, **kwargs: address
 auth_xai.DEFAULT_XAI_OAUTH_BASE_URL = recipe.GROK_ENDPOINT = f"{url}/grok"
+recipe.GROK_LOGIN_ADDRESSES = {recipe.GROK_ENDPOINT}
 auth_xai._xai_oauth_inference_base_url = lambda: f"{url}/grok"
 chatgpt_before = login.read_bytes()
 grok_answer = recipe.installed_answer("Synthetic question?", grok=True)
@@ -101,6 +102,7 @@ grok_kept = json.loads(grok_login.read_text())["providers"]["xai-oauth"]["tokens
 grok_asked = seen.copy()
 seen.clear()
 auth_xai.DEFAULT_XAI_OAUTH_BASE_URL = recipe.GROK_ENDPOINT = f"{url}/moved"
+recipe.GROK_LOGIN_ADDRESSES = {recipe.GROK_ENDPOINT}
 auth_xai._xai_oauth_inference_base_url = lambda: f"{url}/moved"
 try:
     recipe.installed_answer("Synthetic question?", grok=True)

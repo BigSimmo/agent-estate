@@ -13,9 +13,10 @@ function Get-SessionReleasePaths([hashtable]$Manifest) {
         'release1\pc\worker\vendor\patient-filter.mjs',
         # The filter reads its rules from beside itself. Without them the host refuses every question.
         'release1\pc\worker\vendor\sensitive-patterns.json')
-    # The last three are only for everyday answering, which has its own logins.
+    # All but the first are only for everyday answering, which has its own logins.
     $optional = @('release1\guards\sender-paths.txt','release1\vm\switchboard\openclaw-line.mjs',
-        'release1\vm\switchboard\openclaw-pair.mjs','release1\vm\switchboard\hermes-signin.mjs')
+        'release1\vm\switchboard\openclaw-pair.mjs','release1\vm\switchboard\hermes-signin.mjs',
+        'release1\vm\switchboard\agy-answer.mjs','release1\vm\switchboard\agy-signin.mjs')
     foreach ($name in $required) {
         if ($name -cnotin $Manifest.Keys) { throw 'Incomplete release manifest' }
     }

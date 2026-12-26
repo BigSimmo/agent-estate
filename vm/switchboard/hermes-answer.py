@@ -19,7 +19,18 @@ MAX_ANSWER = 16_384
 SUBSCRIPTION_LIMIT_EXIT = 75
 SIGNED_OUT_EXIT = 77
 GROK_MODEL = "grok-4.6"
-GROK_ENDPOINT = "https://api.x.ai/v1"
+# xAI answers a plan's login here. At api.x.ai the same login gets only the pay-as-you-go limits, which can be none.
+# Address and headers are those of Hermes itself since 9 Dec 2026 (NousResearch/hermes-agent PR 166610).
+GROK_ENDPOINT = "https://cli-chat-proxy.grok.com/v1"
+GROK_HEADERS = {
+    "X-XAI-Token-Auth": "xai-grok-cli",
+    "x-authenticateresponse": "authenticate-response",
+    "x-grok-client-mode": "headless",
+    "x-grok-client-version": "1.0.67",
+    "x-grok-client-identifier": "grok-shell",
+}
+# An older Hermes still names this address for the same login.
+GROK_LOGIN_ADDRESSES = {GROK_ENDPOINT, "https://api.x.ai/v1"}
 GROK_PAYLOAD_FIELDS = {"model", "store", "instructions", "input", "reasoning", "include"}
 PAYLOAD_FIELDS = {
     "model", "store", "instructions", "input", "reasoning", "text", "stream",
@@ -39,6 +50,20 @@ class SubscriptionLimit(Exception):
 
 class SignedOut(Exception):
     pass
+
+
+class StreamError(Exception):
+    """The answer broke off with an error from the model's side. Its text may name the reason."""
+
+
+def failure_code(error):
+    """Why it failed, as a number only: 3 refused, 4 their fault, 5 broke off, 6 no connection or too slow, 1 anything else."""
+    status = getattr(error, "status_code", None)
+    if isinstance(status, int):
+        return 4 if status >= 500 else 3
+    if isinstance(error, StreamError) or type(error).__name__ == "APIError":
+        return 5
+    return 6 if type(error).__name__ in {"APITimeoutError", "APIConnectionError", "ReadTimeout", "ConnectTimeout", "ConnectError"} else 1
 
 
 def is_subscription_limit(error):
@@ -75,8 +100,9 @@ def answer_once(prompt, transport, create_client, runtime, endpoint):
 
 
 def is_grok_limit(error):
-    status, detail = getattr(error, "status_code", None), str(getattr(error, "body", None)).lower()
-    return status == 429 or (status in (402, 403) and "spending-limit" in detail)
+    status, detail = getattr(error, "status_code", None), f"{error} {getattr(error, 'body', None)}".lower()
+    used_up = any(words in detail for words in ("spending-limit", "run out of", "usage-exhausted", "resource-exhausted"))
+    return status == 429 or (status in (None, 402, 403) and used_up)
 
 
 def is_grok_signed_out(error):
@@ -85,7 +111,7 @@ def is_grok_signed_out(error):
 
 
 def answer_grok(prompt, transport, create_client, runtime):
-    require(runtime.get("provider") == "xai-oauth" and runtime.get("base_url") == GROK_ENDPOINT)
+    require(runtime.get("provider") == "xai-oauth" and runtime.get("base_url") in GROK_LOGIN_ADDRESSES)
     credential = runtime.get("api_key")
     require(isinstance(credential, str) and credential.strip())
     payload = transport.build_kwargs(
@@ -109,7 +135,10 @@ def ask(create_client, credential, endpoint, payload, limited, signed_out):
     try:
         with client.responses.create(**payload) as events:
             for event in events:
-                require(event.type not in {"response.failed", "response.incomplete", "error"})
+                if event.type in {"response.failed", "response.incomplete", "error"}:
+                    broken = StreamError()
+                    broken.body = f"{getattr(event, 'code', '')} {getattr(event, 'message', '')} {getattr(getattr(event, 'response', None), 'error', '')}"
+                    raise broken
                 item = getattr(event, "item", None)
                 if item is not None:
                     require(item.type in {"message", "reasoning"})
@@ -217,7 +246,7 @@ def installed_grok(prompt, home, get_hermes_home):
 
     def create_client(**kwargs):
         # The question may go to this one address only, so a redirect is a failure.
-        return OpenAI(**kwargs, default_headers=hermes_xai_default_headers(), http_client=DefaultHttpxClient(follow_redirects=False))
+        return OpenAI(**kwargs, default_headers={**hermes_xai_default_headers(), **GROK_HEADERS}, http_client=DefaultHttpxClient(follow_redirects=False))
 
     require(get_hermes_home().resolve() == home)
     # A Grok login lasts hours, so most answers renew it. Only one answer runs at a time.
@@ -247,8 +276,8 @@ def main(argv, stdin, stdout, answer=installed_answer):
         return SUBSCRIPTION_LIMIT_EXIT
     except SignedOut:
         return SIGNED_OUT_EXIT
-    except (Exception, SystemExit):
-        return 1
+    except (Exception, SystemExit) as error:
+        return failure_code(error)
 
 
 if __name__ == "__main__":
