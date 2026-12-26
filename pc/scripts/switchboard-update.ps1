@@ -1,62 +1,92 @@
 # Dot-source after switchboard-key.ps1. Changes only the few answering files that differ from the installed release, and
 # keeps the earlier ones, so an update needs no new install, sign-in or pairing. Runs with everyday answering off.
-# The release installed on 26 December 2026 (cc17dda5), for the files that this version changes.
-$EarlierSourcePins=@{
-    'release1\vm\switchboard\agents.mjs'='FA6C058CA6E0B9C8E83787F92BADEAA213DB04C9B75566BD42995CD4C9F6F00B'
-    'release1\vm\switchboard\hermes-answer.py'='E9A541AA6DFAA36B098B06664C1C7E0E81F878A3373AE6A2770C6FBBB8ABB455'
-    'release1\vm\switchboard\hermes-signin.mjs'='89E29A600A86C1E52D880D33E1998591383134378D4F0998DC5E282A7D4322FC'
-    'release1\vm\switchboard\pc-line.mjs'='A0D5B7B3BC46C9348E3213AA067328CD1C8CAA75BFF6FC0B6B97ADB05DB1E443'
+# Each earlier release that this version can be put over, newest first, and the folder that keeps its files. '' means no such file.
+$EarlierReleases=[ordered]@{
+    # Grok on its own plan (499f0e47), 26 December 2026.
+    'earlier-release-grok'=@{
+        'release1\vm\switchboard\agents.mjs'='F102084F8ABE4E3B0A7F549F8F9ED048BA588FDFB4C05BEB83C43D037241BD27'
+        'release1\vm\switchboard\hermes-answer.py'='E72935325A9ABFE19EAF3E7D350D4FFE7EDEDF605A8DEAF500296BFE6AB21A53'
+        'release1\vm\switchboard\hermes-signin.mjs'='999E43F6E8D62114E244209E9FB4D04F6DB3AFE1DC1C2E28D582042EA1810BDE'
+        'release1\vm\switchboard\pc-line.mjs'='25959AA4F1D0717E648012BC50FB4A108B15868939149B8CA7C622F0F0221595'
+        'release1\vm\switchboard\agy-answer.mjs'=''
+        'release1\vm\switchboard\agy-signin.mjs'=''
+    }
+    # The first everyday release (cc17dda5), 26 December 2026.
+    'earlier-release'=@{
+        'release1\vm\switchboard\agents.mjs'='FA6C058CA6E0B9C8E83787F92BADEAA213DB04C9B75566BD42995CD4C9F6F00B'
+        'release1\vm\switchboard\hermes-answer.py'='E9A541AA6DFAA36B098B06664C1C7E0E81F878A3373AE6A2770C6FBBB8ABB455'
+        'release1\vm\switchboard\hermes-signin.mjs'='89E29A600A86C1E52D880D33E1998591383134378D4F0998DC5E282A7D4322FC'
+        'release1\vm\switchboard\pc-line.mjs'='A0D5B7B3BC46C9348E3213AA067328CD1C8CAA75BFF6FC0B6B97ADB05DB1E443'
+        'release1\vm\switchboard\agy-answer.mjs'=''
+        'release1\vm\switchboard\agy-signin.mjs'=''
+    }
 }
-$KeptFolder="$TrialRoot\earlier-release"
+$ChangedFiles=@($EarlierReleases['earlier-release'].Keys | Sort-Object)
 
-# Every installed file must be this version's or, for the four above, the earlier one. One may be missing after a cut-off swap.
+# Every installed file must be this version's or, for the changed ones, an earlier one. One may be missing after a cut-off swap.
 function Get-UpdateState($Acl) {
     $state=@{}
     foreach ($name in $SourcePins.Keys) {
         $path="$TrialRoot\$name"
-        if (!$EarlierSourcePins.ContainsKey($name)) { Assert-SessionReleaseObject $path $Acl $SourcePins[$name]; continue }
-        if (!(Test-Path -LiteralPath $path)) { $state[$name]='missing'; continue }
+        if ($name -cnotin $ChangedFiles) { Assert-SessionReleaseObject $path $Acl $SourcePins[$name]; continue }
+        if (!(Test-Path -LiteralPath $path)) { $state[$name]=''; continue }
         Assert-SessionReleaseObject $path $Acl
         $state[$name]=(Get-FileHash -LiteralPath $path).Hash
-        if ($state[$name] -notin $SourcePins[$name],$EarlierSourcePins[$name]) { throw "Not a known release file: $name" }
+        if ($state[$name] -notin (@($SourcePins[$name]) + @($EarlierReleases.Values | ForEach-Object { $_[$name] }))) { throw "Not a known release file: $name" }
     }
     $state
 }
 
 # Two renames for each file. The old file is moved into the kept folder, never deleted.
-function Switch-StandingFiles($Acl,$Want,[hashtable]$Bytes,[scriptblock]$Check) {
+function Switch-StandingFiles($Acl,$Want,[hashtable]$Bytes,[string]$Folder,[scriptblock]$Check) {
     $state=Get-UpdateState $Acl
     $stamp=[DateTime]::UtcNow.ToString('yyyyMMddHHmmssfff')
-    foreach ($name in $EarlierSourcePins.Keys) {
+    foreach ($name in $ChangedFiles) {
         if ($state[$name] -ceq $Want[$name]) { continue }
         $path="$TrialRoot\$name"
         $leaf=[IO.Path]::GetFileName($path)
-        $new="$KeptFolder\$leaf.new-$stamp"
-        New-ReaderFile $new $Acl $Bytes[$name]
-        Assert-SessionReleaseObject $new $Acl $Want[$name]
+        $new="$Folder\$leaf.new-$stamp"
+        if ($Want[$name]) {
+            New-ReaderFile $new $Acl $Bytes[$name]
+            Assert-SessionReleaseObject $new $Acl $Want[$name]
+        }
         if ($Check) { & $Check }
-        if (Test-Path -LiteralPath $path) { [IO.File]::Move($path,"$KeptFolder\$leaf.old-$stamp") }
-        [IO.File]::Move($new,$path)
+        if (Test-Path -LiteralPath $path) { [IO.File]::Move($path,"$Folder\$leaf.old-$stamp") }
+        if ($Want[$name]) { [IO.File]::Move($new,$path) }
     }
     # A stop that appeared during the last swap is reported too.
     if ($Check) { & $Check }
-    foreach ($name in $EarlierSourcePins.Keys) { Assert-SessionReleaseObject "$TrialRoot\$name" $Acl $Want[$name] }
+    if (!(Test-WholeRelease (Get-UpdateState $Acl) $Want)) { throw 'The answering files changed during the swap' }
 }
 
-function Get-WholeRelease($Acl) {
-    $state=Get-UpdateState $Acl
-    foreach ($which in @{new=$SourcePins},@{earlier=$EarlierSourcePins}) {
-        foreach ($name in $which.Keys) { if (!@($EarlierSourcePins.Keys | Where-Object { $state[$_] -cne $which[$name][$_] }).Count) { return $name } }
+function Test-WholeRelease($State,$Want) { !@($ChangedFiles | Where-Object { $State[$_] -cne $Want[$_] }).Count }
+
+# Before its first swap, every update notes which release it started from. The notes are numbered, so a clock that is put
+# back can't change their order. The last one is returned.
+function Get-ReplacedNote {
+    $kept=@($EarlierReleases.Keys | ForEach-Object { "$TrialRoot\$_" } | Where-Object { Test-Path -LiteralPath $_ })
+    $kept | ForEach-Object { Get-ChildItem -File -Force -LiteralPath $_ } | Where-Object { $_.Name -match '\Areplaced-\d{6}\z' } | Sort-Object Name | Select-Object -Last 1
+}
+
+# The release that is in place. After a cut-off swap, the one that the last update here started from, which it noted before
+# its first swap. An update by an earlier version of this script left no note, and kept only one release.
+function Get-EarlierRelease($State) {
+    foreach ($folder in $EarlierReleases.Keys) { if (Test-WholeRelease $State $EarlierReleases[$folder]) { return $folder } }
+    $note=Get-ReplacedNote
+    if ($note) { return $note.Directory.Name }
+    foreach ($folder in $EarlierReleases.Keys) {
+        $release=$EarlierReleases[$folder]
+        if (!@($ChangedFiles | Where-Object { $release[$_] -and !(Test-Path -LiteralPath "$TrialRoot\$folder\$([IO.Path]::GetFileName($_))") }).Count) { return $folder }
     }
-    'mixed'
 }
 
-function Read-KeptFiles($Acl) {
+function Read-KeptFiles($Acl,[string]$Folder,$Release) {
     $bytes=@{}
-    foreach ($name in $EarlierSourcePins.Keys) {
-        $kept="$KeptFolder\$([IO.Path]::GetFileName($name))"
-        Assert-SessionReleaseObject $kept $Acl $EarlierSourcePins[$name]
-        $bytes[$name]=Read-SessionReleasePin $kept $EarlierSourcePins[$name]
+    foreach ($name in $ChangedFiles) {
+        if (!$Release[$name]) { continue }
+        $kept="$Folder\$([IO.Path]::GetFileName($name))"
+        Assert-SessionReleaseObject $kept $Acl $Release[$name]
+        $bytes[$name]=Read-SessionReleasePin $kept $Release[$name]
     }
     $bytes
 }
@@ -64,38 +94,47 @@ function Read-KeptFiles($Acl) {
 function Update-StandingRelease([string[]]$Ids,$Config,[switch]$Back) {
     $acl=New-SessionReleaseAcl ($Ids + $Config.account)
     $folderAcl=New-TrialAcl 'S-1-5-18' -Directory
-    $null=Get-UpdateState $acl
+    $state=Get-UpdateState $acl
     Assert-KeyStep $Ids
+    $which=Get-EarlierRelease $state
+    if (!$Back -and (Test-WholeRelease $state $SourcePins)) { return }
+    if (!$which) { throw 'There is no earlier release to put back' }
+    $folder="$TrialRoot\$which"
+    $release=$EarlierReleases[$which]
     if ($Back) {
-        if (!(Test-Path -LiteralPath $KeptFolder)) { throw 'There is no earlier release to put back' }
-        Assert-SessionReleaseObject $KeptFolder $folderAcl -Directory
-        $kept=Read-KeptFiles $acl
-        $want=$EarlierSourcePins; $bytes=$kept
+        if (!(Test-Path -LiteralPath $folder)) { throw 'There is no earlier release to put back' }
+        Assert-SessionReleaseObject $folder $folderAcl -Directory
+        $kept=Read-KeptFiles $acl $folder $release
+        $want=$release; $bytes=$kept
     } else {
         $manifest=Get-StandingManifest $TrialRoot
         $want=$SourcePins; $bytes=@{}
-        foreach ($name in $EarlierSourcePins.Keys) { $bytes[$name]=Read-SessionReleasePin $manifest[$name].Source $manifest[$name].Hash }
+        foreach ($name in $ChangedFiles) { $bytes[$name]=Read-SessionReleasePin $manifest[$name].Source $manifest[$name].Hash }
         # Copies of the earlier files come first, so there is always a way back.
-        if (!(Test-Path -LiteralPath $KeptFolder)) { $null=[IO.Directory]::CreateDirectory($KeptFolder,$folderAcl) }
-        Assert-SessionReleaseObject $KeptFolder $folderAcl -Directory
-        foreach ($name in $EarlierSourcePins.Keys) {
-            $kept="$KeptFolder\$([IO.Path]::GetFileName($name))"
-            if (Test-Path -LiteralPath $kept) { continue }
+        if (!(Test-Path -LiteralPath $folder)) { $null=[IO.Directory]::CreateDirectory($folder,$folderAcl) }
+        Assert-SessionReleaseObject $folder $folderAcl -Directory
+        foreach ($name in $ChangedFiles) {
+            $kept="$folder\$([IO.Path]::GetFileName($name))"
+            if (!$release[$name] -or (Test-Path -LiteralPath $kept)) { continue }
             # It gets its real name only once it is whole, so a power cut can't leave a damaged copy under that name.
             $part="$kept.part-$([DateTime]::UtcNow.ToString('yyyyMMddHHmmssfff'))"
-            New-ReaderFile $part $acl (Read-SessionReleasePin "$TrialRoot\$name" $EarlierSourcePins[$name])
-            Assert-SessionReleaseObject $part $acl $EarlierSourcePins[$name]
+            New-ReaderFile $part $acl (Read-SessionReleasePin "$TrialRoot\$name" $release[$name])
+            Assert-SessionReleaseObject $part $acl $release[$name]
             [IO.File]::Move($part,$kept)
         }
-        $kept=Read-KeptFiles $acl
+        $kept=Read-KeptFiles $acl $folder $release
+        $last=Get-ReplacedNote
+        $number=if ($last) { [int]$last.Name.Substring(9) + 1 } else { 1 }
+        New-ReaderFile "$folder\replaced-$($number.ToString('D6'))" $acl ([byte[]]@(1))
     }
     # Either direction stops at a stop. The one thing still done then is to leave a whole release instead of a mixture.
-    try { Switch-StandingFiles $acl $want $bytes { Assert-KeyStep $Ids } }
+    try { Switch-StandingFiles $acl $want $bytes $folder { Assert-KeyStep $Ids } }
     catch {
         $reason=$_.Exception.Message
         try {
-            if ((Get-WholeRelease $acl) -eq 'mixed') { Switch-StandingFiles $acl $EarlierSourcePins $kept }
-            $whole=Get-WholeRelease $acl
+            $now=Get-UpdateState $acl
+            if (!(Test-WholeRelease $now $SourcePins) -and !(Test-WholeRelease $now $release)) { Switch-StandingFiles $acl $release $kept $folder }
+            $whole=if (Test-WholeRelease (Get-UpdateState $acl) $SourcePins) { 'new' } else { 'earlier' }
         } catch { throw "$reason. The answering files are a mixture, and will not start. Run RestoreUpdate" }
         throw "$reason. The $whole files are in place, all of them"
     }
