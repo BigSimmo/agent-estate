@@ -122,8 +122,16 @@ foreach ($file in Get-ChildItem "$work\pc\scripts\switchboard-*.ps1") {
         Replace('3602F2BB1A10F2CBAB4C36886218A33C1AB3DB87290E73B033C46C77147D0237',$node)
     if ($new -cne $text) { [IO.File]::WriteAllText($file.FullName,$new) }
 }
+# Made-up stand-ins for the next shared rules, put in place later while the service runs.
+$live='C:\Users\joshs\ai-rules'
+foreach ($name in 'protect-ward-flow.mjs','save-before-delete.mjs') {
+    foreach ($copy in 'now','later') { $null=New-Item -ItemType Directory -Force "$work\rules-$copy"; Copy-Item -LiteralPath "$live\$name" -Destination "$work\rules-$copy" }
+    [IO.File]::AppendAllText("$work\rules-later\$name","`n// later`n")
+}
 $service="$work\pc\scripts\switchboard-service.ps1"
-$text=[IO.File]::ReadAllText($service)
+$text=[IO.File]::ReadAllText($service).
+    Replace('C7D6C43515AE6513D39B6E42C613174992128A780C0029FF1179F8456F9EE7AA',(Get-FileHash "$work\rules-later\protect-ward-flow.mjs").Hash).
+    Replace('A0A0A78BC87DC7017B600C95E23DDAA274E6ECF5C17B97BC2364C12AE44109CD',(Get-FileHash "$work\rules-later\save-before-delete.mjs").Hash)
 foreach ($name in 'isolation','store','owner','release','trial-tasks','desktop-trial','standing') {
     $file="switchboard-$name.ps1"
     $text=[regex]::Replace($text,"'$file'='[0-9A-F]{64}'","'$file'='$((Get-FileHash -LiteralPath "$work\pc\scripts\$file").Hash)'")
@@ -225,6 +233,9 @@ Wait-Until { $now=Get-Seen; $now.hermes -and $now.openclaw } 'an unreadable stop
 Remove-Item -LiteralPath "$hermes\ESTOP"
 Wait-Until { !(Get-Seen).openclaw } 'clear again'
 
+Step "From here on, the owner's shared rules are the next version"
+Copy-Item -Force "$work\rules-later\*" $live
+
 Step 'A crash is restarted, but never over an answer whose end is unknown'
 $first=(Get-TrialDesktopProcess 'SwitchboardSession.exe' ' desktop').ProcessId
 Stop-Process -Id $first -Force
@@ -296,6 +307,14 @@ $null=& icacls.exe "$root\standing\standing.json" /grant "*${account}:M"
 $null=Invoke-Service Start -Fails
 Assert-Off
 Set-Acl -LiteralPath "$root\standing\standing.json" -AclObject $acl
+# Rules that are only half updated, or unknown, are refused at Start.
+Copy-Item -Force "$work\rules-now\save-before-delete.mjs" $live
+Assert-True ((Invoke-Service Start -Fails) -match 'Changed stop dependency') 'half-updated rules'
+Copy-Item -Force "$work\rules-later\*" $live
+[IO.File]::AppendAllText("$live\protect-ward-flow.mjs","`n// unknown`n")
+Assert-True ((Invoke-Service Start -Fails) -match 'Changed stop dependency') 'unknown rules'
+Assert-Off
+Copy-Item -Force "$work\rules-later\*" $live
 
 Step 'Stop still ends everything when one file has been changed and another is missing'
 Invoke-Service Start | Write-Host
@@ -327,6 +346,8 @@ foreach ($path in $hermes,"$hermes\hermes-agent","$hermes\auth.json","$hermes\sc
 }
 Assert-ReaderSetup $ids
 Step 'Install again after an undo'
+$null=Invoke-Service Install -Fails # The next rules need a new version of this script.
+Copy-Item -Force "$work\rules-now\*" $live
 Invoke-Service Install | Write-Host
 Invoke-Service Undo | Write-Host
 'PASS real account, scheduled tasks, stop files, restart, holds, stop and undo on Windows. The Switchboard programs were harmless ones, and Hermes was real with a made-up login.'

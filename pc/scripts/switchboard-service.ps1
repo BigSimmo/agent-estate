@@ -506,6 +506,10 @@ try {
     elseif ($ServiceAction -eq 'Start') {
         $config=Read-StandingConfig
         Assert-StandingRelease $ids $config
+        # The installed copies are checked above. From here $pins is only what the owner's own rules must match.
+        if (!@($laterPins.Keys | Where-Object { (Get-FileHash -LiteralPath "$RulesRoot\$_").Hash -cne $laterPins[$_] }).Count) {
+            foreach ($name in $laterPins.Keys) { $pins[$name]=$laterPins[$name] }
+        }
         Start-StandingService $ids $config $me
         'Everyday answering is on.'
     }
