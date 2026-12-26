@@ -214,7 +214,9 @@ function Test-StandingHoldClear {
 # running or an earlier answer is not confirmed ended. Both are read afresh, so they survive a crash or a restart.
 function Invoke-StandingDesktop($Config,[int]$Rounds=0) {
     $me=[Security.Principal.WindowsIdentity]::GetCurrent()
-    try { Assert-StandingAccount $Config $me.User.Value @($me.Claims | ForEach-Object { $_.Value }) } finally { $me.Dispose() }
+    try { Assert-StandingAccount $Config $me.User.Value @($me.Claims | ForEach-Object { $_.Value }) }
+    catch { Write-StandingLog "refused: $($_.Exception.Message)"; throw }
+    finally { $me.Dispose() }
     $lock=[Threading.Mutex]::new($false,'Global\SwitchboardStandingAnswering')
     $mine=$false
     try {

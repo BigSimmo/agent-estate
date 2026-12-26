@@ -236,7 +236,7 @@ Step 'An administrator account or a changed setting is refused'
 Add-LocalGroupMember -SID 'S-1-5-32-544' -Member $account
 $null=Invoke-Service Start -Fails
 Assert-Off
-Assert-True ((Get-Content -LiteralPath $log -Tail 1) -notmatch 'started') 'an administrator never answers'
+Assert-True ((Get-Content -LiteralPath $log -Tail 1) -match 'must not be an administrator') 'an administrator never answers'
 Remove-LocalGroupMember -SID 'S-1-5-32-544' -Member $account
 $acl=Get-Acl -LiteralPath "$root\standing\standing.json"
 $null=& icacls.exe "$root\standing\standing.json" /grant "*${account}:M"
