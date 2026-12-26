@@ -58,7 +58,7 @@ test('a one-time code pairs a new device once, and only its own token is kept', 
   const file = join(root, 'switchboard', 'openclaw-device.json');
   const bootstrapToken = 'synthetic-one-time-code-000';
   const code = Buffer.from(JSON.stringify({ url: 'ws://elsewhere.invalid', bootstrapToken })).toString('base64url');
-  await assert.rejects(pair('nonsense', file, gateway));
+  await assert.rejects(pair('nonsense', file, gateway), /^Error: Invalid code$/);
   scopes = ['operator.read'];
   await assert.rejects(pair(code, file, gateway), /Not paired/);
   assert.equal(existsSync(file), false, 'a failed pairing keeps nothing');
@@ -72,4 +72,35 @@ test('a one-time code pairs a new device once, and only its own token is kept', 
   await assert.rejects(pair(code, file, gateway), /Already paired/);
   writeFileSync(file, JSON.stringify({ url: 'ws://elsewhere.invalid:1', token: 'x' }));
   assert.throws(() => readDevice(file), /Invalid device/);
+});
+
+test('a device that must be approved first keeps its key and asks again with the same code', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'openclaw-wait-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  let refusals = 2;
+  let refusal = 'PAIRING_REQUIRED';
+  const gateway = await startGateway(() => undefined, {
+    refuse: () => refusals-- > 0 ? { error: { code: 'NOT_PAIRED', details: { code: refusal } } } : undefined,
+    auth: params => ({ role: 'operator', scopes: params.scopes, ...params.auth.bootstrapToken ? { deviceToken: 'own-token' } : {} }),
+  });
+  t.after(() => gateway.close());
+  const file = join(root, 'device.json');
+  const bootstrapToken = 'synthetic-one-time-code-000';
+  const code = Buffer.from(JSON.stringify({ bootstrapToken })).toString('base64url');
+  const told = [];
+  const options = { url: gateway.url, tell: text => told.push(text), everyMs: 5, waitMs: 5_000 };
+  const id = await pair(code, file, options);
+  assert.deepEqual(gateway.connects.map(({ auth }) => auth), [{ bootstrapToken }, { bootstrapToken }, { bootstrapToken }, { token: 'own-token' }]);
+  assert.ok(gateway.connects.every(({ device }) => device.id === id));
+  assert.deepEqual(told, [`Waiting for approval of device ${id}`]);
+  assert.equal(readDevice(file).token, 'own-token');
+
+  const other = join(root, 'other.json');
+  refusals = Infinity;
+  await assert.rejects(pair(code, other, { ...options, waitMs: 20 }), /was not approved in time/);
+  refusal = 'AUTH_BOOTSTRAP_TOKEN_INVALID';
+  gateway.connects.length = 0;
+  await assert.rejects(pair(code, other, options), error => error.details.code === refusal);
+  assert.equal(gateway.connects.length, 1, 'any other refusal is final');
+  assert.equal(existsSync(other), false);
 });

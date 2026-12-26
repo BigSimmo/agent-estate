@@ -49,7 +49,7 @@ $SourcePins=[ordered]@{
     'release1\pc\worker\vendor\patient-filter.mjs'='6C32113CBE1C45787C555575E36739E66FFE27F478476A8CA39AD2EC3D46B3EA'
     'release1\pc\worker\vendor\sensitive-patterns.json'='DB7BA99793BFDE18262912D8CC696CACA51942668217FA1961C85DE26F44F2D5'
     'release1\vm\switchboard\openclaw-line.mjs'='5D3205ADE298CEFC78D9BF4879555DFC5082C8113BCD29339A47055B6624F0FD'
-    'release1\vm\switchboard\openclaw-pair.mjs'='49F173C111EB1E8016462BBE84320BEE618E3817F53D1A63BDE905475A805ED9'
+    'release1\vm\switchboard\openclaw-pair.mjs'='80BD916781BAC8166FB246FC29B255110AFDE7E38ED14C10C3494C743AFB4869'
     'release1\vm\switchboard\hermes-signin.mjs'='89E29A600A86C1E52D880D33E1998591383134378D4F0998DC5E282A7D4322FC'
     # END SOURCE PINS
 }
@@ -526,7 +526,10 @@ try {
         Write-Host 'Paste the one-time OpenClaw code, then press Enter:'
         $code="$([Console]::In.ReadLine())".Trim()
         if ($code -cnotmatch '\A[A-Za-z0-9_-]{40,4000}\z') { throw 'That is not a pairing code' }
-        "OpenClaw is paired for this account. Device: $(Add-StandingLogin 'openclaw-pair.mjs' 'switchboard\openclaw-device.json' $code)"
+        # The gateway's owner may have to approve the device first. The last line is the device's name.
+        Add-StandingLogin 'openclaw-pair.mjs' 'switchboard\openclaw-device.json' $code | ForEach-Object {
+            if ($_ -cmatch '\A[0-9a-f]{64}\z') { "OpenClaw is paired for this account. Device: $_" } else { $_ }
+        }
     }
     else {
         Stop-StandingService
