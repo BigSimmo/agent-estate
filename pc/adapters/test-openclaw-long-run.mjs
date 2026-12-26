@@ -12,9 +12,10 @@ const HERE = path.dirname(fileURLToPath(import.meta.url));
 const ANSWER = "Both files were read and the report is finished.";
 
 // Stands in for the OpenClaw gateway helper: logs each call, never answers the send, answers a wait when told to.
-const STUB = `import json, os, sys
+const STUB = `import json, os, sys, time
 a = sys.argv[1:]
 if a[0] == "guards":
+    time.sleep(float(os.environ.get("STUB_GUARDS_SECONDS", "0")))
     print(json.dumps({"ok": True, "guardsOk": True, "guardsMissing": []}))
     sys.exit(0)
 token = a[a.index("--token") + 1]
@@ -80,14 +81,14 @@ async function setup(t) {
   const calls = () => (existsSync(log) ? readFileSync(log, "utf8").trim().split("\n").map((l) => JSON.parse(l)) : []);
   // Each wake is a new Paperclip run, which holds the task while it works.
   // When a monitor fires, Paperclip keeps its note and marks it triggered (seen on a real parked task, 23 Dec 2026).
-  const wake = async (runId, { ready = false, agent = "agent", change, script = [], relabel, setting = "0" } = {}) => {
+  const wake = async (runId, { ready = false, agent = "agent", change, script = [], relabel, setting = "0", guardsSeconds = 0 } = {}) => {
     if (issue.executionState) issue.executionState.monitor.status = "triggered";
     change?.(issue);
     relabelAfterSend = relabel;
     Object.assign(issue, { executionRunId: runId, checkoutRunId: runId });
     const child = spawn(process.execPath, [path.join(adapters, "run-openclaw.mjs"), "--target", "cloud"], {
       env: {
-        PATH: process.env.PATH, HOME: dir, STUB_LOG: log, STUB_READY: ready ? "1" : "0", STUB_SCRIPT: JSON.stringify(script),
+        PATH: process.env.PATH, HOME: dir, STUB_LOG: log, STUB_GUARDS_SECONDS: String(guardsSeconds), STUB_READY: ready ? "1" : "0", STUB_SCRIPT: JSON.stringify(script),
         PAPERCLIP_API_URL: `http://127.0.0.1:${server.address().port}`, PAPERCLIP_API_KEY: "made-up", PAPERCLIP_COMPANY_ID: "co",
         PAPERCLIP_AGENT_ID: agent, PAPERCLIP_RUN_ID: runId, PAPERCLIP_TASK_ID: "issue-1", PAPERCLIP_WAKE_REASON: "issue_monitor_due",
         PAPERCLIP_RUN_STARTED_AT: new Date().toISOString(), PAPERCLIP_OPENCLAW_PENDING_DIR: path.join(dir, "pending"),
@@ -141,6 +142,12 @@ test("a long run is not collected when the task moved on or nothing proves the w
       assert.equal(patches.length, before);
     });
   }
+});
+
+test("a slow but good safety-guard check raises no alert", opts, async (t) => {
+  const { calls, wake } = await setup(t);
+  assert.doesNotMatch(await wake("run-1", { guardsSeconds: 17 }), /safety guard/);
+  assert.deepEqual(calls().map((c) => c.mode), ["send"]);
 });
 
 const BLOCKED = "Status: blocked\nThe download timed out.\nBlocker: fault";

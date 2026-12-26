@@ -1343,7 +1343,7 @@ const guardRes = hasDpapiRoute
       executable: PYTHON_EXE,
       args: ["-B", DPAPI_TASK_PY, "guards"],
       env: baseChildEnv,
-      defaultTimeoutMs: 15_000,
+      defaultTimeoutMs: 40_000, // a first connection to the cloud gateway took 18 s (26 Dec 2026)
       graceMs: 1_000,
       allowEnvTimeoutOverride: false,
       streamOutput: false,
