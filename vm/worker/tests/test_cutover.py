@@ -2,6 +2,7 @@
 
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -78,8 +79,14 @@ class CutoverTests(unittest.TestCase):
         analyze.chmod(0o700)
         self.unit_file = self.opt / "paperclip-lease-sidecar.service"
         self.unit_file.write_text("[Service]\nExecStart=/bin/true\n")
+        path_parts = [str(bin_dir), "/usr/bin", "/bin", "/usr/local/bin"]
+        node_bin = shutil.which("node")
+        if node_bin:
+            node_dir = str(Path(node_bin).parent)
+            if node_dir not in path_parts:
+                path_parts.append(node_dir)
         self.env = {
-            "PATH": f"{bin_dir}:/usr/bin:/bin:/usr/local/bin",
+            "PATH": ":".join(path_parts),
             "RESTART_LOG": str(self.restart_log),
             "CURL_LOG": str(self.curl_log),
             "CUTOVER_WORKER_TOKEN": "fixture-token",
