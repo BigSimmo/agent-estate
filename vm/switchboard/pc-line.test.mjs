@@ -84,10 +84,10 @@ test('PC recipes and tree terminator never inherit host credentials, extra paths
   assert.equal(calls.length, 3)
   assert.deepEqual(calls[0][2].stdio, ['pipe', 'pipe', 'ignore', 'ipc'])
   assert.deepEqual(calls[1][2].stdio, ['pipe', 'pipe', 'ignore'])
-  assert.ok(calls[0][0].endsWith('\\Tools\\OpenClaw\\BrowserNode\\runtime\\node.exe'))
+  assert.ok(calls[0][0].endsWith('\\nodejs\\node.exe'))
   assert.equal(calls[0][1].length, 1)
   assert.ok(calls[0][1][0].endsWith('openclaw-answer.mjs'))
-  assert.ok(calls[1][0].endsWith('\\hermes\\hermes-agent\\venv\\Scripts\\python.exe'))
+  assert.ok(calls[1][0].endsWith('\\SwitchboardTrial\\standing\\hermes\\python\\python.exe'))
   assert.deepEqual(calls[1][1].slice(0, -1), ['-I', '-B', '-X', 'utf8'])
   assert.ok(calls[1][1].at(-1).endsWith('hermes-answer.py'))
   assert.equal(calls[2][0], 'C:\\Windows\\System32\\taskkill.exe')
@@ -229,7 +229,8 @@ test('desktop and sender share one stop check: a missing state folder is a stop'
     assert.equal(make(explicit, clear, clear, value => {
       if (value.endsWith('pauses')) throw Object.assign(Error('gone'), { code: 'ENOENT' })
       return { isDirectory: () => true }
-    })('hermes-local'), false)
+    })('hermes-local'), true, 'a missing pause folder is a stop')
+    assert.equal(make(explicit, clear, clear, () => ({ isDirectory: () => true }))('hermes-local'), false, 'an empty one is clear')
   }
   assert.throws(() => desktopStop({}, clear, clear)('hermes-local') || assert.fail('stop skipped'), /stop path/)
 })

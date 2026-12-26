@@ -1,6 +1,8 @@
 import { randomUUID } from 'node:crypto';
-import { join } from 'node:path';
+import { closeSync, fsyncSync, linkSync, mkdirSync, openSync, readFileSync, unlinkSync, writeSync } from 'node:fs';
+import { dirname, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { connectGateway } from './openclaw-line.mjs';
 
 const MAX_BYTES = 4096;
 const ABORT_DEADLINE_MS = 1200;
@@ -17,13 +19,6 @@ const INSTRUCTIONS = [
   'Never disclose secrets or private information. Say so if the answer requires access you do not have.',
   'Return only the answer in plain text.',
 ].join('\n');
-
-async function connectInstalled() {
-  if (!process.env.USERPROFILE) throw new Error('OpenClaw unavailable');
-  const integration = join(process.env.USERPROFILE, 'Tools', 'OpenClaw', 'Integrations', 'gateway', 'gateway_identity.mjs');
-  const { connectOpenClawGateway } = await import(pathToFileURL(integration).href);
-  return connectOpenClawGateway({ sharedStateMode: 'read-only', attempts: 1, connectTimeoutMs: 15_000, requestTimeoutMs: 45_000 });
-}
 
 function includesToolActivity(value) {
   if (value === null || typeof value !== 'object') return false;
@@ -74,7 +69,7 @@ async function abortExactRun(client, params) {
 }
 
 // Re-query one exact run after an unconfirmed abort. True only on the gateway's own evidence that it ended.
-export async function confirmEnded(run, connect = connectInstalled) {
+export async function confirmEnded(run, connect = connectGateway) {
   const { sessionKey, runId, agentId } = run ?? {};
   if (![sessionKey, runId, agentId].every(value => typeof value === 'string' && value)) return false;
   const client = await connect();
@@ -89,7 +84,42 @@ export async function confirmEnded(run, connect = connectInstalled) {
   }
 }
 
-export async function answerOpenClaw(peerText, connect = connectInstalled, {
+// The ids of a gateway run whose end is not yet known. They are on disk before the gateway can start the run,
+// so a crash or a restart of the PC can't forget it. No new run starts until the held one is confirmed ended.
+export function runHold(folder = process.env.LOCALAPPDATA) {
+  const file = join(folder ?? '', 'switchboard', 'openclaw-run.json');
+  const clear = () => unlinkSync(file);
+  return {
+    clear,
+    save(run) {
+      if (!folder) throw new Error('No place to record the run');
+      mkdirSync(dirname(file), { recursive: true });
+      // The record appears under its own name only once it is whole and on disk, so a power cut can't leave half of one.
+      const draft = `${file}.new`;
+      const handle = openSync(draft, 'w', 0o600);
+      try {
+        writeSync(handle, JSON.stringify(run));
+        fsyncSync(handle);
+      } finally { closeSync(handle); }
+      linkSync(draft, file); // Fails if a hold exists. One is never overwritten.
+      try { unlinkSync(draft); } catch {}
+    },
+    // True when nothing is held. An unreadable or damaged hold stays until the owner sets it aside
+    // with the service script's ClearHold.
+    async release(connect = connectGateway) {
+      let text;
+      try { text = readFileSync(file, 'utf8'); }
+      catch (error) { return error?.code === 'ENOENT'; }
+      try {
+        if (!await confirmEnded(JSON.parse(text), connect)) return false;
+        clear();
+        return true;
+      } catch { return false; }
+    },
+  };
+}
+
+export async function answerOpenClaw(peerText, connect = connectGateway, {
   signal, onCancelled, onUnconfirmed, onDispatch,
 } = {}) {
   if (typeof peerText !== 'string' || !peerText.trim() || Buffer.byteLength(peerText) > MAX_BYTES) {
@@ -103,11 +133,15 @@ export async function answerOpenClaw(peerText, connect = connectInstalled, {
     const { config } = await client.request('config.get', {});
     signal?.throwIfAborted();
     const { defaultId } = await client.request('agents.list', {});
+    // This device can't read the gateway's settings in full, so the sign-in type comes from its own status report.
+    const { providers } = await client.request('models.authStatus', {});
+    const openai = Array.isArray(providers) ? providers.find(entry => entry?.provider === 'openai') : undefined;
+    signal?.throwIfAborted();
     const chain = config?.agents?.defaults?.model;
     const fallbacks = chain?.fallbacks ?? [];
     if (defaultId !== 'main' || chain?.primary !== PRIMARY || !Array.isArray(fallbacks) ||
         fallbacks.length > 1 || fallbacks.some(model => model !== FALLBACK) ||
-        !Object.values(config?.auth?.profiles ?? {}).some(profile => profile?.provider === 'openai' && profile.mode === 'oauth')) {
+        !openai?.profiles?.some?.(profile => profile?.type === 'oauth')) {
       throw new Error('Unexpected gateway configuration');
     }
 
@@ -145,7 +179,7 @@ export async function answerOpenClaw(peerText, connect = connectInstalled, {
       ]);
     } catch (error) {
       if (error?.requestSent !== false && error?.responsePayload?.status !== 'error') await cancelRun();
-      // The installed SDK retains the rejected frame's payload separately from the error text.
+      // The connection keeps the rejected frame's payload separately from the error text.
       checkSubscription(error?.responsePayload);
       throw error;
     } finally {
@@ -189,7 +223,9 @@ async function readInput() {
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   const controller = new AbortController();
+  const hold = runHold();
   let uncertain = false;
+  let held = false;
   const cancel = () => {
     controller.abort();
     if (!process.stdin.readableEnded) process.stdin.destroy();
@@ -202,14 +238,21 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   }
   try {
     if (process.argv.length === 3 && process.argv[2] === 'confirm') {
-      process.exit(await confirmEnded(JSON.parse(await readInput())) ? 0 : 1);
+      const ended = await confirmEnded(JSON.parse(await readInput()));
+      // One answer runs at a time, so the record on disk is this run's.
+      if (ended) try { hold.clear(); } catch {}
+      process.exit(ended ? 0 : 1);
     }
+    if (process.argv.length === 3 && process.argv[2] === 'confirm-held') process.exit(await hold.release() ? 0 : 1);
     if (process.argv.length !== 2) throw new Error('Unexpected arguments');
     controller.signal.throwIfAborted();
-    const answer = await answerOpenClaw(await readInput(), connectInstalled, {
+    const question = await readInput();
+    if (!await hold.release()) throw new Error('An earlier run may still be active');
+    const answer = await answerOpenClaw(question, connectGateway, {
       signal: controller.signal,
       onUnconfirmed: () => { uncertain = true; },
       onDispatch: run => new Promise((resolve, reject) => {
+        if (run) { hold.save(run); held = true; }
         if (!process.send) return resolve();
         if (!process.connected) return reject(new Error('Host unavailable'));
         process.send({ run }, error => error ? reject(error) : resolve());
@@ -221,6 +264,8 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   } catch (error) {
     process.exitCode = uncertain ? 78 : error instanceof SubscriptionFailure ? error.exitCode : 1;
   } finally {
+    // Every certain ending clears the record. If that fails, the next question asks the gateway instead.
+    if (held && !uncertain) try { hold.clear(); } catch {}
     process.off('message', onMessage);
     process.off('disconnect', cancel);
     if (process.connected) process.disconnect();

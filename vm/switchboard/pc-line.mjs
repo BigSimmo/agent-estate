@@ -93,9 +93,9 @@ export function createRecipes(source, launch = spawn, kill = spawnSync, reportCl
   env.PATH = [cwd, env.SystemRoot, path.join(env.ProgramFiles, 'nodejs'), path.join(env.ProgramFiles, 'Git', 'cmd')].join(';')
   const options = { env, cwd, shell: false, windowsHide: true }
   const recipes = new Map([
-    ['openclaw', [path.join(env.USERPROFILE, 'Tools/OpenClaw/BrowserNode/runtime/node.exe'),
+    ['openclaw', [path.join(env.ProgramFiles, 'nodejs/node.exe'),
       [fileURLToPath(new URL('./openclaw-answer.mjs', import.meta.url))]]],
-    ['hermes', [path.join(env.LOCALAPPDATA, 'hermes/hermes-agent/venv/Scripts/python.exe'),
+    ['hermes', [path.join(env.ProgramFiles, 'SwitchboardTrial/standing/hermes/python/python.exe'),
       ['-I', '-B', '-X', 'utf8', fileURLToPath(new URL('./hermes-answer.py', import.meta.url))]]],
     ['hermes-cloud', [path.join(env.ProgramFiles, 'nodejs/node.exe'),
       [fileURLToPath(new URL('./hermes-cloud-ssh.mjs', import.meta.url))]]],
@@ -301,7 +301,7 @@ export function localStop(estopStatus, checkAgentPause) {
 }
 
 // The one stop check for the desktop host and the senders. Missing markers mean clear only
-// inside existing, readable state folders. A missing folder means stopped.
+// inside existing, readable state folders. A missing folder, the pause folder included, means stopped.
 export function guardedStop(env, estopStatus, checkAgentPause, stat = lstatSync) {
   const { HERMES_ESTOP_PATH: estopPath, HERMES_AGENT_PAUSE_DIR: pauseDir } = env
   for (const value of [estopPath, pauseDir]) {
@@ -314,9 +314,7 @@ export function guardedStop(env, estopStatus, checkAgentPause, stat = lstatSync)
   )
   return agent => {
     try {
-      if (!stat(path.dirname(estopPath)).isDirectory() || !stat(path.dirname(pauseDir)).isDirectory()) return true
-      try { if (!stat(pauseDir).isDirectory()) return true }
-      catch (error) { if (error?.code !== 'ENOENT') return true }
+      if (!stat(path.dirname(estopPath)).isDirectory() || !stat(pauseDir).isDirectory()) return true
       return stopped(agent)
     } catch { return true }
   }

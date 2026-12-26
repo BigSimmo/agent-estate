@@ -16,9 +16,12 @@ const rules = 'pc/worker/vendor/sensitive-patterns.json'
 const release = read('pc/scripts/switchboard-release.ps1')
 const checks = read('pc/scripts/switchboard-checks.ps1')
 const required = release.slice(release.indexOf('$required = @('), release.indexOf('$optional'))
-const installed = [...required.matchAll(/'release1\\([^']+)'/g)].map(([, name]) => name.replaceAll('\\', '/'))
+const list = text => [...text.matchAll(/'release1\\([^']+)'/g)].map(([, name]) => name.replaceAll('\\', '/'))
+const installed = list(required)
+// Everyday answering adds its own login files.
+const extra = list(release.slice(release.indexOf('$optional = @('), release.indexOf('foreach ('))).filter(name => !name.startsWith('guards/'))
 // The three guards come from another repository and are checked by their own fingerprints.
-const files = installed.filter(name => !name.startsWith('guards/'))
+const files = [...installed, ...extra].filter(name => !name.startsWith('guards/'))
 // Only the bench uses this default recipe. The trial always passes its own.
 const benchOnly = ['vm/switchboard/stub.mjs']
 
@@ -83,4 +86,14 @@ test('the entry modules load from the installed list alone', t => {
     const run = spawnSync(process.execPath, ['--input-type=module', '-e', `await import(${JSON.stringify(url)})`], { encoding: 'utf8' })
     assert.equal(run.status, 0, run.stderr)
   }
+})
+
+test('the everyday host pins every installed file and script as committed', () => {
+  const service = read('pc/scripts/switchboard-service.ps1')
+  const pinned = [...service.matchAll(/^\s*'release1\\([^']+)'='([0-9A-F]{64})'/gm)]
+  assert.deepEqual(pinned.map(([, name]) => name.replaceAll('\\', '/')).sort(), [...files].sort())
+  for (const [, name, hash] of pinned) assert.equal(sha(name.replaceAll('\\', '/')), hash, name)
+  const scripts = [...service.matchAll(/^\s*'(switchboard-[a-z-]+\.ps1)'='([0-9A-F]{64})'/gm)]
+  assert.equal(scripts.length, 7)
+  for (const [, name, hash] of scripts) assert.equal(sha('pc/scripts/' + name), hash, name)
 })

@@ -1,0 +1,548 @@
+# The everyday Switchboard host. Run from a reviewed checkout in an administrator window, as the PC's owner.
+# Install creates the separate Windows account and its copy of the release. Start and Stop turn answering on and off.
+# SignIn and Pair give the account its own Hermes and OpenClaw logins, so it never uses the owner's.
+# Undo puts the earlier release back. ClearHold sets aside the record of an answer whose end the gateway can't confirm.
+# Nothing here reads a key of the owner's or deletes a file.
+[CmdletBinding()]
+param([ValidateSet('Preview','Install','Start','Stop','Undo','ClearHold','SignIn','Pair','Answer')][string]$ServiceAction='Preview')
+$ErrorActionPreference='Stop'
+$AccountName='SwitchboardHost'
+$AccountTag='Everyday Switchboard answering account v1'
+$LibraryPins=[ordered]@{
+    # BEGIN LIBRARY PINS
+    'switchboard-isolation.ps1'='4240943160D4833D86B6C359BDAEFA29376E28A659677C5F798ED87573F7BA6F'
+    'switchboard-store.ps1'='2C4930E6399FC9B17C1D287AE385D49B25E7A7C563B9D4B0B13AE7961F04B84A'
+    'switchboard-owner.ps1'='548B06129709A10F60AEC81ED5446E8D33574D47E25114C89477A4427A9B6FF1'
+    'switchboard-release.ps1'='741B11B52F1FFA9D5E5987ADA57979816C8ACAFFBA45BDE483803F8C88A39D80'
+    'switchboard-trial-tasks.ps1'='D1DAD0EDA9981A85F804459D4C12D3704260D44EDB268E28EBD22EC122AFE898'
+    'switchboard-desktop-trial.ps1'='D0FEEEF3C88B25AE8D049A03C76E7CBF93EFBC0847BF02678C631D0478F086FC'
+    'switchboard-standing.ps1'='649B8F03ACFC405E57542C5F498038FF9E5722B1D41A0D37AFA8B8E7F7B53161'
+    # END LIBRARY PINS
+}
+# Shared rules at ai-rules 249d1097. Update these together with the PC's copy.
+$pins=@{
+    'hardstops.mjs'='BBB5249F81E7FCF8081DAF8E0556F66823047C800A11672CCE1541175032A7E0'
+    'protect-ward-flow.mjs'='71BD8380E1E1CF2F4CC5AF36A04E52EF6E5704F6C2E2A107F17396517CFAC155'
+    'save-before-delete.mjs'='B20A56A001FC1D3D07125A68F227202AEA4AE23EF7957237AE07BE4E33E84DBE'
+}
+# The next shared rules, delete guard e4fe155f. Their stop checks are the same. Start accepts them beside the locked
+# copies of the version above; Install doesn't, because they need two more files.
+$laterPins=@{
+    'protect-ward-flow.mjs'='C7D6C43515AE6513D39B6E42C613174992128A780C0029FF1179F8456F9EE7AA'
+    'save-before-delete.mjs'='A0A0A78BC87DC7017B600C95E23DDAA274E6ECF5C17B97BC2364C12AE44109CD'
+}
+$SourcePins=[ordered]@{
+    # BEGIN SOURCE PINS
+    'release1\vm\switchboard\agents.mjs'='FA6C058CA6E0B9C8E83787F92BADEAA213DB04C9B75566BD42995CD4C9F6F00B'
+    'release1\vm\switchboard\pc-session.mjs'='06BA1F6A1A3B12BC9C077531A12A174FE482DBD0AF3AC777D8D31EDD2FA8ABD2'
+    'release1\vm\switchboard\pc-line.mjs'='A0D5B7B3BC46C9348E3213AA067328CD1C8CAA75BFF6FC0B6B97ADB05DB1E443'
+    'release1\vm\switchboard\pc-pipe.mjs'='907C0468DB4CEF33B60D93077FA9561548E79BE98ED998072B94CF8F0D0F1A24'
+    'release1\vm\switchboard\host.mjs'='7861778A25055A70B87EF5C7B42FF040EE4E00CCEA47E1ECD92D4B5A6666AC55'
+    'release1\vm\switchboard\openclaw-answer.mjs'='CC18494C9C63D892137AC062635ABCDB0418D97492040A19CDDAD44C6C0610D0'
+    'release1\vm\switchboard\hermes-answer.py'='E9A541AA6DFAA36B098B06664C1C7E0E81F878A3373AE6A2770C6FBBB8ABB455'
+    'release1\vm\switchboard\hermes-cloud-ssh.mjs'='C5EF0146E1EF8693D6F2DC6A5D0EC9504CB1CAEC3BEA284E1E519BE6A3E25C3F'
+    'release1\vm\switchboard\hermes-cloud-answer.py'='0739BF4CBD0FB9262CA9CECF79AACDCFB5A45CDBED916D6426F64253724E8241'
+    'release1\vm\switchboard\api-answer.mjs'='07099F7C8AD55418B1C9BE3E56478041FCA3FE2593B7D34A5064F3991044A742'
+    'release1\vm\switchboard\pc-send.mjs'='C8E9AB00535F3709289F37D930DC97F64C9B162364C3CA06ECB9E6CE265E3205'
+    'release1\vm\switchboard\trial-sender.mjs'='2555934C25ED1F04556A5145227FE952AB561F9FD7E76D6C8CBB2AEB5E3DBE4B'
+    'release1\vm\switchboard\trial.mjs'='7723246461D21A9730D0391FA61A23A841CB68EBD83A362D01DE375CD14EFF4A'
+    'release1\pc\worker\vendor\patient-filter.mjs'='6C32113CBE1C45787C555575E36739E66FFE27F478476A8CA39AD2EC3D46B3EA'
+    'release1\pc\worker\vendor\sensitive-patterns.json'='DB7BA99793BFDE18262912D8CC696CACA51942668217FA1961C85DE26F44F2D5'
+    'release1\vm\switchboard\openclaw-line.mjs'='5D3205ADE298CEFC78D9BF4879555DFC5082C8113BCD29339A47055B6624F0FD'
+    'release1\vm\switchboard\openclaw-pair.mjs'='49F173C111EB1E8016462BBE84320BEE618E3817F53D1A63BDE905475A805ED9'
+    'release1\vm\switchboard\hermes-signin.mjs'='89E29A600A86C1E52D880D33E1998591383134378D4F0998DC5E282A7D4322FC'
+    # END SOURCE PINS
+}
+$ProgramPins=@{
+    'SwitchboardSession.exe'='0C5B184F0C2A47A319F05E493B164C9356D22542E65B3B2442ECBF5D2C82DD8C'
+    'SwitchboardSend.exe'='AADC85DDC2F37B5BC0A7E533E4B65D00E10A5C741E79E144364B566A5FF01E07'
+}
+$NodePin='3602F2BB1A10F2CBAB4C36886218A33C1AB3DB87290E73B033C46C77147D0237'
+$RulesRoot='C:\Users\joshs\ai-rules'
+$StandingTasks='Estate_Switchboard_Reader_Host','Estate_Switchboard_Standing_Host' # The relay first.
+$StandingSession='C:\Program Files\SwitchboardTrial\SwitchboardSession.exe'
+$EarlierParts='SwitchboardDesktop.exe','SwitchboardSession.exe','SwitchboardSend.exe','SwitchboardSendV2.exe','SwitchboardGuard.exe','pc-send-checked.mjs','release1'
+
+# --- The stop itself. It uses only Windows, so a missing or changed file elsewhere can't prevent it. ---
+
+function Get-StandingScheduler {
+    $scheduler=New-Object -ComObject Schedule.Service
+    $scheduler.Connect()
+    $scheduler.GetFolder('\')
+}
+
+function Get-StandingNamedTask($Folder,[string]$Name) {
+    @($Folder.GetTasks(1)) | Where-Object { $_.Name -ceq $Name } # 1 includes hidden tasks.
+}
+
+function Get-StandingProcess {
+    Get-CimInstance Win32_Process -Filter "Name='SwitchboardSession.exe' OR Name='powershell.exe'" -ErrorAction Stop | Where-Object {
+        $line="$($_.CommandLine)".TrimEnd()
+        if ($_.Name -eq 'powershell.exe') { $line.Contains('\SwitchboardTrial\standing\switchboard-service.ps1') -and $line.EndsWith(' -ServiceAction Answer') }
+        else { $_.ExecutablePath -ieq $StandingSession -and $line.EndsWith(' desktop',[StringComparison]::Ordinal) }
+    }
+}
+
+function Wait-StandingEnd([scriptblock]$Running,[int]$Seconds) {
+    $clock=[Diagnostics.Stopwatch]::StartNew()
+    while (@(& $Running).Count) {
+        if ($clock.Elapsed.TotalSeconds -ge $Seconds) { return $false }
+        Start-Sleep -Milliseconds 500
+    }
+    $true
+}
+
+function Disable-StandingByName {
+    $folder=Get-StandingScheduler
+    foreach ($name in $StandingTasks) {
+        $task=Get-StandingNamedTask $folder $name
+        if (!$task) { continue }
+        $task.Enabled=$false
+        if ((Get-StandingNamedTask $folder $name).Enabled) { throw "$name is still on" }
+    }
+}
+
+# Turns both tasks off, ends every running copy and checks that each has gone. Returns what it could not confirm.
+function Stop-StandingByName {
+    try { Disable-StandingByName } catch { "not turned off: $($_.Exception.Message)" }
+    try {
+        $folder=Get-StandingScheduler
+        foreach ($name in $StandingTasks) {
+            # The relay ends first. Its closed line lets the answering half end its own run. The supervisor waits at
+            # least 15 seconds between sessions, so it can't have started another one before it is ended here.
+            if ($name -eq $StandingTasks[1]) { $null=Wait-StandingEnd { Get-StandingProcess | Where-Object Name -EQ 'SwitchboardSession.exe' } 14 }
+            $task=Get-StandingNamedTask $folder $name
+            if (!$task) { continue }
+            try { $task.Stop(0) } catch { } # Whether it worked is checked next.
+            if (!(Wait-StandingEnd { @($task.GetInstances(0)) } 20)) { "$name is still running" }
+        }
+        $left=@(Get-StandingProcess)
+        foreach ($item in $left) { Stop-Process -Id $item.ProcessId -Force -ErrorAction SilentlyContinue }
+        if (!(Wait-StandingEnd { Get-StandingProcess } 20)) { 'an answering program is still running' }
+        if (@($left | Where-Object Name -EQ 'SwitchboardSession.exe').Count) { $StandingForced }
+    } catch { "not confirmed stopped: $($_.Exception.Message)" }
+}
+$StandingForced='Forced desktop stop. Remote cancellation unconfirmed.'
+
+function Get-StandingManifest([string]$Earlier) {
+    $source=[IO.Path]::GetFullPath("$PSScriptRoot\..\..")
+    $manifest=@{}
+    foreach ($name in $SourcePins.Keys) { $manifest[$name]=@{Source="$source\$($name.Substring(9))";Hash=$SourcePins[$name]} }
+    foreach ($name in $pins.Keys) { $manifest["release1\guards\$name"]=@{Source="$RulesRoot\$name";Hash=$pins[$name]} }
+    foreach ($name in $ProgramPins.Keys) { $manifest[$name]=@{Source="$Earlier\$name";Hash=$ProgramPins[$name]} }
+    $manifest
+}
+
+function New-StandingFolder([string]$Path,$Acl) {
+    if (Test-Path -LiteralPath $Path) { throw 'A standing folder already exists' }
+    $null=[IO.Directory]::CreateDirectory($Path,$Acl)
+    Assert-SessionReleaseObject $Path $Acl -Directory
+}
+
+# A standard account of its own. It is in no group, and its random password is kept only by Windows' task scheduler.
+function New-StandingAccount {
+    $bytes=[byte[]]::new(36)
+    $random=[Security.Cryptography.RandomNumberGenerator]::Create()
+    try { $random.GetBytes($bytes) } finally { $random.Dispose() }
+    $password=ConvertTo-SecureString ('aA1!' + [Convert]::ToBase64String($bytes)) -AsPlainText -Force
+    $account=Get-LocalUser -Name $AccountName -ErrorAction SilentlyContinue
+    if ($account) {
+        if ($account.Description -cne $AccountTag) { throw 'Another account already uses this name' }
+        Set-LocalUser -SID $account.SID -Password $password
+        Enable-LocalUser -SID $account.SID
+    } else {
+        $account=New-LocalUser -Name $AccountName -Description $AccountTag -Password $password -PasswordNeverExpires -UserMayNotChangePassword
+    }
+    $sid=$account.SID.Value
+    foreach ($group in Get-LocalGroup) {
+        $members=@(try { Get-LocalGroupMember -SID $group.SID -ErrorAction Stop } catch { if ($group.SID.Value -eq 'S-1-5-32-544') { throw } })
+        if (@($members | Where-Object { $_.SID.Value -eq $sid }).Count) { throw 'The standing account must be in no group' }
+    }
+    [pscustomobject]@{Sid=$sid;Password=$password}
+}
+
+function Import-StandingNative {
+    if ('StandingNative' -as [type]) { return }
+    Add-Type -TypeDefinition @'
+using System;
+using System.ComponentModel;
+using System.Runtime.InteropServices;
+using System.Security.Principal;
+using System.Text;
+public static class StandingNative {
+    [DllImport("userenv.dll", CharSet = CharSet.Unicode)]
+    public static extern int CreateProfile(string sid, string name, StringBuilder path, uint size);
+    [StructLayout(LayoutKind.Sequential)]
+    struct Attributes { public int Length; public IntPtr Root, Name; public int Flags; public IntPtr Descriptor, Quality; }
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    struct Text { public ushort Length, Maximum; [MarshalAs(UnmanagedType.LPWStr)] public string Value; }
+    [DllImport("advapi32.dll")] static extern uint LsaOpenPolicy(IntPtr system, ref Attributes attributes, uint access, out IntPtr policy);
+    [DllImport("advapi32.dll")] static extern uint LsaAddAccountRights(IntPtr policy, byte[] sid, Text[] rights, uint count);
+    [DllImport("advapi32.dll")] static extern uint LsaRemoveAccountRights(IntPtr policy, byte[] sid, byte all, Text[] rights, uint count);
+    [DllImport("advapi32.dll")] static extern uint LsaNtStatusToWinError(uint status);
+    [DllImport("advapi32.dll")] static extern uint LsaClose(IntPtr policy);
+    public static void SetRights(string account, string[] names, bool add) {
+        var sid = new SecurityIdentifier(account);
+        var bytes = new byte[sid.BinaryLength];
+        sid.GetBinaryForm(bytes, 0);
+        var rights = Array.ConvertAll(names, name => new Text { Value = name, Length = (ushort)(name.Length * 2), Maximum = (ushort)(name.Length * 2 + 2) });
+        var attributes = new Attributes();
+        IntPtr policy;
+        Check(LsaOpenPolicy(IntPtr.Zero, ref attributes, 0x811, out policy)); // Create an entry, look up names, view.
+        try {
+            Check(add ? LsaAddAccountRights(policy, bytes, rights, (uint)rights.Length)
+                : LsaRemoveAccountRights(policy, bytes, 0, rights, (uint)rights.Length));
+        } finally { LsaClose(policy); }
+    }
+    static void Check(uint status) {
+        // Removing a right from an account that holds none reports "not found".
+        uint error = status == 0 ? 0 : LsaNtStatusToWinError(status);
+        if (error != 0 && error != 2) throw new Win32Exception((int)error);
+    }
+}
+'@
+}
+
+# It may run scheduled tasks. Nobody can sign in as it, at the PC or over the network.
+function Set-StandingRights([string]$Sid,[switch]$Remove) {
+    Import-StandingNative
+    [StandingNative]::SetRights($Sid,[string[]]@('SeBatchLogonRight'),!$Remove)
+    [StandingNative]::SetRights($Sid,[string[]]@('SeDenyInteractiveLogonRight','SeDenyRemoteInteractiveLogonRight','SeDenyNetworkLogonRight'),$true)
+}
+
+function Get-StandingProfile([string]$Sid) {
+    $key="HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList\$Sid"
+    if (!(Test-Path -LiteralPath $key)) {
+        Import-StandingNative
+        $status=[StandingNative]::CreateProfile($Sid,$AccountName,[Text.StringBuilder]::new(260),260)
+        if ($status) { throw ('Windows did not create the profile: 0x{0:X8}' -f $status) }
+    }
+    $path=(Get-ItemProperty -LiteralPath $key).ProfileImagePath
+    Assert-TrialPath $path
+    $path
+}
+
+function Invoke-StandingIcacls([string[]]$Options) {
+    $null=& 'C:\Windows\System32\icacls.exe' $Options
+    if ($LASTEXITCODE) { throw 'Windows did not change the file access' }
+}
+
+# What the account may read of the owner's: the stop and pause files, and nothing else. In the Hermes folder it can see
+# file names, so a new stop file is noticed, but can't open them. A stop file that it can't open counts as a stop.
+function Get-StandingAccess([string]$OwnerProfile,[string]$OwnerLocal) {
+    $hermes="$OwnerLocal\hermes"
+    $list=@(
+        [pscustomobject]@{Path=$hermes;Kind='Names'}
+        foreach ($name in 'scripts\state','agent-pauses') { [pscustomobject]@{Path="$hermes\$name";Kind='Tree'} }
+    )
+    foreach ($entry in $list) {
+        if ([IO.Path]::GetFullPath($entry.Path) -cne $entry.Path -or
+            !$entry.Path.StartsWith("$OwnerProfile\",[StringComparison]::OrdinalIgnoreCase)) { throw 'Unexpected shared folder' }
+        if (!(Test-Path -LiteralPath $entry.Path -PathType Container)) { throw "Missing folder: $($entry.Path)" }
+        Assert-TrialPath $entry.Path
+    }
+    foreach ($name in 'stop-all-agents.json','timed_resume.json') {
+        if (Test-Path -LiteralPath "$hermes\$name") { throw 'The Hermes folder holds a stop record in an old place. Nothing was installed.' }
+    }
+    $list
+}
+
+# Hermes' own program, its packages and its Python, copied to where only an administrator can change them. The account
+# runs this copy, so nothing that the owner's agents can edit ever runs as it. An update to Hermes needs a new install.
+function Get-StandingHermesSource([string]$OwnerLocal) {
+    $app="$OwnerLocal\hermes\hermes-agent"
+    $config=@(Get-Content -LiteralPath "$app\venv\pyvenv.cfg") -match '^\s*home\s*='
+    if ($config.Count -ne 1) { throw 'Unknown Python folder' }
+    $python=($config[0] -split '=',2)[1].Trim().TrimEnd('\')
+    $item=Get-Item -Force -LiteralPath $python
+    if ($item.LinkType) { $python=@($item.Target)[0].TrimEnd('\') }
+    $source=[ordered]@{app=$app;packages="$app\venv\Lib\site-packages";python=$python}
+    foreach ($file in "$app\run_agent.py","$python\python.exe") { if (!(Test-Path -LiteralPath $file -PathType Leaf)) { throw "Missing: $file" } }
+    if (!(Test-Path -LiteralPath $source.packages -PathType Container)) { throw 'Missing Hermes packages' }
+    $source
+}
+
+function Copy-StandingHermes($Source,[string]$Sid) {
+    $root="$StandingRoot\hermes"
+    New-StandingFolder $root (New-TrialAcl $Sid -Directory)
+    Invoke-StandingIcacls @($root,'/inheritance:r','/grant:r','*S-1-5-18:(OI)(CI)(F)','*S-1-5-32-544:(OI)(CI)(F)',"*${Sid}:(OI)(CI)(RX)")
+    foreach ($name in $Source.Keys) {
+        # Links are skipped, and so are settings and logins that might sit beside the program.
+        $null=& 'C:\Windows\System32\robocopy.exe' $Source[$name] "$root\$name" /E /XJ /COPY:DT /DCOPY:T /R:2 /W:1 /MT:8 /NFL /NDL /NP /NJH `
+            /XD "$($Source.app)\venv" "$($Source.app)\.venv" "$($Source.app)\.git" node_modules /XF '.env*' auth.json auth.lock
+        if ($LASTEXITCODE -ge 8) { throw "Hermes' $name was not copied" }
+    }
+    Invoke-StandingIcacls @($root,'/setowner','*S-1-5-32-544','/T','/C','/Q')
+    Assert-StandingHermes $Sid
+}
+
+# The top folder's access covers everything inside it. A copied file can't bring its own.
+function Assert-StandingHermes([string]$Sid) {
+    $root="$StandingRoot\hermes"
+    foreach ($path in $root,"$root\python","$root\python\python.exe","$root\app\run_agent.py","$root\packages") {
+        Assert-TrialPath $path
+        $acl=Get-Acl -LiteralPath $path
+        $rules=@($acl.GetAccessRules($true,$true,[Security.Principal.SecurityIdentifier]))
+        if ($acl.GetOwner([Security.Principal.SecurityIdentifier]).Value -ne 'S-1-5-32-544') { throw "Unexpected owner: $path" }
+        foreach ($rule in $rules) {
+            $who=$rule.IdentityReference.Value
+            if ($who -in 'S-1-5-18','S-1-5-32-544') { continue }
+            if ($who -cne $Sid -or $rule.AccessControlType -ne 'Allow' -or
+                $rule.FileSystemRights -band -bnot [int][Security.AccessControl.FileSystemRights]'ReadAndExecute, Synchronize') { throw "Unexpected access: $path" }
+        }
+    }
+}
+
+# Runs one reviewed file from the installed release and gives the account the login that it writes. The account's own
+# programs are never run as administrator. The login goes only into the account's profile.
+function Add-StandingLogin([string]$Script,[string]$Name,[string]$Text) {
+    $config=Read-StandingConfig
+    $release="$TrialRoot\release1\vm\switchboard"
+    foreach ($file in $SourcePins.Keys) { Assert-SessionReleaseObject "$TrialRoot\$file" (New-SessionReleaseAcl (@(Get-TrialSids) + $config.account)) $SourcePins[$file] }
+    if ((Get-FileHash -LiteralPath $ProbeNode).Hash -cne $NodePin) { throw 'Unexpected Node runtime' }
+    $file="$(Get-StandingProfile $config.account)\AppData\Local\$Name"
+    $folder=[IO.Path]::GetDirectoryName($file)
+    $null=New-Item -ItemType Directory -Force -Path $folder
+    Assert-TrialPath $folder
+    Invoke-StandingIcacls @($folder,'/setowner','*S-1-5-32-544')
+    if ($Text) { $Text | & $ProbeNode --no-addons "$release\$Script" $file } else { & $ProbeNode --no-addons "$release\$Script" $file }
+    if ($LASTEXITCODE) { throw 'No login was made' }
+    Invoke-StandingIcacls @($file,'/reset')
+    Invoke-StandingIcacls @($file,'/setowner','*S-1-5-32-544')
+}
+
+# What is left to cancel by hand after an undo. A removed device or a signed-out login stops working at once.
+function Get-StandingLoginNotes([string]$Sid) {
+    $local="$(Get-StandingProfile $Sid)\AppData\Local"
+    if (Test-Path -LiteralPath "$local\hermes\auth.json") { 'Hermes: this service has its own ChatGPT login. To cancel it, sign that device out in ChatGPT''s security settings.' }
+    if (Test-Path -LiteralPath "$local\switchboard\openclaw-device.json") {
+        "OpenClaw: to cancel this service's login, run this at the gateway: openclaw devices remove $(([IO.File]::ReadAllText("$local\switchboard\openclaw-device.json") | ConvertFrom-Json).id)"
+    }
+}
+
+# Parents of a shared folder reveal their own attributes and nothing inside them.
+function Get-StandingParents($Access,[string]$OwnerProfile) {
+    @(foreach ($entry in $Access) {
+        for ($path=[IO.Path]::GetDirectoryName($entry.Path); $path.Length -ge $OwnerProfile.Length; $path=[IO.Path]::GetDirectoryName($path)) { $path }
+    }) | Sort-Object -Unique
+}
+
+function Grant-StandingAccess([string]$Sid,$Access,[string]$OwnerProfile) {
+    foreach ($path in Get-StandingParents $Access $OwnerProfile) { Invoke-StandingIcacls @($path,'/grant',"*${Sid}:(S,RA,X)") }
+    foreach ($entry in $Access) {
+        Invoke-StandingIcacls @($entry.Path,'/grant',$(if ($entry.Kind -eq 'Tree') { "*${Sid}:(OI)(CI)(RX)" } else { "*${Sid}:(RX)" }))
+    }
+}
+
+function Revoke-StandingAccess([string]$Sid,$Access,[string]$OwnerProfile) {
+    foreach ($entry in $Access) { Invoke-StandingIcacls @($entry.Path,'/remove',"*$Sid") }
+    foreach ($path in Get-StandingParents $Access $OwnerProfile) { Invoke-StandingIcacls @($path,'/remove',"*$Sid") }
+}
+
+# Hermes Cloud is reached by name, so copy that one entry and the known servers. No private key is copied.
+function Copy-StandingSshEntry([string]$OwnerProfile,[string]$HostProfile) {
+    $folder="$HostProfile\.ssh"
+    if ((Test-Path -LiteralPath "$folder\config") -or !(Test-Path -LiteralPath "$OwnerProfile\.ssh\known_hosts")) { return }
+    $entry=@{}
+    foreach ($line in & 'C:\Windows\System32\OpenSSH\ssh.exe' -T -G hermes-cloud) {
+        $key,$value=$line -split ' ',2
+        if ($key -in 'hostname','user','port','hostkeyalias') { $entry[$key]=$value }
+    }
+    if (!$entry.hostname -or $entry.hostname -eq 'hermes-cloud') { return }
+    $null=New-Item -ItemType Directory -Force -Path $folder
+    [IO.File]::WriteAllLines("$folder\config",@('Host hermes-cloud') + @($entry.Keys | Sort-Object | ForEach-Object { "    $_ $($entry[$_])" }))
+    [IO.File]::Copy("$OwnerProfile\.ssh\known_hosts","$folder\known_hosts",$false)
+}
+
+function Move-StandingParts([string]$From,[string]$To) {
+    foreach ($name in $EarlierParts) {
+        if (Test-Path -LiteralPath "$From\$name") { Move-Item -LiteralPath "$From\$name" -Destination "$To\$name" -ErrorAction Stop }
+    }
+}
+
+function Assert-StandingRelease([string[]]$Ids,$Config) {
+    if ((Get-FileHash -LiteralPath $ProbeNode).Hash -cne $NodePin) { throw 'Unexpected Node runtime' }
+    $package=New-SessionReleaseAcl ($Ids + $Config.account)
+    foreach ($name in $SourcePins.Keys) { Assert-SessionReleaseObject "$TrialRoot\$name" $package $SourcePins[$name] }
+    foreach ($name in $pins.Keys) {
+        Assert-SessionReleaseObject "$TrialRoot\release1\guards\$name" $package $pins[$name]
+        Assert-SessionReleaseObject "$StandingRoot\$name" (New-TrialAcl $Config.account) $pins[$name]
+    }
+    Assert-SessionReleaseObject "$TrialRoot\SwitchboardSession.exe" (New-SessionReleaseAcl @($Ids[0],$Config.account)) $ProgramPins['SwitchboardSession.exe']
+    Assert-StandingHermes $Config.account
+}
+
+function Install-StandingService([string[]]$Ids,[string]$OwnerSid) {
+    Assert-ReaderAdmin
+    Assert-ReaderSetup $Ids
+    if ($OwnerSid -cnotmatch '\AS-1-5-21(?:-\d+){4}\z') { throw 'Run as the PC owner' }
+    if ((Test-Path -LiteralPath $StandingRoot) -or (Test-Path -LiteralPath $EarlierRoot)) { throw 'Already installed. Run Undo first.' }
+    if (@(Get-TrialDesktopProcess 'SwitchboardSession.exe' ' desktop').Count) { throw 'An answering program is running' }
+    $ownerProfile=$env:USERPROFILE
+    $ownerLocal=$env:LOCALAPPDATA
+    $access=@(Get-StandingAccess $ownerProfile $ownerLocal)
+    $hermes=Get-StandingHermesSource $ownerLocal
+    # The owner's own stop files, by full path. The new account would otherwise look in its own empty folders.
+    $estop=if ($env:HERMES_ESTOP_PATH) { $env:HERMES_ESTOP_PATH } else { "$ownerLocal\hermes\ESTOP" }
+    $pauses=if ($env:HERMES_AGENT_PAUSE_DIR) { $env:HERMES_AGENT_PAUSE_DIR } else { "$ownerLocal\hermes\agent-pauses" }
+    foreach ($path in $estop,$pauses) {
+        if (!$path.StartsWith("$ownerLocal\hermes\",[StringComparison]::OrdinalIgnoreCase)) { throw 'Unexpected stop path' }
+    }
+    # Check every source before the first change.
+    $manifest=Get-StandingManifest $TrialRoot
+    foreach ($entry in $manifest.Values) { $null=Read-SessionReleasePin $entry.Source $entry.Hash }
+    if ((Get-FileHash -LiteralPath $ProbeNode).Hash -cne $NodePin) { throw 'Unexpected Node runtime' }
+
+    try {
+        $made=New-StandingAccount
+        $account=$made.Sid
+        Set-StandingRights $account
+        $hostProfile=Get-StandingProfile $account
+        New-StandingFolder $StandingRoot (New-TrialAcl $account -Directory)
+        $acl=New-TrialAcl $account
+        foreach ($name in $pins.Keys) { New-ReaderFile "$StandingRoot\$name" $acl (Read-SessionReleasePin "$RulesRoot\$name" $pins[$name]) }
+        # A stop in force now ends the install here.
+        Assert-OwnerStopClear
+        foreach ($name in $LibraryPins.Keys) { New-ReaderFile "$StandingRoot\$name" $acl (Read-SessionReleasePin "$PSScriptRoot\$name" $LibraryPins[$name]) }
+        New-ReaderFile "$StandingRoot\switchboard-service.ps1" $acl ([IO.File]::ReadAllBytes("$PSScriptRoot\switchboard-service.ps1"))
+        New-ReaderFile "$StandingRoot\standing.json" $acl ([Text.Encoding]::UTF8.GetBytes((New-StandingConfig $OwnerSid $account $estop $pauses)))
+        $shared=ConvertTo-Json -InputObject $access -Compress
+        New-ReaderFile "$StandingRoot\shared-folders.json" $acl ([Text.Encoding]::UTF8.GetBytes($shared))
+        Grant-StandingAccess $account $access $ownerProfile
+        Copy-StandingSshEntry $ownerProfile $hostProfile
+        Copy-StandingHermes $hermes $account
+
+        New-StandingFolder $EarlierRoot (New-TrialAcl 'S-1-5-18' -Directory)
+        Move-StandingParts $TrialRoot $EarlierRoot
+        New-ReaderFile "$TrialRoot\SwitchboardDesktop.exe" (New-SessionReleaseAcl @($Ids[0],$account)) ([IO.File]::ReadAllBytes("$EarlierRoot\SwitchboardDesktop.exe"))
+        Install-SessionRelease $Ids $account (Get-StandingManifest $EarlierRoot)
+        Assert-StandingRelease $Ids (Read-StandingConfig)
+        Register-StandingTask (New-StandingTaskPlan $account) $AccountName $made.Password
+        Assert-ReaderSetup $Ids
+    } catch {
+        $reason=$_
+        try { Undo-StandingService } catch { throw "Install undo not complete after: $($reason.Exception.Message)" }
+        throw $reason
+    }
+}
+
+# For an answer whose end the gateway can't confirm, or a damaged record. Only the owner decides, with answering off.
+# The record is set aside, not deleted. Nothing clears one by waiting.
+function Clear-StandingHold {
+    if (@(Get-StandingProcess).Count) { throw 'Stop everyday answering first' }
+    foreach ($name in $StandingTasks) { if ((Get-StandingNamedTask (Get-StandingScheduler) $name).Enabled) { throw 'Stop everyday answering first' } }
+    $hold="$(Get-StandingProfile (Read-StandingConfig).account)\AppData\Local\switchboard\openclaw-run.json"
+    if (!(Test-Path -LiteralPath $hold)) { return 'No answer is held.' }
+    Assert-TrialPath $hold
+    Move-Item -LiteralPath $hold -Destination "$hold.cleared-$([DateTime]::UtcNow.ToString('yyyyMMdd-HHmmss'))" -ErrorAction Stop
+    'The held answer is set aside. Start will work again.'
+}
+
+# Works after a full or a partial install. Moves files aside and never deletes them.
+function Undo-StandingService {
+    Stop-StandingService
+    # Removing our own task also removes the password that Windows kept for it.
+    if (Get-StandingTask) { Unregister-ScheduledTask -TaskPath '\' -TaskName $StandingName -Confirm:$false -ErrorAction Stop }
+    $stamp=[DateTime]::UtcNow.ToString('yyyyMMdd-HHmmss')
+    if (Test-Path -LiteralPath $EarlierRoot) {
+        $removed="$TrialRoot-standing-$stamp"
+        New-StandingFolder $removed (New-TrialAcl 'S-1-5-18' -Directory)
+        # Only parts that the earlier release holds were replaced. The rest never moved.
+        foreach ($name in $EarlierParts) {
+            if (!(Test-Path -LiteralPath "$EarlierRoot\$name")) { continue }
+            if (Test-Path -LiteralPath "$TrialRoot\$name") { Move-Item -LiteralPath "$TrialRoot\$name" -Destination "$removed\$name" -ErrorAction Stop }
+            Move-Item -LiteralPath "$EarlierRoot\$name" -Destination "$TrialRoot\$name" -ErrorAction Stop
+        }
+        Move-Item -LiteralPath $EarlierRoot -Destination "$removed\earlier-empty" -ErrorAction Stop
+    }
+    $account=Get-LocalUser -Name $AccountName -ErrorAction SilentlyContinue
+    if ($account -and $account.Description -ceq $AccountTag) {
+        if (Test-Path -LiteralPath "$StandingRoot\shared-folders.json") {
+            $access=@([IO.File]::ReadAllText("$StandingRoot\shared-folders.json") | ConvertFrom-Json | ForEach-Object { $_ })
+            Revoke-StandingAccess $account.SID.Value $access $env:USERPROFILE
+        }
+        Set-StandingRights $account.SID.Value -Remove
+        Disable-LocalUser -SID $account.SID
+        Get-StandingLoginNotes $account.SID.Value
+    }
+    if (Test-Path -LiteralPath $StandingRoot) { Move-Item -LiteralPath $StandingRoot -Destination "$TrialRoot-standing-files-$stamp" -ErrorAction Stop }
+}
+
+if ($MyInvocation.InvocationName -eq '.') { return }
+if ($ServiceAction -eq 'Preview') {
+    'Preview only. Install: creates a standard Windows account for answering. Of yours, it can read only the stop and pause files.'
+    'Copies the Hermes program to a locked folder for it and installs the reviewed release. The earlier release is moved aside. Nothing starts.'
+    'SignIn: gives the account its own Hermes login. Pair: gives it its own OpenClaw login, which can only ask and stop its own questions.'
+    'Start: turns everyday answering on. Stop: turns it off. Undo: stops, puts the earlier release back and disables the account.'
+    'ClearHold: with answering off, sets aside the record of an answer whose end the gateway cannot confirm.'
+    return
+}
+$held=@()
+$unsure=@()
+$lock=$null
+$mine=$false
+try {
+    if ($ServiceAction -ne 'Answer') {
+        # Off by name before anything that could fail or wait, including a start that is still in progress.
+        if ($ServiceAction -in 'Stop','Undo') { try { Disable-StandingByName } catch { } }
+        # Held until this script ends, so nothing can be turned back on part way through.
+        $lock=[Threading.Mutex]::new($false,'Global\SwitchboardStandingChange')
+        try { $mine=$lock.WaitOne($(if ($ServiceAction -in 'Stop','Undo') { 120000 } else { 0 })) } catch [Threading.AbandonedMutexException] { $mine=$true }
+        if ($ServiceAction -in 'Stop','Undo') { $unsure=@(Stop-StandingByName) }
+        if (!$mine) { throw 'Another change to everyday answering is running' }
+    }
+    foreach ($name in $LibraryPins.Keys) {
+        $file="$PSScriptRoot\$name"
+        $held+=[IO.File]::Open($file,'Open','Read','Read')
+        if ((Get-FileHash -LiteralPath $file).Hash -cne $LibraryPins[$name]) { throw 'Unreviewed dependency' }
+        . $file
+    }
+    # The stop check in the owner library runs the guards from here.
+    $target=$StandingRoot
+    $EarlierRoot="$TrialRoot-before-standing"
+    if ($ServiceAction -eq 'Answer') {
+        if ($PSScriptRoot -ine $StandingRoot) { throw 'Answer runs only from the installed copy' }
+        Invoke-StandingDesktop (Read-StandingConfig)
+        return
+    }
+    Assert-ReaderAdmin
+    $ids=@(Get-TrialSids)
+    $me=[Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+    if ($ServiceAction -eq 'Install') { Install-StandingService $ids $me; 'Installed. Everyday answering is off.' }
+    elseif ($ServiceAction -eq 'Start') {
+        $config=Read-StandingConfig
+        Assert-StandingRelease $ids $config
+        # The installed copies are checked above. From here $pins is only what the owner's own rules must match.
+        if (!@($laterPins.Keys | Where-Object { (Get-FileHash -LiteralPath "$RulesRoot\$_").Hash -cne $laterPins[$_] }).Count) {
+            foreach ($name in $laterPins.Keys) { $pins[$name]=$laterPins[$name] }
+        }
+        Start-StandingService $ids $config $me
+        'Everyday answering is on.'
+    }
+    elseif ($ServiceAction -eq 'ClearHold') { Clear-StandingHold }
+    elseif ($ServiceAction -eq 'SignIn') { Add-StandingLogin 'hermes-signin.mjs' 'hermes\auth.json'; 'Hermes is signed in for this account.' }
+    elseif ($ServiceAction -eq 'Pair') {
+        # From "openclaw qr --limited --setup-code-only" at the gateway. It works once, for ten minutes.
+        Write-Host 'Paste the one-time OpenClaw code, then press Enter:'
+        $code="$([Console]::In.ReadLine())".Trim()
+        if ($code -cnotmatch '\A[A-Za-z0-9_-]{40,4000}\z') { throw 'That is not a pairing code' }
+        "OpenClaw is paired for this account. Device: $(Add-StandingLogin 'openclaw-pair.mjs' 'switchboard\openclaw-device.json' $code)"
+    }
+    else {
+        Stop-StandingService
+        if ($ServiceAction -eq 'Undo') { Undo-StandingService; 'Undone. The earlier release is back and the account is disabled.' }
+        else { 'Everyday answering is off.' }
+        # Everything has ended here. A forced end still means an answer may have been under way at the gateway.
+        if ($unsure -contains $StandingForced) { "$StandingForced The next start checks it first." }
+        $unsure=@($unsure | Where-Object { $_ -cne $StandingForced })
+    }
+} catch {
+    if ($ServiceAction -notin 'Stop','Undo') { throw }
+    $state=if (@($unsure | Where-Object { $_ -cne $StandingForced }).Count) { 'NOT CONFIRMED OFF' } else { 'Answering is off, but the rest did not finish' }
+    throw "${state}: $($_.Exception.Message) $($unsure -join '; ')"
+} finally {
+    foreach ($holder in $held) { $holder.Dispose() }
+    if ($mine) { $lock.ReleaseMutex() }
+    if ($lock) { $lock.Dispose() }
+}
+if ($unsure.Count) { throw "NOT CONFIRMED OFF: $($unsure -join '; ')" }

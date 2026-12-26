@@ -83,8 +83,19 @@ def answer_once(prompt, transport, create_client, runtime, endpoint):
     return text.strip()
 
 
+# True only while the login is renewed. A renewal spends the old login, so its replacement must always be saved. Windows
+# itself keeps this account's writes inside its own profile. Starting programs stays blocked.
+renewing = False
+FILE_EVENTS = {
+    "open", "os.mkdir", "os.remove", "os.rmdir", "os.rename", "os.chmod", "os.chown", "os.utime",
+    "os.link", "os.symlink", "os.truncate",
+}
+
+
 def prevent_mutations(event, args):
     # A fresh child needs no profile writes, plugin subprocesses, or Python bytecode cache.
+    if renewing and event in FILE_EVENTS:
+        return
     if event == "open":
         flags = args[2]
         if flags & (os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_TRUNC | os.O_APPEND):
@@ -99,11 +110,15 @@ def prevent_mutations(event, args):
         raise PermissionError("Hermes answer is read-only")
 
 
-def installed_answer(prompt):
+def installed_answer(prompt, root=None):
+    """Runs the locked copy that the service installed, with this account's own login and nobody else's."""
+    global renewing
     home = (Path(os.environ["LOCALAPPDATA"]) / "hermes").resolve()
-    install = home / "hermes-agent"
-    require((install / "run_agent.py").is_file())
-    sys.path.insert(0, str(install))
+    root = root or Path(sys.executable).resolve().parent.parent
+    install = root / "app"
+    require((install / "run_agent.py").is_file() and (home / "auth.json").is_file())
+    # Plain paths: a package folder's own start-up files could lead back to the folder it was copied from.
+    sys.path[:0] = [str(install), str(root / "packages")]
     sys.dont_write_bytecode = True
     logging.disable(logging.CRITICAL)
     os.environ["HERMES_SAFE_MODE"] = "1"
@@ -126,7 +141,12 @@ def installed_answer(prompt):
             return OpenAI(**kwargs, default_headers=headers)
 
         require(get_hermes_home().resolve() == home)
-        runtime = resolve_codex_runtime_credentials(read_only=True)
+        # A login lasts days. This renews it when it is about to run out. Only one answer runs at a time.
+        renewing = True
+        try:
+            runtime = resolve_codex_runtime_credentials()
+        finally:
+            renewing = False
         return answer_once(prompt, ResponsesApiTransport(), create_client, runtime, DEFAULT_CODEX_BASE_URL)
 
 

@@ -20,6 +20,8 @@ foreach ($file in 'hardstops.mjs','protect-ward-flow.mjs','save-before-delete.mj
 Assert-ReleaseTest (@(Get-SessionReleasePaths $manifest).Count -eq 20)
 $manifest['release1\guards\sender-paths.txt']=$entry
 Assert-ReleaseTest (@(Get-SessionReleasePaths $manifest).Count -eq 21)
+foreach ($file in 'openclaw-line.mjs','openclaw-pair.mjs','hermes-signin.mjs') { $manifest["release1\vm\switchboard\$file"]=$entry }
+Assert-ReleaseTest (@(Get-SessionReleasePaths $manifest).Count -eq 24)
 $manifest['release1\guards\..\random.mjs']=$entry
 Assert-ReleaseRefused { Get-SessionReleasePaths $manifest }
 $manifest.Remove('release1\guards\..\random.mjs')
