@@ -343,10 +343,11 @@ if ($ServiceAction -eq 'Preview') {
     'Start: turns everyday answering on. Stop: turns it off. Undo: stops, puts the earlier release back and disables the account.'
     return
 }
-# A stop turns both tasks off before a changed file or a bad setting can fail. It uses Windows' own tool only.
+# A stop turns both tasks off before a changed file or a bad setting can fail. It uses Windows' own scheduler only.
 if ($ServiceAction -in 'Stop','Undo') {
     foreach ($name in 'Estate_Switchboard_Standing_Host','Estate_Switchboard_Reader_Host') {
-        try { & 'C:\Windows\System32\schtasks.exe' /change /tn $name /disable 2>$null | Out-Null } catch { }
+        try { $scheduler=New-Object -ComObject Schedule.Service; $scheduler.Connect(); $scheduler.GetFolder('\').GetTask($name).Enabled=$false }
+        catch { }
     }
 }
 $held=@()

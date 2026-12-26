@@ -250,8 +250,11 @@ $library="$work\pc\scripts\switchboard-standing.ps1"
 $original=[IO.File]::ReadAllText($library)
 [IO.File]::WriteAllText($library,$original + "`n# changed")
 $null=Invoke-Service Stop -Fails
-Assert-True ((Get-ScheduledTask -TaskPath '\' -TaskName $session).State -eq 'Disabled' -and
-    (Get-ScheduledTask -TaskPath '\' -TaskName $TrialNames[0]).State -eq 'Disabled') 'both tasks are off'
+# A program that is still running makes Windows say Running, so read the switch itself.
+foreach ($name in $session,$TrialNames[0]) {
+    $task=Get-ScheduledTask -TaskPath '\' -TaskName $name
+    Assert-True (!$task.Settings.Enabled) "$name is off (Windows says $($task.State))"
+}
 [IO.File]::WriteAllText($library,$original)
 
 # --- Undo ---
