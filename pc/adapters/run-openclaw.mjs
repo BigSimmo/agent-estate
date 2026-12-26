@@ -1421,6 +1421,13 @@ const sendArgs = [
   ...forwardedArgs,
 ];
 if (issueId) await requireCurrentOrigin();
+// Recording the approval waits on Paperclip, so look again for a stop pressed meanwhile. A used approval stays used: Josh is
+// asked again.
+const lateStop = checkFreezeMarker();
+if (lateStop.frozen) {
+  if (reservationFile) releaseDispatch(reservationFile, runToken);
+  await refuseRoute(lateStop.reason);
+}
 const res = await execChecked({
   executable: execBin,
   args: sendArgs,

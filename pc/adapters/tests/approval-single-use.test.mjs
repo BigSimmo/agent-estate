@@ -144,12 +144,13 @@ test("run-openclaw: one approval across computers, and across a failed recording
   const secret = path.join(dir(), "stub"); writeFileSync(secret, "made-up");
   const issue = { id: "i1", identifier: "JOSA-1", companyId: "co", assigneeAgentId: "me", status: "in_progress", statusVersion: 1,
     executionRunId: "run1", checkoutRunId: "run1", title: "t", description: "Tidy the made-up folder." };
-  let b = board(), putsDown = false;
+  let b = board(), putsDown = false, stopOnPut = null;
   const log = [];
   const server = createServer((req, res) => {
     let raw = ""; req.on("data", x => { raw += x; }); req.on("end", () => {
       const url = req.url; log.push(`${req.method} ${url}`);
       let r = { status: 404, body: {} };
+      if (req.method === "PUT" && stopOnPut) writeFileSync(stopOnPut, "made-up stop");
       if (req.method === "PUT") r = putsDown ? { status: 500, body: {} } : b.put(url.split("/documents/")[1], JSON.parse(raw));
       else if (req.method !== "GET") r = { status: 200, body: { id: "x" } };
       else if (url.includes("/heartbeat-runs/")) r = { status: 200, body: { id: "run1", contextSnapshot: { issueId: "i1", wakeReason: "issue_assigned" } } };
@@ -163,7 +164,7 @@ test("run-openclaw: one approval across computers, and across a failed recording
   try {
     const run = async ({ home = dir(), sent = true } = {}) => {
       const env = { PATH: process.env.PATH, HOME: home, PAPERCLIP_API_URL: `http://127.0.0.1:${server.address().port}`, PAPERCLIP_API_KEY: "made-up",
-        PAPERCLIP_RUN_ID: "run1", PAPERCLIP_AGENT_ID: "me", PAPERCLIP_COMPANY_ID: "co", PAPERCLIP_OPENCLAW_NO_REWAKE: "1", OWNER_APPROVAL_PUBKEYS_PATH: keyFile,
+        PAPERCLIP_RUN_ID: "run1", PAPERCLIP_AGENT_ID: "me", PAPERCLIP_COMPANY_ID: "co", PAPERCLIP_OPENCLAW_NO_REWAKE: "1", HERMES_FREEZE_DIR: home, OWNER_APPROVAL_PUBKEYS_PATH: keyFile,
         OPENCLAW_DEVICE_KEY_FILE: secret, OPENCLAW_CLOUD_TOKEN_FILE: secret };
       const out = await new Promise(res => {
         const c = spawn(process.execPath, [path.join(live, "run-openclaw.mjs"), "--target", "cloud"], { env }); let o = "";
@@ -184,5 +185,12 @@ test("run-openclaw: one approval across computers, and across a failed recording
     assert.ok(log.some(l => l.startsWith("PATCH ")), log.join("\n"));
     putsDown = false;
     assert.match((await run({ home })).prompt, /owner approval already given: made-up-1/);
+    // A stop pressed while the approval is being recorded: nothing is sent, and the task can be sent once it is lifted.
+    b = board();
+    const stopped = dir();
+    stopOnPut = path.join(stopped, "ESTOP");
+    assert.match((await run({ home: stopped, sent: false })).out, /estop_freeze_active/);
+    rmSync(stopOnPut); stopOnPut = null;
+    assert.ok((await run({ home: stopped })).prompt.includes(NO_APPROVAL_TEXT));
   } finally { server.close(); }
 });
