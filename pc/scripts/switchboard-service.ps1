@@ -588,8 +588,9 @@ try {
     elseif ($ServiceAction -eq 'PaidKey') {
         $config=Read-StandingConfig
         Use-LaterRules
-        Write-Host 'Paste the OpenRouter key, then press Enter:'
-        Set-PaidKey $ids $config "$([Console]::In.ReadLine())".Trim()
+        $text=if ([Console]::IsInputRedirected) { "$([Console]::In.ReadLine())" }
+            else { [Net.NetworkCredential]::new('',(Read-Host 'Paste the OpenRouter key (it shows as stars), then press Enter' -AsSecureString)).Password }
+        Set-PaidKey $ids $config $text.Trim()
     }
     elseif ($ServiceAction -eq 'ClearHold') { Clear-StandingHold }
     elseif ($ServiceAction -eq 'SignIn') { Add-StandingLogin 'hermes-signin.mjs' 'hermes\auth.json'; 'Hermes is signed in for this account.' }
