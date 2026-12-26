@@ -26,7 +26,8 @@ test("a skipped repair and refused reports preserve evidence without additional 
     if (req.method !== "GET") {
       writes.push([req.method, JSON.parse(raw)]);
       res.statusCode = refusal;
-    } else if (req.url === "/api/agents/me") result = { status: "running" };
+    } else if (req.url.includes("/comments?")) result = [{ id: "note", authorUserId: "person", body: "Please wait", createdAt: "2026-12-10T01:00:00Z" }];
+    else if (req.url === "/api/agents/me") result = { status: "running" };
     else if (req.url === "/api/issues/issue") result = issue;
     else if (req.url === "/api/heartbeat-runs/run") result = {
       contextSnapshot: { issueId: issue.id, wakeReason: "issue_disposition_repair", retryOfRunId: "prior" },

@@ -984,6 +984,7 @@ export async function runHermesCloud() {
     .digest("hex")}` : executionPlan;
   const handoff = brief.issue && !reviewWake
     ? "Return the result and evidence in this reply. The local adapter owns the Paperclip issue update. " +
+      "Posting this reply and closing the task are the adapter's part, not part of the assignment you prove. A finished review or check counts as done whatever its verdict. " +
       "Use the assignment's [PROOF] format below. An acknowledgement, preflight or dispatch receipt is diagnostic only. " +
       "Do not post comments, wake agents, or change this Paperclip issue through another route.\n\n" + prompt
     : prompt;

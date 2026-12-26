@@ -1033,16 +1033,16 @@ const receipt = (body, overrides = {}) => ({ id: "receipt", authorAgentId: AGENT
 const legacy = "[codex] Completed run:\nSaved the requested report.";
 const legacyWithProof = `${legacy}\n${PROOF}`;
 for (const [label, comments, expected] of [
-  ["stale", [receipt(legacyWithProof, { createdAt: "2026-12-12T00:59:59Z" })], []],
-  ["wrong run", [receipt(legacyWithProof, { createdByRunId: "different-run" })], []],
-  ["diagnostic", [receipt(`${legacy}\nACK: received only\n${PROOF}`)], []],
-  ["Cloud diagnostic with proof", [receipt(`[hermes-cloud] Plan demo returned a diagnostic receipt (not task completion):\n${PROOF}`)], []],
-  ["unfinished with substep proof", [receipt(`${legacy}\n${partial}\n${STEP}`)], []],
-  ["unfinished supersedes prior proof", [receipt(`[codex] Completed run:\n${partial}`), receipt(legacyWithProof, { id: "old", createdAt: "2026-12-12T01:01:00Z" })], []],
+  ["stale", [receipt(legacyWithProof, { createdAt: "2026-12-12T00:59:59Z" })], ["blocked"]],
+  ["wrong run", [receipt(legacyWithProof, { createdByRunId: "different-run" })], ["blocked"]],
+  ["diagnostic", [receipt(`${legacy}\nACK: received only\n${PROOF}`)], ["blocked"]],
+  ["Cloud diagnostic with proof", [receipt(`[hermes-cloud] Plan demo returned a diagnostic receipt (not task completion):\n${PROOF}`)], ["blocked"]],
+  ["unfinished with substep proof", [receipt(`${legacy}\n${partial}\n${STEP}`)], ["blocked"]],
+  ["unfinished supersedes prior proof", [receipt(`[codex] Completed run:\n${partial}`), receipt(legacyWithProof, { id: "old", createdAt: "2026-12-12T01:01:00Z" })], ["blocked"]],
   ["prior-run legacy proof avoids redispatch but requires review", [receipt(legacyWithProof)], ["in_review"]],
   ["valid legacy without proof", [receipt(legacy)], ["in_review"]],
   ["valid adapter-specific legacy", [receipt("[legacy-fixture] Finished: requested artifact saved.")], ["in_review"]],
-  ["adapter-specific unfinished", [receipt(`[legacy-fixture] Finished: ${partial}`)], []],
+  ["adapter-specific unfinished", [receipt(`[legacy-fixture] Finished: ${partial}`)], ["blocked"]],
 ]) {
   test(`repair receipt: ${label}`, async () => {
     const issue = makeBaseIssue({ startedAt: "2026-12-12T01:00:00Z" });
@@ -1055,6 +1055,36 @@ for (const [label, comments, expected] of [
       assert.equal(brief.dispositionRecorded, true);
       assert.deepEqual(statuses(requests), expected);
       assert.deepEqual(writes(requests).map(({ method }) => method), expected.map(() => "PATCH"));
+    });
+  });
+}
+
+for (const [label, changes, comments, expected] of [
+  ["with no comments at all, blocks with a next step", {}, [], ["blocked"]],
+  ["when Paperclip's own notice is newest, still blocks", {}, [{ id: "s", authorType: "system", body: "Notice" }, receipt("Half done.")], ["blocked"]],
+  ["when a person wrote last, writes nothing", {}, [receipt("Go on", { authorAgentId: null, authorUserId: "person" })], []],
+  ["when another agent wrote last, writes nothing", {}, [receipt("Go on", { authorAgentId: "other-agent" })], []],
+  ["while a long run is saved for collection, writes nothing", { executionState: { monitor: { status: "scheduled" } } }, [receipt("Still working.")], []],
+  ["when a saved long run is being collected, writes nothing", { executionState: { monitor: { status: "triggered" } } }, [receipt("Still working.")], []],
+  ["after it already said so, writes nothing", {}, [receipt("[paperclip-wrapper] The last run ended without a usable result, so this task is waiting.")], []],
+  ["on a tracking-only task, writes nothing", { kvLabels: { "tracking-only": "true" } }, [receipt("Half done.")], []],
+]) {
+  test(`first repair without a result: ${label}, and never re-runs the job`, async () => {
+    const issue = makeBaseIssue({ startedAt: "2026-12-12T01:00:00Z", ...changes });
+    await withMockPaperclip(repairHandler(issue, () => ({ body: comments }), (method, url) => {
+      if (url.endsWith("/interactions") || url.endsWith("/approvals") || isOpenChildList(url)) return { body: [] };
+      if (method === "PATCH" || method === "POST") return { body: { ...issue, status: "blocked", statusVersion: issue.statusVersion + 1 } };
+    }), async (requests) => {
+      const brief = await resolvePaperclipTaskBrief({ parsedArgs: {} });
+      assert.equal(brief.prompt, null);
+      assert.equal(brief.dispositionRecorded, true);
+      assert.deepEqual(statuses(requests), expected);
+      assert.equal(writes(requests).length, expected.length);
+      if (expected.length) {
+        const [{ body }] = writes(requests);
+        assert.deepEqual(body.unblockDescriptor.owner, { agentId: AGENT_ID });
+        assert.match(body.unblockDescriptor.action, /close this task, ask for a review/);
+      }
     });
   });
 }
@@ -1261,8 +1291,8 @@ test("the finish_successful_run_handoff wake records the finished run's ending a
     [legacyWithProof, ["in_review"]],
     ["[claude-cli] Completed run:\nStatus: blocked\nNo login.", ["blocked"]],
     ["[claude-cli] Completed run:\nStatus: in_review\nPlease check the wording.", ["in_review"]],
-    ["[codex] Run result:\nStatus: in_progress\nHalf done.", []],
-    [null, []],
+    ["[codex] Run result:\nStatus: in_progress\nHalf done.", ["blocked"]],
+    [null, ["blocked"]],
   ]) {
     for (const env of [{}, { PAPERCLIP_ISSUE_ID: ISSUE_ID, PAPERCLIP_WAKE_REASON: "finish_successful_run_handoff" }]) {
       await withMockPaperclip((method, url) => {
