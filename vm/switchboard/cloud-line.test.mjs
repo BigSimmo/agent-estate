@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import { generateKeyPairSync, randomUUID } from 'node:crypto';
-import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import test from 'node:test';
@@ -9,7 +9,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { hermesArgs, ask } from './cloud-hermes.mjs';
 import { CLOUD_AGENTS, cloudStop, createCloudRecipes, startCloudLine } from './cloud-line.mjs';
-import { gatewayOrigin, openGateway, readCloudDevice, readSecret } from './cloud-openclaw.mjs';
+import { cookieStore, gatewayOrigin, openGateway, readCloudDevice, readSecret } from './cloud-openclaw.mjs';
 import { REMOTE_COMMAND } from './hermes-cloud-ssh.mjs';
 import { pair } from './openclaw-pair.mjs';
 import { startGateway } from './test-gateway.mjs';
@@ -155,11 +155,36 @@ test('opens the gateway through the hosting page, pairs its own device and keeps
   assert.equal(gateway.upgrades[0].cookie, 'page=one; ok=two');
   assert.equal(gateway.upgrades[0].origin, origin);
   assert.deepEqual(gateway.connects[1].auth, { token: 'device-token' });
+  assert.equal(calls.length, 2); // One visit to the slow page serves both sign-ins.
   assert.equal(readCloudDevice(file, origin).token, 'device-token');
   assert.throws(() => readCloudDevice(file, 'https://elsewhere.example'), /Invalid device/);
   chmodSync(file, 0o640);
   assert.throws(() => readSecret(file), /Unsafe secret file/);
   await assert.rejects(openGateway({ origin, token: 'x', get: async () => new Response(null, { status: 401 }) })({}), /page refused/);
+});
+
+test('keeps the page cookie between answers, and gets a new one only when the kept one no longer works', { skip }, async t => {
+  const dir = folder(t);
+  const gateway = await startGateway(() => ({ payload: {} }), { auth: ({ role, scopes }) => ({ role, scopes }) });
+  t.after(() => gateway.close());
+  const origin = gateway.url.replace(/^ws/, 'http');
+  let visits = 0;
+  const get = async () => new Response(null, { status: 302, headers: { 'set-cookie': `page=${++visits}` } });
+  const { privateKey } = generateKeyPairSync('ed25519');
+  // Each answer is a new program, so each one opens the store again.
+  const answer = async url => (await openGateway({ origin, token: 'x', get, store: cookieStore(dir) })({ url, privateKey, token: 'device' })).stop();
+  await answer(gateway.url);
+  await answer(gateway.url);
+  assert.equal(visits, 2); // The two steps of one visit.
+  assert.equal(gateway.upgrades[1].cookie, 'page=2');
+  assert.equal(statSync(join(dir, 'page-cookie.json')).mode & 0o777, 0o600);
+  await assert.rejects(answer('ws://127.0.0.1:1'), /Gateway closed/); // Tried again once with a new cookie, then given up.
+  assert.equal(visits, 4);
+  await answer(gateway.url);
+  assert.equal(gateway.upgrades[2].cookie, 'page=4');
+  writeFileSync(join(dir, 'page-cookie.json'), JSON.stringify({ origin: 'https://elsewhere.example', cookie: 'other' }), { mode: 0o600 });
+  await answer(gateway.url);
+  assert.equal(visits, 6);
 });
 
 test('uses only a plain gateway host name', t => {
