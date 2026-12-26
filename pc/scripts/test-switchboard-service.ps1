@@ -32,6 +32,7 @@ function Invoke-Service([string]$Name,[switch]$Fails,[string]$Typed,[string[]]$M
     }
     $output
 }
+function Test-Said([string]$Text,[string]$Words) { ($Text -replace '\s','').Contains(($Words -replace '\s','')) }
 function Get-Seen { [IO.File]::ReadAllText($seen) | ConvertFrom-Json }
 function Assert-True($Value,[string]$What) { if (!$Value) { throw "Failed: $What" } }
 
@@ -320,7 +321,6 @@ Step 'A new key for this PC, from a made-up 1Password'
 $bin="$root\reader-0.bin"
 $access=(Get-Acl -LiteralPath $bin).Sddl
 # Windows wraps error text anywhere, so it is compared without spaces.
-function Test-Said([string]$Text,[string]$Words) { ($Text -replace '\s','').Contains(($Words -replace '\s','')) }
 function Assert-Unchanged([string]$What) {
     Assert-True ((Get-FileHash $bin).Hash -ceq $first0 -and (Get-Acl -LiteralPath $bin).Sddl -ceq $access) "${What}: the key in use is unchanged"
 }
