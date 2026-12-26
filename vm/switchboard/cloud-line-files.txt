@@ -5,6 +5,7 @@ vm/switchboard/agents.mjs
 vm/switchboard/cloud-hermes.mjs
 vm/switchboard/cloud-line.mjs
 vm/switchboard/cloud-openclaw.mjs
+vm/switchboard/cloud-paperclip.mjs
 vm/switchboard/hermes-answer.py
 vm/switchboard/hermes-cloud-answer.py
 vm/switchboard/hermes-cloud-ssh.mjs
