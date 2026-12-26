@@ -101,9 +101,12 @@ export function createRecipes(source, launch = spawn, kill = spawnSync, reportCl
       ['-I', '-B', '-X', 'utf8', fileURLToPath(new URL('./hermes-answer.py', import.meta.url)), 'grok']]],
     ['hermes-cloud', [path.join(env.ProgramFiles, 'nodejs/node.exe'),
       [fileURLToPath(new URL('./hermes-cloud-ssh.mjs', import.meta.url))]]],
-    ...['gemini', 'anthropic'].map(provider => [provider, [path.join(env.ProgramFiles, 'nodejs/node.exe'),
-      [fileURLToPath(new URL('./api-answer.mjs', import.meta.url)), provider,
-        path.join(env.LOCALAPPDATA, 'switchboard/keys', provider + '.key'), path.join(env.LOCALAPPDATA, 'switchboard/spend')]]]),
+    ['antigravity', [path.join(env.ProgramFiles, 'nodejs/node.exe'),
+      [fileURLToPath(new URL('./agy-answer.mjs', import.meta.url)),
+        path.join(env.ProgramFiles, 'SwitchboardTrial/standing/antigravity/agy.exe'), path.join(env.LOCALAPPDATA, 'antigravity')]]],
+    ['anthropic', [path.join(env.ProgramFiles, 'nodejs/node.exe'),
+      [fileURLToPath(new URL('./api-answer.mjs', import.meta.url)), 'anthropic',
+        path.join(env.LOCALAPPDATA, 'switchboard/keys/anthropic.key'), path.join(env.LOCALAPPDATA, 'switchboard/spend')]]],
   ])
   // The recipe set outlives a socket. A reconnect cannot clear unconfirmed cancellation.
   let cancelling = false

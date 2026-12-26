@@ -5,11 +5,14 @@
 # NewKey replaces the key this PC answers with, and RestoreKey puts the last one back. Both need answering off.
 # Update swaps in this version's changed answering files, and RestoreUpdate puts the earlier ones back. Both need answering off.
 # GrokSignIn gives the account its own Grok login, so Grok Bot answers on the owner's Grok plan. It needs answering off.
+# AntigravitySignIn puts a locked copy of the Antigravity program in place and gives the account its own Antigravity login.
 # Nothing here reads a key of the owner's or deletes a file.
 [CmdletBinding()]
-param([ValidateSet('Preview','Install','Start','Stop','Undo','ClearHold','SignIn','Pair','NewKey','RestoreKey','Update','RestoreUpdate','GrokSignIn','Answer')][string]$ServiceAction='Preview',
+param([ValidateSet('Preview','Install','Start','Stop','Undo','ClearHold','SignIn','Pair','NewKey','RestoreKey','Update','RestoreUpdate','GrokSignIn','AntigravitySignIn','Answer')][string]$ServiceAction='Preview',
     # NewKey only: a new file for the key's fingerprint, which merge-verifiers.mjs needs.
-    [string]$Record)
+    [string]$Record,
+    # AntigravitySignIn only: the Antigravity program to copy. Only the exact version below is accepted.
+    [string]$Program)
 $ErrorActionPreference='Stop'
 $AccountName='SwitchboardHost'
 $AccountTag='Everyday Switchboard answering account v1'
@@ -18,7 +21,7 @@ $LibraryPins=[ordered]@{
     'switchboard-isolation.ps1'='4240943160D4833D86B6C359BDAEFA29376E28A659677C5F798ED87573F7BA6F'
     'switchboard-store.ps1'='2C4930E6399FC9B17C1D287AE385D49B25E7A7C563B9D4B0B13AE7961F04B84A'
     'switchboard-owner.ps1'='548B06129709A10F60AEC81ED5446E8D33574D47E25114C89477A4427A9B6FF1'
-    'switchboard-release.ps1'='741B11B52F1FFA9D5E5987ADA57979816C8ACAFFBA45BDE483803F8C88A39D80'
+    'switchboard-release.ps1'='F2981371BD17F0E361F504D3E6FC58EC1E18AB1F597888437AE605EE764FAA9F'
     'switchboard-trial-tasks.ps1'='D1DAD0EDA9981A85F804459D4C12D3704260D44EDB268E28EBD22EC122AFE898'
     'switchboard-desktop-trial.ps1'='D0FEEEF3C88B25AE8D049A03C76E7CBF93EFBC0847BF02678C631D0478F086FC'
     'switchboard-standing.ps1'='649B8F03ACFC405E57542C5F498038FF9E5722B1D41A0D37AFA8B8E7F7B53161'
@@ -29,7 +32,7 @@ $KeyPins=[ordered]@{
     # BEGIN KEY PINS
     'switchboard-provision.ps1'='B3E83D1588E844B2DF930508B01EDD4D2D05A10FFFC774CAE89C1A1743C79880'
     'switchboard-key.ps1'='8F42FE78C2E2FE8EB32E444B41EEEEBE2C820B05A5EAB552C8A6A93AF7E6FB4C'
-    'switchboard-update.ps1'='89ED3610DDC15BAA2AAAF1CD90212993474496E92DD3958230DCB47F9D854460'
+    'switchboard-update.ps1'='1356A526C96859536823D59B53748FA3685F59DCD4E2C8E2A14D4DB9E762F7F5'
     # END KEY PINS
 }
 $OpPin='09626037AF4AAA71703185447E111DC69761AA863E52EAAFC3E0B6238F9FD1F0'
@@ -47,9 +50,9 @@ $laterPins=@{
 }
 $SourcePins=[ordered]@{
     # BEGIN SOURCE PINS
-    'release1\vm\switchboard\agents.mjs'='F102084F8ABE4E3B0A7F549F8F9ED048BA588FDFB4C05BEB83C43D037241BD27'
+    'release1\vm\switchboard\agents.mjs'='B3DCB4234439CD7036E81E7C63B73892D0DFE359D62033F0EA8197FDD2223555'
     'release1\vm\switchboard\pc-session.mjs'='06BA1F6A1A3B12BC9C077531A12A174FE482DBD0AF3AC777D8D31EDD2FA8ABD2'
-    'release1\vm\switchboard\pc-line.mjs'='25959AA4F1D0717E648012BC50FB4A108B15868939149B8CA7C622F0F0221595'
+    'release1\vm\switchboard\pc-line.mjs'='811AC4836CEB04B6B4AACB7D578D6E8302652B08B2617A4C25AA51FC0FB463DE'
     'release1\vm\switchboard\pc-pipe.mjs'='907C0468DB4CEF33B60D93077FA9561548E79BE98ED998072B94CF8F0D0F1A24'
     'release1\vm\switchboard\host.mjs'='7861778A25055A70B87EF5C7B42FF040EE4E00CCEA47E1ECD92D4B5A6666AC55'
     'release1\vm\switchboard\openclaw-answer.mjs'='CC18494C9C63D892137AC062635ABCDB0418D97492040A19CDDAD44C6C0610D0'
@@ -65,12 +68,16 @@ $SourcePins=[ordered]@{
     'release1\vm\switchboard\openclaw-line.mjs'='5D3205ADE298CEFC78D9BF4879555DFC5082C8113BCD29339A47055B6624F0FD'
     'release1\vm\switchboard\openclaw-pair.mjs'='49F173C111EB1E8016462BBE84320BEE618E3817F53D1A63BDE905475A805ED9'
     'release1\vm\switchboard\hermes-signin.mjs'='999E43F6E8D62114E244209E9FB4D04F6DB3AFE1DC1C2E28D582042EA1810BDE'
+    'release1\vm\switchboard\agy-answer.mjs'='FD0D72E54C6B04DD1F00EEA5CE724E511805E9FC12BA4C61725630D2DB9C9AA9'
+    'release1\vm\switchboard\agy-signin.mjs'='B6E3F7784BA5BB4CC00B3EBE137D799C19CE4F7AE1CCB5B58C9D4CFDCD3AC3C2'
     # END SOURCE PINS
 }
 $ProgramPins=@{
     'SwitchboardSession.exe'='0C5B184F0C2A47A319F05E493B164C9356D22542E65B3B2442ECBF5D2C82DD8C'
     'SwitchboardSend.exe'='AADC85DDC2F37B5BC0A7E533E4B65D00E10A5C741E79E144364B566A5FF01E07'
 }
+# Antigravity 1.6.4 for Windows, signed by Google. Its no-tools setting was tested in this version only.
+$AgyPin='A96005A611213C9136A0D54C3B842076C2EE93EE7FD40455E24BD84DA1203018'
 $NodePin='3602F2BB1A10F2CBAB4C36886218A33C1AB3DB87290E73B033C46C77147D0237'
 $RulesRoot='C:\Users\joshs\ai-rules'
 $StandingTasks='Estate_Switchboard_Reader_Host','Estate_Switchboard_Standing_Host' # The relay first.
@@ -330,8 +337,33 @@ function Assert-StandingHermes([string]$Sid) {
     }
 }
 
+# The copy is locked, so neither the owner's updates nor another program can change what this service runs.
+function Add-StandingAntigravity([string]$Source,[string]$Sid) {
+    $folder="$StandingRoot\antigravity"
+    $target="$folder\agy.exe"
+    $acl=New-TrialAcl $Sid
+    if (!(Test-Path -LiteralPath $folder)) { New-StandingFolder $folder (New-TrialAcl $Sid -Directory) }
+    Assert-SessionReleaseObject $folder (New-TrialAcl $Sid -Directory) -Directory
+    if (!(Test-Path -LiteralPath $target)) {
+        if (!$Source) { throw 'Give the Antigravity program to copy: -Program <file>' }
+        $from=[IO.File]::Open($ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Source),'Open','Read','Read')
+        try {
+            if ((Get-FileHash -InputStream $from).Hash -cne $AgyPin) { throw 'That is not the tested version of Antigravity' }
+            $from.Position=0
+            $part="$target.part-$([DateTime]::UtcNow.ToString('yyyyMMddHHmmssfff'))"
+            $to=[IO.FileStream]::new($part,[IO.FileMode]::CreateNew,[Security.AccessControl.FileSystemRights]::Write,[IO.FileShare]::None,1MB,[IO.FileOptions]::None,$acl)
+            try { $from.CopyTo($to,1MB) } finally { $to.Dispose() }
+        } finally { $from.Dispose() }
+        # It gets its real name only once it is whole.
+        Assert-SessionReleaseObject $part $acl $AgyPin
+        [IO.File]::Move($part,$target)
+    }
+    Assert-SessionReleaseObject $target $acl $AgyPin
+    $target
+}
+
 # Runs one reviewed file from the installed release and gives the account the login that it writes. The account's own
-# programs are never run as administrator. The login goes only into the account's profile.
+# programs are never run as administrator, apart from the locked Antigravity for its own sign-in. The login goes only into the account's profile.
 function Add-StandingLogin([string]$Script,[string]$Name,[string]$Text,[string[]]$More=@()) {
     $config=Read-StandingConfig
     $release="$TrialRoot\release1\vm\switchboard"
@@ -353,6 +385,7 @@ function Get-StandingLoginNotes([string]$Sid) {
     $local="$(Get-StandingProfile $Sid)\AppData\Local"
     if (Test-Path -LiteralPath "$local\hermes\auth.json") { 'Hermes: this service has its own ChatGPT login. To cancel it, sign that device out in ChatGPT''s security settings.' }
     if (Test-Path -LiteralPath "$local\hermes-grok\auth.json") { 'Grok: this service has its own Grok login. To cancel it, remove Hermes or Grok CLI from the connected apps in your xAI account.' }
+    if (Test-Path -LiteralPath "$local\antigravity\login") { 'Antigravity: this service has its own Antigravity login. To cancel it, remove Antigravity from the connected apps in your Google account. That may also sign out your own Antigravity.' }
     if (Test-Path -LiteralPath "$local\switchboard\openclaw-device.json") {
         "OpenClaw: to cancel this service's login, run this at the gateway: openclaw devices remove $(([IO.File]::ReadAllText("$local\switchboard\openclaw-device.json") | ConvertFrom-Json).id)"
     }
@@ -408,6 +441,7 @@ function Assert-StandingRelease([string[]]$Ids,$Config) {
     }
     Assert-SessionReleaseObject "$TrialRoot\SwitchboardSession.exe" (New-SessionReleaseAcl @($Ids[0],$Config.account)) $ProgramPins['SwitchboardSession.exe']
     Assert-StandingHermes $Config.account
+    if (Test-Path -LiteralPath "$StandingRoot\antigravity\agy.exe") { Assert-SessionReleaseObject "$StandingRoot\antigravity\agy.exe" (New-TrialAcl $Config.account) $AgyPin }
 }
 
 function Install-StandingService([string[]]$Ids,[string]$OwnerSid) {
@@ -515,6 +549,7 @@ if ($ServiceAction -eq 'Preview') {
     'NewKey: with answering off, makes a new key for this PC in its own 1Password vault. RestoreKey puts the last one back.'
     'Update: with answering off, swaps in the answering files that changed. RestoreUpdate puts the earlier ones back.'
     'GrokSignIn: with answering off, gives the account its own Grok login, for Grok Bot''s answers on your Grok plan. It needs no key.'
+    'AntigravitySignIn: copies the Antigravity program to a locked folder and gives the account its own Antigravity login. It needs no key.'
     'ClearHold: with answering off, sets aside the record of an answer whose end the gateway cannot confirm.'
     return
 }
@@ -600,6 +635,11 @@ try {
     elseif ($ServiceAction -eq 'ClearHold') { Clear-StandingHold }
     elseif ($ServiceAction -eq 'SignIn') { Add-StandingLogin 'hermes-signin.mjs' 'hermes\auth.json'; 'Hermes is signed in for this account.' }
     elseif ($ServiceAction -eq 'GrokSignIn') { Assert-StandingHermesIdle; Add-StandingLogin 'hermes-signin.mjs' 'hermes-grok\auth.json' -More 'grok'; 'Grok is signed in for this account.' }
+    elseif ($ServiceAction -eq 'AntigravitySignIn') {
+        $copy=Add-StandingAntigravity $Program (Read-StandingConfig).account
+        Add-StandingLogin 'agy-signin.mjs' 'antigravity\login\antigravity-oauth-token-unified' -More $copy
+        'Antigravity is signed in for this account.'
+    }
     elseif ($ServiceAction -eq 'Pair') {
         # From "openclaw qr --limited --setup-code-only" at the gateway. It works once, for ten minutes.
         Write-Host 'Paste the one-time OpenClaw code, then press Enter:'
