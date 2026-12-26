@@ -27,7 +27,6 @@ function Invoke-Service([string]$Name,[switch]$Fails) {
     if (($LASTEXITCODE -ne 0) -ne [bool]$Fails) {
         if ($log -and (Test-Path -LiteralPath $log)) { Get-Content -LiteralPath $log | Write-Host }
         Get-WinEvent -LogName 'Microsoft-Windows-TaskScheduler/Operational' -MaxEvents 60 -ErrorAction SilentlyContinue | Where-Object { $_.Message -match 'Standing_Host' } | ForEach-Object { Write-Host "$($_.Id) $($_.Message)" }
-        Get-WinEvent -FilterHashtable @{LogName='Security';Id=4625} -MaxEvents 3 -ErrorAction SilentlyContinue | ForEach-Object { Write-Host $_.Message }
         throw "$Name ended with $LASTEXITCODE : $output"
     }
     $output
@@ -38,14 +37,20 @@ function Assert-True($Value,[string]$What) { if (!$Value) { throw "Failed: $What
 # --- The PC as the trial leaves it, with a harmless program ---
 Step 'Prepare'
 $null=& wevtutil.exe set-log Microsoft-Windows-TaskScheduler/Operational /enabled:true
-$null=New-Item -ItemType Directory -Force -Path $work,"$work\pc\worker\vendor","$work\vm","C:\Users\joshs\ai-rules","$hermes\agent-pauses","$env:USERPROFILE\Tools\OpenClaw","$env:USERPROFILE\Private","$env:USERPROFILE\.ssh"
+$null=New-Item -ItemType Directory -Force -Path $work,"$work\pc\worker\vendor","$work\vm","C:\Users\joshs\ai-rules","$hermes\agent-pauses","$hermes\scripts\state","$hermes\hermes-agent\venv","$hermes\tools\python-3","$hermes\memories","$hermes\secrets","$env:APPDATA\OpenClawTray","$env:USERPROFILE\Tools\OpenClaw\BrowserNode","$env:USERPROFILE\Tools\OpenClaw\Integrations\gateway","$env:USERPROFILE\Private","$env:USERPROFILE\.ssh"
 Copy-Item -Recurse -Path "$repo\pc\scripts" -Destination "$work\pc\scripts"
 Copy-Item -Recurse -Path "$repo\vm\switchboard" -Destination "$work\vm\switchboard"
 Copy-Item -Path "$repo\pc\worker\vendor\*" -Destination "$work\pc\worker\vendor"
 Copy-Item -Path "$Rules\hardstops.mjs","$Rules\protect-ward-flow.mjs","$Rules\save-before-delete.mjs" -Destination 'C:\Users\joshs\ai-rules'
 [IO.File]::WriteAllText("$hermes\login.txt",'synthetic')
 [IO.File]::WriteAllText("$env:USERPROFILE\Private\note.txt",'synthetic')
-[IO.File]::WriteAllText("$env:USERPROFILE\Tools\OpenClaw\part.mjs",'export default "synthetic"')
+# As on the PC: the Hermes root doesn't inherit, some folders are locked, and Python sits behind a link.
+$null=& icacls.exe $hermes /inheritance:d
+$null=& icacls.exe "$hermes\secrets" /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F"
+$null=New-Item -ItemType Junction -Path "$hermes\tools\python-current" -Target "$hermes\tools\python-3"
+[IO.File]::WriteAllText("$hermes\hermes-agent\venv\pyvenv.cfg","home = $hermes\tools\python-current`n")
+foreach ($file in "$hermes\tools\python-3\part.txt","$hermes\memories\note.txt","$hermes\secrets\note.txt","$env:APPDATA\OpenClawTray\gateways.json") { [IO.File]::WriteAllText($file,'synthetic') }
+[IO.File]::WriteAllText("$env:USERPROFILE\Tools\OpenClaw\Integrations\gateway\part.mjs",'export default "synthetic"')
 [IO.File]::WriteAllText("$env:USERPROFILE\.ssh\known_hosts","synthetic.example ssh-ed25519 AAAA`n")
 [IO.File]::WriteAllText("$env:USERPROFILE\.ssh\config","Host hermes-cloud`n  HostName synthetic.example`n  User sample`n  IdentityFile ~/.ssh/private`n")
 [IO.File]::WriteAllText("$work\report.mjs",@'
@@ -62,7 +67,11 @@ const local = process.env.LOCALAPPDATA
 const facts = {
   user: userInfo().username, home: homedir(), pid: process.ppid,
   login: attempt(() => readFileSync(local + '\\hermes\\login.txt', 'utf8')),
-  part: await import(pathToFileURL(homedir() + '\\Tools\\OpenClaw\\part.mjs')).then(part => part.default, error => error.code),
+  part: await import(pathToFileURL(homedir() + '\\Tools\\OpenClaw\\Integrations\\gateway\\part.mjs')).then(part => part.default, error => error.code),
+  tray: attempt(() => readFileSync(process.env.APPDATA + '\\OpenClawTray\\gateways.json', 'utf8')),
+  python: attempt(() => readFileSync(local + '\\hermes\\tools\\python-current\\part.txt', 'utf8')),
+  memories: attempt(() => readFileSync(local + '\\hermes\\memories\\note.txt', 'utf8')),
+  secrets: attempt(() => readFileSync(local + '\\hermes\\secrets\\note.txt', 'utf8')),
   change: attempt(() => writeFileSync(local + '\\hermes\\login.txt', 'changed')),
   release: attempt(() => writeFileSync('C:\\Program Files\\SwitchboardTrial\\standing\\standing.json', 'changed')),
   other: attempt(() => readFileSync(process.argv[2], 'utf8')),
@@ -161,7 +170,8 @@ Invoke-Service Start | Write-Host
 Wait-Until { (Get-Seen).user -eq 'SwitchboardHost' } 'the program ran as its own account'
 $view=Get-Seen
 Step ($view | ConvertTo-Json -Compress)
-Assert-True ($view.login -eq 'synthetic' -and $view.part -eq 'synthetic') 'it can read the two shared folders'
+foreach ($part in 'login','part','tray','python') { Assert-True ($view.$part -eq 'synthetic') "it can read what it needs: $part" }
+foreach ($part in 'memories','secrets') { Assert-True ($view.$part -in 'EPERM','EACCES') "it cannot read the owner's Hermes $part" }
 Assert-True ($view.change -in 'EPERM','EACCES' -and $view.release -in 'EPERM','EACCES') 'it can change neither the shared folders nor its settings'
 Assert-True ($view.other -in 'EPERM','EACCES') 'it cannot read anything else of the owner'
 Assert-True ($view.hermes -eq $false -and $view.openclaw -eq $false) 'clear while no stop is set'
@@ -252,7 +262,7 @@ $after=(Get-ChildItem -Recurse $root | ForEach-Object { "$($_.FullName) $((Get-A
 Assert-True ($after -ceq $before) 'the earlier release is back exactly as it was'
 Assert-True (!(Get-LocalUser SwitchboardHost).Enabled) 'the account is disabled'
 Assert-True (!(Get-ScheduledTask -TaskPath '\' | Where-Object TaskName -EQ $session)) 'the task is gone'
-foreach ($path in $hermes,"$env:USERPROFILE\Tools\OpenClaw",$env:USERPROFILE) {
+foreach ($path in $hermes,"$hermes\hermes-agent","$hermes\login.txt","$hermes\tools\python-3","$env:APPDATA\OpenClawTray","$env:USERPROFILE\Tools\OpenClaw\BrowserNode",$env:APPDATA,$env:USERPROFILE) {
     Assert-True ((Get-Acl -LiteralPath $path).Sddl -notmatch [regex]::Escape($account)) 'its access was removed'
 }
 Assert-ReaderSetup $ids

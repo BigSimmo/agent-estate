@@ -2,8 +2,7 @@
 # Install creates the separate Windows account and its copy of the release. Start and Stop turn answering on and off.
 # Undo puts the earlier release back. Nothing here reads a key or deletes a file.
 [CmdletBinding()]
-param([ValidateSet('Preview','Install','Start','Stop','Undo','Answer')][string]$ServiceAction='Preview',
-      [string[]]$ExtraRead=@())
+param([ValidateSet('Preview','Install','Start','Stop','Undo','Answer')][string]$ServiceAction='Preview')
 $ErrorActionPreference='Stop'
 $AccountName='SwitchboardHost'
 $AccountTag='Everyday Switchboard answering account v1'
@@ -88,19 +87,59 @@ function New-StandingAccount {
     [pscustomobject]@{Sid=$sid;Password=$password}
 }
 
-function Get-StandingProfile([string]$Sid) {
-    $key="HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList\$Sid"
-    if (!(Test-Path -LiteralPath $key)) {
-        if (!('StandingNative' -as [type])) {
-            Add-Type -TypeDefinition @'
+function Import-StandingNative {
+    if ('StandingNative' -as [type]) { return }
+    Add-Type -TypeDefinition @'
+using System;
+using System.ComponentModel;
 using System.Runtime.InteropServices;
+using System.Security.Principal;
 using System.Text;
 public static class StandingNative {
     [DllImport("userenv.dll", CharSet = CharSet.Unicode)]
     public static extern int CreateProfile(string sid, string name, StringBuilder path, uint size);
+    [StructLayout(LayoutKind.Sequential)]
+    struct Attributes { public int Length; public IntPtr Root, Name; public int Flags; public IntPtr Descriptor, Quality; }
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    struct Text { public ushort Length, Maximum; [MarshalAs(UnmanagedType.LPWStr)] public string Value; }
+    [DllImport("advapi32.dll")] static extern uint LsaOpenPolicy(IntPtr system, ref Attributes attributes, uint access, out IntPtr policy);
+    [DllImport("advapi32.dll")] static extern uint LsaAddAccountRights(IntPtr policy, byte[] sid, Text[] rights, uint count);
+    [DllImport("advapi32.dll")] static extern uint LsaRemoveAccountRights(IntPtr policy, byte[] sid, byte all, Text[] rights, uint count);
+    [DllImport("advapi32.dll")] static extern uint LsaNtStatusToWinError(uint status);
+    [DllImport("advapi32.dll")] static extern uint LsaClose(IntPtr policy);
+    public static void SetRights(string account, string[] names, bool add) {
+        var sid = new SecurityIdentifier(account);
+        var bytes = new byte[sid.BinaryLength];
+        sid.GetBinaryForm(bytes, 0);
+        var rights = Array.ConvertAll(names, name => new Text { Value = name, Length = (ushort)(name.Length * 2), Maximum = (ushort)(name.Length * 2 + 2) });
+        var attributes = new Attributes();
+        IntPtr policy;
+        Check(LsaOpenPolicy(IntPtr.Zero, ref attributes, 0x811, out policy)); // Create an entry, look up names, view.
+        try {
+            Check(add ? LsaAddAccountRights(policy, bytes, rights, (uint)rights.Length)
+                : LsaRemoveAccountRights(policy, bytes, 0, rights, (uint)rights.Length));
+        } finally { LsaClose(policy); }
+    }
+    static void Check(uint status) {
+        // Removing a right from an account that holds none reports "not found".
+        uint error = status == 0 ? 0 : LsaNtStatusToWinError(status);
+        if (error != 0 && error != 2) throw new Win32Exception((int)error);
+    }
 }
 '@
-        }
+}
+
+# It may run scheduled tasks. Nobody can sign in as it, at the PC or over the network.
+function Set-StandingRights([string]$Sid,[switch]$Remove) {
+    Import-StandingNative
+    [StandingNative]::SetRights($Sid,[string[]]@('SeBatchLogonRight'),!$Remove)
+    [StandingNative]::SetRights($Sid,[string[]]@('SeDenyInteractiveLogonRight','SeDenyRemoteInteractiveLogonRight','SeDenyNetworkLogonRight'),$true)
+}
+
+function Get-StandingProfile([string]$Sid) {
+    $key="HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList\$Sid"
+    if (!(Test-Path -LiteralPath $key)) {
+        Import-StandingNative
         $status=[StandingNative]::CreateProfile($Sid,$AccountName,[Text.StringBuilder]::new(260),260)
         if ($status) { throw ('Windows did not create the profile: 0x{0:X8}' -f $status) }
     }
@@ -114,28 +153,64 @@ function Invoke-StandingIcacls([string[]]$Options) {
     if ($LASTEXITCODE) { throw 'Windows did not change the file access' }
 }
 
-# Read only. Parents of a shared folder reveal their own attributes and nothing inside them.
-function Get-StandingReads([string]$OwnerProfile,[string]$OwnerLocal,[string[]]$Extra) {
-    $folders=@("$OwnerLocal\hermes","$OwnerProfile\Tools\OpenClaw") + @($Extra | Where-Object { $_ })
-    foreach ($folder in $folders) {
-        if ([IO.Path]::GetFullPath($folder) -cne $folder -or !$folder.StartsWith("$OwnerProfile\",[StringComparison]::OrdinalIgnoreCase) -or
-            $folder -match '(?i)\\(AppData|Local|Roaming|Documents|Desktop|Downloads|\.ssh)\z') { throw 'Unexpected shared folder' }
-        if (!(Test-Path -LiteralPath $folder -PathType Container)) { throw "Missing folder: $folder" }
+# What the answering programs need, read only, and nothing else of the owner's. 'Files' covers the files directly in a
+# folder, so a login that Hermes replaces stays readable while its other folders stay closed.
+function Get-StandingAccess([string]$OwnerProfile,[string]$OwnerLocal,[string]$OwnerRoaming) {
+    $hermes="$OwnerLocal\hermes"
+    $list=@(
+        [pscustomobject]@{Path=$hermes;Kind='Files'}
+        foreach ($name in 'hermes-agent','scripts\state','agent-pauses') { [pscustomobject]@{Path="$hermes\$name";Kind='Tree'} }
+        foreach ($name in 'BrowserNode','Integrations\gateway') { [pscustomobject]@{Path="$OwnerProfile\Tools\OpenClaw\$name";Kind='Tree'} }
+        [pscustomobject]@{Path="$OwnerRoaming\OpenClawTray";Kind='Tree'}
+    )
+    # Hermes' own Python can sit in another of its folders, sometimes behind a link.
+    $config=@(Get-Content -LiteralPath "$hermes\hermes-agent\venv\pyvenv.cfg") -match '^\s*home\s*='
+    if ($config.Count -ne 1) { throw 'Unknown Python folder' }
+    $python=($config[0] -split '=',2)[1].Trim().TrimEnd('\')
+    if ($python.StartsWith("$OwnerProfile\",[StringComparison]::OrdinalIgnoreCase)) {
+        $item=Get-Item -Force -LiteralPath $python
+        if ($item.LinkType) {
+            $list+=[pscustomobject]@{Path=$python;Kind='Link'}
+            $python=@($item.Target)[0].TrimEnd('\')
+        }
+        if (!$python.StartsWith("$hermes\",[StringComparison]::OrdinalIgnoreCase)) { throw 'Unexpected Python folder' }
+        $list+=[pscustomobject]@{Path=$python;Kind='Tree'}
     }
-    $folders
+    foreach ($entry in $list) {
+        if ([IO.Path]::GetFullPath($entry.Path) -cne $entry.Path -or
+            !$entry.Path.StartsWith("$OwnerProfile\",[StringComparison]::OrdinalIgnoreCase)) { throw 'Unexpected shared folder' }
+        if (!(Test-Path -LiteralPath $entry.Path -PathType Container)) { throw "Missing folder: $($entry.Path)" }
+    }
+    $list
 }
 
-function Get-StandingParents([string[]]$Folders,[string]$OwnerProfile) {
-    @(foreach ($folder in $Folders) {
-        for ($path=[IO.Path]::GetDirectoryName($folder); $path.Length -ge $OwnerProfile.Length; $path=[IO.Path]::GetDirectoryName($path)) { $path }
+# Parents of a shared folder reveal their own attributes and nothing inside them.
+function Get-StandingParents($Access,[string]$OwnerProfile) {
+    @(foreach ($entry in $Access) {
+        for ($path=[IO.Path]::GetDirectoryName($entry.Path); $path.Length -ge $OwnerProfile.Length; $path=[IO.Path]::GetDirectoryName($path)) { $path }
     }) | Sort-Object -Unique
 }
 
-function Grant-StandingReads([string]$Sid,[string[]]$Folders,[string]$OwnerProfile,[string]$HostProfile) {
-    foreach ($path in Get-StandingParents $Folders $OwnerProfile) { Invoke-StandingIcacls @($path,'/grant',"*${Sid}:(RA,X)") }
+function Grant-StandingAccess([string]$Sid,$Access,[string]$OwnerProfile) {
+    foreach ($path in Get-StandingParents $Access $OwnerProfile) { Invoke-StandingIcacls @($path,'/grant',"*${Sid}:(RA,X)") }
+    foreach ($entry in $Access) {
+        if ($entry.Kind -eq 'Tree') { Invoke-StandingIcacls @($entry.Path,'/grant',"*${Sid}:(OI)(CI)(RX)") }
+        elseif ($entry.Kind -eq 'Link') { Invoke-StandingIcacls @($entry.Path,'/L','/grant',"*${Sid}:(RX)") }
+        else { Invoke-StandingIcacls @($entry.Path,'/grant',"*${Sid}:(OI)(NP)(RX)") }
+    }
+}
+
+function Revoke-StandingAccess([string]$Sid,$Access,[string]$OwnerProfile) {
+    foreach ($entry in $Access) {
+        $options=if ($entry.Kind -eq 'Link') { @($entry.Path,'/L','/remove',"*$Sid") } else { @($entry.Path,'/remove',"*$Sid") }
+        Invoke-StandingIcacls $options
+    }
+    foreach ($path in Get-StandingParents $Access $OwnerProfile) { Invoke-StandingIcacls @($path,'/remove',"*$Sid") }
+}
+
+# The programs look in their own profile, so the same places there lead to the owner's folders. A link gives no access.
+function New-StandingLinks([string]$OwnerProfile,[string]$HostProfile,[string[]]$Folders) {
     foreach ($folder in $Folders) {
-        Invoke-StandingIcacls @($folder,'/grant',"*${Sid}:(OI)(CI)(RX)")
-        # The programs look in their own profile, so the same place there leads to the owner's folder.
         $link=$HostProfile + $folder.Substring($OwnerProfile.Length)
         $existing=Get-Item -Force -LiteralPath $link -ErrorAction SilentlyContinue
         if ($existing) {
@@ -147,16 +222,12 @@ function Grant-StandingReads([string]$Sid,[string[]]$Folders,[string]$OwnerProfi
     }
 }
 
-function Revoke-StandingReads([string]$Sid,[string[]]$Folders,[string]$OwnerProfile) {
-    foreach ($path in @($Folders) + @(Get-StandingParents $Folders $OwnerProfile)) { Invoke-StandingIcacls @($path,'/remove',"*$Sid") }
-}
-
 # Hermes Cloud is reached by name, so copy that one entry and the known servers. No private key is copied.
 function Copy-StandingSshEntry([string]$OwnerProfile,[string]$HostProfile) {
     $folder="$HostProfile\.ssh"
     if ((Test-Path -LiteralPath "$folder\config") -or !(Test-Path -LiteralPath "$OwnerProfile\.ssh\known_hosts")) { return }
     $entry=@{}
-    foreach ($line in & 'C:\Windows\System32\OpenSSH\ssh.exe' -G hermes-cloud) {
+    foreach ($line in & 'C:\Windows\System32\OpenSSH\ssh.exe' -T -G hermes-cloud) {
         $key,$value=$line -split ' ',2
         if ($key -in 'hostname','user','port','hostkeyalias') { $entry[$key]=$value }
     }
@@ -191,7 +262,7 @@ function Install-StandingService([string[]]$Ids,[string]$OwnerSid) {
     if (@(Get-TrialDesktopProcess 'SwitchboardSession.exe' ' desktop').Count) { throw 'An answering program is running' }
     $ownerProfile=$env:USERPROFILE
     $ownerLocal=$env:LOCALAPPDATA
-    $folders=@(Get-StandingReads $ownerProfile $ownerLocal $ExtraRead)
+    $access=@(Get-StandingAccess $ownerProfile $ownerLocal $env:APPDATA)
     # The owner's own stop files, by full path. The new account would otherwise look in its own empty folders.
     $estop=if ($env:HERMES_ESTOP_PATH) { $env:HERMES_ESTOP_PATH } else { "$ownerLocal\hermes\ESTOP" }
     $pauses=if ($env:HERMES_AGENT_PAUSE_DIR) { $env:HERMES_AGENT_PAUSE_DIR } else { "$ownerLocal\hermes\agent-pauses" }
@@ -206,6 +277,7 @@ function Install-StandingService([string[]]$Ids,[string]$OwnerSid) {
     try {
         $made=New-StandingAccount
         $account=$made.Sid
+        Set-StandingRights $account
         $hostProfile=Get-StandingProfile $account
         New-StandingFolder $StandingRoot (New-TrialAcl $account -Directory)
         $acl=New-TrialAcl $account
@@ -215,9 +287,10 @@ function Install-StandingService([string[]]$Ids,[string]$OwnerSid) {
         foreach ($name in $LibraryPins.Keys) { New-ReaderFile "$StandingRoot\$name" $acl (Read-SessionReleasePin "$PSScriptRoot\$name" $LibraryPins[$name]) }
         New-ReaderFile "$StandingRoot\switchboard-service.ps1" $acl ([IO.File]::ReadAllBytes("$PSScriptRoot\switchboard-service.ps1"))
         New-ReaderFile "$StandingRoot\standing.json" $acl ([Text.Encoding]::UTF8.GetBytes((New-StandingConfig $OwnerSid $account $estop $pauses)))
-        $shared=ConvertTo-Json -InputObject @($folders) -Compress
+        $shared=ConvertTo-Json -InputObject $access -Compress
         New-ReaderFile "$StandingRoot\shared-folders.json" $acl ([Text.Encoding]::UTF8.GetBytes($shared))
-        Grant-StandingReads $account $folders $ownerProfile $hostProfile
+        New-StandingLinks $ownerProfile $hostProfile @("$ownerLocal\hermes","$ownerProfile\Tools\OpenClaw","$env:APPDATA\OpenClawTray")
+        Grant-StandingAccess $account $access $ownerProfile
         Copy-StandingSshEntry $ownerProfile $hostProfile
 
         New-StandingFolder $EarlierRoot (New-TrialAcl 'S-1-5-18' -Directory)
@@ -254,9 +327,10 @@ function Undo-StandingService {
     $account=Get-LocalUser -Name $AccountName -ErrorAction SilentlyContinue
     if ($account -and $account.Description -ceq $AccountTag) {
         if (Test-Path -LiteralPath "$StandingRoot\shared-folders.json") {
-            $folders=@([IO.File]::ReadAllText("$StandingRoot\shared-folders.json") | ConvertFrom-Json | ForEach-Object { $_ })
-            Revoke-StandingReads $account.SID.Value $folders $env:USERPROFILE
+            $access=@([IO.File]::ReadAllText("$StandingRoot\shared-folders.json") | ConvertFrom-Json | ForEach-Object { $_ })
+            Revoke-StandingAccess $account.SID.Value $access $env:USERPROFILE
         }
+        Set-StandingRights $account.SID.Value -Remove
         Disable-LocalUser -SID $account.SID
     }
     if (Test-Path -LiteralPath $StandingRoot) { Move-Item -LiteralPath $StandingRoot -Destination "$TrialRoot-standing-files-$stamp" -ErrorAction Stop }
@@ -264,7 +338,7 @@ function Undo-StandingService {
 
 if ($MyInvocation.InvocationName -eq '.') { return }
 if ($ServiceAction -eq 'Preview') {
-    'Preview only. Install: creates a standard Windows account for answering, gives it read access to the Hermes and OpenClaw folders,'
+    'Preview only. Install: creates a standard Windows account for answering, gives it read access to the Hermes and OpenClaw programs and logins,'
     'and installs the reviewed release for it. The earlier release is moved aside. Nothing starts.'
     'Start: turns everyday answering on. Stop: turns it off. Undo: stops, puts the earlier release back and disables the account.'
     return
