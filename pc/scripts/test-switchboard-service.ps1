@@ -24,7 +24,12 @@ function Invoke-Service([string]$Name,[switch]$Fails) {
     $ErrorActionPreference='Continue'
     $output=& powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$work\pc\scripts\switchboard-service.ps1" -ServiceAction $Name 2>&1 | Out-String
     $ErrorActionPreference='Stop'
-    if (($LASTEXITCODE -ne 0) -ne [bool]$Fails) { throw "$Name ended with $LASTEXITCODE : $output" }
+    if (($LASTEXITCODE -ne 0) -ne [bool]$Fails) {
+        if ($log -and (Test-Path -LiteralPath $log)) { Get-Content -LiteralPath $log | Write-Host }
+        Get-WinEvent -LogName 'Microsoft-Windows-TaskScheduler/Operational' -MaxEvents 60 -ErrorAction SilentlyContinue | Where-Object { $_.Message -match 'Standing_Host' } | ForEach-Object { Write-Host "$($_.Id) $($_.Message)" }
+        Get-WinEvent -FilterHashtable @{LogName='Security';Id=4625} -MaxEvents 3 -ErrorAction SilentlyContinue | ForEach-Object { Write-Host $_.Message }
+        throw "$Name ended with $LASTEXITCODE : $output"
+    }
     $output
 }
 function Get-Seen { [IO.File]::ReadAllText($seen) | ConvertFrom-Json }
@@ -32,6 +37,7 @@ function Assert-True($Value,[string]$What) { if (!$Value) { throw "Failed: $What
 
 # --- The PC as the trial leaves it, with a harmless program ---
 Step 'Prepare'
+$null=& wevtutil.exe set-log Microsoft-Windows-TaskScheduler/Operational /enabled:true
 $null=New-Item -ItemType Directory -Force -Path $work,"$work\pc\worker\vendor","$work\vm","C:\Users\joshs\ai-rules","$hermes\agent-pauses","$env:USERPROFILE\Tools\OpenClaw","$env:USERPROFILE\Private","$env:USERPROFILE\.ssh"
 Copy-Item -Recurse -Path "$repo\pc\scripts" -Destination "$work\pc\scripts"
 Copy-Item -Recurse -Path "$repo\vm\switchboard" -Destination "$work\vm\switchboard"

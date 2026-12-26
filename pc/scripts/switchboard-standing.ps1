@@ -333,7 +333,7 @@ function Start-StandingService([string[]]$Ids,$Config,[string]$CurrentSid) {
             Start-ScheduledTask -TaskPath '\' -TaskName $StandingName -ErrorAction Stop
             $clock=[Diagnostics.Stopwatch]::StartNew()
             while (!@(Get-TrialDesktopProcess 'SwitchboardSession.exe' ' desktop').Count) {
-                if ($clock.Elapsed.TotalSeconds -gt 60) { throw 'The answering half did not start' }
+                if ($clock.Elapsed.TotalSeconds -gt 60) { throw "The answering half did not start (Windows result $((Get-ScheduledTaskInfo -TaskPath '\' -TaskName $StandingName).LastTaskResult))" }
                 Start-Sleep -Milliseconds 500
             }
         } catch {
