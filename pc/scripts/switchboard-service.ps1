@@ -6,7 +6,7 @@
 # Update swaps in this version's changed answering files, and RestoreUpdate puts the earlier ones back. Both need answering off.
 # GrokSignIn gives the account its own Grok login, so Grok Bot answers on the owner's Grok plan. It needs answering off.
 # AntigravitySignIn puts a locked copy of the Antigravity program in place and gives the account its own Antigravity login.
-# Nothing here reads a key of the owner's or deletes a file.
+# Nothing here reads a key of the owner's, or deletes a file other than what a cut-off Antigravity sign-in left.
 [CmdletBinding()]
 param([ValidateSet('Preview','Install','Start','Stop','Undo','ClearHold','SignIn','Pair','NewKey','RestoreKey','Update','RestoreUpdate','GrokSignIn','AntigravitySignIn','Answer')][string]$ServiceAction='Preview',
     # NewKey only: a new file for the key's fingerprint, which merge-verifiers.mjs needs.
@@ -32,7 +32,7 @@ $KeyPins=[ordered]@{
     # BEGIN KEY PINS
     'switchboard-provision.ps1'='B3E83D1588E844B2DF930508B01EDD4D2D05A10FFFC774CAE89C1A1743C79880'
     'switchboard-key.ps1'='8F42FE78C2E2FE8EB32E444B41EEEEBE2C820B05A5EAB552C8A6A93AF7E6FB4C'
-    'switchboard-update.ps1'='1356A526C96859536823D59B53748FA3685F59DCD4E2C8E2A14D4DB9E762F7F5'
+    'switchboard-update.ps1'='2EFD7DA28ABCFCCD180481B3BD9283592B69497306AA5302D5F6FB1A69A45DE0'
     # END KEY PINS
 }
 $OpPin='09626037AF4AAA71703185447E111DC69761AA863E52EAAFC3E0B6238F9FD1F0'
@@ -52,7 +52,7 @@ $SourcePins=[ordered]@{
     # BEGIN SOURCE PINS
     'release1\vm\switchboard\agents.mjs'='B3DCB4234439CD7036E81E7C63B73892D0DFE359D62033F0EA8197FDD2223555'
     'release1\vm\switchboard\pc-session.mjs'='06BA1F6A1A3B12BC9C077531A12A174FE482DBD0AF3AC777D8D31EDD2FA8ABD2'
-    'release1\vm\switchboard\pc-line.mjs'='811AC4836CEB04B6B4AACB7D578D6E8302652B08B2617A4C25AA51FC0FB463DE'
+    'release1\vm\switchboard\pc-line.mjs'='17738343CA9AEBECE08398F535AC0784074581115406E4172A022DC88B686624'
     'release1\vm\switchboard\pc-pipe.mjs'='907C0468DB4CEF33B60D93077FA9561548E79BE98ED998072B94CF8F0D0F1A24'
     'release1\vm\switchboard\host.mjs'='7861778A25055A70B87EF5C7B42FF040EE4E00CCEA47E1ECD92D4B5A6666AC55'
     'release1\vm\switchboard\openclaw-answer.mjs'='CC18494C9C63D892137AC062635ABCDB0418D97492040A19CDDAD44C6C0610D0'
@@ -68,8 +68,8 @@ $SourcePins=[ordered]@{
     'release1\vm\switchboard\openclaw-line.mjs'='5D3205ADE298CEFC78D9BF4879555DFC5082C8113BCD29339A47055B6624F0FD'
     'release1\vm\switchboard\openclaw-pair.mjs'='49F173C111EB1E8016462BBE84320BEE618E3817F53D1A63BDE905475A805ED9'
     'release1\vm\switchboard\hermes-signin.mjs'='999E43F6E8D62114E244209E9FB4D04F6DB3AFE1DC1C2E28D582042EA1810BDE'
-    'release1\vm\switchboard\agy-answer.mjs'='FD0D72E54C6B04DD1F00EEA5CE724E511805E9FC12BA4C61725630D2DB9C9AA9'
-    'release1\vm\switchboard\agy-signin.mjs'='B6E3F7784BA5BB4CC00B3EBE137D799C19CE4F7AE1CCB5B58C9D4CFDCD3AC3C2'
+    'release1\vm\switchboard\agy-answer.mjs'='07562BC88F6E1A9BA3D96C3C71D9753524552329645EE0DEC36CA2AEF92F2705'
+    'release1\vm\switchboard\agy-signin.mjs'='CBFB57CFE168DE9906A0C91D25C8EBA8F9E02A76B4CEDCC11084721869DA1CC7'
     # END SOURCE PINS
 }
 $ProgramPins=@{
@@ -78,6 +78,7 @@ $ProgramPins=@{
 }
 # Antigravity 1.6.4 for Windows, signed by Google. Its no-tools setting was tested in this version only.
 $AgyPin='A96005A611213C9136A0D54C3B842076C2EE93EE7FD40455E24BD84DA1203018'
+$AgyLogin='antigravity-oauth-token-unified'
 $NodePin='3602F2BB1A10F2CBAB4C36886218A33C1AB3DB87290E73B033C46C77147D0237'
 $RulesRoot='C:\Users\joshs\ai-rules'
 $StandingTasks='Estate_Switchboard_Reader_Host','Estate_Switchboard_Standing_Host' # The relay first.
@@ -362,13 +363,37 @@ function Add-StandingAntigravity([string]$Source,[string]$Sid) {
     $target
 }
 
+# A sign-in that was cut off can leave a login in its own folder, which only administrators can open.
+function Clear-AntigravitySignIn {
+    if (!(Test-Path -LiteralPath "$StandingRoot\antigravity")) { return }
+    Get-ChildItem -Directory -Force -LiteralPath "$StandingRoot\antigravity" | Where-Object { $_.Name -like 'sign-in-*' } | Remove-Item -Recurse -Force -ErrorAction Stop
+}
+
+# The login sits beside the locked program, where only administrators can write and only this account can also read.
+# Nothing is written into the account's own profile, where it could redirect a folder.
+function Add-StandingAntigravityLogin([string]$Copy,[string]$Sid) {
+    Assert-LoginRelease $Sid
+    $file="$(Split-Path $Copy)\$AgyLogin"
+    Clear-AntigravitySignIn
+    try { & $ProbeNode --no-addons "$TrialRoot\release1\vm\switchboard\agy-signin.mjs" $file $Copy; $code=$LASTEXITCODE }
+    finally { Clear-AntigravitySignIn }
+    if ($code) { throw 'No login was made' }
+    $acl=New-TrialAcl $Sid
+    [IO.File]::SetAccessControl($file,$acl)
+    Assert-SessionReleaseObject $file $acl
+}
+
+function Assert-LoginRelease([string]$Sid) {
+    foreach ($file in $SourcePins.Keys) { Assert-SessionReleaseObject "$TrialRoot\$file" (New-SessionReleaseAcl (@(Get-TrialSids) + $Sid)) $SourcePins[$file] }
+    if ((Get-FileHash -LiteralPath $ProbeNode).Hash -cne $NodePin) { throw 'Unexpected Node runtime' }
+}
+
 # Runs one reviewed file from the installed release and gives the account the login that it writes. The account's own
-# programs are never run as administrator, apart from the locked Antigravity for its own sign-in. The login goes only into the account's profile.
+# programs are never run as administrator. The login goes only into the account's profile.
 function Add-StandingLogin([string]$Script,[string]$Name,[string]$Text,[string[]]$More=@()) {
     $config=Read-StandingConfig
     $release="$TrialRoot\release1\vm\switchboard"
-    foreach ($file in $SourcePins.Keys) { Assert-SessionReleaseObject "$TrialRoot\$file" (New-SessionReleaseAcl (@(Get-TrialSids) + $config.account)) $SourcePins[$file] }
-    if ((Get-FileHash -LiteralPath $ProbeNode).Hash -cne $NodePin) { throw 'Unexpected Node runtime' }
+    Assert-LoginRelease $config.account
     $file="$(Get-StandingProfile $config.account)\AppData\Local\$Name"
     $folder=[IO.Path]::GetDirectoryName($file)
     $null=New-Item -ItemType Directory -Force -Path $folder
@@ -385,7 +410,7 @@ function Get-StandingLoginNotes([string]$Sid) {
     $local="$(Get-StandingProfile $Sid)\AppData\Local"
     if (Test-Path -LiteralPath "$local\hermes\auth.json") { 'Hermes: this service has its own ChatGPT login. To cancel it, sign that device out in ChatGPT''s security settings.' }
     if (Test-Path -LiteralPath "$local\hermes-grok\auth.json") { 'Grok: this service has its own Grok login. To cancel it, remove Hermes or Grok CLI from the connected apps in your xAI account.' }
-    if (Test-Path -LiteralPath "$local\antigravity\login") { 'Antigravity: this service has its own Antigravity login. To cancel it, remove Antigravity from the connected apps in your Google account. That may also sign out your own Antigravity.' }
+    if (Test-Path -LiteralPath "$StandingRoot\antigravity\$AgyLogin") { 'Antigravity: this service has its own Antigravity login. To cancel it, remove Antigravity from the connected apps in your Google account. That may also sign out your own Antigravity.' }
     if (Test-Path -LiteralPath "$local\switchboard\openclaw-device.json") {
         "OpenClaw: to cancel this service's login, run this at the gateway: openclaw devices remove $(([IO.File]::ReadAllText("$local\switchboard\openclaw-device.json") | ConvertFrom-Json).id)"
     }
@@ -600,6 +625,7 @@ try {
     elseif ($ServiceAction -eq 'Start') {
         $config=Read-StandingConfig
         Assert-StandingRelease $ids $config
+        Clear-AntigravitySignIn
         Use-LaterRules
         Start-StandingService $ids $config $me
         'Everyday answering is on.'
@@ -636,8 +662,8 @@ try {
     elseif ($ServiceAction -eq 'SignIn') { Add-StandingLogin 'hermes-signin.mjs' 'hermes\auth.json'; 'Hermes is signed in for this account.' }
     elseif ($ServiceAction -eq 'GrokSignIn') { Assert-StandingHermesIdle; Add-StandingLogin 'hermes-signin.mjs' 'hermes-grok\auth.json' -More 'grok'; 'Grok is signed in for this account.' }
     elseif ($ServiceAction -eq 'AntigravitySignIn') {
-        $copy=Add-StandingAntigravity $Program (Read-StandingConfig).account
-        Add-StandingLogin 'agy-signin.mjs' 'antigravity\login\antigravity-oauth-token-unified' -More $copy
+        $account=(Read-StandingConfig).account
+        Add-StandingAntigravityLogin (Add-StandingAntigravity $Program $account) $account
         'Antigravity is signed in for this account.'
     }
     elseif ($ServiceAction -eq 'Pair') {

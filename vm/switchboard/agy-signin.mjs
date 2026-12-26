@@ -1,20 +1,21 @@
 // Signs this service in to Antigravity once, with the unmodified program's own sign-in. Run by the service script's
-// AntigravitySignIn. The login goes into one file of this service's, never the Windows credential store, so the owner's
-// own Antigravity login is neither read nor changed. A finished sign-in replaces an earlier one, which is never read.
+// AntigravitySignIn. The login goes into one file beside the locked program, never the Windows credential store, so the
+// owner's own Antigravity login is neither read nor changed. A finished sign-in replaces an earlier one, which is never read.
 import { spawn } from 'node:child_process'
-import { copyFileSync, mkdirSync, mkdtempSync, renameSync, rmSync, statSync } from 'node:fs'
+import { mkdtempSync, renameSync, rmSync, statSync } from 'node:fs'
 import path from 'node:path'
 import { createInterface } from 'node:readline'
+import { Writable } from 'node:stream'
 import { pathToFileURL } from 'node:url'
 
 const LIMIT_MS = 15 * 60_000
 
-// This runs as administrator, so the program's temporary home goes beside its locked copy, where the service's own
-// account can't put anything in its way.
-export async function signInAgy(file, program, { show = console.log, input = process.stdin, source = process.env, launch = spawn, folder = path.dirname(program), limitMs = LIMIT_MS } = {}) {
-  mkdirSync(path.dirname(file), { recursive: true })
-  const home = mkdtempSync(path.join(folder, 'sign-in-'))
-  const typed = createInterface({ input })
+// This runs as administrator, so everything it writes goes beside the locked program, where the service's own account
+// can't put anything in its way.
+export async function signInAgy(file, program, { show = console.log, input = process.stdin, source = process.env, launch = spawn, limitMs = LIMIT_MS } = {}) {
+  const home = mkdtempSync(path.join(path.dirname(file), 'sign-in-'))
+  // In a real window this turns the window's own echo off, and what readline would show goes nowhere.
+  const typed = createInterface({ input, output: new Writable({ write: (chunk, encoding, done) => done() }), terminal: Boolean(input.isTTY) })
   try {
     const env = {
       HOME: home, USERPROFILE: home, APPDATA: path.join(home, 'Roaming'), LOCALAPPDATA: path.join(home, 'Local'), TEMP: home, TMP: home,
@@ -40,7 +41,7 @@ export async function signInAgy(file, program, { show = console.log, input = pro
         }
         if (ended && (stage === 'code' || stage === 'choice')) end('Nothing was entered')
       }
-      typed.on('line', line => { waiting.push(line); take() }).on('close', () => { ended = true; take() })
+      typed.on('line', line => { waiting.push(line); take() }).on('close', () => { ended = true; take() }).on('SIGINT', () => end('Cancelled'))
       child.stdin.on('error', () => {})
       child.stdout.setEncoding('utf8').on('data', part => {
         output = (output + part).slice(-50_000)
@@ -49,7 +50,7 @@ export async function signInAgy(file, program, { show = console.log, input = pro
           if (!link || !/paste the authorization code/i.test(output)) return
           stage = 'code'
           show(`Open this link and sign in: ${link}`)
-          show('Then paste the code that Google shows into this window and press Enter:')
+          show('Then paste the code that Google shows into this window and press Enter. It stays hidden:')
           take()
         } else if (stage === 'plan') {
           plans = Number(output.match(/Enter plan number \(1-(\d{1,2}),/)?.[1] ?? 0)
@@ -71,10 +72,7 @@ export async function signInAgy(file, program, { show = console.log, input = pro
     })
     const made = path.join(home, '.gemini/antigravity-cli', path.basename(file))
     if (statSync(made).size < 20) throw new Error('No login')
-    // A new file takes the folder's access. It gets its real name only once it is whole.
-    const whole = `${file}.new-${Date.now()}`
-    copyFileSync(made, whole)
-    renameSync(whole, file)
+    renameSync(made, file) // Moved whole, so there is never a second copy.
   } finally {
     typed.close()
     rmSync(home, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 })

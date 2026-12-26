@@ -4,7 +4,7 @@
 // Of its tools only manage_task can't be turned off (antigravity-cli issue 1015). It lists and ends the program's own
 // background tasks, and nothing here can start one. Any tool use at all still ends the run without an answer.
 import { spawn } from 'node:child_process'
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
 import path from 'node:path'
 import { pathToFileURL } from 'node:url'
 
@@ -47,7 +47,7 @@ function readEvent(line) {
   return found
 }
 
-export function readAnswer(output, errors) {
+export function readAnswer(output, errors, code = 0) {
   const events = output.split(/\r?\n/).filter(Boolean).map(readEvent)
   const results = events.filter(({ event }) => event === 'result').map(({ result }) => result)
   const said = `${errors}\n${results.map(result => result?.error ?? '').join('\n')}`
@@ -56,23 +56,33 @@ export function readAnswer(output, errors) {
     if (/quota|resource_exhausted|rate limit|usage limit|\b429\b/i.test(said)) throw new Stop('Limited', LIMITED)
     throw new Stop('No answer')
   }
+  // The result has to be the program's last word, and the program has to end well after it.
+  if (events.at(-1).event !== 'result' || code !== 0) throw new Stop('Did not end well')
   const start = events.filter(({ event }) => event === 'init')
   // A missing agent file would mean the usual one, with every tool.
-  if (start.length !== 1 || start[0].init?.agent !== NAME || start[0].init?.permission_mode !== 'strict') throw new Stop('Unexpected agent')
+  if (start.length !== 1 || events[0] !== start[0] || start[0].init?.agent !== NAME || start[0].init?.permission_mode !== 'strict') throw new Stop('Unexpected agent')
   const text = typeof results[0].response === 'string' ? results[0].response.trim() : ''
   if (results[0].num_turns !== 1 || !text || Buffer.byteLength(text) > MAX_BYTES) throw new Stop('Unusable answer')
   return text
 }
 
-export async function answerAgy(question, { program, folder, source = process.env, settings = {}, extra = {}, timeoutMs = 42_000, launch = spawn }) {
-  if (typeof question !== 'string' || !question.trim() || Buffer.byteLength(question) > MAX_BYTES) throw new Stop('Invalid question')
-  let login
-  try { login = readFileSync(path.join(folder, 'login', LOGIN)) } catch { throw new Stop('Signed out', SIGNED_OUT) }
+// A run that was cut off leaves its copy of the login behind. The host clears it when that run ends and when it starts.
+export function clearRuns(folder, only = '') {
   const runs = path.join(folder, 'runs')
+  let names = []
+  try { names = readdirSync(runs) } catch {}
+  for (const name of names) if (name.startsWith(only)) rmSync(path.join(runs, name), { recursive: true, force: true, maxRetries: 5, retryDelay: 100 })
+}
+
+export async function answerAgy(question, { program, folder, login: file = path.join(path.dirname(program), LOGIN), source = process.env, settings = {}, extra = {}, timeoutMs = 42_000, launch = spawn }) {
+  if (typeof question !== 'string' || !question.trim() || Buffer.byteLength(question) > MAX_BYTES) throw new Stop('Invalid question')
   // Only one answer runs at a time, so anything here was left by a run that was cut off.
-  rmSync(runs, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 })
+  clearRuns(folder)
+  let login
+  try { login = readFileSync(file) } catch { throw new Stop('Signed out', SIGNED_OUT) }
+  const runs = path.join(folder, 'runs')
   mkdirSync(runs, { recursive: true })
-  const home = mkdtempSync(path.join(runs, 'run-'))
+  const home = mkdtempSync(path.join(runs, `${process.pid}-`))
   try {
     const own = path.join(home, '.gemini/antigravity-cli')
     const agent = path.join(home, '.gemini/config/agents', NAME)
@@ -106,15 +116,15 @@ export async function answerAgy(question, { program, folder, source = process.en
       child.stderr.setEncoding('utf8').on('data', part => { errors = (errors + part).slice(-20_000) })
       child.stdin.on('error', () => {})
       child.once('error', () => { clearTimeout(timer); reject(new Stop('Did not start')) })
-      child.once('close', () => {
+      child.once('close', code => {
         clearTimeout(timer)
         if (failed) return reject(failed)
-        try { resolve(readAnswer(output, errors)) } catch (error) { reject(error) }
+        try { resolve(readAnswer(output, errors, code)) } catch (error) { reject(error) }
       })
       child.stdin.end(`${JSON.stringify({ event: 'user', message: { content: question } })}\n`)
     })
   } finally {
-    rmSync(runs, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 })
+    rmSync(home, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 })
   }
 }
 

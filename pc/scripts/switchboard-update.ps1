@@ -61,9 +61,13 @@ function Switch-StandingFiles($Acl,$Want,[hashtable]$Bytes,[string]$Folder,[scri
 
 function Test-WholeRelease($State,$Want) { !@($ChangedFiles | Where-Object { $State[$_] -cne $Want[$_] }).Count }
 
-# The release that is in place. After a cut-off swap, the newest one that was kept whole, because copies come before any swap.
+# The release that is in place. After a cut-off swap, the one that the last update here started from, which it noted before
+# its first swap. An update by an earlier version of this script left no note, and kept only one release.
 function Get-EarlierRelease($State) {
     foreach ($folder in $EarlierReleases.Keys) { if (Test-WholeRelease $State $EarlierReleases[$folder]) { return $folder } }
+    $kept=@($EarlierReleases.Keys | ForEach-Object { "$TrialRoot\$_" } | Where-Object { Test-Path -LiteralPath $_ })
+    $note=$kept | ForEach-Object { Get-ChildItem -File -Force -LiteralPath $_ } | Where-Object { $_.Name -like 'replaced-*' } | Sort-Object Name | Select-Object -Last 1
+    if ($note) { return $note.Directory.Name }
     foreach ($folder in $EarlierReleases.Keys) {
         $release=$EarlierReleases[$folder]
         if (!@($ChangedFiles | Where-Object { $release[$_] -and !(Test-Path -LiteralPath "$TrialRoot\$folder\$([IO.Path]::GetFileName($_))") }).Count) { return $folder }
@@ -113,6 +117,7 @@ function Update-StandingRelease([string[]]$Ids,$Config,[switch]$Back) {
             [IO.File]::Move($part,$kept)
         }
         $kept=Read-KeptFiles $acl $folder $release
+        New-ReaderFile "$folder\replaced-$([DateTime]::UtcNow.ToString('yyyyMMddHHmmssfff'))" $acl ([byte[]]@(1))
     }
     # Either direction stops at a stop. The one thing still done then is to leave a whole release instead of a mixture.
     try { Switch-StandingFiles $acl $want $bytes $folder { Assert-KeyStep $Ids } }

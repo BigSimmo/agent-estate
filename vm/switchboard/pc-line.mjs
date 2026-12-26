@@ -6,6 +6,7 @@ import { win32 as path } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { AGENT_IDS, agentStopAliases, wakeRecipe, wakeRefusalReason } from './agents.mjs'
+import { clearRuns } from './agy-answer.mjs'
 
 const agents = [...AGENT_IDS]
 const reviewedOrigin = 'https://switchboard-test.joshsimpson.workers.dev'
@@ -198,6 +199,8 @@ export function createRecipes(source, launch = spawn, kill = spawnSync, reportCl
       const run = track(child)
       // 'close' also waits for every process that inherited stdout.
       child.once('close', () => { run.gone = true })
+      // An answer that was cut off can't clear up after itself.
+      if (kind === 'antigravity') child.once('close', () => { try { clearRuns(recipe[1].at(-1), `${child.pid}-`) } catch {} })
       if (kind === 'openclaw') {
         child.on('message', message => {
           if (message === 'cancelled') { run.cancelled = true; run.remote = null }
@@ -340,6 +343,7 @@ export async function startPcLine(open, {
 } = {}) {
   const { runLine } = await import('./host.mjs')
   const recipes = createRecipes(process.env, undefined, undefined, reportCleanup, reportRecovered)
+  try { clearRuns(path.join(process.env.LOCALAPPDATA, 'antigravity')) } catch {} // From a host that was cut off.
   const { estopStatus } = await import(new URL('protect-ward-flow.mjs', rules))
   const { checkAgentPause } = await import(new URL('hardstops.mjs', rules))
   // A stop refuses and ends runs, but keeps the line so that a release needs no restart.
