@@ -116,12 +116,22 @@ function Set-PaidKey([string[]]$Ids,$Config,[string]$Text) {
         Assert-SessionReleaseObject $new $acl
         if ([IO.File]::ReadAllText($new) -cne $Text) { throw 'The key was not written' }
     }
-    # The last key, and any left from a cut-off attempt.
-    foreach ($old in @(Get-ChildItem -LiteralPath $folder -File -Force | Where-Object { $_.Name -like 'openrouter.key*' -and $_.FullName -ne $new })) {
+    if ($Text -cne 'remove') {
+        try {
+            # One step, so the last key keeps working until this one is in its place. Windows carries the last file's access
+            # list over, so a last key with any other list goes first.
+            if (Test-Path -LiteralPath $file) {
+                try { Assert-SessionReleaseObject $file $acl } catch { Assert-TrialPath $file; [IO.File]::Delete($file) }
+            }
+            if (Test-Path -LiteralPath $file) { [IO.File]::Replace($new,$file,[NullString]::Value) } else { [IO.File]::Move($new,$file) }
+        } catch { $failed=$_; [IO.File]::Delete($new); throw $failed }
+        Assert-SessionReleaseObject $file $acl
+    }
+    # Any left from a cut-off attempt, and with remove the key itself.
+    foreach ($old in @(Get-ChildItem -LiteralPath $folder -File -Force | Where-Object { $_.Name -like 'openrouter.key*' -and ($Text -ceq 'remove' -or $_.FullName -ne $file) })) {
         Assert-TrialPath $old.FullName
         [IO.File]::Delete($old.FullName)
     }
     if ($Text -ceq 'remove') { return 'The paid key is removed from this PC.' }
-    [IO.File]::Move($new,$file)
     'The paid key is in place.'
 }

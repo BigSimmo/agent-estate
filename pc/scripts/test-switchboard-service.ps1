@@ -477,6 +477,10 @@ $paid="$profilePath\AppData\Local\switchboard\keys\openrouter.key"
 $null=Invoke-Service PaidKey -Fails -Typed 'not a key'
 Assert-True (!(Test-Path -LiteralPath $paid)) 'a wrong key keeps nothing'
 $null=Invoke-Service PaidKey -Typed ('sk-or-v1-'+'b'*40)
+# A replacement that Windows refuses at the last step leaves the last key working.
+$held=[IO.File]::Open($paid,'Open','Read','Read')
+try { $null=Invoke-Service PaidKey -Fails -Typed ('sk-or-v1-'+'c'*40) } finally { $held.Dispose() }
+Assert-True ([IO.File]::ReadAllText($paid) -ceq ('sk-or-v1-'+'b'*40) -and @(Get-ChildItem (Split-Path $paid)).Count -eq 1) 'a failed replacement keeps the last key'
 # A folder that would pass read access on to every user, and a file left from a cut-off attempt.
 $null=& icacls.exe (Split-Path $paid) /grant '*S-1-5-32-545:(OI)(CI)RX'
 [IO.File]::WriteAllText("$paid.new-1",'cut')
