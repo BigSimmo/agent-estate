@@ -242,8 +242,8 @@ test('a Hermes stop also stops codex, which shares its runtime', () => {
 
 test('borrowed-model agents carry an honest label, and a stop on OpenClaw Cloud stops OpenClaw Local', () => {
   assert.match(answerLabel('openclaw-local'), /answered by OpenClaw Cloud, text only/)
-  assert.match(answerLabel('antigravity'), /answered by the Gemini API, text only/)
-  assert.match(answerLabel('grok-bot'), /answered by the xAI Grok API, text only/)
+  assert.match(answerLabel('antigravity'), /answered by Gemini through OpenRouter, text only/)
+  assert.match(answerLabel('grok-bot'), /answered by Grok through OpenRouter, text only/)
   assert.equal(answerLabel('openclaw-cloud'), '')
   assert.equal(answerLabel('__proto__'), '')
   assert.ok(agentStopAliases('openclaw-local').includes('openclaw-cloud'))
