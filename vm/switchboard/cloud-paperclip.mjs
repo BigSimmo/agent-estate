@@ -67,7 +67,10 @@ export async function answer(question, { config, key, read, save, call = fetch, 
     return response.json();
   };
   const named = id => Object.keys(config.agents).find(name => config.agents[name] === id) ?? (id ? 'another agent' : 'nobody');
-  const facts = issue => `${issue.identifier} | ${issue.status} | with ${named(issue.assigneeAgentId)} | ${cut(issue.title, 120)}`;
+  // Without a proof line, Paperclip marks a task blocked once its agent has replied, even when the reply is a good answer.
+  const state = issue => issue.status === 'blocked' && /^needs a reviewer\b/i.test(issue.unblockDescriptor?.action ?? '')
+    ? 'replied, not reviewed (read the reply: it may or may not be done)' : issue.status;
+  const facts = issue => `${issue.identifier} | ${state(issue)} | with ${named(issue.assigneeAgentId)} | ${cut(issue.title, 120)}`;
   const made = read();
 
   if (verb === 'create') {
