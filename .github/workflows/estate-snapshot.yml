@@ -93,7 +93,7 @@ jobs:
           python -m pip install --quiet uv==0.11.32
           uv export --quiet --project hermes-pinned --frozen --no-emit-project --output-file requirements.txt
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          uv pip install --quiet --python 3.14 --only-binary :all: --require-hashes --target hermes-packages -r requirements.txt
+          uv pip install --quiet --python 3.14 --only-binary :all: --require-hashes --no-deps --target hermes-packages -r requirements.txt
           exit $LASTEXITCODE
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
         with:
