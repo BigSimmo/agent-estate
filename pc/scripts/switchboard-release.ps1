@@ -13,12 +13,14 @@ function Get-SessionReleasePaths([hashtable]$Manifest) {
         'release1\pc\worker\vendor\patient-filter.mjs',
         # The filter reads its rules from beside itself. Without them the host refuses every question.
         'release1\pc\worker\vendor\sensitive-patterns.json')
-    $optional = 'release1\guards\sender-paths.txt'
+    # The last three are only for everyday answering, which has its own logins.
+    $optional = @('release1\guards\sender-paths.txt','release1\vm\switchboard\openclaw-line.mjs',
+        'release1\vm\switchboard\openclaw-pair.mjs','release1\vm\switchboard\hermes-signin.mjs')
     foreach ($name in $required) {
         if ($name -cnotin $Manifest.Keys) { throw 'Incomplete release manifest' }
     }
     foreach ($name in $Manifest.Keys) {
-        if ($name -cnotin $required -and $name -cne $optional) { throw 'Unexpected release destination' }
+        if ($name -cnotin $required -and $name -cnotin $optional) { throw 'Unexpected release destination' }
         $entry = $Manifest[$name]
         if ($entry -isnot [hashtable] -or $entry.Count -ne 2 -or $entry.Source -isnot [string] -or
             $entry.Hash -isnot [string] -or $entry.Hash -notmatch '\A[0-9a-f]{64}\z' -or
@@ -26,7 +28,7 @@ function Get-SessionReleasePaths([hashtable]$Manifest) {
             [IO.Path]::GetFullPath($entry.Source) -cne $entry.Source) { throw 'Invalid release pin' }
     }
     $required
-    if ($optional -cin $Manifest.Keys) { $optional }
+    $optional | Where-Object { $_ -cin $Manifest.Keys }
 }
 
 function New-SessionReleaseAcl([string[]]$Readers,[switch]$Directory) {

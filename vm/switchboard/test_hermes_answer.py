@@ -160,6 +160,21 @@ class HermesAnswerTest(unittest.TestCase):
             with self.assertRaises(PermissionError):
                 RECIPE.prevent_mutations(event, args)
 
+    def test_a_renewed_login_can_be_saved_but_no_program_can_start(self):
+        write = ("open", ("auth.json", "w", os.O_WRONLY | os.O_CREAT))
+        RECIPE.renewing = True
+        try:
+            # Python reopens its own new file by number, and then renames it over the old login.
+            for event, args in (write, ("open", (3, "w", os.O_WRONLY)), ("os.rename", ("new", "auth.json", -1, -1))):
+                RECIPE.prevent_mutations(event, args)
+            for event in ("subprocess.Popen", "os.system", "os.exec", "os.startfile", "sqlite3.connect"):
+                with self.assertRaises(PermissionError):
+                    RECIPE.prevent_mutations(event, ())
+        finally:
+            RECIPE.renewing = False
+        with self.assertRaises(PermissionError):
+            RECIPE.prevent_mutations(*write)
+
 
 if __name__ == "__main__":
     unittest.main()

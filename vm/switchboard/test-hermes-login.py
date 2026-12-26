@@ -1,0 +1,74 @@
+"""Practice run of the installed Hermes copy: its real code, a made-up login that is about to run out, and a local
+stand-in for OpenAI. Run by test-switchboard-service.ps1 as the answering account, with the copied Python.
+
+usage: python test-hermes-login.py <hermes-answer.py>. Prints one line of JSON.
+"""
+
+import base64
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import importlib.util
+import json
+import os
+from pathlib import Path
+import sys
+import tempfile
+import threading
+import time
+
+
+def token(seconds, tag):
+    claims = {"exp": int(time.time() + seconds), "tag": tag, "https://api.openai.com/auth": {"chatgpt_account_id": "synthetic"}}
+    part = lambda value: base64.urlsafe_b64encode(json.dumps(value).encode()).rstrip(b"=").decode()
+    return f"{part({'alg': 'none'})}.{part(claims)}.synthetic"
+
+
+FRESH = token(864_000, "new")
+seen = []
+
+
+class StandIn(BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+    def do_POST(self):
+        self.rfile.read(int(self.headers.get("content-length", 0)))
+        seen.append((self.path, self.headers.get("authorization") == f"Bearer {FRESH}"))
+        if self.path == "/token":
+            kind, body = "application/json", json.dumps({"access_token": FRESH, "refresh_token": "second"})
+        else:
+            message = {"id": "m", "type": "message", "role": "assistant", "status": "completed",
+                       "content": [{"type": "output_text", "text": "Synthetic answer.", "annotations": []}]}
+            response = {"id": "r", "object": "response", "created_at": 1, "model": "m", "status": "completed", "tools": [],
+                        "output": [message], "parallel_tool_calls": False, "tool_choice": "auto"}
+            event = {"type": "response.completed", "sequence_number": 1, "response": response}
+            kind, body = "text/event-stream", f"event: response.completed\ndata: {json.dumps(event)}\n\n"
+        self.send_response(200)
+        self.send_header("content-type", kind)
+        self.send_header("content-length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body.encode())
+
+
+server = ThreadingHTTPServer(("127.0.0.1", 0), StandIn)
+threading.Thread(target=server.serve_forever, daemon=True).start()
+url = f"http://127.0.0.1:{server.server_port}"
+local = Path(tempfile.mkdtemp())
+login = local / "hermes" / "auth.json"
+login.parent.mkdir()
+login.write_text(json.dumps({"version": 1, "active_provider": "openai-codex", "providers": {"openai-codex": {
+    "tokens": {"access_token": token(30, "old"), "refresh_token": "first"}, "auth_mode": "chatgpt"}}}))
+os.environ["LOCALAPPDATA"] = str(local)
+spec = importlib.util.spec_from_file_location("hermes_answer", sys.argv[1])
+recipe = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(recipe)
+root = Path(sys.executable).resolve().parent.parent
+sys.path[:0] = [str(root / "app"), str(root / "packages")]
+sys.dont_write_bytecode = True
+from hermes_cli import auth_codex  # noqa: E402
+
+auth_codex.CODEX_OAUTH_TOKEN_URL = f"{url}/token"
+auth_codex.DEFAULT_CODEX_BASE_URL = f"{url}/codex"
+auth_codex._codex_base_url = lambda: f"{url}/codex"
+answer = recipe.installed_answer("Synthetic question?")
+kept = json.loads(login.read_text())["providers"]["openai-codex"]["tokens"]
+print(json.dumps({"answer": answer, "asked": seen, "renewed": kept == {"access_token": FRESH, "refresh_token": "second"}}))

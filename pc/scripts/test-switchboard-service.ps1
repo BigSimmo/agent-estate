@@ -1,7 +1,8 @@
 # Installs, starts, stops and undoes the everyday Switchboard host for real, on a throwaway GitHub Windows machine.
 # It uses a real separate account, real scheduled tasks and the real shared rules. The Switchboard programs are
 # replaced by a harmless one that only reports what the account can see, so just their fingerprints are changed.
-param([Parameter(Mandatory=$true)][string]$Rules)
+# Hermes is the real program with its real packages, answering from a local stand-in for OpenAI.
+param([Parameter(Mandatory=$true)][string]$Rules,[Parameter(Mandatory=$true)][string]$HermesSource,[Parameter(Mandatory=$true)][string]$Packages,[Parameter(Mandatory=$true)][string]$Python)
 $ErrorActionPreference='Stop'
 if ($env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_ENVIRONMENT -ne 'github-hosted') { throw 'Only for a throwaway GitHub machine' }
 $root='C:\Program Files\SwitchboardTrial'
@@ -20,9 +21,9 @@ function Wait-Until([scriptblock]$Check,[string]$What,[int]$Seconds=60) {
     if ($log -and (Test-Path -LiteralPath $log)) { Get-Content -LiteralPath $log | Write-Host }
     throw "Did not happen: $What"
 }
-function Invoke-Service([string]$Name,[switch]$Fails) {
+function Invoke-Service([string]$Name,[switch]$Fails,[string]$Typed) {
     $ErrorActionPreference='Continue'
-    $output=& powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$work\pc\scripts\switchboard-service.ps1" -ServiceAction $Name 2>&1 | Out-String
+    $output=$Typed | & powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$work\pc\scripts\switchboard-service.ps1" -ServiceAction $Name 2>&1 | Out-String
     $ErrorActionPreference='Stop'
     if (($LASTEXITCODE -ne 0) -ne [bool]$Fails) {
         if ($log -and (Test-Path -LiteralPath $log)) { Get-Content -LiteralPath $log | Write-Host }
@@ -37,45 +38,58 @@ function Assert-True($Value,[string]$What) { if (!$Value) { throw "Failed: $What
 # --- The PC as the trial leaves it, with a harmless program ---
 Step 'Prepare'
 $null=& wevtutil.exe set-log Microsoft-Windows-TaskScheduler/Operational /enabled:true
-$null=New-Item -ItemType Directory -Force -Path $work,"$work\pc\worker\vendor","$work\vm","C:\Users\joshs\ai-rules","$hermes\agent-pauses","$hermes\scripts\state","$hermes\hermes-agent\venv","$hermes\tools\python-3","$hermes\memories","$hermes\secrets","$env:APPDATA\OpenClawTray","$env:USERPROFILE\Tools\OpenClaw\BrowserNode","$env:USERPROFILE\Tools\OpenClaw\Integrations\gateway","$env:USERPROFILE\Private","$env:USERPROFILE\.ssh"
+$null=New-Item -ItemType Directory -Force -Path $work,"$work\pc\worker\vendor","$work\vm","C:\Users\joshs\ai-rules","$hermes\agent-pauses","$hermes\scripts\state","$hermes\hermes-agent\venv\Lib","$hermes\tools","$hermes\memories","$hermes\secrets","$env:APPDATA\OpenClawTray","$env:USERPROFILE\Private","$env:USERPROFILE\.ssh"
 Copy-Item -Recurse -Path "$repo\pc\scripts" -Destination "$work\pc\scripts"
 Copy-Item -Recurse -Path "$repo\vm\switchboard" -Destination "$work\vm\switchboard"
 Copy-Item -Path "$repo\pc\worker\vendor\*" -Destination "$work\pc\worker\vendor"
 Copy-Item -Path "$Rules\hardstops.mjs","$Rules\protect-ward-flow.mjs","$Rules\save-before-delete.mjs" -Destination 'C:\Users\joshs\ai-rules'
-[IO.File]::WriteAllText("$hermes\login.txt",'synthetic')
+foreach ($pair in @($HermesSource,"$hermes\hermes-agent"),@($Packages,"$hermes\hermes-agent\venv\Lib\site-packages"),@($Python,"$hermes\tools\python-3")) {
+    $null=& robocopy.exe $pair[0] $pair[1] /E /MT:16 /NFL /NDL /NP /XD .git node_modules
+    if ($LASTEXITCODE -ge 8) { throw 'The practice Hermes was not prepared' }
+}
+[IO.File]::WriteAllText("$hermes\hermes-agent\.env",'synthetic')
+[IO.File]::WriteAllText("$hermes\auth.json",'synthetic')
 [IO.File]::WriteAllText("$env:USERPROFILE\Private\note.txt",'synthetic')
 # As on the PC: the Hermes root doesn't inherit, some folders are locked, and Python sits behind a link.
 $null=& icacls.exe $hermes /inheritance:d
 $null=& icacls.exe "$hermes\secrets" /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F"
 $null=New-Item -ItemType Junction -Path "$hermes\tools\python-current" -Target "$hermes\tools\python-3"
 [IO.File]::WriteAllText("$hermes\hermes-agent\venv\pyvenv.cfg","home = $hermes\tools\python-current`n")
-foreach ($file in "$hermes\tools\python-3\part.txt","$hermes\memories\note.txt","$hermes\secrets\note.txt","$env:APPDATA\OpenClawTray\gateways.json") { [IO.File]::WriteAllText($file,'synthetic') }
-[IO.File]::WriteAllText("$env:USERPROFILE\Tools\OpenClaw\Integrations\gateway\part.mjs",'export default "synthetic"')
+foreach ($file in "$hermes\memories\note.txt","$hermes\secrets\note.txt","$env:APPDATA\OpenClawTray\gateways.json") { [IO.File]::WriteAllText($file,'synthetic') }
 [IO.File]::WriteAllText("$env:USERPROFILE\.ssh\known_hosts","synthetic.example ssh-ed25519 AAAA`n")
 [IO.File]::WriteAllText("$env:USERPROFILE\.ssh\config","Host hermes-cloud`n  HostName synthetic.example`n  User sample`n  IdentityFile ~/.ssh/private`n")
 [IO.File]::WriteAllText("$work\report.mjs",@'
-import { readFileSync, writeFileSync, renameSync } from 'node:fs'
+import { execFile } from 'node:child_process'
+import { existsSync, readFileSync, readdirSync, writeFileSync, renameSync } from 'node:fs'
 import { homedir, userInfo } from 'node:os'
-import { pathToFileURL } from 'node:url'
 const release = 'file:///C:/Program%20Files/SwitchboardTrial/release1/'
 const { desktopStop } = await import(release + 'vm/switchboard/pc-line.mjs')
 const { estopStatus } = await import(release + 'guards/protect-ward-flow.mjs')
 const { checkAgentPause } = await import(release + 'guards/hardstops.mjs')
-const attempt = action => { try { return action() } catch (error) { return error.code } }
+const attempt = action => { try { return action() ?? 'done' } catch (error) { return error.code } }
 const stopped = desktopStop(process.env, estopStatus, checkAgentPause)
 const local = process.env.LOCALAPPDATA
+const [note, ownerHermes, ownerTray] = process.argv.slice(2)
+const copy = 'C:\\Program Files\\SwitchboardTrial\\standing\\hermes\\'
 const facts = {
   user: userInfo().username, home: homedir(), pid: process.ppid,
-  login: attempt(() => readFileSync(local + '\\hermes\\login.txt', 'utf8')),
-  part: await import(pathToFileURL(homedir() + '\\Tools\\OpenClaw\\Integrations\\gateway\\part.mjs')).then(part => part.default, error => error.code),
-  tray: attempt(() => readFileSync(process.env.APPDATA + '\\OpenClawTray\\gateways.json', 'utf8')),
-  python: attempt(() => readFileSync(local + '\\hermes\\tools\\python-current\\part.txt', 'utf8')),
-  memories: attempt(() => readFileSync(local + '\\hermes\\memories\\note.txt', 'utf8')),
-  secrets: attempt(() => readFileSync(local + '\\hermes\\secrets\\note.txt', 'utf8')),
-  change: attempt(() => writeFileSync(local + '\\hermes\\login.txt', 'changed')),
+  login: attempt(() => readFileSync(ownerHermes + '\\auth.json', 'utf8')),
+  program: attempt(() => readFileSync(ownerHermes + '\\hermes-agent\\run_agent.py', 'utf8')),
+  tray: attempt(() => readFileSync(ownerTray + '\\gateways.json', 'utf8')),
+  memories: attempt(() => readFileSync(ownerHermes + '\\memories\\note.txt', 'utf8')),
+  secrets: attempt(() => readFileSync(ownerHermes + '\\secrets\\note.txt', 'utf8')),
+  other: attempt(() => readFileSync(note, 'utf8')),
+  names: attempt(() => readdirSync(ownerHermes).includes('auth.json')),
+  change: attempt(() => writeFileSync(ownerHermes + '\\agent-pauses\\made.json', '{}')),
   release: attempt(() => writeFileSync('C:\\Program Files\\SwitchboardTrial\\standing\\standing.json', 'changed')),
-  other: attempt(() => readFileSync(process.argv[2], 'utf8')),
+  copy: attempt(() => writeFileSync(copy + 'app\\run_agent.py', 'changed')),
+  added: attempt(() => writeFileSync(copy + 'packages\\added.py', 'changed')),
+  settings: existsSync(copy + 'app\\.env'),
 }
+execFile(copy + 'python\\python.exe', ['-I', '-B', '-X', 'utf8', 'C:\\switchboard-test\\vm\\switchboard\\test-hermes-login.py',
+  'C:\\Program Files\\SwitchboardTrial\\release1\\vm\\switchboard\\hermes-answer.py'], { timeout: 90_000 }, (error, stdout, stderr) => {
+  try { facts.hermesRun = JSON.parse(stdout) } catch { facts.hermesRun = { failed: String(error?.code), why: stderr.slice(-1500) } }
+})
 const file = local + '\\switchboard\\seen.json'
 const report = () => {
   try {
@@ -90,7 +104,7 @@ $code=@"
 using System;using System.Diagnostics;
 class Harmless { static int Main(string[] a) {
   if (a.Length != 1 || a[0] != "desktop") return 0;
-  var s = new ProcessStartInfo(@"C:\Program Files\nodejs\node.exe", "\"$($work.Replace('\','\\'))\\report.mjs\" \"$("$env:USERPROFILE\Private\note.txt".Replace('\','\\'))\"");
+  var s = new ProcessStartInfo(@"C:\Program Files\nodejs\node.exe", "\"$($work.Replace('\','\\'))\\report.mjs\" \"$("$env:USERPROFILE\Private\note.txt".Replace('\','\\'))\" \"$($hermes.Replace('\','\\'))\" \"$("$env:APPDATA\OpenClawTray".Replace('\','\\'))\"");
   s.UseShellExecute = false; s.RedirectStandardInput = true;
   using (var p = Process.Start(s)) { p.WaitForExit(); return p.ExitCode; }
 } }
@@ -170,10 +184,14 @@ Invoke-Service Start | Write-Host
 Wait-Until { (Get-Seen).user -eq 'SwitchboardHost' } 'the program ran as its own account'
 $view=Get-Seen
 Step ($view | ConvertTo-Json -Compress)
-foreach ($part in 'login','part','tray','python') { Assert-True ($view.$part -eq 'synthetic') "it can read what it needs: $part" }
-foreach ($part in 'memories','secrets') { Assert-True ($view.$part -in 'EPERM','EACCES') "it cannot read the owner's Hermes $part" }
-Assert-True ($view.change -in 'EPERM','EACCES' -and $view.release -in 'EPERM','EACCES') 'it can change neither the shared folders nor its settings'
-Assert-True ($view.other -in 'EPERM','EACCES') 'it cannot read anything else of the owner'
+foreach ($part in 'login','program','tray','memories','secrets','other') { Assert-True ($view.$part -in 'EPERM','EACCES') "it cannot read the owner's $part" }
+foreach ($part in 'change','release','copy','added') { Assert-True ($view.$part -in 'EPERM','EACCES') "it cannot change: $part" }
+Assert-True ($view.names -eq $true) 'it can see that a stop file appears'
+Assert-True ($view.settings -eq $false) "settings beside the owner's Hermes were not copied"
+Wait-Until { (Get-Seen).hermesRun } 'Hermes finished' 100
+$run=(Get-Seen).hermesRun
+Step ($run | ConvertTo-Json -Compress)
+Assert-True ($run.answer -ceq 'Synthetic answer.' -and $run.renewed) 'the real Hermes copy answered as this account, and renewed and kept its own login'
 Assert-True ($view.hermes -eq $false -and $view.openclaw -eq $false) 'clear while no stop is set'
 $tasks=@{}
 foreach ($name in $TrialNames) { $tasks[$name]=(Get-ScheduledTask -TaskPath '\' -TaskName $name).State }
@@ -191,6 +209,15 @@ Wait-Until { $now=Get-Seen; !$now.hermes -and !$now.openclaw } 'the release was 
 Wait-Until { $now=Get-Seen; $now.hermes -and !$now.openclaw } 'one paused agent stopped only that agent'
 Remove-Item -LiteralPath "$hermes\agent-pauses\hermes-local.json"
 Wait-Until { !(Get-Seen).hermes } 'the pause ended'
+$mirror="$hermes\scripts\state\estop-edge-cache.json"
+[IO.File]::WriteAllText($mirror,'damaged')
+Wait-Until { $now=Get-Seen; $now.hermes -and $now.openclaw } 'a damaged copy of the online stop counted as a stop'
+Remove-Item -LiteralPath $mirror
+Wait-Until { !(Get-Seen).openclaw } 'clear after the copy'
+Rename-Item -LiteralPath "$hermes\agent-pauses" -NewName 'agent-pauses-away'
+Wait-Until { $now=Get-Seen; $now.hermes -and $now.openclaw } 'a missing pause folder counted as a stop'
+Rename-Item -LiteralPath "$hermes\agent-pauses-away" -NewName 'agent-pauses'
+Wait-Until { !(Get-Seen).openclaw } 'clear once the pause folder is back'
 # A stop file that the account may not read must count as a stop.
 [IO.File]::WriteAllText("$hermes\ESTOP",'synthetic stop')
 $null=& icacls.exe "$hermes\ESTOP" /inheritance:r /grant:r "*${owner}:F"
@@ -213,6 +240,8 @@ $lines=@(Get-Content -LiteralPath $log).Count
 Start-ScheduledTask -TaskPath '\' -TaskName $session
 Wait-Until { $now=@(Get-Content -LiteralPath $log); $now.Count -gt $lines -and $now[-1] -match 'not confirmed ended' } 'the hold survived a new supervisor' 90
 Assert-True (!@(Get-TrialDesktopProcess 'SwitchboardSession.exe' ' desktop').Count) 'nothing started while held'
+$null=Invoke-Service ClearHold -Fails
+Assert-True (Test-Path -LiteralPath $hold) 'a held answer is not cleared while answering is on'
 Remove-Item -LiteralPath $hold
 Wait-Until { @(Get-TrialDesktopProcess 'SwitchboardSession.exe' ' desktop').Count -eq 1 } 'it started once the hold cleared' 90
 
@@ -220,9 +249,9 @@ Wait-Until { @(Get-TrialDesktopProcess 'SwitchboardSession.exe' ' desktop').Coun
 Step 'Stop'
 $clock=[Diagnostics.Stopwatch]::StartNew()
 # The harmless program ignores the closed line, so this is the forced path, which must report itself.
-$forced=Invoke-Service Stop -Fails
+$forced=Invoke-Service Stop
 Step "Stopped in $([int]$clock.Elapsed.TotalSeconds) seconds"
-Assert-True ($forced -match 'Forced desktop stop') 'a forced stop is reported'
+Assert-True ($forced -match 'answering is off' -and $forced -match 'Forced desktop stop') 'a forced stop is reported'
 function Assert-Off {
     Assert-True (!@(Get-TrialDesktopProcess 'SwitchboardSession.exe' ' desktop').Count) 'the program ended'
     Assert-True (!@(Get-CimInstance Win32_Process -Filter "Name='powershell.exe'" | Where-Object { $_.CommandLine -match 'ServiceAction Answer' }).Count) 'the supervisor ended'
@@ -231,6 +260,30 @@ function Assert-Off {
 }
 Assert-Off
 Assert-True ((Invoke-Service Stop) -match 'answering is off') 'a second stop is clean'
+[IO.File]::WriteAllText($hold,'{"runId":"synthetic"}')
+Assert-True ((Invoke-Service ClearHold) -match 'set aside' -and !(Test-Path -LiteralPath $hold)) 'the owner cleared a held answer'
+Assert-True (@(Get-ChildItem "$hold.cleared-*").Count -eq 1) 'its record was kept'
+Assert-True ((Invoke-Service ClearHold) -match 'No answer is held') 'nothing left to clear'
+
+Step 'Its own OpenClaw login, from a made-up gateway'
+[IO.File]::WriteAllText("$work\gateway.mjs",@'
+import { startGateway } from './vm/switchboard/test-gateway.mjs'
+await startGateway(() => undefined, { port: 18889, auth: params => ({ role: 'operator', scopes: params.scopes, ...params.auth.bootstrapToken ? { deviceToken: 'own-token' } : {} }) })
+'@)
+$gateway=Start-Process -FilePath 'C:\Program Files\nodejs\node.exe' -ArgumentList "$work\gateway.mjs" -PassThru -WindowStyle Hidden
+$device="$profilePath\AppData\Local\switchboard\openclaw-device.json"
+try {
+    Wait-Until { [Net.Sockets.TcpClient]::new('127.0.0.1',18889).Dispose(); $true } 'the made-up gateway started'
+    $null=Invoke-Service Pair -Fails -Typed 'not a code'
+    Assert-True (!(Test-Path -LiteralPath $device)) 'a wrong code keeps nothing'
+    $code=[Convert]::ToBase64String([Text.Encoding]::ASCII.GetBytes('{"bootstrapToken":"synthetic-one-time-code-000"}')).TrimEnd('=')
+    $paired=Invoke-Service Pair -Typed $code
+} finally { Stop-Process -Id $gateway.Id -Force }
+$id=([IO.File]::ReadAllText($device) | ConvertFrom-Json).id
+Assert-True ($id -cmatch '\A[0-9a-f]{64}\z' -and $paired -match $id -and $paired -notmatch 'own-token|synthetic-one') 'paired, and only its name was shown'
+$acl=Get-Acl -LiteralPath $device
+$who=@($acl.GetAccessRules($true,$true,[Security.Principal.SecurityIdentifier]) | ForEach-Object { $_.IdentityReference.Value } | Sort-Object -Unique)
+Assert-True ($acl.GetOwner([Security.Principal.SecurityIdentifier]).Value -eq 'S-1-5-32-544' -and !@($who | Where-Object { $_ -notin 'S-1-5-18','S-1-5-32-544',$account }).Count) "only this account and Windows' administrators can open its login"
 
 Step 'An administrator account or a changed setting is refused'
 Add-LocalGroupMember -SID 'S-1-5-32-544' -Member $account
@@ -244,32 +297,36 @@ $null=Invoke-Service Start -Fails
 Assert-Off
 Set-Acl -LiteralPath "$root\standing\standing.json" -AclObject $acl
 
-Step 'Stop still turns the tasks off when a file has been changed'
+Step 'Stop still ends everything when one file has been changed and another is missing'
 Invoke-Service Start | Write-Host
 $library="$work\pc\scripts\switchboard-standing.ps1"
 $original=[IO.File]::ReadAllText($library)
 [IO.File]::WriteAllText($library,$original + "`n# changed")
-$null=Invoke-Service Stop -Fails
-# A program that is still running makes Windows say Running, so read the switch itself.
-foreach ($name in $session,$TrialNames[0]) {
-    $task=Get-ScheduledTask -TaskPath '\' -TaskName $name
-    Assert-True (!$task.Settings.Enabled) "$name is off (Windows says $($task.State))"
-}
+Move-Item -LiteralPath "$work\pc\scripts\switchboard-isolation.ps1" -Destination "$work\isolation-away.ps1"
+$partial=Invoke-Service Stop -Fails
+Assert-True ($partial -match 'Answering is off, but the rest did not finish' -and $partial -notmatch 'NOT CONFIRMED') 'it says exactly what is off'
+Assert-True (!@(Get-TrialDesktopProcess 'SwitchboardSession.exe' ' desktop').Count) 'the program really ended'
+Assert-True (!@(Get-CimInstance Win32_Process -Filter "Name='powershell.exe'" | Where-Object { $_.CommandLine -match 'ServiceAction Answer' }).Count) 'the supervisor really ended'
+foreach ($name in $session,$TrialNames[0]) { Assert-True ((Get-ScheduledTask -TaskPath '\' -TaskName $name).State -eq 'Disabled') "$name is off" }
 [IO.File]::WriteAllText($library,$original)
+Move-Item -LiteralPath "$work\isolation-away.ps1" -Destination "$work\pc\scripts\switchboard-isolation.ps1"
+$null=Invoke-Service Stop
 
 # --- Undo ---
-Step 'Undo, from the running program that is left'
-$null=Invoke-Service Stop -Fails
-Invoke-Service Undo | Write-Host
+Step 'Undo while it is running'
+Invoke-Service Start | Write-Host
+$undone=Invoke-Service Undo
+Write-Host $undone
+Assert-True ($undone -match "openclaw devices remove $id") 'undo names the login that is left to cancel'
 $after=(Get-ChildItem -Recurse $root | ForEach-Object { "$($_.FullName) $((Get-Acl -LiteralPath $_.FullName).Sddl)" }) -join "`n"
 Assert-True ($after -ceq $before) 'the earlier release is back exactly as it was'
 Assert-True (!(Get-LocalUser SwitchboardHost).Enabled) 'the account is disabled'
 Assert-True (!(Get-ScheduledTask -TaskPath '\' | Where-Object TaskName -EQ $session)) 'the task is gone'
-foreach ($path in $hermes,"$hermes\hermes-agent","$hermes\login.txt","$hermes\tools\python-3","$env:APPDATA\OpenClawTray","$env:USERPROFILE\Tools\OpenClaw\BrowserNode",$env:APPDATA,$env:USERPROFILE) {
+foreach ($path in $hermes,"$hermes\hermes-agent","$hermes\auth.json","$hermes\scripts","$hermes\scripts\state","$hermes\agent-pauses",$env:LOCALAPPDATA,$env:USERPROFILE) {
     Assert-True ((Get-Acl -LiteralPath $path).Sddl -notmatch [regex]::Escape($account)) 'its access was removed'
 }
 Assert-ReaderSetup $ids
 Step 'Install again after an undo'
 Invoke-Service Install | Write-Host
 Invoke-Service Undo | Write-Host
-'PASS real account, scheduled tasks, stop files, restart, holds, stop and undo on Windows. Harmless programs only.'
+'PASS real account, scheduled tasks, stop files, restart, holds, stop and undo on Windows. The Switchboard programs were harmless ones, and Hermes was real with a made-up login.'

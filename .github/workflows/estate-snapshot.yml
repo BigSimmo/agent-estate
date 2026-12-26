@@ -78,6 +78,20 @@ jobs:
           ref: 249d1097df992e42e36f42c822080a4c93d3308c
           path: ai-rules-pinned
           persist-credentials: false
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          repository: BigSimmo/hermes-agent
+          ref: c7c848d38065ebfda71c7b576d2b375d2e398c7f
+          path: hermes-pinned
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: '3.14'
+      - name: Hermes' own packages, without running its installer
+        shell: powershell
+        run: |
+          python -c "import tomllib;print('\n'.join(tomllib.load(open('hermes-pinned/pyproject.toml','rb'))['project']['dependencies']))" | Set-Content -Encoding ascii requirements.txt
+          python -m pip install --quiet --only-binary :all: --target hermes-packages -r requirements.txt
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
         with:
           node-version: 24.19.0
@@ -88,7 +102,7 @@ jobs:
           if ($source -ine 'C:\Program Files\nodejs\node.exe') { Copy-Item -Force $source 'C:\Program Files\nodejs\node.exe' }
       - name: Everyday Switchboard host, installed and run for real with harmless programs (PS 5.1)
         shell: powershell
-        run: ./pc/scripts/test-switchboard-service.ps1 -Rules "$PWD\ai-rules-pinned"
+        run: ./pc/scripts/test-switchboard-service.ps1 -Rules "$PWD\ai-rules-pinned" -HermesSource "$PWD\hermes-pinned" -Packages "$PWD\hermes-packages" -Python (python -c "import sys;print(sys.base_prefix)")
 
   w5-restore-drill:
     runs-on: ${{ matrix.os }}

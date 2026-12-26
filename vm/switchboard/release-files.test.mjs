@@ -16,9 +16,12 @@ const rules = 'pc/worker/vendor/sensitive-patterns.json'
 const release = read('pc/scripts/switchboard-release.ps1')
 const checks = read('pc/scripts/switchboard-checks.ps1')
 const required = release.slice(release.indexOf('$required = @('), release.indexOf('$optional'))
-const installed = [...required.matchAll(/'release1\\([^']+)'/g)].map(([, name]) => name.replaceAll('\\', '/'))
+const list = text => [...text.matchAll(/'release1\\([^']+)'/g)].map(([, name]) => name.replaceAll('\\', '/'))
+const installed = list(required)
+// Everyday answering adds its own login files.
+const extra = list(release.slice(release.indexOf('$optional = @('), release.indexOf('foreach ('))).filter(name => !name.startsWith('guards/'))
 // The three guards come from another repository and are checked by their own fingerprints.
-const files = installed.filter(name => !name.startsWith('guards/'))
+const files = [...installed, ...extra].filter(name => !name.startsWith('guards/'))
 // Only the bench uses this default recipe. The trial always passes its own.
 const benchOnly = ['vm/switchboard/stub.mjs']
 

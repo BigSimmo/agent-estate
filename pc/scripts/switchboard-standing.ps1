@@ -29,7 +29,7 @@ function Assert-StandingIds([string[]]$Ids) {
     if ($Ids.Count -notin 3, 10 -or ($Ids -join ',') -cne ($expected -join ',')) { throw 'Incorrect reader identity' }
 }
 
-# One start or stop at a time. A stop turns the tasks off before it waits for this.
+# One change at a time. The service script already holds this for the whole of an install, start, stop or undo.
 function Invoke-StandingLocked([scriptblock]$Action,[int]$WaitMs=0) {
     $lock=[Threading.Mutex]::new($false,'Global\SwitchboardStandingChange')
     try {
@@ -280,7 +280,9 @@ function Get-StandingTask($Plan) {
     if (!$task) { return }
     if ($task.Description -cne $StandingTag) { throw 'Unexpected answering task' }
     if ($Plan) {
-        $starts=@($task.Triggers | Where-Object { $_.CimClass.CimClassName -eq 'MSFT_TaskBootTrigger' -and $_.Enabled -eq $true })
+        $starts=@($task.Triggers | Where-Object { $_.CimClass.CimClassName -eq 'MSFT_TaskBootTrigger' -and $_.Enabled -eq $true -and
+            !$_.StartBoundary -and !$_.EndBoundary -and !$_.Repetition.Interval -and !$_.Repetition.Duration -and
+            $_.Delay -in $null,'','PT0S' -and $_.ExecutionTimeLimit -in $null,'','PT0S' })
         $repeats=@($task.Triggers | Where-Object { Test-StandingTrigger $_ 'PT5M' $Plan.Boundary })
         if ($task.Actions.Count -ne 1 -or $task.Actions[0].Execute -ine $TrialShell -or $task.Actions[0].Arguments -cne $Plan.Arguments -or
             (ConvertTo-StandingSid $task.Principal.UserId) -cne $Plan.Account -or $task.Principal.LogonType -ne 'Password' -or
@@ -299,21 +301,6 @@ function Register-StandingTask($Plan,[string]$Name,[securestring]$Password) {
     Register-ScheduledTask -TaskPath '\' -TaskName $StandingName -Description $StandingTag -Action $action -Trigger $Plan.Triggers `
         -Settings $settings -User $Name -Password ([Net.NetworkCredential]::new('',$Password).Password) -RunLevel Limited -ErrorAction Stop | Out-Null
     if ((Get-StandingTask $Plan).State -ne 'Disabled') { throw 'Unverified answering task' }
-}
-
-# Turns a task off by name alone and confirms it.
-function Disable-StandingTask([string]$Name) {
-    $task=Get-ScheduledTask -TaskPath '\' -ErrorAction Stop | Where-Object TaskName -CEQ $Name
-    if (!$task) { return }
-    Disable-ScheduledTask -TaskPath '\' -TaskName $Name -ErrorAction Stop | Out-Null
-}
-
-function Stop-StandingTask([string]$Name) {
-    $task=Get-ScheduledTask -TaskPath '\' -ErrorAction Stop | Where-Object TaskName -CEQ $Name
-    if (!$task) { return }
-    # A disabled task does not report that an instance is still running, so always ask it to end.
-    Stop-ScheduledTask -TaskPath '\' -TaskName $Name -ErrorAction SilentlyContinue
-    if ((Get-ScheduledTask -TaskPath '\' -TaskName $Name -ErrorAction Stop).State -ne 'Disabled') { throw 'Unverified task stop' }
 }
 
 # --- Start and stop, for the administrator ---
@@ -346,16 +333,10 @@ function Start-StandingService([string[]]$Ids,$Config,[string]$CurrentSid) {
     }
 }
 
-# Every step runs even if an earlier one fails, and any failure is reported.
+# Every step runs even if an earlier one fails, and any failure is reported. The service script owns the first step,
+# because a stop must work even when this library is missing or changed.
 function Undo-StandingStart([string[]]$Ids) {
-    $failed=@()
-    foreach ($name in $StandingName,$TrialNames[0]) { try { Disable-StandingTask $name } catch { $failed+="$name not disabled" } }
-    # End the relay first. Its closed pipe lets the answering half end its own run before anything is forced.
-    try { Stop-StandingTask $TrialNames[0] } catch { $failed+='relay not stopped' }
-    $clock=[Diagnostics.Stopwatch]::StartNew()
-    try { while (@(Get-TrialDesktopProcess 'SwitchboardSession.exe' ' desktop').Count -and $clock.Elapsed.TotalSeconds -lt 14) { Start-Sleep -Milliseconds 500 } } catch { }
-    # The supervisor waits at least 15 seconds between sessions, so it can't have started another one yet.
-    try { Stop-StandingTask $StandingName } catch { $failed+='answering task not stopped' }
+    $failed=@(Stop-StandingByName)
     # A forced stop leaves any unconfirmed answer recorded on disk, which blocks the next start until it has ended.
     try { Stop-TrialDesktop $Ids } catch { $failed+=$_.Exception.Message }
     try { Restore-StandingRelay $Ids } catch { $failed+='relay not restored' }
@@ -364,7 +345,5 @@ function Undo-StandingStart([string[]]$Ids) {
 
 function Stop-StandingService {
     Assert-ReaderAdmin
-    # Off by name before anything that could fail or wait, including a start that is still in progress.
-    foreach ($name in $StandingName,$TrialNames[0]) { try { Disable-StandingTask $name } catch { Write-Warning "$name may still be on." } }
-    Invoke-StandingLocked -WaitMs 120000 { Undo-StandingStart @(Get-TrialSids) }
+    Invoke-StandingLocked { Undo-StandingStart @(Get-TrialSids) }
 }
