@@ -32,7 +32,7 @@ $KeyPins=[ordered]@{
     # BEGIN KEY PINS
     'switchboard-provision.ps1'='B3E83D1588E844B2DF930508B01EDD4D2D05A10FFFC774CAE89C1A1743C79880'
     'switchboard-key.ps1'='8F42FE78C2E2FE8EB32E444B41EEEEBE2C820B05A5EAB552C8A6A93AF7E6FB4C'
-    'switchboard-update.ps1'='2EFD7DA28ABCFCCD180481B3BD9283592B69497306AA5302D5F6FB1A69A45DE0'
+    'switchboard-update.ps1'='07F37FB45EBC871F99417E1AD47F6139B72E293E6AE862ECC5EF39CF8B1C620E'
     # END KEY PINS
 }
 $OpPin='09626037AF4AAA71703185447E111DC69761AA863E52EAAFC3E0B6238F9FD1F0'
@@ -374,13 +374,19 @@ function Clear-AntigravitySignIn {
 function Add-StandingAntigravityLogin([string]$Copy,[string]$Sid) {
     Assert-LoginRelease $Sid
     $file="$(Split-Path $Copy)\$AgyLogin"
-    Clear-AntigravitySignIn
-    try { & $ProbeNode --no-addons "$TrialRoot\release1\vm\switchboard\agy-signin.mjs" $file $Copy; $code=$LASTEXITCODE }
-    finally { Clear-AntigravitySignIn }
-    if ($code) { throw 'No login was made' }
     $acl=New-TrialAcl $Sid
-    [IO.File]::SetAccessControl($file,$acl)
-    Assert-SessionReleaseObject $file $acl
+    Clear-AntigravitySignIn
+    try {
+        $made="$(Split-Path $Copy)\sign-in-new"
+        New-StandingFolder $made (New-TrialAcl 'S-1-5-18' -Directory)
+        & $ProbeNode --no-addons "$TrialRoot\release1\vm\switchboard\agy-signin.mjs" "$made\$AgyLogin" $Copy
+        if ($LASTEXITCODE) { throw 'No login was made' }
+        [IO.File]::SetAccessControl("$made\$AgyLogin",$acl)
+        Assert-SessionReleaseObject "$made\$AgyLogin" $acl
+        # One step, and only once it is ready to use, so an earlier login works until then.
+        if (Test-Path -LiteralPath $file) { [IO.File]::Replace("$made\$AgyLogin",$file,[NullString]::Value) } else { [IO.File]::Move("$made\$AgyLogin",$file) }
+        Assert-SessionReleaseObject $file $acl
+    } finally { Clear-AntigravitySignIn }
 }
 
 function Assert-LoginRelease([string]$Sid) {

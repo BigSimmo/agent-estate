@@ -61,12 +61,18 @@ function Switch-StandingFiles($Acl,$Want,[hashtable]$Bytes,[string]$Folder,[scri
 
 function Test-WholeRelease($State,$Want) { !@($ChangedFiles | Where-Object { $State[$_] -cne $Want[$_] }).Count }
 
+# Before its first swap, every update notes which release it started from. The notes are numbered, so a clock that is put
+# back can't change their order. The last one is returned.
+function Get-ReplacedNote {
+    $kept=@($EarlierReleases.Keys | ForEach-Object { "$TrialRoot\$_" } | Where-Object { Test-Path -LiteralPath $_ })
+    $kept | ForEach-Object { Get-ChildItem -File -Force -LiteralPath $_ } | Where-Object { $_.Name -match '\Areplaced-\d{6}\z' } | Sort-Object Name | Select-Object -Last 1
+}
+
 # The release that is in place. After a cut-off swap, the one that the last update here started from, which it noted before
 # its first swap. An update by an earlier version of this script left no note, and kept only one release.
 function Get-EarlierRelease($State) {
     foreach ($folder in $EarlierReleases.Keys) { if (Test-WholeRelease $State $EarlierReleases[$folder]) { return $folder } }
-    $kept=@($EarlierReleases.Keys | ForEach-Object { "$TrialRoot\$_" } | Where-Object { Test-Path -LiteralPath $_ })
-    $note=$kept | ForEach-Object { Get-ChildItem -File -Force -LiteralPath $_ } | Where-Object { $_.Name -like 'replaced-*' } | Sort-Object Name | Select-Object -Last 1
+    $note=Get-ReplacedNote
     if ($note) { return $note.Directory.Name }
     foreach ($folder in $EarlierReleases.Keys) {
         $release=$EarlierReleases[$folder]
@@ -117,7 +123,9 @@ function Update-StandingRelease([string[]]$Ids,$Config,[switch]$Back) {
             [IO.File]::Move($part,$kept)
         }
         $kept=Read-KeptFiles $acl $folder $release
-        New-ReaderFile "$folder\replaced-$([DateTime]::UtcNow.ToString('yyyyMMddHHmmssfff'))" $acl ([byte[]]@(1))
+        $last=Get-ReplacedNote
+        $number=if ($last) { [int]$last.Name.Substring(9) + 1 } else { 1 }
+        New-ReaderFile "$folder\replaced-$($number.ToString('D6'))" $acl ([byte[]]@(1))
     }
     # Either direction stops at a stop. The one thing still done then is to leave a whole release instead of a mixture.
     try { Switch-StandingFiles $acl $want $bytes $folder { Assert-KeyStep $Ids } }

@@ -520,6 +520,8 @@ foreach ($set in 'earlier-release','earlier-release-grok','earlier-release') {
     Assert-True ((Get-Release) -ceq $from) "a finished update goes back to $set too"
 }
 $null=Invoke-Service Update
+$notes=@(Get-ChildItem "$root\earlier-release*\replaced-*" | Sort-Object Name)
+Assert-True ($notes.Count -gt 6 -and $notes[0].Name -ceq 'replaced-000001' -and $notes[-1].Name -ceq "replaced-$($notes.Count.ToString('D6'))") 'every update is numbered in order, whatever the clock says'
 
 Remove-Item -Recurse -LiteralPath "$root\earlier-release","$root\earlier-release-grok" # So that Undo can be compared with the start.
 
@@ -579,6 +581,16 @@ Assert-True ($said -match 'https://accounts\.google\.com/' -and $said -notmatch 
 # Again, with the locked copy already there and a login that a cut-off sign-in left.
 $null=New-Item -ItemType Directory "$root\standing\antigravity\sign-in-cut"
 [IO.File]::WriteAllText("$root\standing\antigravity\sign-in-cut\login",'synthetic')
+$null=Invoke-Service AntigravitySignIn -Typed '4/made-up-code'
+# Cut off just before the new login goes into place: the earlier one still works, and the next start clears the new one.
+$kept="$([IO.File]::ReadAllText($agyLogin)) $((Get-Acl -LiteralPath $agyLogin).Sddl)"
+$main=[IO.File]::ReadAllText($service)
+$cut=$main.Replace('        if (Test-Path -LiteralPath $file) { [IO.File]::Replace(','        [Environment]::Exit(9); if (Test-Path -LiteralPath $file) { [IO.File]::Replace(')
+Assert-True ($cut -cne $main) 'the cut was placed'
+[IO.File]::WriteAllText($service,$cut)
+$null=Invoke-Service AntigravitySignIn -Fails -Typed '4/made-up-code'
+[IO.File]::WriteAllText($service,$main)
+Assert-True ("$([IO.File]::ReadAllText($agyLogin)) $((Get-Acl -LiteralPath $agyLogin).Sddl)" -ceq $kept -and (Test-Path "$root\standing\antigravity\sign-in-new\antigravity-oauth-token-unified")) 'a cut-off sign-in left the earlier login ready to use'
 $null=Invoke-Service AntigravitySignIn -Typed '4/made-up-code'
 Assert-True (!(Test-Path "$env:USERPROFILE\.gemini") -and "$(& cmdkey.exe /list)" -notmatch 'antigravity|gemini') "nothing went into the owner's own folder or credential store"
 Assert-True ("$((Get-ChildItem "$root\standing\antigravity").Name)" -ceq 'agy.exe antigravity-oauth-token-unified' -and !(Test-Path "$profilePath\AppData\Local\antigravity")) "the sign-in left nothing else behind, and nothing in the account's own profile"
