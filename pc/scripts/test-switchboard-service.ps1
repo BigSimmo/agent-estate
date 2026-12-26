@@ -100,6 +100,15 @@ if (existsSync(agyLogin)) {
   })
   child.stdin.end('Synthetic question?')
 }
+const claude = 'C:\\Program Files\\SwitchboardTrial\\standing\\claude\\claude.exe'
+const claudeLogin = claude.replace('claude.exe', 'claude-login')
+if (existsSync(claudeLogin)) {
+  const began = Date.now()
+  const child = execFile(process.execPath, ['C:\\Program Files\\SwitchboardTrial\\release1\\vm\\switchboard\\claude-answer.mjs', claude, local + '\\claude-answers'], { timeout: 60_000 }, (error, stdout) => {
+    facts.claude = { code: error?.code ?? 0, stdout, ms: Date.now() - began, left: readdirSync(local + '\\claude-answers\\runs'), change: attempt(() => writeFileSync(claude, 'changed')), beside: attempt(() => writeFileSync(claude + '.dll', 'changed')), login: attempt(() => writeFileSync(claudeLogin, 'changed')) }
+  })
+  child.stdin.end('Synthetic question?')
+}
 const file = local + '\\switchboard\\seen.json'
 const report = () => {
   try {
@@ -162,9 +171,9 @@ foreach ($name in 'isolation','store','owner','release','trial-tasks','desktop-t
     $file="switchboard-$name.ps1"
     $text=[regex]::Replace($text,"'$file'='[0-9A-F]{64}'","'$file'='$((Get-FileHash -LiteralPath "$work\pc\scripts\$file").Hash)'")
 }
-# The files that an update changes, as two made-up earlier releases. Neither has the Antigravity files.
-$added='agy-answer.mjs','agy-signin.mjs'
-$earlierSets=[ordered]@{'earlier-release-grok'=@('agents.mjs','pc-line.mjs');'earlier-release'=@('agents.mjs','hermes-answer.py','hermes-signin.mjs','pc-line.mjs')}
+# The files that an update changes, as three made-up earlier releases. Only the newest has the Antigravity files, and none has Claude's.
+$added='agy-answer.mjs','agy-signin.mjs','claude-answer.mjs','claude-signin.mjs'
+$earlierSets=[ordered]@{'earlier-release-antigravity'=@('agents.mjs','pc-line.mjs');'earlier-release-grok'=@('agents.mjs','pc-line.mjs');'earlier-release'=@('agents.mjs','hermes-answer.py','hermes-signin.mjs','pc-line.mjs')}
 $text2=[IO.File]::ReadAllText("$work\pc\scripts\switchboard-update.ps1")
 $start=0
 foreach ($set in $earlierSets.Keys) {
@@ -428,7 +437,7 @@ function Get-Release { (Get-ChildItem -Recurse -File "$root\release1" | ForEach-
 $wanted=Get-Release
 function Set-Earlier([string]$Set) {
     foreach ($file in Get-ChildItem "$work\$Set") { [IO.File]::WriteAllText("$release\$($file.Name)",[IO.File]::ReadAllText($file.FullName)) }
-    foreach ($leaf in $added) { if (Test-Path "$release\$leaf") { Remove-Item -LiteralPath "$release\$leaf" } }
+    foreach ($leaf in $added) { if ($Set -ceq 'earlier-release-antigravity' -and $leaf -like 'agy-*') { continue }; if (Test-Path "$release\$leaf") { Remove-Item -LiteralPath "$release\$leaf" } }
 }
 Set-Earlier 'earlier-release'
 $first=Get-Release
@@ -475,7 +484,7 @@ Use-Library $bad
 Assert-True (Test-Said (Invoke-Service RestoreUpdate -Fails) 'The earlier files are in place') 'a stop while going back is reported'
 Remove-Item -LiteralPath "$hermes\ESTOP"
 Assert-True ((Get-Release) -ceq $first) 'and still leaves one whole release'
-$count='$script:swaps++; if ($Check -and $script:swaps -eq 6)'
+$count='$script:swaps++; if ($Check -and $script:swaps -eq 8)'
 Use-Library ($bad.Replace('if ($Check) { [IO.File]::WriteAllText',"$count { [IO.File]::WriteAllText"))
 Assert-True (Test-Said (Invoke-Service Update -Fails) 'The new files are in place') 'a stop during the last swap is reported'
 Remove-Item -LiteralPath "$hermes\ESTOP"
@@ -504,6 +513,14 @@ $null=Invoke-Service RestoreUpdate
 Assert-True ((Get-Release) -ceq $second) 'and goes back to the same one'
 $null=Invoke-Service Update
 Assert-True ((Get-Release) -ceq $wanted) 'and forward again'
+Set-Earlier 'earlier-release-antigravity'
+$third=Get-Release
+Assert-True ($third -cne $second -and $third -cne $wanted) 'the newest earlier release is in place'
+$null=Invoke-Service Update
+Assert-True ((Get-Release) -ceq $wanted) 'the update works from the newest one'
+$null=Invoke-Service RestoreUpdate
+Assert-True ((Get-Release) -ceq $third) 'and goes back to it'
+$null=Invoke-Service Update
 
 # Both kept releases are here now. A swap that is cut off goes back to the one it started from, whichever came first.
 foreach ($set in 'earlier-release','earlier-release-grok','earlier-release') {
@@ -523,7 +540,7 @@ $null=Invoke-Service Update
 $notes=@(Get-ChildItem "$root\earlier-release*\replaced-*" | Sort-Object Name)
 Assert-True ($notes.Count -gt 6 -and $notes[0].Name -ceq 'replaced-000001' -and $notes[-1].Name -ceq "replaced-$($notes.Count.ToString('D6'))") 'every update is numbered in order, whatever the clock says'
 
-Remove-Item -Recurse -LiteralPath "$root\earlier-release","$root\earlier-release-grok" # So that Undo can be compared with the start.
+Remove-Item -Recurse -LiteralPath "$root\earlier-release","$root\earlier-release-grok","$root\earlier-release-antigravity" # So that Undo can be compared with the start.
 
 Step 'Its own Grok login, from a made-up xAI'
 [IO.File]::WriteAllText("$work\xai.mjs",@'
@@ -563,7 +580,7 @@ Step 'Its own Antigravity login, with the real program and a made-up Google'
 $agy="$work\agy.exe"
 $null=& curl.exe --silent --show-error --fail --retry 3 --output $agy 'https://storage.googleapis.com/antigravity-public/antigravity-cli/1.6.4-4620199824064512/windows-x64/cli_windows_x64.exe'
 Assert-True (!$LASTEXITCODE -and (Get-AuthenticodeSignature $agy).Status -eq 'Valid') 'the Antigravity program was downloaded'
-$names='oauth2.googleapis.com','www.googleapis.com','daily-cloudcode-pa.googleapis.com','cloudcode-pa.googleapis.com','businessaicode.googleapis.com','play.googleapis.com'
+$names='oauth2.googleapis.com','www.googleapis.com','daily-cloudcode-pa.googleapis.com','cloudcode-pa.googleapis.com','businessaicode.googleapis.com','play.googleapis.com','api.anthropic.com'
 $certificate=New-SelfSignedCertificate -DnsName $names -CertStoreLocation Cert:\LocalMachine\My
 $phrase=[guid]::NewGuid().ToString('N')
 $null=Export-PfxCertificate -Cert $certificate -FilePath "$work\google.pfx" -Password (ConvertTo-SecureString $phrase -AsPlainText -Force) -CryptoAlgorithmOption AES256_SHA256
@@ -598,6 +615,30 @@ Assert-SessionReleaseObject $agyLogin (New-TrialAcl $account)
 $acl=Get-Acl -LiteralPath $agyLogin
 $who=@($acl.GetAccessRules($true,$true,[Security.Principal.SecurityIdentifier]) | ForEach-Object { $_.IdentityReference.Value } | Sort-Object -Unique)
 Assert-True ($acl.GetOwner([Security.Principal.SecurityIdentifier]).Value -eq 'S-1-5-32-544' -and $account -in $who -and !@($who | Where-Object { $_ -notin 'S-1-5-18','S-1-5-32-544',$account }).Count) "only this account and Windows' administrators can open the Antigravity login"
+
+Step 'Its own Claude login, with the real program'
+$claude="$work\claude.exe"
+$null=& curl.exe --silent --show-error --fail --retry 3 --output $claude 'https://storage.googleapis.com/claude-code-dist-86c565f3-f756-42ad-8dfa-d59b1c096819/claude-code-releases/2.1.358/win32-x64/claude.exe'
+Assert-True (!$LASTEXITCODE -and (Get-AuthenticodeSignature $claude).Status -eq 'Valid') 'the Claude program was downloaded'
+$claudeLogin="$root\standing\claude\claude-login"
+Assert-True (Test-Said (Invoke-Service ClaudeSignIn -Fails) 'Give the Claude program to copy') 'the program is needed the first time'
+Assert-True (Test-Said (Invoke-Service ClaudeSignIn -Fails -More '-Program',$agy) 'not the tested version of Claude') 'another program is refused'
+# The program's own sign-in needs a person and a real plan, so a harmless program stands in for it here. The real one answers below.
+$realPin='3AA9DA6362BA934B2FD096415918AAB8281AA8C9D0FD03341477DE9FBFAF5454'
+Assert-True ($main.Contains($realPin)) 'the pin was found'
+[IO.File]::WriteAllText($service,$main.Replace($realPin,$harmless))
+$token='sk-ant-oat01-'+'synthetic-'*10
+$null=Invoke-Service ClaudeSignIn -Fails -Typed 'sk-ant-api03-synthetic' -More '-Program',"$work\harmless.exe"
+Assert-True (!(Test-Path -LiteralPath $claudeLogin)) 'an API key is refused'
+$said=Invoke-Service ClaudeSignIn -Typed $token
+$said+=Invoke-Service ClaudeSignIn -Typed $token
+Assert-True ($said -match 'Claude is signed in' -and $said -notmatch 'synthetic-' -and [IO.File]::ReadAllText($claudeLogin) -ceq $token) 'signed in twice, and the login was not shown'
+[IO.File]::WriteAllText($service,$main)
+Remove-Item -LiteralPath "$root\standing\claude\claude.exe"
+# Now the real program, copied by the same step that ClaudeSignIn uses.
+& { . "$work\pc\scripts\switchboard-standing.ps1"; . $service; Add-StandingProgram 'Claude' $claude $account }
+Assert-True ("$((Get-ChildItem "$root\standing\claude").Name)" -ceq 'claude-login claude.exe') 'the sign-in left nothing else behind'
+Assert-SessionReleaseObject $claudeLogin (New-TrialAcl $account)
 
 Step 'A code typed into a real window is never shown there'
 [IO.File]::WriteAllText("$work\console-program.mjs",@'
@@ -713,6 +754,17 @@ Assert-True ($run.code -eq 0 -and ($run.stdout | ConvertFrom-Json).text -ceq 'Sy
 Assert-True ($asked.Count -eq 1 -and "$($asked[0].tools)" -ceq 'manage_task' -and $asked[0].model -ceq 'gemini-4-neon-medium') 'one question, with no tool that can act'
 Assert-True (($asked[0].contents | ConvertTo-Json -Depth 9) -match 'Synthetic question\?' -and ($asked[0] | ConvertTo-Json -Depth 9) -notmatch 'switchboard-test|joshs|Synthetic answer') 'and Google got the question, and nothing of the owner''s'
 Assert-True ($run.change -in 'EPERM','EACCES' -and $run.beside -in 'EPERM','EACCES' -and $run.login -in 'EPERM','EACCES') 'it cannot change the program that it runs, or its login'
+Step 'The real Claude answers as this account'
+Wait-Until { (Get-Seen).claude } 'Claude finished' 90
+$run=(Get-Seen).claude
+Step ($run | ConvertTo-Json -Compress)
+$asked=@(Get-Content -LiteralPath "$work\google.log" | ForEach-Object { $_ | ConvertFrom-Json } | Where-Object { $_.host -ceq 'api.anthropic.com' })
+Step ($asked | ConvertTo-Json -Depth 9 -Compress)
+Assert-True ($run.code -eq 0 -and ($run.stdout | ConvertFrom-Json).text -ceq 'Synthetic answer.' -and !"$($run.left)") 'it answered on its own login and left nothing behind'
+$asks=@($asked | Where-Object { $_.model })
+Assert-True ($asks.Count -eq 1 -and !@($asks[0].tools).Count -and $asks[0].model -ceq 'claude-sonnet-5-6' -and $asks[0].plan) 'one question, on the plan, with no tool at all'
+Assert-True (($asks[0].contents | ConvertTo-Json -Depth 9) -match 'Synthetic question\?' -and ($asks[0] | ConvertTo-Json -Depth 9) -notmatch 'switchboard-test|joshs') 'and nothing of the owner''s was sent'
+Assert-True ($run.change -in 'EPERM','EACCES' -and $run.beside -in 'EPERM','EACCES' -and $run.login -in 'EPERM','EACCES') 'it cannot change the program that it runs, or its login'
 Stop-Process -Id $google.Id -Force
 
 Step 'Stop still ends everything when one file has been changed and another is missing'
@@ -735,7 +787,7 @@ Invoke-Service Start | Write-Host
 $undone=Invoke-Service Undo
 Write-Host $undone
 Assert-True ($undone -match "openclaw devices remove $id") 'undo names the login that is left to cancel'
-Assert-True ($undone -match 'its own Grok login' -and $undone -match 'its own Antigravity login') 'and the Grok and Antigravity ones'
+Assert-True ($undone -match 'its own Grok login' -and $undone -match 'its own Antigravity login' -and $undone -match 'its own Claude login') 'and the Grok, Antigravity and Claude ones'
 $after=(Get-ChildItem -Recurse $root | ForEach-Object { "$($_.FullName) $((Get-Acl -LiteralPath $_.FullName).Sddl)" }) -join "`n"
 Assert-True ($after -ceq $before) 'the earlier release is back exactly as it was'
 Assert-True (!(Get-LocalUser SwitchboardHost).Enabled) 'the account is disabled'
@@ -749,4 +801,4 @@ $null=Invoke-Service Install -Fails # The next rules need a new version of this 
 Copy-Item -Force "$work\rules-now\*" $live
 Invoke-Service Install | Write-Host
 Invoke-Service Undo | Write-Host
-'PASS real account, scheduled tasks, stop files, restart, holds, stop and undo on Windows. The Switchboard programs were harmless ones, and Hermes and Antigravity were real with made-up logins.'
+'PASS real account, scheduled tasks, stop files, restart, holds, stop and undo on Windows. The Switchboard programs were harmless ones, and Hermes, Antigravity and Claude were real with made-up logins.'

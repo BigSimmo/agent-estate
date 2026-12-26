@@ -6,12 +6,13 @@
 # Update swaps in this version's changed answering files, and RestoreUpdate puts the earlier ones back. Both need answering off.
 # GrokSignIn gives the account its own Grok login, so Grok Bot answers on the owner's Grok plan. It needs answering off.
 # AntigravitySignIn puts a locked copy of the Antigravity program in place and gives the account its own Antigravity login.
-# Nothing here reads a key of the owner's, or deletes a file other than what a cut-off Antigravity sign-in left.
+# ClaudeSignIn does the same for the Claude program and the owner's Claude plan.
+# Nothing here reads a key of the owner's, or deletes a file other than what a cut-off sign-in left.
 [CmdletBinding()]
-param([ValidateSet('Preview','Install','Start','Stop','Undo','ClearHold','SignIn','Pair','NewKey','RestoreKey','Update','RestoreUpdate','GrokSignIn','AntigravitySignIn','Answer')][string]$ServiceAction='Preview',
+param([ValidateSet('Preview','Install','Start','Stop','Undo','ClearHold','SignIn','Pair','NewKey','RestoreKey','Update','RestoreUpdate','GrokSignIn','AntigravitySignIn','ClaudeSignIn','Answer')][string]$ServiceAction='Preview',
     # NewKey only: a new file for the key's fingerprint, which merge-verifiers.mjs needs.
     [string]$Record,
-    # AntigravitySignIn only: the Antigravity program to copy. Only the exact version below is accepted.
+    # AntigravitySignIn and ClaudeSignIn only: the program to copy. Only the exact versions below are accepted.
     [string]$Program)
 $ErrorActionPreference='Stop'
 $AccountName='SwitchboardHost'
@@ -21,7 +22,7 @@ $LibraryPins=[ordered]@{
     'switchboard-isolation.ps1'='4240943160D4833D86B6C359BDAEFA29376E28A659677C5F798ED87573F7BA6F'
     'switchboard-store.ps1'='2C4930E6399FC9B17C1D287AE385D49B25E7A7C563B9D4B0B13AE7961F04B84A'
     'switchboard-owner.ps1'='548B06129709A10F60AEC81ED5446E8D33574D47E25114C89477A4427A9B6FF1'
-    'switchboard-release.ps1'='F2981371BD17F0E361F504D3E6FC58EC1E18AB1F597888437AE605EE764FAA9F'
+    'switchboard-release.ps1'='C0E14BA3B9F24D5F4B9F0A418AB864185763779A6B1822CA1428E1FF0D4EB604'
     'switchboard-trial-tasks.ps1'='D1DAD0EDA9981A85F804459D4C12D3704260D44EDB268E28EBD22EC122AFE898'
     'switchboard-desktop-trial.ps1'='D0FEEEF3C88B25AE8D049A03C76E7CBF93EFBC0847BF02678C631D0478F086FC'
     'switchboard-standing.ps1'='649B8F03ACFC405E57542C5F498038FF9E5722B1D41A0D37AFA8B8E7F7B53161'
@@ -32,7 +33,7 @@ $KeyPins=[ordered]@{
     # BEGIN KEY PINS
     'switchboard-provision.ps1'='B3E83D1588E844B2DF930508B01EDD4D2D05A10FFFC774CAE89C1A1743C79880'
     'switchboard-key.ps1'='8F42FE78C2E2FE8EB32E444B41EEEEBE2C820B05A5EAB552C8A6A93AF7E6FB4C'
-    'switchboard-update.ps1'='07F37FB45EBC871F99417E1AD47F6139B72E293E6AE862ECC5EF39CF8B1C620E'
+    'switchboard-update.ps1'='334145C5D4C1112072212795A89EAFBC1BBF4A75A30D0628955A840A0D107954'
     # END KEY PINS
 }
 $OpPin='09626037AF4AAA71703185447E111DC69761AA863E52EAAFC3E0B6238F9FD1F0'
@@ -50,9 +51,9 @@ $laterPins=@{
 }
 $SourcePins=[ordered]@{
     # BEGIN SOURCE PINS
-    'release1\vm\switchboard\agents.mjs'='B3DCB4234439CD7036E81E7C63B73892D0DFE359D62033F0EA8197FDD2223555'
+    'release1\vm\switchboard\agents.mjs'='58FF7C63CD8743223E671A9BEFCEEAC84339EFFFFB1CE580C462C4472A945A0C'
     'release1\vm\switchboard\pc-session.mjs'='06BA1F6A1A3B12BC9C077531A12A174FE482DBD0AF3AC777D8D31EDD2FA8ABD2'
-    'release1\vm\switchboard\pc-line.mjs'='17738343CA9AEBECE08398F535AC0784074581115406E4172A022DC88B686624'
+    'release1\vm\switchboard\pc-line.mjs'='9EFE4E462837CEEEB3694A5C214A40FC57C54BFEE41F8BBB37E42CA83BFC8FBB'
     'release1\vm\switchboard\pc-pipe.mjs'='907C0468DB4CEF33B60D93077FA9561548E79BE98ED998072B94CF8F0D0F1A24'
     'release1\vm\switchboard\host.mjs'='7861778A25055A70B87EF5C7B42FF040EE4E00CCEA47E1ECD92D4B5A6666AC55'
     'release1\vm\switchboard\openclaw-answer.mjs'='CC18494C9C63D892137AC062635ABCDB0418D97492040A19CDDAD44C6C0610D0'
@@ -70,15 +71,22 @@ $SourcePins=[ordered]@{
     'release1\vm\switchboard\hermes-signin.mjs'='999E43F6E8D62114E244209E9FB4D04F6DB3AFE1DC1C2E28D582042EA1810BDE'
     'release1\vm\switchboard\agy-answer.mjs'='07562BC88F6E1A9BA3D96C3C71D9753524552329645EE0DEC36CA2AEF92F2705'
     'release1\vm\switchboard\agy-signin.mjs'='CBFB57CFE168DE9906A0C91D25C8EBA8F9E02A76B4CEDCC11084721869DA1CC7'
+    'release1\vm\switchboard\claude-answer.mjs'='8D2CF61AB0E35C7FECF073C49505378FBC50B7195CF526E4863CB105E469769A'
+    'release1\vm\switchboard\claude-signin.mjs'='1D58C52C2B203F25A6573306BC8F778906D2F876053205B0D60EAD2A7AEECCAB'
     # END SOURCE PINS
 }
 $ProgramPins=@{
     'SwitchboardSession.exe'='0C5B184F0C2A47A319F05E493B164C9356D22542E65B3B2442ECBF5D2C82DD8C'
     'SwitchboardSend.exe'='AADC85DDC2F37B5BC0A7E533E4B65D00E10A5C741E79E144364B566A5FF01E07'
 }
-# Antigravity 1.6.4 for Windows, signed by Google. Its no-tools setting was tested in this version only.
-$AgyPin='A96005A611213C9136A0D54C3B842076C2EE93EE7FD40455E24BD84DA1203018'
-$AgyLogin='antigravity-oauth-token-unified'
+# Antigravity 1.6.4, signed by Google, and Claude Code 2.1.358, signed by Anthropic, both for Windows. Their no-tools
+# settings were tested in these versions only.
+$StandingPrograms=[ordered]@{
+    Antigravity=@{Folder='antigravity';File='agy.exe';Login='antigravity-oauth-token-unified';SignIn='agy-signin.mjs'
+        Pin='A96005A611213C9136A0D54C3B842076C2EE93EE7FD40455E24BD84DA1203018'}
+    Claude=@{Folder='claude';File='claude.exe';Login='claude-login';SignIn='claude-signin.mjs'
+        Pin='3AA9DA6362BA934B2FD096415918AAB8281AA8C9D0FD03341477DE9FBFAF5454'}
+}
 $NodePin='3602F2BB1A10F2CBAB4C36886218A33C1AB3DB87290E73B033C46C77147D0237'
 $RulesRoot='C:\Users\joshs\ai-rules'
 $StandingTasks='Estate_Switchboard_Reader_Host','Estate_Switchboard_Standing_Host' # The relay first.
@@ -339,54 +347,59 @@ function Assert-StandingHermes([string]$Sid) {
 }
 
 # The copy is locked, so neither the owner's updates nor another program can change what this service runs.
-function Add-StandingAntigravity([string]$Source,[string]$Sid) {
-    $folder="$StandingRoot\antigravity"
-    $target="$folder\agy.exe"
+function Add-StandingProgram([string]$Name,[string]$Source,[string]$Sid) {
+    $part=$StandingPrograms[$Name]
+    $folder="$StandingRoot\$($part.Folder)"
+    $target="$folder\$($part.File)"
     $acl=New-TrialAcl $Sid
     if (!(Test-Path -LiteralPath $folder)) { New-StandingFolder $folder (New-TrialAcl $Sid -Directory) }
     Assert-SessionReleaseObject $folder (New-TrialAcl $Sid -Directory) -Directory
     if (!(Test-Path -LiteralPath $target)) {
-        if (!$Source) { throw 'Give the Antigravity program to copy: -Program <file>' }
+        if (!$Source) { throw "Give the $Name program to copy: -Program <file>" }
         $from=[IO.File]::Open($ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Source),'Open','Read','Read')
         try {
-            if ((Get-FileHash -InputStream $from).Hash -cne $AgyPin) { throw 'That is not the tested version of Antigravity' }
+            if ((Get-FileHash -InputStream $from).Hash -cne $part.Pin) { throw "That is not the tested version of $Name" }
             $from.Position=0
-            $part="$target.part-$([DateTime]::UtcNow.ToString('yyyyMMddHHmmssfff'))"
-            $to=[IO.FileStream]::new($part,[IO.FileMode]::CreateNew,[Security.AccessControl.FileSystemRights]::Write,[IO.FileShare]::None,1MB,[IO.FileOptions]::None,$acl)
+            $copy="$target.part-$([DateTime]::UtcNow.ToString('yyyyMMddHHmmssfff'))"
+            $to=[IO.FileStream]::new($copy,[IO.FileMode]::CreateNew,[Security.AccessControl.FileSystemRights]::Write,[IO.FileShare]::None,1MB,[IO.FileOptions]::None,$acl)
             try { $from.CopyTo($to,1MB) } finally { $to.Dispose() }
         } finally { $from.Dispose() }
         # It gets its real name only once it is whole.
-        Assert-SessionReleaseObject $part $acl $AgyPin
-        [IO.File]::Move($part,$target)
+        Assert-SessionReleaseObject $copy $acl $part.Pin
+        [IO.File]::Move($copy,$target)
     }
-    Assert-SessionReleaseObject $target $acl $AgyPin
-    $target
+    Assert-SessionReleaseObject $target $acl $part.Pin
 }
 
 # A sign-in that was cut off can leave a login in its own folder, which only administrators can open.
-function Clear-AntigravitySignIn {
-    if (!(Test-Path -LiteralPath "$StandingRoot\antigravity")) { return }
-    Get-ChildItem -Directory -Force -LiteralPath "$StandingRoot\antigravity" | Where-Object { $_.Name -like 'sign-in-*' } | Remove-Item -Recurse -Force -ErrorAction Stop
+function Clear-StandingSignIn {
+    foreach ($part in $StandingPrograms.Values) {
+        $folder="$StandingRoot\$($part.Folder)"
+        if (!(Test-Path -LiteralPath $folder)) { continue }
+        Get-ChildItem -Directory -Force -LiteralPath $folder | Where-Object { $_.Name -like 'sign-in-*' } | Remove-Item -Recurse -Force -ErrorAction Stop
+    }
 }
 
 # The login sits beside the locked program, where only administrators can write and only this account can also read.
 # Nothing is written into the account's own profile, where it could redirect a folder.
-function Add-StandingAntigravityLogin([string]$Copy,[string]$Sid) {
+function Add-StandingProgramLogin([string]$Name,[string]$Sid) {
+    $part=$StandingPrograms[$Name]
+    $folder="$StandingRoot\$($part.Folder)"
     Assert-LoginRelease $Sid
-    $file="$(Split-Path $Copy)\$AgyLogin"
+    $file="$folder\$($part.Login)"
     $acl=New-TrialAcl $Sid
-    Clear-AntigravitySignIn
+    Clear-StandingSignIn
     try {
-        $made="$(Split-Path $Copy)\sign-in-new"
-        New-StandingFolder $made (New-TrialAcl 'S-1-5-18' -Directory)
-        & $ProbeNode --no-addons "$TrialRoot\release1\vm\switchboard\agy-signin.mjs" "$made\$AgyLogin" $Copy
+        $made="$folder\sign-in-new\$($part.Login)"
+        New-StandingFolder "$folder\sign-in-new" (New-TrialAcl 'S-1-5-18' -Directory)
+        & $ProbeNode --no-addons "$TrialRoot\release1\vm\switchboard\$($part.SignIn)" $made "$folder\$($part.File)"
         if ($LASTEXITCODE) { throw 'No login was made' }
-        [IO.File]::SetAccessControl("$made\$AgyLogin",$acl)
-        Assert-SessionReleaseObject "$made\$AgyLogin" $acl
+        [IO.File]::SetAccessControl($made,$acl)
+        Assert-SessionReleaseObject $made $acl
         # One step, and only once it is ready to use, so an earlier login works until then.
-        if (Test-Path -LiteralPath $file) { [IO.File]::Replace("$made\$AgyLogin",$file,[NullString]::Value) } else { [IO.File]::Move("$made\$AgyLogin",$file) }
+        if (Test-Path -LiteralPath $file) { [IO.File]::Replace($made,$file,[NullString]::Value) } else { [IO.File]::Move($made,$file) }
         Assert-SessionReleaseObject $file $acl
-    } finally { Clear-AntigravitySignIn }
+    } finally { Clear-StandingSignIn }
 }
 
 function Assert-LoginRelease([string]$Sid) {
@@ -416,7 +429,8 @@ function Get-StandingLoginNotes([string]$Sid) {
     $local="$(Get-StandingProfile $Sid)\AppData\Local"
     if (Test-Path -LiteralPath "$local\hermes\auth.json") { 'Hermes: this service has its own ChatGPT login. To cancel it, sign that device out in ChatGPT''s security settings.' }
     if (Test-Path -LiteralPath "$local\hermes-grok\auth.json") { 'Grok: this service has its own Grok login. To cancel it, remove Hermes or Grok CLI from the connected apps in your xAI account.' }
-    if (Test-Path -LiteralPath "$StandingRoot\antigravity\$AgyLogin") { 'Antigravity: this service has its own Antigravity login. To cancel it, remove Antigravity from the connected apps in your Google account. That may also sign out your own Antigravity.' }
+    if (Test-Path -LiteralPath "$StandingRoot\claude\claude-login") { 'Claude: this service has its own Claude login, which lasts a year. To cancel it, remove it under Claude Code in your Claude account settings.' }
+    if (Test-Path -LiteralPath "$StandingRoot\antigravity\antigravity-oauth-token-unified") { 'Antigravity: this service has its own Antigravity login. To cancel it, remove Antigravity from the connected apps in your Google account. That may also sign out your own Antigravity.' }
     if (Test-Path -LiteralPath "$local\switchboard\openclaw-device.json") {
         "OpenClaw: to cancel this service's login, run this at the gateway: openclaw devices remove $(([IO.File]::ReadAllText("$local\switchboard\openclaw-device.json") | ConvertFrom-Json).id)"
     }
@@ -472,7 +486,10 @@ function Assert-StandingRelease([string[]]$Ids,$Config) {
     }
     Assert-SessionReleaseObject "$TrialRoot\SwitchboardSession.exe" (New-SessionReleaseAcl @($Ids[0],$Config.account)) $ProgramPins['SwitchboardSession.exe']
     Assert-StandingHermes $Config.account
-    if (Test-Path -LiteralPath "$StandingRoot\antigravity\agy.exe") { Assert-SessionReleaseObject "$StandingRoot\antigravity\agy.exe" (New-TrialAcl $Config.account) $AgyPin }
+    foreach ($part in $StandingPrograms.Values) {
+        $file="$StandingRoot\$($part.Folder)\$($part.File)"
+        if (Test-Path -LiteralPath $file) { Assert-SessionReleaseObject $file (New-TrialAcl $Config.account) $part.Pin }
+    }
 }
 
 function Install-StandingService([string[]]$Ids,[string]$OwnerSid) {
@@ -581,6 +598,7 @@ if ($ServiceAction -eq 'Preview') {
     'Update: with answering off, swaps in the answering files that changed. RestoreUpdate puts the earlier ones back.'
     'GrokSignIn: with answering off, gives the account its own Grok login, for Grok Bot''s answers on your Grok plan. It needs no key.'
     'AntigravitySignIn: copies the Antigravity program to a locked folder and gives the account its own Antigravity login. It needs no key.'
+    'ClaudeSignIn: copies the Claude program to a locked folder and gives the account its own year-long login to your Claude plan. It needs no key.'
     'ClearHold: with answering off, sets aside the record of an answer whose end the gateway cannot confirm.'
     return
 }
@@ -631,7 +649,7 @@ try {
     elseif ($ServiceAction -eq 'Start') {
         $config=Read-StandingConfig
         Assert-StandingRelease $ids $config
-        Clear-AntigravitySignIn
+        Clear-StandingSignIn
         Use-LaterRules
         Start-StandingService $ids $config $me
         'Everyday answering is on.'
@@ -667,10 +685,12 @@ try {
     elseif ($ServiceAction -eq 'ClearHold') { Clear-StandingHold }
     elseif ($ServiceAction -eq 'SignIn') { Add-StandingLogin 'hermes-signin.mjs' 'hermes\auth.json'; 'Hermes is signed in for this account.' }
     elseif ($ServiceAction -eq 'GrokSignIn') { Assert-StandingHermesIdle; Add-StandingLogin 'hermes-signin.mjs' 'hermes-grok\auth.json' -More 'grok'; 'Grok is signed in for this account.' }
-    elseif ($ServiceAction -eq 'AntigravitySignIn') {
+    elseif ($ServiceAction -in 'AntigravitySignIn','ClaudeSignIn') {
+        $name=$ServiceAction -replace 'SignIn$'
         $account=(Read-StandingConfig).account
-        Add-StandingAntigravityLogin (Add-StandingAntigravity $Program $account) $account
-        'Antigravity is signed in for this account.'
+        Add-StandingProgram $name $Program $account
+        Add-StandingProgramLogin $name $account
+        "$name is signed in for this account."
     }
     elseif ($ServiceAction -eq 'Pair') {
         # From "openclaw qr --limited --setup-code-only" at the gateway. It works once, for ten minutes.

@@ -2,6 +2,17 @@
 # keeps the earlier ones, so an update needs no new install, sign-in or pairing. Runs with everyday answering off.
 # Each earlier release that this version can be put over, newest first, and the folder that keeps its files. '' means no such file.
 $EarlierReleases=[ordered]@{
+    # Antigravity on its own plan (7f0b8a45), 26 December 2026.
+    'earlier-release-antigravity'=@{
+        'release1\vm\switchboard\agents.mjs'='B3DCB4234439CD7036E81E7C63B73892D0DFE359D62033F0EA8197FDD2223555'
+        'release1\vm\switchboard\hermes-answer.py'='E72935325A9ABFE19EAF3E7D350D4FFE7EDEDF605A8DEAF500296BFE6AB21A53'
+        'release1\vm\switchboard\hermes-signin.mjs'='999E43F6E8D62114E244209E9FB4D04F6DB3AFE1DC1C2E28D582042EA1810BDE'
+        'release1\vm\switchboard\pc-line.mjs'='17738343CA9AEBECE08398F535AC0784074581115406E4172A022DC88B686624'
+        'release1\vm\switchboard\agy-answer.mjs'='07562BC88F6E1A9BA3D96C3C71D9753524552329645EE0DEC36CA2AEF92F2705'
+        'release1\vm\switchboard\agy-signin.mjs'='CBFB57CFE168DE9906A0C91D25C8EBA8F9E02A76B4CEDCC11084721869DA1CC7'
+        'release1\vm\switchboard\claude-answer.mjs'=''
+        'release1\vm\switchboard\claude-signin.mjs'=''
+    }
     # Grok on its own plan (499f0e47), 26 December 2026.
     'earlier-release-grok'=@{
         'release1\vm\switchboard\agents.mjs'='F102084F8ABE4E3B0A7F549F8F9ED048BA588FDFB4C05BEB83C43D037241BD27'
@@ -10,6 +21,8 @@ $EarlierReleases=[ordered]@{
         'release1\vm\switchboard\pc-line.mjs'='25959AA4F1D0717E648012BC50FB4A108B15868939149B8CA7C622F0F0221595'
         'release1\vm\switchboard\agy-answer.mjs'=''
         'release1\vm\switchboard\agy-signin.mjs'=''
+        'release1\vm\switchboard\claude-answer.mjs'=''
+        'release1\vm\switchboard\claude-signin.mjs'=''
     }
     # The first everyday release (cc17dda5), 26 December 2026.
     'earlier-release'=@{
@@ -19,6 +32,8 @@ $EarlierReleases=[ordered]@{
         'release1\vm\switchboard\pc-line.mjs'='A0D5B7B3BC46C9348E3213AA067328CD1C8CAA75BFF6FC0B6B97ADB05DB1E443'
         'release1\vm\switchboard\agy-answer.mjs'=''
         'release1\vm\switchboard\agy-signin.mjs'=''
+        'release1\vm\switchboard\claude-answer.mjs'=''
+        'release1\vm\switchboard\claude-signin.mjs'=''
     }
 }
 $ChangedFiles=@($EarlierReleases['earlier-release'].Keys | Sort-Object)

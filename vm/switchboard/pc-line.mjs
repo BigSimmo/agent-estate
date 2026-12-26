@@ -105,9 +105,9 @@ export function createRecipes(source, launch = spawn, kill = spawnSync, reportCl
     ['antigravity', [path.join(env.ProgramFiles, 'nodejs/node.exe'),
       [fileURLToPath(new URL('./agy-answer.mjs', import.meta.url)),
         path.join(env.ProgramFiles, 'SwitchboardTrial/standing/antigravity/agy.exe'), path.join(env.LOCALAPPDATA, 'antigravity')]]],
-    ['anthropic', [path.join(env.ProgramFiles, 'nodejs/node.exe'),
-      [fileURLToPath(new URL('./api-answer.mjs', import.meta.url)), 'anthropic',
-        path.join(env.LOCALAPPDATA, 'switchboard/keys/anthropic.key'), path.join(env.LOCALAPPDATA, 'switchboard/spend')]]],
+    ['claude', [path.join(env.ProgramFiles, 'nodejs/node.exe'),
+      [fileURLToPath(new URL('./claude-answer.mjs', import.meta.url)),
+        path.join(env.ProgramFiles, 'SwitchboardTrial/standing/claude/claude.exe'), path.join(env.LOCALAPPDATA, 'claude-answers')]]],
   ])
   // The recipe set outlives a socket. A reconnect cannot clear unconfirmed cancellation.
   let cancelling = false
@@ -200,7 +200,7 @@ export function createRecipes(source, launch = spawn, kill = spawnSync, reportCl
       // 'close' also waits for every process that inherited stdout.
       child.once('close', () => { run.gone = true })
       // An answer that was cut off can't clear up after itself.
-      if (kind === 'antigravity') child.once('close', () => { try { clearRuns(recipe[1].at(-1), `${child.pid}-`) } catch {} })
+      if (kind === 'antigravity' || kind === 'claude') child.once('close', () => { try { clearRuns(recipe[1].at(-1), `${child.pid}-`) } catch {} })
       if (kind === 'openclaw') {
         child.on('message', message => {
           if (message === 'cancelled') { run.cancelled = true; run.remote = null }
@@ -343,7 +343,7 @@ export async function startPcLine(open, {
 } = {}) {
   const { runLine } = await import('./host.mjs')
   const recipes = createRecipes(process.env, undefined, undefined, reportCleanup, reportRecovered)
-  try { clearRuns(path.join(process.env.LOCALAPPDATA, 'antigravity')) } catch {} // From a host that was cut off.
+  for (const name of ['antigravity', 'claude-answers']) try { clearRuns(path.join(process.env.LOCALAPPDATA, name)) } catch {} // From a host that was cut off.
   const { estopStatus } = await import(new URL('protect-ward-flow.mjs', rules))
   const { checkAgentPause } = await import(new URL('hardstops.mjs', rules))
   // A stop refuses and ends runs, but keeps the line so that a release needs no restart.

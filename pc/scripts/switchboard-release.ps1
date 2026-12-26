@@ -16,7 +16,8 @@ function Get-SessionReleasePaths([hashtable]$Manifest) {
     # All but the first are only for everyday answering, which has its own logins.
     $optional = @('release1\guards\sender-paths.txt','release1\vm\switchboard\openclaw-line.mjs',
         'release1\vm\switchboard\openclaw-pair.mjs','release1\vm\switchboard\hermes-signin.mjs',
-        'release1\vm\switchboard\agy-answer.mjs','release1\vm\switchboard\agy-signin.mjs')
+        'release1\vm\switchboard\agy-answer.mjs','release1\vm\switchboard\agy-signin.mjs',
+        'release1\vm\switchboard\claude-answer.mjs','release1\vm\switchboard\claude-signin.mjs')
     foreach ($name in $required) {
         if ($name -cnotin $Manifest.Keys) { throw 'Incomplete release manifest' }
     }
