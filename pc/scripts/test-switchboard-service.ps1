@@ -91,6 +91,14 @@ execFile(copy + 'python\\python.exe', ['-I', '-B', '-X', 'utf8', 'C:\\switchboar
   'C:\\Program Files\\SwitchboardTrial\\release1\\vm\\switchboard\\hermes-answer.py'], { timeout: 90_000 }, (error, stdout, stderr) => {
   try { facts.hermesRun = JSON.parse(stdout) } catch { facts.hermesRun = { failed: String(error?.code), why: stderr.slice(-1500) } }
 })
+const own = local + '\\antigravity\\'
+if (existsSync(own + 'login')) {
+  const locked = 'C:\\Program Files\\SwitchboardTrial\\standing\\antigravity\\agy.exe'
+  const child = execFile(process.execPath, ['C:\\Program Files\\SwitchboardTrial\\release1\\vm\\switchboard\\agy-answer.mjs', locked, own.slice(0, -1)], { timeout: 60_000 }, (error, stdout) => {
+    facts.agy = { code: error?.code ?? 0, stdout, left: readdirSync(own), change: attempt(() => writeFileSync(locked, 'changed')), beside: attempt(() => writeFileSync(locked + '.dll', 'changed')) }
+  })
+  child.stdin.end('Synthetic question?')
+}
 const file = local + '\\switchboard\\seen.json'
 const report = () => {
   try {
@@ -153,13 +161,20 @@ foreach ($name in 'isolation','store','owner','release','trial-tasks','desktop-t
     $file="switchboard-$name.ps1"
     $text=[regex]::Replace($text,"'$file'='[0-9A-F]{64}'","'$file'='$((Get-FileHash -LiteralPath "$work\pc\scripts\$file").Hash)'")
 }
-# The four files that an update changes, as made-up earlier ones.
-$updated='agents.mjs','hermes-answer.py','hermes-signin.mjs','pc-line.mjs'
-$null=New-Item -ItemType Directory -Force "$work\earlier"
+# The files that an update changes, as two made-up earlier releases. Neither has the Antigravity files.
+$added='agy-answer.mjs','agy-signin.mjs'
+$earlierSets=[ordered]@{'earlier-release-grok'=@('agents.mjs','pc-line.mjs');'earlier-release'=@('agents.mjs','hermes-answer.py','hermes-signin.mjs','pc-line.mjs')}
 $text2=[IO.File]::ReadAllText("$work\pc\scripts\switchboard-update.ps1")
-foreach ($leaf in $updated) {
-    [IO.File]::WriteAllText("$work\earlier\$leaf",[IO.File]::ReadAllText("$work\vm\switchboard\$leaf") + "`n$(if ($leaf -like '*.py') { '#' } else { '//' }) earlier`n")
-    $text2=[regex]::Replace($text2,"'release1\\vm\\switchboard\\$leaf'='[0-9A-F]{64}'","'release1\vm\switchboard\$leaf'='$((Get-FileHash "$work\earlier\$leaf").Hash)'")
+$start=0
+foreach ($set in $earlierSets.Keys) {
+    $null=New-Item -ItemType Directory -Force "$work\$set"
+    $start=$text2.IndexOf("'$set'=@{",$start)
+    foreach ($leaf in 'agents.mjs','hermes-answer.py','hermes-signin.mjs','pc-line.mjs') {
+        $extra=if ($leaf -in $earlierSets[$set]) { "`n$(if ($leaf -like '*.py') { '#' } else { '//' }) $set`n" }
+        [IO.File]::WriteAllText("$work\$set\$leaf",[IO.File]::ReadAllText("$work\vm\switchboard\$leaf") + $extra)
+        $at=$text2.IndexOf("'release1\vm\switchboard\$leaf'='",$start) + "'release1\vm\switchboard\$leaf'='".Length
+        $text2=$text2.Remove($at,64).Insert($at,(Get-FileHash "$work\$set\$leaf").Hash)
+    }
 }
 [IO.File]::WriteAllText("$work\pc\scripts\switchboard-update.ps1",$text2)
 foreach ($file in 'switchboard-provision.ps1','switchboard-key.ps1','switchboard-update.ps1') {
@@ -410,7 +425,11 @@ Step 'New answering files over an earlier release, and back'
 $release="$root\release1\vm\switchboard"
 function Get-Release { (Get-ChildItem -Recurse -File "$root\release1" | ForEach-Object { "$($_.FullName) $((Get-FileHash -LiteralPath $_.FullName).Hash) $((Get-Acl -LiteralPath $_.FullName).Sddl)" }) -join "`n" }
 $wanted=Get-Release
-foreach ($leaf in $updated) { [IO.File]::WriteAllText("$release\$leaf",[IO.File]::ReadAllText("$work\earlier\$leaf")) }
+function Set-Earlier([string]$Set) {
+    foreach ($file in Get-ChildItem "$work\$Set") { [IO.File]::WriteAllText("$release\$($file.Name)",[IO.File]::ReadAllText($file.FullName)) }
+    foreach ($leaf in $added) { if (Test-Path "$release\$leaf") { Remove-Item -LiteralPath "$release\$leaf" } }
+}
+Set-Earlier 'earlier-release'
 $first=Get-Release
 Assert-True ($first -cne $wanted) 'an earlier release is in place'
 Assert-True ((Invoke-Service Start -Fails) -match 'installed release bytes') 'this version will not start the earlier files'
@@ -425,7 +444,7 @@ Remove-Item -LiteralPath "$hermes\ESTOP"
 Assert-True (Test-Said (Invoke-Service RestoreUpdate -Fails) 'There is no earlier release') 'nothing to put back yet'
 [IO.File]::AppendAllText("$release\agents.mjs",'// unknown')
 Assert-True (Test-Said (Invoke-Service Update -Fails) 'Not a known release file') 'an unknown file is never replaced'
-[IO.File]::WriteAllText("$release\agents.mjs",[IO.File]::ReadAllText("$work\earlier\agents.mjs"))
+[IO.File]::WriteAllText("$release\agents.mjs",[IO.File]::ReadAllText("$work\earlier-release\agents.mjs"))
 Assert-True ((Get-Release) -ceq $first) 'every refusal left the earlier release as it was'
 # A stop that appears after the first file has been swapped.
 $library2="$work\pc\scripts\switchboard-update.ps1"
@@ -442,7 +461,7 @@ Assert-True ((Get-Release) -ceq $first) 'and leaves the earlier release whole'
 Use-Library $whole
 # A power cut while the first backup is written, then a clean run.
 Remove-Item -Recurse -LiteralPath "$root\earlier-release"
-Use-Library ($whole.Replace('            Assert-SessionReleaseObject $part $acl $EarlierSourcePins[$name]','            [IO.File]::WriteAllText($part,"cut"); [Environment]::Exit(9)'))
+Use-Library ($whole.Replace('            Assert-SessionReleaseObject $part $acl $release[$name]','            [IO.File]::WriteAllText($part,"cut"); [Environment]::Exit(9)'))
 $null=Invoke-Service Update -Fails
 Assert-True (@(Get-ChildItem "$root\earlier-release\*.part-*").Count -eq 1 -and (Get-Release) -ceq $first) 'a cut-off backup changed nothing'
 Use-Library $whole
@@ -455,7 +474,7 @@ Use-Library $bad
 Assert-True (Test-Said (Invoke-Service RestoreUpdate -Fails) 'The earlier files are in place') 'a stop while going back is reported'
 Remove-Item -LiteralPath "$hermes\ESTOP"
 Assert-True ((Get-Release) -ceq $first) 'and still leaves one whole release'
-$count='$script:swaps++; if ($Check -and $script:swaps -eq 4)'
+$count='$script:swaps++; if ($Check -and $script:swaps -eq 6)'
 Use-Library ($bad.Replace('if ($Check) { [IO.File]::WriteAllText',"$count { [IO.File]::WriteAllText"))
 Assert-True (Test-Said (Invoke-Service Update -Fails) 'The new files are in place') 'a stop during the last swap is reported'
 Remove-Item -LiteralPath "$hermes\ESTOP"
@@ -474,7 +493,18 @@ Assert-True ((Get-Release) -ceq $first) 'the way back works, even after a cut-of
 $null=Invoke-Service Update
 Assert-True ((Get-Release) -ceq $wanted) 'and the update can be made again'
 
-Remove-Item -Recurse -LiteralPath "$root\earlier-release" # So that Undo can be compared with the start.
+# The same from the other earlier release, which has its own folder.
+Set-Earlier 'earlier-release-grok'
+$second=Get-Release
+Assert-True ($second -cne $first -and $second -cne $wanted) 'the other earlier release is in place'
+$null=Invoke-Service Update
+Assert-True ((Get-Release) -ceq $wanted) 'the update works from there too'
+$null=Invoke-Service RestoreUpdate
+Assert-True ((Get-Release) -ceq $second) 'and goes back to the same one'
+$null=Invoke-Service Update
+Assert-True ((Get-Release) -ceq $wanted) 'and forward again'
+
+Remove-Item -Recurse -LiteralPath "$root\earlier-release","$root\earlier-release-grok" # So that Undo can be compared with the start.
 
 Step 'Its own Grok login, from a made-up xAI'
 [IO.File]::WriteAllText("$work\xai.mjs",@'
@@ -509,6 +539,30 @@ Assert-True ($said -match 'WXYZ-9876' -and $said -notmatch 'synthetic-' -and [IO
 $acl=Get-Acl -LiteralPath $grokLogin
 $who=@($acl.GetAccessRules($true,$true,[Security.Principal.SecurityIdentifier]) | ForEach-Object { $_.IdentityReference.Value } | Sort-Object -Unique)
 Assert-True ($acl.GetOwner([Security.Principal.SecurityIdentifier]).Value -eq 'S-1-5-32-544' -and $account -in $who -and !@($who | Where-Object { $_ -notin 'S-1-5-18','S-1-5-32-544',$account }).Count) "only this account and Windows' administrators can open the Grok login"
+
+Step 'Its own Antigravity login, with the real program and a made-up Google'
+$agy="$work\agy.exe"
+$null=& curl.exe --silent --show-error --fail --retry 3 --output $agy 'https://storage.googleapis.com/antigravity-public/antigravity-cli/1.6.4-4620199824064512/windows-x64/cli_windows_x64.exe'
+Assert-True (!$LASTEXITCODE -and (Get-AuthenticodeSignature $agy).Status -eq 'Valid') 'the Antigravity program was downloaded'
+$names='oauth2.googleapis.com','www.googleapis.com','daily-cloudcode-pa.googleapis.com','cloudcode-pa.googleapis.com','businessaicode.googleapis.com','play.googleapis.com'
+$certificate=New-SelfSignedCertificate -DnsName $names -CertStoreLocation Cert:\LocalMachine\My
+$null=Export-PfxCertificate -Cert $certificate -FilePath "$work\google.pfx" -Password (ConvertTo-SecureString 'made-up' -AsPlainText -Force) -CryptoAlgorithmOption AES256_SHA256
+$null=Export-Certificate -Cert $certificate -FilePath "$work\google.cer"
+$null=Import-Certificate -FilePath "$work\google.cer" -CertStoreLocation Cert:\LocalMachine\Root
+[IO.File]::AppendAllText("$env:SystemRoot\System32\drivers\etc\hosts","`r`n$(($names | ForEach-Object { "127.0.0.1 $_" }) -join "`r`n")`r`n")
+$null=& ipconfig.exe /flushdns
+$google=Start-Process -FilePath 'C:\Program Files\nodejs\node.exe' -ArgumentList "$work\vm\switchboard\test-google.mjs","$work\google.pfx",'made-up',"$work\google.log" -PassThru -WindowStyle Hidden
+Wait-Until { [Net.Sockets.TcpClient]::new('127.0.0.1',443).Dispose(); $true } 'the made-up Google started'
+$agyLogin="$profilePath\AppData\Local\antigravity\login\antigravity-oauth-token-unified"
+Assert-True (Test-Said (Invoke-Service AntigravitySignIn -Fails) 'Give the Antigravity program to copy') 'the program is needed the first time'
+Assert-True (Test-Said (Invoke-Service AntigravitySignIn -Fails -More '-Program',"$work\harmless.exe") 'not the tested version') 'another program is refused'
+$said=Invoke-Service AntigravitySignIn -Typed '4/made-up-code' -More '-Program',$agy
+Assert-True ($said -match 'https://accounts\.google\.com/' -and $said -notmatch 'made-up-(code|access|refresh)' -and [IO.File]::ReadAllText($agyLogin) -match 'made-up-refresh') 'signed in, and only the link was shown'
+$null=Invoke-Service AntigravitySignIn -Typed '4/made-up-code' # Again, with the locked copy already there.
+Assert-True (!(Test-Path "$env:USERPROFILE\.gemini") -and "$(& cmdkey.exe /list)" -notmatch 'antigravity|gemini') "nothing went into the owner's own folder or credential store"
+$acl=Get-Acl -LiteralPath $agyLogin
+$who=@($acl.GetAccessRules($true,$true,[Security.Principal.SecurityIdentifier]) | ForEach-Object { $_.IdentityReference.Value } | Sort-Object -Unique)
+Assert-True ($acl.GetOwner([Security.Principal.SecurityIdentifier]).Value -eq 'S-1-5-32-544' -and $account -in $who -and !@($who | Where-Object { $_ -notin 'S-1-5-18','S-1-5-32-544',$account }).Count) "only this account and Windows' administrators can open the Antigravity login"
 
 Step 'Its own OpenClaw login, from a made-up gateway'
 [IO.File]::WriteAllText("$work\gateway.mjs",@'
@@ -550,8 +604,21 @@ Assert-True ((Invoke-Service Start -Fails) -match 'Changed stop dependency') 'un
 Assert-Off
 Copy-Item -Force "$work\rules-later\*" $live
 
-Step 'Stop still ends everything when one file has been changed and another is missing'
+Step 'The real Antigravity answers as this account'
+[IO.File]::WriteAllText($seen,'{}')
+[IO.File]::WriteAllText("$work\google.log",'')
 Invoke-Service Start | Write-Host
+Wait-Until { (Get-Seen).agy } 'Antigravity finished' 90
+$run=(Get-Seen).agy
+Step ($run | ConvertTo-Json -Compress)
+$asked=@(Get-Content -LiteralPath "$work\google.log" | ForEach-Object { $_ | ConvertFrom-Json } | Where-Object { $_.url -match 'streamGenerateContent' })
+Step (Get-Content -LiteralPath "$work\google.log" | Out-String)
+Assert-True ($run.code -eq 0 -and ($run.stdout | ConvertFrom-Json).text -ceq 'Synthetic answer.' -and "$($run.left)" -ceq 'login') 'it answered on its own login and left nothing behind'
+Assert-True ($asked.Count -eq 1 -and "$($asked[0].tools)" -ceq 'manage_task' -and $asked[0].model -ceq 'gemini-4-neon-medium') 'one question, with no tool that can act'
+Assert-True ($run.change -in 'EPERM','EACCES' -and $run.beside -in 'EPERM','EACCES') 'it cannot change the program that it runs'
+Stop-Process -Id $google.Id -Force
+
+Step 'Stop still ends everything when one file has been changed and another is missing'
 $library="$work\pc\scripts\switchboard-standing.ps1"
 $original=[IO.File]::ReadAllText($library)
 [IO.File]::WriteAllText($library,$original + "`n# changed")
@@ -571,7 +638,7 @@ Invoke-Service Start | Write-Host
 $undone=Invoke-Service Undo
 Write-Host $undone
 Assert-True ($undone -match "openclaw devices remove $id") 'undo names the login that is left to cancel'
-Assert-True ($undone -match 'its own Grok login') 'and the Grok one'
+Assert-True ($undone -match 'its own Grok login' -and $undone -match 'its own Antigravity login') 'and the Grok and Antigravity ones'
 $after=(Get-ChildItem -Recurse $root | ForEach-Object { "$($_.FullName) $((Get-Acl -LiteralPath $_.FullName).Sddl)" }) -join "`n"
 Assert-True ($after -ceq $before) 'the earlier release is back exactly as it was'
 Assert-True (!(Get-LocalUser SwitchboardHost).Enabled) 'the account is disabled'
@@ -585,4 +652,4 @@ $null=Invoke-Service Install -Fails # The next rules need a new version of this 
 Copy-Item -Force "$work\rules-now\*" $live
 Invoke-Service Install | Write-Host
 Invoke-Service Undo | Write-Host
-'PASS real account, scheduled tasks, stop files, restart, holds, stop and undo on Windows. The Switchboard programs were harmless ones, and Hermes was real with a made-up login.'
+'PASS real account, scheduled tasks, stop files, restart, holds, stop and undo on Windows. The Switchboard programs were harmless ones, and Hermes and Antigravity were real with made-up logins.'
