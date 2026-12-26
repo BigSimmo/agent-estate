@@ -4,7 +4,7 @@
 # Undo puts the earlier release back. ClearHold sets aside the record of an answer whose end the gateway can't confirm.
 # NewKey replaces the key this PC answers with, and RestoreKey puts the last one back. Both need answering off.
 # Update swaps in this version's changed answering files, and RestoreUpdate puts the earlier ones back. Both need answering off.
-# GrokSignIn gives the account its own Grok login, so Grok Bot answers on the owner's Grok plan.
+# GrokSignIn gives the account its own Grok login, so Grok Bot answers on the owner's Grok plan. It needs answering off.
 # Nothing here reads a key of the owner's or deletes a file.
 [CmdletBinding()]
 param([ValidateSet('Preview','Install','Start','Stop','Undo','ClearHold','SignIn','Pair','NewKey','RestoreKey','Update','RestoreUpdate','GrokSignIn','Answer')][string]$ServiceAction='Preview',
@@ -105,6 +105,12 @@ function Assert-StandingIdle {
         if ($task -and ($task.Enabled -or @($task.GetInstances(0)).Count)) { throw 'Stop everyday answering first' }
     }
     if (@(Get-StandingProcess).Count) { throw 'Stop everyday answering first' }
+}
+
+# A renewal still under way would write the earlier login over a new one.
+function Assert-StandingHermesIdle {
+    Assert-StandingIdle
+    if (@(Get-CimInstance Win32_Process -Filter "Name='python.exe'" -ErrorAction Stop | Where-Object { $_.ExecutablePath -and $_.ExecutablePath.StartsWith("$StandingRoot\hermes\",[StringComparison]::OrdinalIgnoreCase) }).Count) { throw 'An answer is still ending. Try again in a minute' }
 }
 
 # The installed copies are checked separately. This decides only which of the owner's own rules $pins must match.
@@ -508,7 +514,7 @@ if ($ServiceAction -eq 'Preview') {
     'Start: turns everyday answering on. Stop: turns it off. Undo: stops, puts the earlier release back and disables the account.'
     'NewKey: with answering off, makes a new key for this PC in its own 1Password vault. RestoreKey puts the last one back.'
     'Update: with answering off, swaps in the answering files that changed. RestoreUpdate puts the earlier ones back.'
-    'GrokSignIn: gives the account its own Grok login, for Grok Bot''s answers on your Grok plan. It needs no key.'
+    'GrokSignIn: with answering off, gives the account its own Grok login, for Grok Bot''s answers on your Grok plan. It needs no key.'
     'ClearHold: with answering off, sets aside the record of an answer whose end the gateway cannot confirm.'
     return
 }
@@ -593,7 +599,7 @@ try {
     }
     elseif ($ServiceAction -eq 'ClearHold') { Clear-StandingHold }
     elseif ($ServiceAction -eq 'SignIn') { Add-StandingLogin 'hermes-signin.mjs' 'hermes\auth.json'; 'Hermes is signed in for this account.' }
-    elseif ($ServiceAction -eq 'GrokSignIn') { Add-StandingLogin 'hermes-signin.mjs' 'hermes-grok\auth.json' -More 'grok'; 'Grok is signed in for this account.' }
+    elseif ($ServiceAction -eq 'GrokSignIn') { Assert-StandingHermesIdle; Add-StandingLogin 'hermes-signin.mjs' 'hermes-grok\auth.json' -More 'grok'; 'Grok is signed in for this account.' }
     elseif ($ServiceAction -eq 'Pair') {
         # From "openclaw qr --limited --setup-code-only" at the gateway. It works once, for ten minutes.
         Write-Host 'Paste the one-time OpenClaw code, then press Enter:'

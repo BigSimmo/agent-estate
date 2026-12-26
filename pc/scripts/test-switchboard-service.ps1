@@ -289,6 +289,7 @@ Start-ScheduledTask -TaskPath '\' -TaskName $session
 Wait-Until { $now=@(Get-Content -LiteralPath $log); $now.Count -gt $lines -and $now[-1] -match 'not confirmed ended' } 'the hold survived a new supervisor' 90
 Assert-True (!@(Get-TrialDesktopProcess 'SwitchboardSession.exe' ' desktop').Count) 'nothing started while held'
 $null=Invoke-Service ClearHold -Fails
+Assert-True (Test-Said (Invoke-Service GrokSignIn -Fails) 'Stop everyday answering first') 'no Grok sign-in while answering is on'
 $null=Invoke-Service NewKey -Fails -More '-Record',"$work\early.json"
 Assert-True (!(Test-Path "$work\early.json") -and (Get-FileHash "$root\reader-0.bin").Hash -ceq $first0) 'the key is not changed while answering is on'
 Assert-True (Test-Path -LiteralPath $hold) 'a held answer is not cleared while answering is on'
@@ -492,6 +493,9 @@ try {
     $env:MADE_UP_REFUSED='1'
     Assert-True ((Test-Said (Invoke-Service GrokSignIn -Fails) 'No login was made') -and !(Test-Path -LiteralPath $grokLogin)) 'a refused Grok sign-in keeps nothing'
     $env:MADE_UP_REFUSED=$null
+    $left=Start-Process -FilePath "$root\standing\hermes\python\python.exe" -ArgumentList '-I -c "import time; time.sleep(600)"' -PassThru -WindowStyle Hidden
+    try { Assert-True ((Test-Said (Invoke-Service GrokSignIn -Fails) 'An answer is still ending') -and !(Test-Path -LiteralPath $grokLogin)) 'no Grok sign-in while an answer is still ending' }
+    finally { Stop-Process -Id $left.Id -Force; $left.WaitForExit() }
     $said=Invoke-Service GrokSignIn
     # An earlier login, even a damaged one, is replaced only by a finished sign-in.
     [IO.File]::WriteAllText($grokLogin,'{"refresh_token":"synthetic-damaged')
