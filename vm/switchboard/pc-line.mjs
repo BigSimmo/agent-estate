@@ -6,6 +6,7 @@ import { win32 as path } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { AGENT_IDS, agentStopAliases, wakeRecipe, wakeRefusalReason } from './agents.mjs'
+import { clearRuns } from './agy-answer.mjs'
 
 const agents = [...AGENT_IDS]
 const reviewedOrigin = 'https://switchboard-test.joshsimpson.workers.dev'
@@ -101,9 +102,12 @@ export function createRecipes(source, launch = spawn, kill = spawnSync, reportCl
       ['-I', '-B', '-X', 'utf8', fileURLToPath(new URL('./hermes-answer.py', import.meta.url)), 'grok']]],
     ['hermes-cloud', [path.join(env.ProgramFiles, 'nodejs/node.exe'),
       [fileURLToPath(new URL('./hermes-cloud-ssh.mjs', import.meta.url))]]],
-    ...['gemini', 'anthropic'].map(provider => [provider, [path.join(env.ProgramFiles, 'nodejs/node.exe'),
-      [fileURLToPath(new URL('./api-answer.mjs', import.meta.url)), provider,
-        path.join(env.LOCALAPPDATA, 'switchboard/keys', provider + '.key'), path.join(env.LOCALAPPDATA, 'switchboard/spend')]]]),
+    ['antigravity', [path.join(env.ProgramFiles, 'nodejs/node.exe'),
+      [fileURLToPath(new URL('./agy-answer.mjs', import.meta.url)),
+        path.join(env.ProgramFiles, 'SwitchboardTrial/standing/antigravity/agy.exe'), path.join(env.LOCALAPPDATA, 'antigravity')]]],
+    ['claude', [path.join(env.ProgramFiles, 'nodejs/node.exe'),
+      [fileURLToPath(new URL('./claude-answer.mjs', import.meta.url)),
+        path.join(env.ProgramFiles, 'SwitchboardTrial/standing/claude/claude.exe'), path.join(env.LOCALAPPDATA, 'claude-answers')]]],
   ])
   // The recipe set outlives a socket. A reconnect cannot clear unconfirmed cancellation.
   let cancelling = false
@@ -195,6 +199,8 @@ export function createRecipes(source, launch = spawn, kill = spawnSync, reportCl
       const run = track(child)
       // 'close' also waits for every process that inherited stdout.
       child.once('close', () => { run.gone = true })
+      // An answer that was cut off can't clear up after itself.
+      if (kind === 'antigravity' || kind === 'claude') child.once('close', () => { try { clearRuns(recipe[1].at(-1), `${child.pid}-`) } catch {} })
       if (kind === 'openclaw') {
         child.on('message', message => {
           if (message === 'cancelled') { run.cancelled = true; run.remote = null }
@@ -337,6 +343,7 @@ export async function startPcLine(open, {
 } = {}) {
   const { runLine } = await import('./host.mjs')
   const recipes = createRecipes(process.env, undefined, undefined, reportCleanup, reportRecovered)
+  for (const name of ['antigravity', 'claude-answers']) try { clearRuns(path.join(process.env.LOCALAPPDATA, name)) } catch {} // From a host that was cut off.
   const { estopStatus } = await import(new URL('protect-ward-flow.mjs', rules))
   const { checkAgentPause } = await import(new URL('hardstops.mjs', rules))
   // A stop refuses and ends runs, but keeps the line so that a release needs no restart.

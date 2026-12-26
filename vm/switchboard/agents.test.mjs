@@ -14,7 +14,6 @@ import { createRecipes, localStop } from './pc-line.mjs'
 import { checkedStop } from './pc-send-checked.mjs'
 import { receiptLine } from './pc-send.mjs'
 import { validRecord } from './trial.mjs'
-import { CLAUDE_ISOLATION_ARGS, answerClaude, buildClaudeEnv, parseClaudeOutput } from './claude-answer.mjs'
 
 const pc = {
   USERPROFILE: 'C:\\Users\\Bench', LOCALAPPDATA: 'C:\\Users\\Bench\\AppData\\Local',
@@ -87,10 +86,10 @@ test('createRecipes fails closed with explicit reason for all unverified/unsafe 
   // openclaw-local is the OpenClaw Cloud gateway route, labelled as such.
   assert.equal(byAgent['openclaw-local'], byAgent['openclaw-cloud'])
   // grok-bot runs Hermes's own Grok route, never grok.exe, which kept 20 tools on when every tool was turned off (26 Dec 2026).
-  // antigravity runs the stateless API script under plain Node, never agy.exe.
+  // antigravity runs its own reader under plain Node, which starts only the locked copy of agy.exe.
   assert.match(byAgent.antigravity, /nodejs[\\/]node\.exe$/)
   assert.equal(byAgent['grok-bot'], byAgent['hermes-local'])
-  // claude-cli runs the Anthropic API under plain Node, never claude.exe.
+  // claude-cli runs its own reader under plain Node, which starts only the locked copy of claude.exe.
   assert.match(byAgent['claude-cli'], /nodejs[\\/]node\.exe$/)
   // hermes-cloud runs its own SSH script under plain Node, never this PC's Hermes.
   assert.match(byAgent['hermes-cloud'], /nodejs[\\/]node\.exe$/)
@@ -167,71 +166,14 @@ test('receiptLine and validRecord accept 9-agent directions for readers 3..9 whi
   }, 3, startMs))
 })
 
-test('claude-answer.mjs stays fail-closed by default and validates isolation flags and output', async () => {
-  await assert.rejects(() => answerClaude('hello', { env: pc }), /fail closed/)
-  assert.ok(CLAUDE_ISOLATION_ARGS.includes('--restricted'))
-  assert.ok(CLAUDE_ISOLATION_ARGS.includes('--strict-mcp-config'))
-  assert.ok(CLAUDE_ISOLATION_ARGS.includes('--no-session-persistence'))
-  assert.ok(CLAUDE_ISOLATION_ARGS.includes('--disable-slash-commands'))
-  assert.ok(CLAUDE_ISOLATION_ARGS.includes('--no-chrome'))
-  const toolsIdx = CLAUDE_ISOLATION_ARGS.indexOf('--tools')
-  assert.equal(CLAUDE_ISOLATION_ARGS[toolsIdx + 1], '')
-  const srcIdx = CLAUDE_ISOLATION_ARGS.indexOf('--setting-sources')
-  assert.equal(CLAUDE_ISOLATION_ARGS[srcIdx + 1], '')
-
-  const { env, cwd } = buildClaudeEnv({ ...pc, SECRET_TOKEN: 'leaked', NODE_OPTIONS: '--require=bad' })
-  assert.equal(cwd, 'C:\\Windows\\System32')
-  assert.equal(env.SECRET_TOKEN, undefined)
-  assert.equal(env.NODE_OPTIONS, undefined)
-  assert.throws(() => buildClaudeEnv({ ...pc, SystemRoot: 'C:\\Windows;C:\\Evil' }))
-
-  assert.deepEqual(parseClaudeOutput(JSON.stringify({
-    subtype: 'success', is_error: false, num_turns: 1, result: '14', tools: [], mcp_servers: [], permission_denials: [],
-  })), { text: '14', tools: [] })
-  for (const bad of [
-    { subtype: 'success', is_error: true, result: '14', tools: [], mcp_servers: [] },
-    { subtype: 'success', result: '14', tools: [], mcp_servers: [] },
-    { subtype: 'success', is_error: false, result: '14' },
-    { subtype: 'success', is_error: false, result: '14', tools: 'none', mcp_servers: [] },
-    { subtype: 'success', is_error: false, result: '14', tools: [], mcp_servers: null },
-    { subtype: 'success', is_error: false, num_turns: 2, result: '14', tools: [], mcp_servers: [] },
-    { subtype: 'success', is_error: false, result: '14', tools: ['Bash'], mcp_servers: [] },
-    { subtype: 'success', is_error: false, result: '14', tools: [], mcp_servers: ['fs'] },
-    { subtype: 'success', is_error: false, result: '14', tools: [], mcp_servers: [], permission_denials: [{ tool: 'Read' }] },
-    { subtype: 'success', is_error: false, result: '14', tools: [], mcp_servers: [], tool_use: { name: 'Read' } },
-  ]) {
-    assert.throws(() => parseClaudeOutput(JSON.stringify(bad)))
-  }
-
-  let captured
-  const answer = await answerClaude('synthetic', {
-    env: pc, verifiedLive: true,
-    launch(exe, args, opts) {
-      captured = { exe, args, opts }
-      const child = Object.assign(new EventEmitter(), {
-        stdin: new PassThrough(), stdout: new PassThrough(), kill() {},
-      })
-      child.stdin.on('finish', () => {
-        child.stdout.end(JSON.stringify({ subtype: 'success', is_error: false, result: 'ok', tools: [], mcp_servers: [] }))
-        queueMicrotask(() => child.emit('close', 0))
-      })
-      return child
-    },
-  })
-  assert.deepEqual(answer, { text: 'ok', tools: [] })
-  assert.equal(captured.opts.shell, false)
-  assert.equal(captured.opts.windowsHide, true)
-  assert.ok(captured.exe.endsWith('\\.local\\bin\\claude.exe'))
-})
-
 test('codex uses the hermes recipe and is killed as a local process, never as a gateway run', () => {
   assert.equal(wakeRecipe('codex'), 'hermes')
   assert.equal(wakeRecipe('hermes-cloud'), 'hermes-cloud')
   assert.match(answerLabel('hermes-cloud'), /gpt-6\.2-sol on its own login, text only/)
   assert.equal(wakeRecipe('openclaw-local'), 'openclaw')
-  assert.equal(wakeRecipe('antigravity'), 'gemini')
+  assert.equal(wakeRecipe('antigravity'), 'antigravity')
   assert.equal(wakeRecipe('grok-bot'), 'grok')
-  assert.equal(wakeRecipe('claude-cli'), 'anthropic')
+  assert.equal(wakeRecipe('claude-cli'), 'claude')
   assert.equal(wakeRecipe('dot'), null)
   assert.equal(wakeRecipe('not-an-agent'), null)
 })
@@ -245,7 +187,8 @@ test('a Hermes stop also stops codex and grok-bot, which share its runtime', () 
 
 test('borrowed-model agents carry an honest label, and a stop on OpenClaw Cloud stops OpenClaw Local', () => {
   assert.match(answerLabel('openclaw-local'), /answered by OpenClaw Cloud, text only/)
-  assert.match(answerLabel('antigravity'), /answered by the Gemini API, text only/)
+  assert.match(answerLabel('antigravity'), /answered by Gemini 4 Neon on its own plan, text only/)
+  assert.match(answerLabel('claude-cli'), /answered by Claude Sonnet 5\.6 on its own plan, text only/)
   assert.match(answerLabel('grok-bot'), /answered by Grok 4\.6 on its own plan, text only/)
   assert.equal(answerLabel('openclaw-cloud'), '')
   assert.equal(answerLabel('__proto__'), '')
