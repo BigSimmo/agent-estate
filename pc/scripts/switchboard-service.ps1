@@ -26,7 +26,7 @@ $LibraryPins=[ordered]@{
 $KeyPins=[ordered]@{
     # BEGIN KEY PINS
     'switchboard-provision.ps1'='B3E83D1588E844B2DF930508B01EDD4D2D05A10FFFC774CAE89C1A1743C79880'
-    'switchboard-key.ps1'='925C9CE0411F7616C596BAD77F6F7FA6C97628F3D7656507EEA01C4EFB2AA067'
+    'switchboard-key.ps1'='208454E22A86FD4671E2CB847551CAA296AFD5ECCBF06DC8DAE7567FDDE9EFA7'
     # END KEY PINS
 }
 $OpPin='09626037AF4AAA71703185447E111DC69761AA863E52EAAFC3E0B6238F9FD1F0'
@@ -554,17 +554,20 @@ try {
         Add-Type -AssemblyName System.Security,System.Web.Extensions -ErrorAction Stop
         Use-LaterRules
         Assert-KeyStep $ids
-        $op="$TrialRoot\cli-v3\op.exe"
-        Assert-TrialPath $op
-        $held+=[IO.File]::Open($op,'Open','Read','Read')
-        if ((Get-FileHash -LiteralPath $op).Hash -cne $OpPin) { throw 'Unexpected 1Password program' }
-        if ($ServiceAction -eq 'RestoreKey') { Restore-StandingReader $op $ids }
+        $openOp={
+            $op="$TrialRoot\cli-v3\op.exe"
+            Assert-TrialPath $op
+            $script:held+=[IO.File]::Open($op,'Open','Read','Read')
+            if ((Get-FileHash -LiteralPath $op).Hash -cne $OpPin) { throw 'Unexpected 1Password program' }
+            $op
+        }
+        if ($ServiceAction -eq 'RestoreKey') { Restore-StandingReader $openOp $ids }
         else {
             if (!$Record) { throw 'Give a new file for the record: -Record <file>' }
             $recordPath=$ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Record)
             if (Test-Path -LiteralPath $recordPath) { throw 'Give a new file for the record: -Record <file>' }
             if ((Test-Path -LiteralPath (Get-KeyNote)) -or !(Test-Path -LiteralPath "$TrialRoot\reader-0.bin")) { throw 'An earlier change was cut off. Run RestoreKey first' }
-            $new=New-StandingKey $op $ids
+            $new=New-StandingKey (& $openOp) $ids
             $kept=Set-StandingReader $new $ids $recordPath
             "The new key is in place and lasts $KeyDays days. Give the exchange $recordPath before Start. The last key is kept: $kept"
         }

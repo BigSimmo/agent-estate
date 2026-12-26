@@ -353,7 +353,7 @@ Assert-True ((Invoke-Service RestoreKey) -match $sum) 'the last key is back, wit
 Assert-Unchanged 'restore'
 $null=Invoke-Service RestoreKey -Fails
 
-# The swap itself, run directly: a failure after the renames, then a power cut between them.
+# The swap itself, run directly: a failure after the renames, a power cut between them, then a record that can't be finished.
 $direct=@"
 `$ErrorActionPreference='Stop'
 Add-Type -AssemblyName System.Security,System.Web.Extensions
@@ -361,8 +361,14 @@ Add-Type -AssemblyName System.Security,System.Web.Extensions
 . '$work\pc\scripts\switchboard-store.ps1'
 . '$work\pc\scripts\switchboard-key.ps1'
 function Assert-KeyStep {}
-`$real=`${function:Write-KeyRecord}
-function Write-KeyRecord(`$File,`$Text) { if (`$Text -match 'sha256') { throw 'Synthetic full disk' }; & `$real `$File `$Text }
+if (`$args[0] -eq 'full') {
+    `$write=`${function:Write-KeyRecord}
+    function Write-KeyRecord(`$File,`$Text) { if (`$Text -match 'sha256') { throw 'Synthetic full disk' }; & `$write `$File `$Text }
+} else {
+    `$switch=`${function:Switch-StandingReader}
+    `$script:broken=`$false
+    function Switch-StandingReader(`$From,`$Aside) { & `$switch `$From `$Aside; if (!`$script:broken) { `$script:broken=`$true; throw 'Synthetic failure' } }
+}
 if (`$args[0] -eq 'cut') { function Undo-KeyChange { throw 'Synthetic power cut' } }
 `$reader=@{token='ops_synthetic';vault='a'*26;item='b'*26;sha256='0'*64}
 try { Set-StandingReader `$reader @(Get-TrialSids) `$args[1] } catch { `$_.Exception.Message }
@@ -376,10 +382,16 @@ $said=& powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$work\direct.ps
 Assert-True ($said -match 'Run RestoreKey') 'an unfinished swap says so'
 Rename-Item -LiteralPath $bin -NewName 'reader-0.bin.cut' # As if the power went between the two renames.
 Assert-True (Test-Said (Invoke-Service NewKey -Fails -More '-Record',"$work\next.json") 'Run RestoreKey first') 'no new key while a swap is unfinished'
-$env:MADE_UP_EXPIRED='1'
-Assert-True (Test-Said (Invoke-Service RestoreKey) 'did not confirm') 'the unfinished swap is undone, and an unconfirmed key is reported'
-$env:MADE_UP_EXPIRED=$null
+Rename-Item -LiteralPath "$root\cli-v3\op.exe" -NewName 'op.away'
+Assert-True (Test-Said (Invoke-Service RestoreKey) 'did not confirm') 'the unfinished swap is undone even without the 1Password program, and says the key is unconfirmed'
+Rename-Item -LiteralPath "$root\cli-v3\op.away" -NewName 'op.exe'
 Assert-Unchanged 'cut-off swap'
+Assert-True ([IO.File]::ReadAllText("$work\cut.json") -match 'pending') 'the record of an undone swap can never be used'
+Start-Sleep -Seconds 1
+$said=& powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$work\direct.ps1" full "$work\full.json" | Out-String
+Assert-True ((Test-Said $said 'The new key is in place') -and (Test-Said $said ('0'*64)) -and (Get-FileHash $bin).Hash -cne $first0) 'an unfinished record gives the fingerprint instead'
+Assert-True (Test-Said (Invoke-Service RestoreKey) $sum) 'and the last key can still be put back'
+Assert-Unchanged 'unfinished record'
 Get-ChildItem "$bin.*" | Remove-Item # So that Undo can be compared with the start.
 Assert-ReaderSetup $ids
 

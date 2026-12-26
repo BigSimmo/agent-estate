@@ -84,8 +84,9 @@ function Switch-StandingReader([string]$From,[string]$Aside) {
     catch { if (Test-Path -LiteralPath $Aside) { [IO.File]::Move($Aside,$path) }; throw }
 }
 
-# The change note exists from before the first step of a swap until its record is final. While it exists, no new key
-# can be made, and RestoreKey knows which swap to undo.
+# The change note exists from before the first step of a swap until the new key is settled. While it exists, no new key
+# can be made, and RestoreKey knows which swap to undo. The record is made final only after that, so a swap that is
+# undone never leaves a usable record.
 function Get-KeyNote { "$TrialRoot\reader-0.bin.changing" }
 
 # The record is the same length throughout, so making it final needs no more disk space. The key tools refuse a pending one.
@@ -96,7 +97,7 @@ function Write-KeyRecord([IO.FileStream]$File,[string]$Text) {
     $File.Flush($true)
 }
 
-# Swaps the relay's reader file and makes the record final. Any failure puts the earlier file back.
+# Swaps the relay's reader file, then makes the record final. A failed swap puts the earlier file back.
 function Set-StandingReader($Reader,[string[]]$Ids,[string]$RecordPath) {
     $path="$TrialRoot\reader-0.bin"
     Assert-KeyStep $Ids
@@ -114,13 +115,14 @@ function Set-StandingReader($Reader,[string[]]$Ids,[string]$RecordPath) {
             foreach ($name in 'token','vault','item','sha256') { if ($check[$name] -cne $Reader[$name]) { throw 'The new reader file did not read back' } }
             Assert-KeyStep $Ids
             Switch-StandingReader "$path.new-$stamp" "$path.before-$stamp"
-            Write-KeyRecord $file ('{"agent":"pc","sha256":"'+$Reader['sha256']+'"}')
+            [IO.File]::Move((Get-KeyNote),"$path.changed-$stamp")
         } catch {
             $reason=$_.Exception.Message
             try { $null=Undo-KeyChange $Ids } catch { throw "$reason. The swap was not undone. Run RestoreKey. Do not use the record." }
             throw "$reason. The earlier key is still in use. Do not use the record."
         }
-        [IO.File]::Move((Get-KeyNote),"$path.changed-$stamp")
+        try { Write-KeyRecord $file ('{"agent":"pc","sha256":"'+$Reader['sha256']+'"}') }
+        catch { throw "The new key is in place, but its record was not finished. The exchange needs this fingerprint: $($Reader['sha256'])" }
     } finally { $file.Dispose() }
     "$path.before-$stamp"
 }
@@ -142,17 +144,19 @@ function Undo-KeyChange([string[]]$Ids) {
 }
 
 # Puts the last reader file back. The one in use now is kept beside it. Returns what to tell the owner.
-function Restore-StandingReader([string]$OpPath,[string[]]$Ids) {
+# After a cut-off swap the file goes back first, because that must not depend on the 1Password program.
+function Restore-StandingReader([scriptblock]$OpenOp,[string[]]$Ids) {
     $path="$TrialRoot\reader-0.bin"
     if (Test-Path -LiteralPath (Get-KeyNote)) {
         $reader=Undo-KeyChange $Ids
-        $state=if (Test-StandingKey $OpPath $reader) { '1Password confirms that it works.' } else { '1Password did not confirm that it still works, so make a new key.' }
+        $works=try { Test-StandingKey (& $OpenOp) $reader } catch { $false }
+        $state=if ($works) { '1Password confirms that it works.' } else { '1Password did not confirm that it still works, so make a new key.' }
         return "An unfinished change was undone. $state The exchange needs this fingerprint: $($reader['sha256'])"
     }
     $earlier=Get-ChildItem -LiteralPath $TrialRoot -Filter 'reader-0.bin.before-*' -File | Sort-Object Name | Select-Object -Last 1
     if (!$earlier) { throw 'There is no earlier key to put back' }
     $reader=Read-StandingReader $earlier.FullName $Ids
-    if (!(Test-StandingKey $OpPath $reader)) { throw '1Password did not confirm that the earlier key still works. Nothing was changed' }
+    if (!(Test-StandingKey (& $OpenOp) $reader)) { throw '1Password did not confirm that the earlier key still works. Nothing was changed' }
     Assert-KeyStep $Ids
     Switch-StandingReader $earlier.FullName "$path.after-$([DateTime]::UtcNow.ToString('yyyyMMddHHmmss'))"
     "The last key is back and works. The exchange needs this fingerprint: $($reader['sha256'])"
