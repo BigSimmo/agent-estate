@@ -475,7 +475,7 @@ Use-Library $bad
 Assert-True (Test-Said (Invoke-Service RestoreUpdate -Fails) 'The earlier files are in place') 'a stop while going back is reported'
 Remove-Item -LiteralPath "$hermes\ESTOP"
 Assert-True ((Get-Release) -ceq $first) 'and still leaves one whole release'
-$count='$script:swaps++; if ($Check -and $script:swaps -eq 6)'
+$count='$script:swaps++; if ($Check -and $script:swaps -eq 7)'
 Use-Library ($bad.Replace('if ($Check) { [IO.File]::WriteAllText',"$count { [IO.File]::WriteAllText"))
 Assert-True (Test-Said (Invoke-Service Update -Fails) 'The new files are in place') 'a stop during the last swap is reported'
 Remove-Item -LiteralPath "$hermes\ESTOP"
