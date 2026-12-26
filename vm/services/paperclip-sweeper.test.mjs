@@ -4944,3 +4944,15 @@ test('OpenClaw guards: the printed report says whether the saved check was read'
   const source = readFileSync(new URL('./paperclip-sweeper.mjs', import.meta.url), 'utf8');
   assert.match(source, /console\.log\(`\[paperclip-sweeper\] \$\{JSON\.stringify\(\{ dryRun[^\n]*openclawGuards: r\.openclawGuards/);
 });
+
+test('agent drift: an agent out of credits is logged instead of announced, a broken one is still announced', async (t) => {
+  for (const [stdoutExcerpt, credits] of [["You've hit your weekly limit · resets Dec 24, 8am (Australia/Perth) · out of usage credits", true], ['TypeError: boom', false]]) {
+    const now = Date.now();
+    const done = { id: 'run-new', agentId: 'a1', status: 'failed', createdAt: new Date(now - 60_000).toISOString(), finishedAt: new Date(now).toISOString() };
+    const { options } = await lockSweep(t, { agentStatus: 'error', companyRuns: [done],
+      runs: { 'run-old': { id: 'run-old', status: 'failed', finishedAt: '2026-12-12T04:30:00Z' }, 'run-new': { ...done, stdoutExcerpt } } });
+    const report = await sweepOnce(options);
+    assert.deepEqual(report.outOfCredits, credits ? ['claude-cli'] : []);
+    assert.equal(report.agentDrift.length, credits ? 0 : 1);
+  }
+});

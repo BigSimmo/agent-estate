@@ -93,6 +93,7 @@ This repository is the reviewable source snapshot. Merging a pull request update
 | `vm/services/paperclip-b10-gate.mjs` | `/opt/paperclip/services/paperclip-b10-gate.mjs` (imported by the sweeper) |
 | `vm/services/paperclip-discipline.mjs` | `/opt/paperclip/services/paperclip-discipline.mjs` (imported by the sweeper) |
 | `vm/services/paperclip-freshness.mjs` | `/opt/paperclip/services/paperclip-freshness.mjs` (imported by the sweeper) |
+| `vm/services/paperclip-agent-credits.mjs` | `/opt/paperclip/services/paperclip-agent-credits.mjs` (imported by the sweeper; install it first) |
 | `vm/services/paperclip-review-handover.mjs` | `/opt/paperclip/services/paperclip-review-handover.mjs` (imported by the sweeper; install it first) |
 | `vm/services/paperclip-completion-evidence.mjs` | `C:\Users\joshs\.paperclip\adapters\paperclip-completion-evidence.mjs` |
 | `vm/services/paperclip-completion-evidence.mjs` | `/opt/paperclip/services/paperclip-completion-evidence.mjs` |
