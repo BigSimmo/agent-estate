@@ -42,7 +42,8 @@ OWN_ESCALATED = MARK_ESCALATED + " Left for Josh by the PC review job:"
 PROOF_LINE_RE = re.compile(r"^(?!\s*>).*\[PROOF\].*$", re.M)
 PROOF_COMMAND_RE = re.compile(r"\bcommand=(\S+)")
 PROOF_EXIT_RE = re.compile(r"\bexit_code=(\S*)")
-PROOF_VERIFIED_RE = re.compile(r"\bverified_at=\d{4}-\d{2}-\d{2}(T\d{2}:\d{2}(:\d{2})?(\.\d+)?(Z|[+-]\d{2}:?\d{2})?)?\b")
+PROOF_VERIFIED_RE = re.compile(r"\bverified_at=(\S*)")
+PROOF_DATE_RE = re.compile(r"\d{4}-\d{2}-\d{2}(T\d{2}:\d{2}(:\d{2})?(\.\d+)?(Z|[+-]\d{2}:?\d{2})?)?")
 COMMENT_PAGE = 100
 INVALID_PROOF_COMMANDS = {"none", "n/a", "na", "todo", "tbd", "placeholder", "paperclip-review-autoclose"}
 
@@ -122,15 +123,20 @@ def load_sync() -> Any:
 
 
 def proof_line_ok(line: str) -> bool:
-    """A proof needs exit_code=0, or (with no exit code) a real verified_at date. Any non-zero exit code fails."""
-    m = PROOF_EXIT_RE.search(line)
-    if m:
-        return m.group(1).rstrip(".,;:'\"") == "0"
-    v = PROOF_VERIFIED_RE.search(line)
-    if not v:
+    """Require an unambiguous success field and validate each provided field."""
+    exits = PROOF_EXIT_RE.findall(line)
+    dates = PROOF_VERIFIED_RE.findall(line)
+    if exits and (len(exits) != 1 or exits[0].rstrip(".,;:'\"") != "0"):
+        return False
+    if not dates:
+        return bool(exits)
+    if len(dates) != 1:
+        return False
+    date = dates[0].rstrip(".,;:'\"")
+    if not PROOF_DATE_RE.fullmatch(date):
         return False
     try:
-        datetime.fromisoformat(v.group(0).split("=", 1)[1].replace("Z", "+00:00"))
+        datetime.fromisoformat(date.replace("Z", "+00:00"))
     except ValueError:
         return False
     return True
