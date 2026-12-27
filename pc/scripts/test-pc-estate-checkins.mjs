@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { join } from 'node:path';
 import test from 'node:test';
 import {
   AGENT_RE, FORBIDDEN_IDS, MAX_CHECKIN_IDS, NOTE_MAX, PAPERCLIP_WATCHDOG_URL, SHORT_RE, VALID_KINDS, VALID_LANES, VALID_STATUSES,
@@ -308,8 +309,9 @@ test('zero-PowerShell runner runs both scripts in-process, writes both logs, and
   const secret = 'runner-synthetic-secret-999';
   const written = {};
   const logged = [];
+  const baseDir = join('tmp', 'fake');
   const code = await runAll(['--send'], {
-    baseDir: 'C:\\fake',
+    baseDir,
     tokenReader: async () => secret,
     writeFile: (p, data) => { written[p] = data; },
     out: (s) => logged.push(s),
@@ -328,13 +330,13 @@ test('zero-PowerShell runner runs both scripts in-process, writes both logs, and
     },
   });
   assert.equal(code, 0);
-  assert.match(written['C:\\fake\\last-run.txt'], /exit 0 pc-health-metrics: send stored \(status 200\)/);
-  assert.match(written['C:\\fake\\last-estate-run.txt'], /exit 0 pc-estate-checkins: sent=24\/24/);
+  assert.match(written[join(baseDir, 'last-run.txt')], /exit 0 pc-health-metrics: send stored \(status 200\)/);
+  assert.match(written[join(baseDir, 'last-estate-run.txt')], /exit 0 pc-estate-checkins: sent=24\/24/);
   assert.ok(!Object.values(written).join('\n').includes(secret));
   assert.ok(!logged.join('\n').includes(secret));
 
   const missingTok = await runAll(['--send'], {
-    baseDir: 'C:\\fake',
+    baseDir,
     tokenReader: async () => '',
     writeFile: (p, data) => { written[p] = data; },
     out: () => {},
