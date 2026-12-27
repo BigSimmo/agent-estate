@@ -15,6 +15,9 @@ const VERIFIER = "services/public-mcp/owner-approval.mjs";
 const CAPABILITIES = "services/public-mcp/capabilities.js";
 const ROUTES = "routes/public-mcp.js";
 const here = path.dirname(fileURLToPath(import.meta.url));
+const TOOL = "paperclip_apply_verified_owner_change";
+const AGENT_LIST = `(agentConnection ? publicMcpCapabilities.filter((c) => c.name === "${TOOL}" && (!c.admitted || c.admitted(principal))) : publicMcpCapabilities) ${MARKER}`;
+const AGENT_LIST_OPERATOR = `(agentConnection ? publicMcpCapabilities.filter((c) => c.name === "${TOOL}" && (!c.admitted || c.admitted(principal))) : publicMcpCapabilities.filter((c) => !c.admitted || c.admitted(principal)) /* PAPERCLIP_MCP_OPERATOR_PATCH_V1 */) ${MARKER}`;
 const EDITS = {
   [CAPABILITIES]: [
     ['import { expandedMcpCapabilities } from "./expanded-capabilities.js";',
@@ -23,6 +26,14 @@ const EDITS = {
       `...expandedMcpCapabilities, ...fileTransferCapabilities, ...ownerChangeMcpCapabilities, ${MARKER}`],
     ["...expandedMcpCapabilities, ...fileTransferCapabilities, ...operatorMcpCapabilities,",
       `...expandedMcpCapabilities, ...fileTransferCapabilities, ...operatorMcpCapabilities, ...ownerChangeMcpCapabilities, ${MARKER}`],
+  ],
+  [ROUTES]: [
+    ["(agentConnection ? [] : publicMcpCapabilities).map(",
+      `${AGENT_LIST}.map(`],
+    ["(agentConnection ? [] : publicMcpCapabilities.filter((c) => !c.admitted || c.admitted(principal)) /* PAPERCLIP_MCP_OPERATOR_PATCH_V1 */).map(",
+      `${AGENT_LIST_OPERATOR}.map(`],
+    ['if (!call && agentConnection) throw new McpOAuthError("access_denied", "This tool is unavailable on the agent connection.");',
+      `if (!call && agentConnection && name !== "${TOOL}") throw new McpOAuthError("access_denied", "This tool is unavailable on the agent connection."); ${MARKER}`],
   ],
 };
 const mode = process.argv.includes("--check") ? "check" : process.argv.includes("--undo") ? "undo" : "apply";
@@ -107,10 +118,14 @@ function capabilityAnchor(text) {
   return undefined;
 }
 
+function routesApplied(text) {
+  return Boolean(text?.includes(MARKER) && text.includes(`name !== "${TOOL}"`) && text.includes(`c.name === "${TOOL}"`));
+}
+
 const extras = capabilityFiles();
 const patchedImport = read(CAPABILITIES)?.includes(EDITS[CAPABILITIES][0][1]);
 const patchedSpread = Boolean(read(CAPABILITIES)?.includes("...ownerChangeMcpCapabilities,"));
-const applied = patchedImport && patchedSpread
+const applied = patchedImport && patchedSpread && routesApplied(read(ROUTES))
   && read(CAPABILITY) === extras[CAPABILITY]
   && read(ENGINE) === extras[ENGINE]
   && read(VERIFIER) === extras[VERIFIER];
@@ -130,7 +145,19 @@ if (mode === "check") {
     text = text.replace(next, original);
   }
   if (text.includes(MARKER)) fail("unexpected edit in capabilities.js; restore the backup by hand");
-  if (text !== read(CAPABILITIES)) publish({ [CAPABILITIES]: text });
+  let routes = read(ROUTES);
+  if (!routes) fail("public-mcp.js missing");
+  routes = routes.replace(`${AGENT_LIST}.map(`, "(agentConnection ? [] : publicMcpCapabilities).map(");
+  routes = routes.replace(`${AGENT_LIST_OPERATOR}.map(`, "(agentConnection ? [] : publicMcpCapabilities.filter((c) => !c.admitted || c.admitted(principal)) /* PAPERCLIP_MCP_OPERATOR_PATCH_V1 */).map(");
+  routes = routes.replace(
+    `if (!call && agentConnection && name !== "${TOOL}") throw new McpOAuthError("access_denied", "This tool is unavailable on the agent connection."); ${MARKER}`,
+    'if (!call && agentConnection) throw new McpOAuthError("access_denied", "This tool is unavailable on the agent connection.");',
+  );
+  if (routes.includes(MARKER)) fail("unexpected edit in public-mcp.js; restore the backup by hand");
+  const files = {};
+  if (text !== read(CAPABILITIES)) files[CAPABILITIES] = text;
+  if (routes !== read(ROUTES)) files[ROUTES] = routes;
+  if (Object.keys(files).length) publish(files);
   for (const name of [CAPABILITY, ENGINE, VERIFIER]) fs.rmSync(full(name), { force: true });
   console.log("mcp-owner-change: removed");
 } else if (applied) {
@@ -151,6 +178,21 @@ if (mode === "check") {
     const copy = path.join(backupDir, stamp, CAPABILITIES);
     fs.mkdirSync(path.dirname(copy), { recursive: true });
     fs.writeFileSync(copy, read(CAPABILITIES));
+  }
+  if (!routesApplied(read(ROUTES))) {
+    let routes = read(ROUTES);
+    if (!routes) fail("public-mcp.js missing");
+    if (routes.includes(MARKER)) fail("partly applied; run --undo first");
+    const listAnchor = EDITS[ROUTES].find(([old]) => routes.includes(old) && old.includes(".map("));
+    const callAnchor = EDITS[ROUTES][2];
+    if (!listAnchor) fail("agent tool-list anchor missing; not patching");
+    if (!routes.includes(callAnchor[0])) fail("agent tool-call anchor missing; not patching");
+    routes = routes.replace(listAnchor[0], listAnchor[1]).replace(callAnchor[0], callAnchor[1]);
+    files[ROUTES] = routes;
+    const stamp = new Date().toISOString().replace(/[:.]/g, "-");
+    const copy = path.join(backupDir, stamp, ROUTES);
+    fs.mkdirSync(path.dirname(copy), { recursive: true });
+    fs.writeFileSync(copy, read(ROUTES));
   }
   publish(files);
   console.log("mcp-owner-change: applied");

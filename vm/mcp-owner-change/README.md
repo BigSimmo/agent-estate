@@ -32,7 +32,9 @@ The Paperclip MCP connector source lives in `paperclipai/paperclip` under `serve
 - `ensure-mcp-owner-change-patch.mjs` copies that operation, `verified-change.mjs` and the existing `owner-approval.mjs` verifier into the installed server, then adds the operation to the public capability list.
 - No new key. The operation loads the existing public-key file named by `OWNER_APPROVAL_PUBKEYS_PATH`.
 - ESTOP is read from `/var/lib/paperclip-control/ESTOP`. An unreadable marker is treated as on.
-- An agent connection cannot apply the approval. The authorised executor stays named in the signed record and the audit.
+- An authorised executor may submit the signed record, including from an agent connection. The connector routes list only this operation for agent connections; every other public tool stays hidden. An unauthorised executor is refused. If the agent connection names a supported channel, that channel must match the executor bound in the signed record. The executor stays visible in the audit.
+- The live write uses Paperclip's normal issue PATCH: title, description and status, plus the review-stage decision comment in the same request when an owner approval accepts completed review evidence. A status-only PATCH while a review is pending is the original `MCP_REVIEW_REQUIRED` failure and is not used. The audit comment records who approved, who executed, the record id and the request id. The receipt is stored as a task document keyed by the request id, so a restart or lost response returns the stored result and does not apply the change twice. The failed run is not woken.
+- Live reads load the issue, its comments and its documents. Review evidence is taken from those records when present. If a close needs review evidence and none can be found, the close is refused. Evidence is not invented.
 
 Do not run the installer from this pull request.
 
@@ -63,7 +65,7 @@ Run `node ensure-mcp-owner-change-patch.mjs --undo`, then restart Paperclip. The
 
 - Ask in the originating chat. Show the exact ask text from `askForOwnerChange`.
 - Accept only Josh's typed yes from his verified owner identity.
-- After the patch is installed in a later maintenance window, submit the signed record with `paperclip_apply_verified_owner_change`, using the same issue, action, change, version and executor that were shown.
+- After the patch is installed in a later maintenance window, the authorised executor submits the signed record with `paperclip_apply_verified_owner_change`, using the same issue, action, change, version and executor that were shown. Agent connections can call this one operation.
 - If the connector still returns `MCP_REVIEW_REQUIRED`, the patch is not installed. Do not retry by rewriting the issue another way.
 - Never set a Paperclip task to `in_progress` from this path.
 - Never wake or rerun the failed JOSA-2090 execution.

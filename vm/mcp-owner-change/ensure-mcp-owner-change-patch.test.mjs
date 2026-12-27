@@ -47,6 +47,11 @@ export function createPublicMcpExecutor(receipts, principal, api) {
 `;
 const ROUTES = `import { publicMcpCapabilities } from "../services/public-mcp/capabilities.js";
 export const listTools = (agentConnection, principal) => [...(agentConnection ? [] : publicMcpCapabilities).map((c) => ({ name: c.name }))];
+export const callTool = (agentConnection, name, call) => {
+  if (!call && agentConnection) throw new McpOAuthError("access_denied", "This tool is unavailable on the agent connection.");
+  return name;
+};
+class McpOAuthError extends Error {}
 `;
 const ZOD = `const s = () => new Proxy(function () {}, { get: (_t, k) => k === "then" ? undefined : s(), apply: () => s() }); export const z = s();`;
 const CONTRACTS = `import { z } from "zod";
@@ -105,6 +110,7 @@ test("apply, check, repeat and undo restore the stand-in connector", (t) => {
   assert.match(f.run().stdout, /already applied/);
   assert.match(f.run("--undo").stdout, /removed/);
   assert.equal(fs.readFileSync(f.target, "utf8"), ORIGINAL);
+  assert.equal(fs.readFileSync(f.routes, "utf8"), ROUTES);
   assert.equal(fs.existsSync(path.join(f.dir, "owner-change-capabilities.js")), false);
 });
 
@@ -176,10 +182,42 @@ test("patched connector exposes one operation that calls applyVerifiedOwnerChang
     /Emergency stop/,
   );
   fs.rmSync(stop);
-  const agentExec = createPublicMcpExecutor(new Map(), { actor: { type: "agent" }, grant: { id: "conn-1" } }, async () => issue);
+  const { listTools, callTool } = await import(pathToFileURL(f.routes));
+  assert.deepEqual(listTools(true, { actor: { type: "agent", channel: "grok-bot" } }).map((c) => c.name), [
+    "paperclip_apply_verified_owner_change",
+  ]);
+  assert.equal(callTool(true, "paperclip_apply_verified_owner_change", null), "paperclip_apply_verified_owner_change");
+  assert.throws(() => callTool(true, "paperclip_search_tasks", null), /access_denied|unavailable on the agent connection/);
+
+  const agentPrincipal = { actor: { type: "agent", channel: "grok-bot" }, grant: { id: "conn-agent" } };
+  const agentExec = createPublicMcpExecutor(new Map(), agentPrincipal, async () => issue);
+  const agentResult = await agentExec("paperclip_apply_verified_owner_change", {
+    ...input,
+    requestId: "44444444-4444-4444-8444-444444444444",
+    issueVersion: issueVersion(board.issues.get("JOSA-EDIT")),
+    record: sign({
+      ...record,
+      id: "mcp-edit-agent",
+      scope: {
+        targets: [issue.identifier],
+        steps: [boundStep({
+          action: "edit",
+          change,
+          issueVersion: issueVersion(board.issues.get("JOSA-EDIT")),
+          executor: "grok-bot",
+        })],
+      },
+    }),
+  });
+  assert.equal(agentResult.ok, true);
+  assert.equal(agentResult.audit.executedBy, "grok-bot");
   await assert.rejects(
-    agentExec("paperclip_apply_verified_owner_change", { ...input, requestId: "44444444-4444-4444-8444-444444444444" }),
-    /agent connection/,
+    agentExec("paperclip_apply_verified_owner_change", {
+      ...input,
+      requestId: "44444444-4444-4444-8444-444444444445",
+      executor: "not-an-agent",
+    }),
+    /not authorised|unauthorised-executor/,
   );
 
   const review = board.issues.get("JOSA-2090");
@@ -211,4 +249,183 @@ test("patched connector exposes one operation that calls applyVerifiedOwnerChang
   );
   assert.equal(board.issues.get("JOSA-2090").status, "blocked");
   assert.equal(loadOwnerPublicKeys({ path: f.keyFile }).size, 1);
+});
+
+function liveIssue(overrides = {}) {
+  return {
+    id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+    identifier: "JOSA-2090",
+    companyId: "c",
+    title: "Independent review of agent-estate PR 519",
+    description: "Live-shaped fixture. Not the live issue.",
+    status: "blocked",
+    updatedAt: "2026-12-27T09:22:18.701Z",
+    executionState: {
+      status: "pending",
+      currentStageId: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+      currentStageType: "review",
+      lastDecisionId: null,
+      lastDecisionOutcome: null,
+    },
+    ...overrides,
+  };
+}
+
+function liveApi(state) {
+  return async (_principal, method, url, body) => {
+    state.calls.push({ method, url, body });
+    const issuePath = `/issues/${state.issue.id}`;
+    if (method === "GET" && url === issuePath) return structuredClone(state.issue);
+    if (method === "GET" && url.startsWith(`${issuePath}/comments`)) return { comments: structuredClone(state.comments) };
+    if (method === "GET" && url === `${issuePath}/documents`) return { documents: [...state.documents.keys()].map((key) => ({ key })) };
+    if (method === "GET" && url.startsWith(`${issuePath}/documents/`)) {
+      const key = decodeURIComponent(url.slice(`${issuePath}/documents/`.length));
+      if (!state.documents.has(key)) {
+        const error = new Error("missing document");
+        error.status = 404;
+        throw error;
+      }
+      return { key, body: state.documents.get(key) };
+    }
+    if (method === "GET" && url === `${issuePath}/runs`) return { runs: structuredClone(state.runs) };
+    if (method === "PATCH" && url === issuePath) {
+      if (state.issue.executionState?.status === "pending" && body?.status && !body?.comment) {
+        const error = new Error("MCP_REVIEW_REQUIRED");
+        error.status = 409;
+        throw error;
+      }
+      state.patches += 1;
+      if (typeof body.title === "string") state.issue.title = body.title;
+      if (typeof body.description === "string") state.issue.description = body.description;
+      if (typeof body.status === "string") state.issue.status = body.status;
+      if (typeof body.comment === "string") {
+        state.comments.push({ id: `c-${state.comments.length + 1}`, body: body.comment });
+        if (body.status === "done") {
+          state.issue.executionState = {
+            ...state.issue.executionState,
+            status: "completed",
+            lastDecisionId: `decision-${state.patches}`,
+            lastDecisionOutcome: "approved",
+            currentStageType: null,
+          };
+        }
+      }
+      state.issue.updatedAt = `2026-12-27T15:00:0${state.patches}.000Z`;
+      state.wakes.push(...(body?.resume || body?.reopen ? ["wake"] : []));
+      return structuredClone(state.issue);
+    }
+    if (method === "PUT" && url.startsWith(`${issuePath}/documents/`)) {
+      const key = decodeURIComponent(url.slice(`${issuePath}/documents/`.length));
+      state.documents.set(key, body.body);
+      return { key, body: body.body };
+    }
+    throw new Error(`unexpected ${method} ${url}`);
+  };
+}
+
+async function liveHarness(t, { comments, issue } = {}) {
+  const f = fixture(t);
+  assert.match(f.run().stdout, /: applied/);
+  const { createPublicMcpExecutor } = await import(pathToFileURL(f.target));
+  const caps = await import(pathToFileURL(path.join(f.dir, "owner-change-capabilities.js")));
+  const state = {
+    issue: liveIssue(issue),
+    comments: comments ?? [{ id: "c-review", body: "Independent review complete. REVIEW: APPROVE d6fcf633b209c11503efea2d3c3081c612410e54" }],
+    documents: new Map(),
+    runs: [{ id: "ad5db3a7-6b85-41f6-a99f-595f05745bee", status: "failed", exitCode: 75 }],
+    calls: [],
+    patches: 0,
+    wakes: [],
+  };
+  Object.assign(caps.ownerChangeSettings, {
+    board: null,
+    estopFile: path.join(f.root, "ESTOP"),
+    keysPath: f.keyFile,
+    receipts: new Map(),
+  });
+  const principal = { actor: { type: "agent", channel: "codex" }, grant: { id: "conn-live" } };
+  const api = liveApi(state);
+  const execute = createPublicMcpExecutor(new Map(), principal, api);
+  return { f, caps, state, execute, principal, api, createPublicMcpExecutor };
+}
+
+function closeInput(state, requestId, executor = "codex") {
+  const change = { status: "done", acceptCompletedReview: true };
+  const issued = new Date().toISOString();
+  const expires = new Date(Date.now() + 60 * 60 * 1000).toISOString();
+  return {
+    companyId: "c",
+    taskId: state.issue.id,
+    requestId,
+    action: "close-done",
+    change,
+    issueVersion: issueVersion(state.issue),
+    executor,
+    record: sign({
+      v: 1,
+      id: `live-${requestId}`,
+      kind: "typed",
+      words: "yes, close JOSA-2090",
+      claude_msg_id: `msg-${requestId}`,
+      said_at: issued,
+      issued_at: issued,
+      expires_at: expires,
+      scope: {
+        targets: [state.issue.identifier],
+        steps: [boundStep({ action: "close-done", change, issueVersion: issueVersion(state.issue), executor })],
+      },
+      risk: "low",
+      key_id: "test-k1",
+    }),
+  };
+}
+
+test("authorised agent can submit a signed close on the live-shaped path", async (t) => {
+  const { state, execute } = await liveHarness(t);
+  const input = closeInput(state, "66666666-6666-4666-8666-666666666666");
+  const result = await execute("paperclip_apply_verified_owner_change", input);
+  assert.equal(result.ok, true);
+  assert.equal(result.audit.executedBy, "codex");
+  assert.equal(state.issue.status, "done");
+});
+
+test("live path persists the review decision, audit comment and receipt", async (t) => {
+  const { state, execute } = await liveHarness(t);
+  const input = closeInput(state, "77777777-7777-4777-8777-777777777777");
+  await execute("paperclip_apply_verified_owner_change", input);
+  const patch = state.calls.find((call) => call.method === "PATCH");
+  assert.equal(patch.body.status, "done");
+  assert.match(patch.body.comment, /approved_by=josh executed_by=codex/);
+  assert.match(patch.body.comment, /REVIEW: APPROVE d6fcf633b209c11503efea2d3c3081c612410e54/);
+  assert.equal(patch.body.expectedExecutionStageId, "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb");
+  assert.equal(state.issue.executionState.lastDecisionOutcome, "approved");
+  assert.equal(state.comments.some((comment) => comment.body.includes("executed_by=codex")), true);
+  assert.equal(state.documents.has("voc-77777777-7777-4777-8777-777777777777"), true);
+  assert.equal(state.wakes.length, 0);
+  assert.equal(state.runs[0].id, "ad5db3a7-6b85-41f6-a99f-595f05745bee");
+});
+
+test("durable receipt survives a restart and does not apply the change twice", async (t) => {
+  const { caps, state, execute, principal, api, createPublicMcpExecutor } = await liveHarness(t);
+  const input = closeInput(state, "88888888-8888-4888-8888-888888888888");
+  const first = await execute("paperclip_apply_verified_owner_change", input);
+  caps.ownerChangeSettings.receipts = new Map();
+  const restarted = createPublicMcpExecutor(new Map(), principal, api);
+  const replay = await restarted("paperclip_apply_verified_owner_change", input);
+  assert.equal(replay.issue.status, first.issue.status);
+  assert.equal(state.patches, 1);
+  assert.equal(state.issue.status, "done");
+});
+
+test("live close is refused when review evidence cannot be found", async (t) => {
+  const { state, execute } = await liveHarness(t, {
+    comments: [{ id: "c-note", body: "No independent review line is present." }],
+  });
+  await assert.rejects(
+    execute("paperclip_apply_verified_owner_change", closeInput(state, "99999999-9999-4999-8999-999999999999")),
+    /missing-review-evidence/,
+  );
+  assert.equal(state.issue.status, "blocked");
+  assert.equal(state.patches, 0);
+  assert.equal(state.documents.size, 0);
 });
