@@ -225,6 +225,36 @@ class BrowserLifecycleTests(unittest.TestCase):
         self.assertTrue(self.w.session_uncertain)
         self.assertFalse(self.w.cloud_active)
 
+    def test_wrong_policy_start_is_refused_before_dispatch_without_quarantine(self):
+        self.w.handle_call(call("start_remote_daemon(networkPolicyId='synthetic-other-policy')"))
+        self.w.call_child.assert_not_called()
+        self.assertTrue(self.response()["isError"])
+        self.assertIn("No allocation was sent", self.response()["content"][0]["text"])
+        self.assertFalse(self.w.session_uncertain)
+        self.w.call_child.return_value = reply('BU-START-RECEIPT {"id":"synthetic"}')
+        self.w.handle_call(call("start_remote_daemon()"))
+        self.w.call_child.assert_called_once()
+        self.assertEqual(self.w.owned_session_id(), "synthetic")
+
+    def test_agent_foreign_profile_start_is_refused_before_dispatch(self):
+        with mock.patch.object(wrapper, "AGENT_ID", "synthetic-agent"), mock.patch.object(wrapper, "PROFILE", "synthetic-own"):
+            for code in ("start_remote_daemon(profileName='synthetic-other')",
+                         "b = start_remote_daemon('x', 'synthetic-other')",
+                         "start_remote_daemon(profileId='synthetic-id')"):
+                self.w.handle_call(call(code))
+                self.assertIn("own profile synthetic-own", self.response()["content"][0]["text"])
+            self.w.call_child.assert_not_called()
+            self.assertFalse(self.w.session_uncertain)
+            self.w.call_child.return_value = reply('BU-START-RECEIPT {"id":"synthetic"}')
+            self.w.handle_call(call("start_remote_daemon(profileName='synthetic-own')"))
+            self.w.call_child.assert_called_once()
+
+    def test_shared_profile_start_may_name_a_profile(self):
+        with mock.patch.object(wrapper, "AGENT_ID", None):
+            self.w.call_child.return_value = reply('BU-START-RECEIPT {"id":"synthetic"}')
+            self.w.handle_call(call("start_remote_daemon(profileName='synthetic-clean')"))
+            self.w.call_child.assert_called_once()
+
     def test_stale_session_never_recreates_or_replays(self):
         self.w.cloud_active = True
         self.w.session_receipt = {"id":"owned-synthetic"}

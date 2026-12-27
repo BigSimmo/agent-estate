@@ -153,7 +153,7 @@ def err_result(rid, text):
 CLOUD_ROUTE_NOTICE = (
     "Cloud Browser Use (metered, never local). No implicit provisioning or recreation. "
     "Start a separate explicitly authorised and budgeted cloud session before execution; "
-    "for local PC browser work use the connected ChatGPT browser extension instead. "
+    "for local PC browser work use the separate connected PC browser extension instead. "
 )
 
 
@@ -202,6 +202,34 @@ def lifecycle_call(code):
     except (ValueError, TypeError):
         return "invalid"
     return calls[0].func.id
+
+
+def start_refusal(code):
+    """Refuse a start whose literal arguments the patched start would refuse before allocating.
+
+    These checks mirror PATCH_CELL's own pre-allocation refusals (which stay as defence in depth).
+    Refusing here, before dispatch, means a deterministic refusal sends no child operation and does
+    not quarantine the wrapper as if an allocation might have happened.
+    """
+    try:
+        statement = ast.parse(code).body[0]
+    except (SyntaxError, IndexError):
+        return None
+    call = statement.value if isinstance(statement, (ast.Expr, ast.Assign)) else None
+    if not isinstance(call, ast.Call):
+        return None
+    try:
+        kwargs = {kw.arg: ast.literal_eval(kw.value) for kw in call.keywords if kw.arg}
+        args = [ast.literal_eval(arg) for arg in call.args]
+    except (ValueError, TypeError):
+        return None
+    profile_name = kwargs.get("profileName", args[1] if len(args) > 1 else None)
+    if AGENT_ID is not None and (kwargs.get("profileId") or (profile_name is not None and profile_name != PROFILE)):
+        return (f"Refused before dispatch: this agent may only use its own profile {PROFILE}; "
+                "explicit profileName/profileId is not allowed when an agent id is set. No allocation was sent.")
+    if kwargs.get("networkPolicyId", DEFAULT_NETWORK_POLICY_ID) != DEFAULT_NETWORK_POLICY_ID:
+        return "Refused before dispatch: browser starts require the sensitive-site-block policy. No allocation was sent."
+    return None
 
 
 def start_receipt(text):
@@ -442,6 +470,9 @@ class Wrapper:
                 if calls_start:
                     if self.cloud_active or self.session_receipt is not None:
                         return err_result(rid, "CLOUD_SESSION_ACTIVE: reuse or reconcile the existing owned session; no additional allocation.")
+                    refusal = start_refusal(code)
+                    if refusal:
+                        return err_result(rid, refusal)
                     # Reserve the allocation before dispatch; rejected/late replies cannot cause a retry.
                     self.session_uncertain = True
                     patch = "" if self.patched else PATCH_CELL + "\n"
