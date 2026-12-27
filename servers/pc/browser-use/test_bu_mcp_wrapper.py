@@ -25,6 +25,7 @@ class BrowserLifecycleTests(unittest.TestCase):
         self.w.session_uncertain = False
         self.w.execution_uncertain = False
         self.w.session_receipt = None
+        self.w.late_receipt = None
         self.w.patched = False
         self.w.state_lock = threading.Lock()
         self.w.wlock = threading.RLock()
@@ -321,6 +322,152 @@ class BrowserLifecycleTests(unittest.TestCase):
         self.w.handle_call(call("stop_remote_daemon('other-session')"))
         self.w.call_child.assert_not_called()
 
+    def active(self):
+        self.w.cloud_active = True
+        self.w.session_receipt = {"id":"owned-synthetic"}
+
+    def registered(self, arguments):
+        """Run one client request the way run() does and return the text of its only reply."""
+        self.log.reset_mock()
+        msg = {"id":37,"params":{"name":"browser_exec","arguments":arguments}}
+        self.w.run_registered_call(msg, self.w.reserve_client_request(37))
+        self.log.assert_called_once()
+        self.assertEqual(self.log.call_args[0][0]["id"], 37)
+        self.assertTrue(self.response()["isError"])
+        self.assertEqual(self.w.client_requests, {})
+        return self.response()["content"][0]["text"]
+
+    def test_unparsable_code_is_refused_before_dispatch_with_one_reply(self):
+        self.active()
+        for code in ("x='\ud83d'", "x=" + "-"*20000 + "1", "x=" + "+".join(["1"]*20000)):
+            self.assertIn("cannot be parsed", self.registered({"code":code}))
+        for error in (ValueError, RecursionError, MemoryError):
+            with mock.patch.object(wrapper.ast, "parse", side_effect=error):
+                self.assertIn("cannot be parsed", self.registered({"code":"print(1)"}))
+        self.w.call_child.assert_not_called()
+        self.assertFalse(self.w.execution_uncertain)
+
+    def test_unexpected_exception_still_sends_exactly_one_reply(self):
+        self.active()
+        self.assertIn("AttributeError", self.registered("str"))
+        self.w.call_child.assert_not_called()
+        self.assertFalse(self.w.execution_uncertain)
+        self.w.call_child.return_value = {"result":{"content":[{"type":"text","text":None}]}}
+        self.assertIn("CLOUD_SESSION_UNCERTAIN", self.registered({"code":"print(1)"}))
+        self.assertTrue(self.w.execution_uncertain)
+
+    def test_exception_after_start_dispatch_stays_uncertain(self):
+        self.w.call_child.side_effect = KeyError
+        self.assertIn("CLOUD_SESSION_UNCERTAIN", self.registered({"code":"start_remote_daemon()"}))
+        self.assertTrue(self.w.session_uncertain)
+        self.registered({"code":"start_remote_daemon()"})
+        self.w.call_child.assert_called_once()
+
+    def test_not_signed_in_start_can_be_retried_after_login(self):
+        self.w.call_child.return_value = reply(wrapper.LOGIN_HINT + "\n", True)
+        self.w.handle_call(call("start_remote_daemon()"))
+        self.assertEqual(self.response()["content"][0]["text"], wrapper.LOGIN_HINT)
+        self.assertFalse(self.w.session_uncertain)
+        self.w.call_child.return_value = reply('BU-START-RECEIPT {"id":"synthetic"}')
+        self.w.handle_call(call("start_remote_daemon()"))
+        self.assertEqual(self.w.owned_session_id(), "synthetic")
+
+    def test_other_start_failures_show_their_text_and_stay_uncertain(self):
+        for resp, shown in ((reply("Error: refused to start a browser: 402", True), "402"),
+                            (reply("Traceback (most recent call last):\n" + wrapper.LOGIN_HINT, True), "Traceback"),
+                            (reply(wrapper.LOGIN_HINT), "Not signed in"),
+                            ({"error":{"code":-32603,"message":wrapper.LOGIN_HINT}}, "Not signed in")):
+            self.w.session_uncertain = False
+            self.w.call_child.return_value = resp
+            self.w.handle_call(call("start_remote_daemon()"))
+            self.assertIn(shown, self.response()["content"][0]["text"])
+            self.assertTrue(self.w.session_uncertain)
+
+    def test_cell_traceback_is_a_definite_answer(self):
+        self.active()
+        for text in ('Traceback (most recent call last):\n  File "<string>", line 1, in <module>\nNameError: name \'x\' is not defined\n',
+                     '  File "<string>", line 1\n    x=(\n      ^\nSyntaxError: \'(\' was never closed\n'):
+            self.w.call_child.return_value = reply(text, True)
+            self.w.handle_call(call("x"))
+            self.assertTrue(self.response()["isError"])
+            self.assertEqual(self.response()["content"][0]["text"], text.strip("\n"))
+            self.assertFalse(self.w.execution_uncertain)
+
+    def test_unknown_execution_failures_still_quarantine_with_their_text(self):
+        trace = "Traceback (most recent call last):\n"
+        for resp, shown in (({"error":{"code":-32603,"message":trace + "synthetic"}}, "synthetic"),
+                            (reply("Error: Cloud browser 'mcp-1' has ended (cloud timeout, stopped)", True), "has ended"),
+                            (reply(trace + "Error: Cloud browser 'mcp-1' has ended (cloud timeout, stopped)", True), "has ended")):
+            self.active()
+            self.w.execution_uncertain = False
+            self.w.call_child.return_value = resp
+            self.w.handle_call(call("print(1)"))
+            self.assertIn(shown, self.response()["content"][0]["text"])
+            self.assertTrue(self.w.execution_uncertain)
+
+    def test_child_error_text_never_shows_live_or_cdp_urls(self):
+        self.active()
+        self.w.call_child.return_value = reply("Traceback (most recent call last):\nOSError: wss://x.example.test/s "
+            "https://live.browser-use.com?wss=abc https://synthetic.cdp2.browser-use.com/s https://example.test/page", True)
+        self.w.handle_call(call("print(1)"))
+        text = self.response()["content"][0]["text"]
+        self.assertIn("https://example.test/page", text)
+        for hidden in ("wss://", "live.browser-use.com", "cdp2"):
+            self.assertNotIn(hidden, text)
+
+    def test_slow_start_receipt_from_empty_cell_unlocks_only_the_owned_stop(self):
+        self.w.call_child.return_value = reply('(no output)Still running after 50 s; call browser_exec with code ""')
+        self.w.handle_call(call("start_remote_daemon()"))
+        self.assertIn("Still running after 50 s", self.response()["content"][0]["text"])
+        for code in ("print(1)", "# wait", "start_remote_daemon()", "stop_remote_daemon()"):
+            self.w.handle_call(call(code))
+        self.w.handle_call(call(name="browser_screenshot"))
+        self.w.call_child.assert_called_once()
+        self.w.call_child.return_value = reply("[earlier browser_exec still running (60 s)]")
+        self.w.handle_call(call(""))
+        self.assertEqual(self.w.call_child.call_args[0][1]["arguments"], {"code":""})
+        self.assertTrue(self.w.session_uncertain)
+        self.w.call_child.return_value = reply('[earlier browser_exec ended after 63 s]\nBU-START-RECEIPT {"id":"synthetic"}\n')
+        self.w.handle_call(call(""))
+        self.assertIn("Owned session ID: synthetic", self.response()["content"][0]["text"])
+        self.assertEqual(self.w.call_child.call_count, 3)
+        for code in ("", "print(1)", "start_remote_daemon()"):
+            self.w.handle_call(call(code))
+        self.assertEqual(self.w.call_child.call_count, 3)
+        self.w.call_child.return_value = reply()
+        self.w.handle_call(call("stop_remote_daemon()"))
+        self.assertIn("Stop acknowledged", self.response()["content"][0]["text"])
+        for code in ("", "stop_remote_daemon()", "start_remote_daemon()"):
+            self.w.handle_call(call(code))
+        self.assertEqual(self.w.call_child.call_count, 4)
+
+    def test_late_receipt_of_timed_out_or_cancelled_start_is_recorded_silently(self):
+        real = wrapper.Wrapper.call_child
+        for cancelled in (False, True):
+            self.w.session_uncertain = self.w.cloud_active = self.w.execution_uncertain = False
+            self.w.session_receipt = self.w.late_receipt = None
+            sent = []
+            def fake_send(message):
+                sent.append(message)
+                if cancelled and message.get("method") == "tools/call":
+                    self.w.handle_cancel({"method":"notifications/cancelled","params":{"requestId":37}})
+            self.w.send_child = fake_send
+            self.w.call_child = lambda *a, **k: real(self.w, *a, **{**k, "timeout":1 if cancelled else 0})
+            self.assertIn("Allocation ID unknown", self.registered({"code":"start_remote_daemon()"}))
+            self.assertTrue(self.w.route_child_response({"id":sent[0]["id"],"result":{"content":None}}))
+            self.assertTrue(self.w.route_child_response({"id":sent[0]["id"],**reply('BU-START-RECEIPT {"id":"late-synthetic"}')}))
+            self.log.assert_called_once()
+            self.w.call_child = mock.Mock(return_value=reply())
+            self.assertIn("late-synthetic", self.registered({"code":"start_remote_daemon()"}))
+            self.w.call_child.assert_not_called()
+            self.registered({"code":"stop_remote_daemon()"})
+            self.w.call_child.assert_called_once()
+
+    def test_stop_with_a_name_says_no_arguments(self):
+        self.active()
+        self.w.handle_call(call("stop_remote_daemon('owned')"))
+        self.assertIn("with no arguments", self.response()["content"][0]["text"])
+
     def test_cold_screenshot_never_allocates(self):
         self.w.handle_call(call(name="browser_screenshot"))
         self.w.call_child.assert_not_called()
@@ -329,6 +476,7 @@ class BrowserLifecycleTests(unittest.TestCase):
         msg = {"result":{"tools":[{"name":"browser_exec","description":"Use local Chrome."},{"name":"unrelated","description":"unchanged"}]}}
         wrapper.describe_cloud_route(msg)
         self.assertIn("Cloud Browser Use (metered, never local)", msg["result"]["tools"][0]["description"])
+        self.assertIn('code ""', msg["result"]["tools"][0]["description"])
         self.assertEqual(msg["result"]["tools"][1]["description"], "unchanged")
 
 

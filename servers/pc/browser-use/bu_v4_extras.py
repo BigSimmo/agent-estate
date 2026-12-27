@@ -597,7 +597,7 @@ def cmd_session_cost_cap(session_id, max_cost=None):
 
 _EVENT_WS_RE = re.compile(r"wss?://[^\s\"'<>]+", re.IGNORECASE)
 _EVENT_SENSITIVE_URL_RE = re.compile(
-    r"https?://[^\s\"'<>]*(?:live[_-]?view|live\.|cdp\.|presigned|signature|x-amz-|token=|secret=|api_?key=)[^\s\"'<>]*",
+    r"https?://[^\s\"'<>]*(?:live[_-]?view|live\.|cdp\d*\.|presigned|signature|x-amz-|token=|secret=|api_?key=)[^\s\"'<>]*",
     re.IGNORECASE,
 )
 _EVENT_KV_RE = re.compile(

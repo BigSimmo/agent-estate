@@ -17,8 +17,9 @@ This wrapper sits between the MCP client (Antigravity IDE, agy, Gemini CLI, ...)
   instead of hanging the agent.
 No secrets are read, printed or logged here; the key stays with browser-use (auth.json).
 """
-import ast, json, time, os, sys, threading, queue, subprocess, itertools, uuid
+import ast, json, re, time, os, sys, threading, queue, subprocess, itertools, uuid
 from bu_session import DEFAULT_NETWORK_POLICY_ID
+from bu_v4_extras import _sanitize_event_str
 
 
 def _resolve_venv_python(tool_py):
@@ -166,7 +167,8 @@ def describe_cloud_route(message):
                 continue
             if item.get("name") in ("browser_exec", "browser_screenshot"):
                 item["description"] = CLOUD_ROUTE_NOTICE + (
-                    "Run Python with browser helpers in the current cloud session. Use separate standalone lifecycle calls; do not replay on timeout."
+                    "Run Python with browser helpers in the current cloud session. Use separate standalone lifecycle calls; do not replay on timeout. "
+                    "If a reply says the code is still running, call again with code \"\" to wait for the rest of its output."
                     if item["name"] == "browser_exec" else "Capture the current active cloud session page.")
 
 
@@ -176,6 +178,8 @@ def lifecycle_call(code):
         tree = ast.parse(code)
     except SyntaxError:
         return None
+    except (ValueError, RecursionError, MemoryError):
+        return "unparsable"  # e.g. a lone surrogate or very deep nesting; it cannot be checked, so never send it
     names = {"start_remote_daemon", "stop_remote_daemon"}
     calls = [node for node in ast.walk(tree)
              if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
@@ -213,7 +217,7 @@ def start_refusal(code):
     """
     try:
         statement = ast.parse(code).body[0]
-    except (SyntaxError, IndexError):
+    except (SyntaxError, IndexError, ValueError, RecursionError, MemoryError):
         return None
     call = statement.value if isinstance(statement, (ast.Expr, ast.Assign)) else None
     if not isinstance(call, ast.Call):
@@ -242,6 +246,13 @@ def start_receipt(text):
             except ValueError:
                 pass
     return None
+
+
+# The child's exact reply when no API key is stored (browser-use 1.0.9 cli_mcp.LOGIN_HINT): nothing was allocated.
+LOGIN_HINT = "Not signed in to Browser Use Cloud. Call the browser_login tool (it opens the browser to approve), then retry."
+# How the child prints an exception from the cell's own code (a SyntaxError has no "Traceback" line).
+CELL_TRACEBACK = re.compile(r'^(?:Traceback \(most recent call last\):|  File "<string>", line \d+|SyntaxError: )', re.M)
+SESSION_ENDED = ("Cloud-only: no Browser Use Cloud browser", "has ended (cloud timeout")
 
 
 class Wrapper:
@@ -281,6 +292,7 @@ class Wrapper:
         self.session_uncertain = False
         self.execution_uncertain = False
         self.session_receipt = None
+        self.late_receipt = None  # receipt from a start reply that came after its request timed out or was cancelled
         self.patched = False
         self.state_lock = threading.Lock()  # one tools/call at a time through the interception path
         threading.Thread(target=self.pump_child, daemon=True).start()
@@ -322,6 +334,11 @@ class Wrapper:
             request["worker_started"] = True
         try:
             self.handle_call(msg, request=request)
+        except Exception as exc:
+            # handle_call replies last, so nothing was sent yet. State reserved before a dispatch stays uncertain.
+            uncertain = self.session_uncertain or self.execution_uncertain
+            err_result(msg.get("id"), f"Request failed inside the wrapper ({type(exc).__name__}); nothing was replayed."
+                       + (" " + self.uncertain_session_message() if uncertain else ""))
         finally:
             with self.wlock:
                 if self.client_requests.get(request["key"]) is request:
@@ -392,6 +409,12 @@ class Wrapper:
                     request["wire_id"] = None
                     request["completed"] = True
                 q.put(msg)
+            elif self.start_unresolved():
+                # Only the start and its empty waits have run, so this is the owned ID. handle_call adopts it.
+                try:
+                    self.late_receipt = self.late_receipt or start_receipt(self.text_of(msg))
+                except (AttributeError, TypeError):
+                    pass  # A malformed late reply must not stop the reader thread.
         # Always consume our internal response IDs. A timeout/cancel removed the waiter,
         # but a late child response must not become a second client response.
         return True
@@ -418,12 +441,27 @@ class Wrapper:
                 if request is not None:
                     request["wire_id"] = None
                     request["completed"] = True
-            return None
+                # A reply routed between the timeout and this lock is still a reply.
+                response = None if q.empty() else q.get_nowait()
+            if response is None:
+                return None
+            return {**response, "id": rid} if rid is not None else response
 
     @staticmethod
     def text_of(resp):
         res = (resp or {}).get("result") or {}
         return "".join(c.get("text", "") for c in res.get("content", []) if isinstance(c, dict))
+
+    @staticmethod
+    def child_text(resp):
+        """The child's own error text, without live/CDP URLs, tokens or keys."""
+        error = (resp or {}).get("error")
+        if error:
+            text = str(error.get("message") if isinstance(error, dict) else error)
+        else:
+            res = (resp or {}).get("result") or {}
+            text = "\n".join(c.get("text", "").strip("\n") for c in res.get("content", []) if isinstance(c, dict))
+        return _sanitize_event_str(text)
 
     @staticmethod
     def is_error(resp):
@@ -438,11 +476,29 @@ class Wrapper:
     def owned_session_id(self):
         return (self.session_receipt or {}).get("id")
 
-    def uncertain_session_message(self):
+    def start_unresolved(self):
+        """A start was sent and its session ID is still unknown."""
+        return self.session_uncertain and self.session_receipt is None
+
+    def adopt_late_receipt(self, receipt=None):
+        """Record the ID of an unresolved start. It unlocks the one owned stop and nothing else."""
+        receipt = receipt or self.late_receipt
+        if receipt and self.start_unresolved():
+            self.session_receipt = receipt
+            self.cloud_active = True
+            self.execution_uncertain = True
+            self.session_uncertain = False
+
+    def uncertain_session_message(self, resp=None):
         session_id = self.owned_session_id()
         reference = f" Owned session ID: {session_id}." if session_id else " Allocation ID unknown."
+        if self.start_unresolved():
+            reference += ' Only browser_exec with code "" is allowed: it allocates nothing and waits for the start receipt.'
+        elif not self.session_uncertain:
+            reference += " Only one stop_remote_daemon() with no arguments is allowed."
+        text = self.child_text(resp)
         return ("CLOUD_SESSION_UNCERTAIN: reconcile the previous operation with provider evidence "
-                "before further execution or allocation." + reference)
+                "before further execution or allocation." + reference + (f"\nBrowser server reply: {text}" if text else ""))
 
     def handle_call(self, msg, request=None):
         rid = msg.get("id")
@@ -454,15 +510,26 @@ class Wrapper:
                 with self.wlock:
                     if request["cancelled"]:
                         return err_result(rid, "Request cancelled before dispatch; no operation was sent.")
+            self.adopt_late_receipt()
             if name == "browser_exec":
                 code = str(args.get("code") or "")
                 if "use_my_chrome(" in code:
                     return err_result(rid, "Refused: this is a cloud-only MCP; local Chrome is never driven.")
                 lifecycle = lifecycle_call(code)
+                if lifecycle == "unparsable":
+                    return err_result(rid, "Refused before dispatch: this code cannot be parsed (an unpaired surrogate or too much nesting). Nothing was sent.")
                 if lifecycle == "invalid":
-                    return err_result(rid, "Lifecycle calls must be separate explicit start_remote_daemon() or stop_remote_daemon() requests.")
+                    return err_result(rid, "Lifecycle calls must be separate explicit start_remote_daemon() or stop_remote_daemon() requests. "
+                                           "Start takes literal arguments only; call stop_remote_daemon() with no arguments.")
                 calls_start = lifecycle == "start_remote_daemon"
                 calls_stop = lifecycle == "stop_remote_daemon"
+                if self.start_unresolved() and not code.strip():
+                    # The child keeps a slow start running and prints its receipt to a later empty cell.
+                    resp = self.call_child("tools/call", {**params, "arguments": {"code": ""}}, rid=rid, request=request)
+                    if resp is not None and resp.get("_cancelled_before_dispatch"):
+                        return err_result(rid, "Request cancelled before dispatch; no operation was sent.")
+                    self.adopt_late_receipt(start_receipt(self.text_of(resp)))
+                    return err_result(rid, self.uncertain_session_message(resp))
                 if self.session_uncertain:
                     return err_result(rid, self.uncertain_session_message())
                 if self.execution_uncertain and not calls_stop:
@@ -489,20 +556,26 @@ class Wrapper:
                     # It addresses only this wrapper's current owned session. Reserve its
                     # outcome before dispatch; do not repeat a sent stop.
                     self.session_uncertain = True
+                else:
+                    # Reserve an execution's outcome too; only a definite reply clears it.
+                    self.execution_uncertain = True
                 resp = self.call_child("tools/call", params, rid=rid, request=request)
                 if resp is not None and resp.get("_cancelled_before_dispatch"):
                     if calls_start or calls_stop:
                         self.session_uncertain = False  # no child operation was sent
+                    else:
+                        self.execution_uncertain = False
                     return err_result(rid, "Request cancelled before dispatch; no operation was sent.")
                 if resp is None:
-                    if not calls_start and not calls_stop:
-                        self.execution_uncertain = True
                     return err_result(rid, self.uncertain_session_message())
                 txt = self.text_of(resp)
                 if calls_start:
                     receipt = None if self.is_error(resp) else start_receipt(txt)
                     if not receipt:
-                        return err_result(rid, self.uncertain_session_message())
+                        if self.is_error(resp) and txt.strip() == LOGIN_HINT:
+                            self.session_uncertain = False  # refused for want of a key, before any allocation
+                            return err_result(rid, LOGIN_HINT)
+                        return err_result(rid, self.uncertain_session_message(resp))
                     self.session_receipt = receipt
                     self.patched = True
                     self.cloud_active = True
@@ -511,23 +584,33 @@ class Wrapper:
                     # The underlying stop RPC has no authoritative terminal-state receipt.
                     # A success is an acknowledgement only; block new allocation pending reconciliation.
                     if self.is_error(resp):
-                        return err_result(rid, "Stop failed or was not confirmed. " + self.uncertain_session_message())
-                    return err_result(rid, "Stop acknowledged, provider termination unverified. " + self.uncertain_session_message())
+                        return err_result(rid, "Stop failed or was not confirmed. " + self.uncertain_session_message(resp))
+                    return err_result(rid, "Stop acknowledged, provider termination unverified. " + self.uncertain_session_message(resp))
                 elif self.is_error(resp):
-                    # A failed execution can have side effects or represent an ended
+                    # The cell's own exception is a definite answer: the code ran and stopped there.
+                    if "error" not in resp and CELL_TRACEBACK.search(txt) and not any(s in txt for s in SESSION_ENDED):
+                        self.execution_uncertain = False
+                        return err_result(rid, self.child_text(resp))
+                    # Any other failure can have side effects or represent an ended
                     # session. Text in the response is not authenticated terminal evidence.
-                    self.execution_uncertain = True
-                    return err_result(rid, "Browser execution failed; no automatic allocation or replay. " + self.uncertain_session_message())
+                    return err_result(rid, "Browser execution failed; no automatic allocation or replay. " + self.uncertain_session_message(resp))
+                else:
+                    self.execution_uncertain = False
                 return write_client(resp)
             if name == "browser_screenshot" and (not self.cloud_active or not self.owned_session_id()
                                                    or self.session_uncertain or self.execution_uncertain):
                 return err_result(rid, "CLOUD_SESSION_REQUIRED: screenshot needs a known active cloud session; local Chrome is never used.")
+            if name == "browser_screenshot":
+                self.execution_uncertain = True  # reserved, as for an execution
             resp = self.call_child("tools/call", params, rid=rid, request=request)
             if resp is not None and resp.get("_cancelled_before_dispatch"):
+                if name == "browser_screenshot":
+                    self.execution_uncertain = False
                 return err_result(rid, "Request cancelled before dispatch; no operation was sent.")
-            if name == "browser_screenshot" and self.is_error(resp):
-                self.execution_uncertain = True
-                return err_result(rid, self.uncertain_session_message())
+            if name == "browser_screenshot":
+                if self.is_error(resp):
+                    return err_result(rid, self.uncertain_session_message(resp))
+                self.execution_uncertain = False
             if resp is None:
                 return err_result(rid, "%s got no reply in %ds." % (name, CALL_TIMEOUT))
             return write_client(resp)
@@ -563,7 +646,7 @@ class Wrapper:
 
 if __name__ == "__main__":
     try:
-        sys.stdout.reconfigure(encoding="utf-8", newline="\n")
+        sys.stdout.reconfigure(encoding="utf-8", errors="backslashreplace", newline="\n")
         sys.stdin.reconfigure(encoding="utf-8")
     except Exception:
         pass
