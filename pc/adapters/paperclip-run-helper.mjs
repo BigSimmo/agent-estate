@@ -1411,20 +1411,41 @@ export async function resolvePaperclipTaskBrief({ parsedArgs, isLegacyResult, su
     : undefined;
 
   if (result || (repairWake && !canRecordDisposition)) {
-    const dispositionRecorded = result ? await reportRunResult(full, result.body, "done", {
-      wakeReason,
-      inlineProofOnly: true,
-      evidenceSourceRunId: repairWake ? retryOfRunId : process.env.PAPERCLIP_RUN_ID?.trim(),
-    }) : true;
+    let dispositionRecorded = true;
+    if (result) {
+      if (isBlockedRunReport(result.body)) {
+        dispositionRecorded = await reportRunResult(full, result.body, "blocked", {
+          wakeReason,
+          unblockAction: "Inspect the recorded blocker in the prior run comment before resuming.",
+        });
+      } else {
+        dispositionRecorded = await reportRunResult(full, result.body, "done", {
+          wakeReason,
+          inlineProofOnly: true,
+          evidenceSourceRunId: repairWake ? retryOfRunId : process.env.PAPERCLIP_RUN_ID?.trim(),
+        });
+      }
+    }
     return { issue: full, prompt: null, dispositionRecorded, wakeReason };
   }
   if (repairWake) {
     // The finished run can also have ended as blocked or for review without that being recorded.
     const ended = cmts.filter((comment) => isResultFromRun(comment, agentId, retryOfRunId) &&
       Date.parse(comment.createdAt) >= Date.parse(full.startedAt))
-      .map((comment) => ({ body: comment.body, status: statedEnding(agentResultText(comment.body))?.status })).find(({ status }) => status);
+      .map((comment) => ({
+        body: comment.body,
+        status: isBlockedRunReport(comment.body)
+          ? "blocked"
+          : statedEnding(agentResultText(comment.body))?.status,
+      }))
+      .find(({ status }) => status);
     if (["blocked", "in_review"].includes(ended?.status)) {
-      const dispositionRecorded = await reportRunResult(full, ended.body, ended.status, { wakeReason });
+      const dispositionRecorded = await reportRunResult(full, ended.body, ended.status, {
+        wakeReason,
+        ...(ended.status === "blocked"
+          ? { unblockAction: "Inspect the recorded blocker in the prior run comment before resuming." }
+          : {}),
+      });
       return { issue: full, prompt: null, dispositionRecorded, wakeReason };
     }
     // Close-only request with no receipt from this agent since checkout. Never re-run or
@@ -1685,6 +1706,74 @@ function isPidAlive(pid) {
   } catch (err) {
     return err?.code === "EPERM";
   }
+}
+
+export const DEFAULT_ACTIVE_RUNS_ROOT =
+  process.env.PAPERCLIP_ACTIVE_RUNS_DIR?.trim() ||
+  (IS_WINDOWS
+    ? "C:\\Users\\joshs\\.paperclip\\adapters\\.active-runs"
+    : path.join(homedir(), ".paperclip", "adapters", ".active-runs"));
+const ACTIVE_RUN_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+export function registerActiveRun({
+  issue = null,
+  activeRunsRoot = DEFAULT_ACTIVE_RUNS_ROOT,
+  env = process.env,
+  pid = process.pid,
+} = {}) {
+  const runId = String(env?.PAPERCLIP_RUN_ID || "").trim();
+  const agentId = String(env?.PAPERCLIP_AGENT_ID || "").trim();
+  if (!ACTIVE_RUN_UUID_RE.test(runId) || !ACTIVE_RUN_UUID_RE.test(agentId)) {
+    return { filePath: "", cleanup() {} };
+  }
+  let filePath = "";
+  try {
+    const dir = path.join(activeRunsRoot, agentId);
+    mkdirSync(dir, { recursive: true });
+    filePath = path.join(dir, `${runId}.json`);
+    writeFileSync(
+      filePath,
+      JSON.stringify({
+        runId,
+        agentId,
+        issueId: issue?.id || null,
+        issueIdentifier: issue?.identifier || null,
+        pid,
+        startedAt: new Date().toISOString(),
+      }),
+      "utf8",
+    );
+  } catch {
+    filePath = "";
+  }
+  return {
+    filePath,
+    cleanup() {
+      try {
+        if (filePath && existsSync(filePath)) unlinkSync(filePath);
+      } catch {
+        // Ignore active-run unlink errors so adapter exit is never disrupted.
+      }
+      try {
+        cleanupStaleActiveRuns(activeRunsRoot);
+      } catch {
+        // Ignore stale-run sweep errors.
+      }
+    },
+  };
+}
+
+export function isBlockedRunReport(text) {
+  let body = String(text ?? "").replace(/^\s+/, "");
+  body = body.replace(/^\[HERMES_ROUTE [^\n]*\](?:\r?\n|$)/, "").replace(/^\s+/, "");
+  body = body.replace(/^\[[a-z0-9_-]+\]\s+(?:Completed run|Run result)\s*:(?:[ \t]*\r?\n|[ \t]*)/i, "");
+  const firstLine = body
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .find(Boolean);
+  if (!firstLine || firstLine.startsWith("```")) return false;
+  const cleaned = firstLine.replace(/[*_`]+/g, "").trim();
+  return /^(?:status|outcome)\s*:\s*blocked\b/i.test(cleaned);
 }
 
 export function cleanupStaleActiveRuns(activeRunsDir, maxAgeMs = 30 * 60 * 1000) {

@@ -3,19 +3,24 @@ import { existsSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { runCliWrapper } from "./spawn-wrapper.mjs";
+import { adapterTaskDisposition } from "./codex-task-disposition.mjs";
 import {
   checkAndAdvanceRoute,
+  computeRemainingRunTimeoutMs,
+  deadlineNote,
   execChecked,
   paperclipFetch,
   hasSensitiveContent,
   isMentionWakeReason,
+  isOwnReviewWake,
   ownsActiveIssue,
   parseWrapperArgs,
+  registerActiveRun,
   reportRunResult,
   recordBridgeTelemetry,
   resolvePaperclipTaskBrief,
+  reviewerPreamble,
 } from "./paperclip-run-helper.mjs";
-import { taskDeadlineNote } from "./run-budget.mjs";
 import { agySessionFromRun, readAgyLogText, reportRunUsage, snapshotAgyLog } from "./run-usage.mjs";
 
 const AGY_CANDIDATES = [
@@ -128,17 +133,23 @@ if (!isPaperclipMode) {
   }
 
   const startedAt = Date.now();
-  const brief = await resolvePaperclipTaskBrief({ parsedArgs: parsed });
+  const brief = await resolvePaperclipTaskBrief({ parsedArgs: parsed, supportsReview: true });
   if (brief.dispositionRecorded !== undefined) process.exit(brief.dispositionRecorded ? 0 : 1);
-  const prompt = brief.prompt || parsed.extraArgs.join(" ").trim();
+  let prompt = brief.prompt || parsed.extraArgs.join(" ").trim();
   if (!prompt) {
     process.stdout.write(JSON.stringify({ ok: true, wrapper: "run-agy", skipped: "no_assigned_issue" }) + "\n");
     process.exit(0);
   }
 
-  if (brief.issue && !isMentionWakeReason(brief.wakeReason) && !ownsActiveIssue(brief.issue)) {
+  const reviewWake = Boolean(brief.issue && isOwnReviewWake(brief.issue, brief.wakeReason));
+  if (brief.issue && !isMentionWakeReason(brief.wakeReason) && !reviewWake && !ownsActiveIssue(brief.issue)) {
     process.stdout.write('{"ok":true,"wrapper":"run-agy","skipped":"issue_not_owned"}\n');
     process.exit(0);
+  }
+  if (reviewWake) {
+    prompt = `${reviewerPreamble(brief.issue)}\n\n${prompt}`;
+  } else if (brief.issue?.id) {
+    prompt = `${prompt}\n\nIf you are reporting a task disposition in your final reply, start with a standalone line: Status: in_progress, Status: blocked, Status: in_review, or Status: done. Use one of those lines with the status you intend. Use Status: done only when the entire assignment is verified and the reply contains the required assignment proof. Follow the task's instructions for recording any blocker or review on Paperclip.`;
   }
 
   const guard = hasSensitiveContent(prompt);
@@ -201,48 +212,71 @@ if (!isPaperclipMode) {
   const hasUserLogFile = hasCliFlag(forwardedArgs, ["--log-file"]);
   const userLogFile = cliFlagValue(forwardedArgs, ["--log-file"]);
   const maxAttempts = 3;
+  const timeoutBudget = computeRemainingRunTimeoutMs({
+    defaultTimeoutMs: 1_740_000, // 29 min: just under the 30-min Paperclip timeoutSec (13 Dec 2026)
+    runStartedAtMs: brief.runStartedAtMs,
+  });
   let res;
   let agySession = { sessionId: undefined, subagentSessionIds: [] };
-  for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
-    const tempLogFile = hasUserLogFile ? null : path.join(tmpdir(), `agy-run-${randomUUID()}.log`);
-    const logFile = userLogFile
-      ? path.resolve(brief.projectCwd || process.cwd(), userLogFile)
-      : tempLogFile;
-    const before = userLogFile ? snapshotAgyLog(logFile) : undefined;
-    const agyArgs = buildAgyArgs(prompt + taskDeadlineNote(brief, 1_740_000), forwardedArgs, tempLogFile || "");
-    try {
-      res = await execChecked({
-        executable,
-        args: agyArgs,
-        env: childEnv,
-        cwd: brief.projectCwd,
-        defaultTimeoutMs: 1_740_000, // 29 min: just under the 30-min Paperclip timeoutSec (13 Dec 2026)
-      });
-      agySession = agySessionFromRun({
-        logText: readAgyLogText(logFile, { before }),
-        stdout: res.stdout,
-        args: agyArgs,
-        ownLogFile: Boolean(tempLogFile),
-      });
-    } finally {
-      if (tempLogFile) {
+  const activeRun = registerActiveRun({ issue: brief.issue });
+  try {
+    if (timeoutBudget.preExpired) {
+      res = {
+        exitCode: 124,
+        stdout: "",
+        stderr: `[run-agy] Run queued ${Math.round(timeoutBudget.elapsedQueueMs / 1000)}s before PC lease; remaining server budget (${Math.round(timeoutBudget.remainingServerMs / 1000)}s) below safety margin.`,
+        timedOut: true,
+      };
+    } else {
+      for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+        const tempLogFile = hasUserLogFile ? null : path.join(tmpdir(), `agy-run-${randomUUID()}.log`);
+        const logFile = userLogFile
+          ? path.resolve(brief.projectCwd || process.cwd(), userLogFile)
+          : tempLogFile;
+        const before = userLogFile ? snapshotAgyLog(logFile) : undefined;
+        const agyArgs = buildAgyArgs(
+          brief.issue?.id ? prompt + deadlineNote(timeoutBudget.timeoutMs) : prompt,
+          forwardedArgs,
+          tempLogFile || "",
+        );
         try {
-          rmSync(tempLogFile, { force: true });
-        } catch {
-          /* ignore */
+          res = await execChecked({
+            executable,
+            args: agyArgs,
+            env: childEnv,
+            cwd: brief.projectCwd,
+            defaultTimeoutMs: timeoutBudget.timeoutMs,
+            allowEnvTimeoutOverride: false,
+          });
+          agySession = agySessionFromRun({
+            logText: readAgyLogText(logFile, { before }),
+            stdout: res.stdout,
+            args: agyArgs,
+            ownLogFile: Boolean(tempLogFile),
+          });
+        } finally {
+          if (tempLogFile) {
+            try {
+              rmSync(tempLogFile, { force: true });
+            } catch {
+              /* ignore */
+            }
+          }
         }
+        const hasStdout = Boolean((res.stdout || "").trim());
+        const combined = `${res.stderr || ""}\n${res.stdout || ""}`;
+        const emptyConvErr = !res.timedOut && !hasStdout && /backend returned an empty conversation id/i.test(combined);
+        if (!emptyConvErr || attempt >= maxAttempts) {
+          break;
+        }
+        process.stderr.write(
+          `[run-agy] Empty conversation id error on attempt ${attempt}/${maxAttempts}; retrying in 2s...\n`,
+        );
+        await new Promise((r) => setTimeout(r, 2000));
       }
     }
-    const hasStdout = Boolean((res.stdout || "").trim());
-    const combined = `${res.stderr || ""}\n${res.stdout || ""}`;
-    const emptyConvErr = !res.timedOut && !hasStdout && /backend returned an empty conversation id/i.test(combined);
-    if (!emptyConvErr || attempt >= maxAttempts) {
-      break;
-    }
-    process.stderr.write(
-      `[run-agy] Empty conversation id error on attempt ${attempt}/${maxAttempts}; retrying in 2s...\n`,
-    );
-    await new Promise((r) => setTimeout(r, 2000));
+  } finally {
+    activeRun.cleanup();
   }
 
   // B12: report the launched session's token use, with a 5 s timeout on posting.
@@ -284,6 +318,7 @@ if (!isPaperclipMode) {
 
   let reported = true;
   if (brief.issue?.id) {
+    let disposition = adapterTaskDisposition({ ...res, exitCode: effectiveExitCode }, brief.issue);
     let summary =
       effectiveExitCode === 0 && !res.timedOut
         ? `[antigravity] Completed run:\n${trimmedStdout || "(no stdout)"}`
@@ -292,6 +327,7 @@ if (!isPaperclipMode) {
           : `[antigravity] Run exited ${effectiveExitCode}:\n${(trimmedStderr || trimmedStdout || "(no output)").slice(0, 1500)}`;
     if (hasSensitiveContent(summary).blocked) {
       summary = "[antigravity] Run completed (output redacted by secret/PHI guard).";
+      disposition = undefined;
     }
     if (route.routePresent && route.envelope) {
       summary = `${route.envelope}\n${summary}`;
@@ -299,8 +335,14 @@ if (!isPaperclipMode) {
     reported = await reportRunResult(
       brief.issue,
       summary,
-      effectiveExitCode === 0 && !res.timedOut ? "done" : undefined,
-      { wakeReason: brief.wakeReason, needsStatedDone: true },
+      disposition,
+      {
+        wakeReason: brief.wakeReason,
+        needsStatedDone: true,
+        ...(disposition === "blocked"
+          ? { unblockAction: "Inspect the recorded blocker in the Antigravity run output before resuming." }
+          : {}),
+      },
     );
   }
 
