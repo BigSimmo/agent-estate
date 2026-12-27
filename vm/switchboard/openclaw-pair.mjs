@@ -43,7 +43,7 @@ export async function pair(code, file, { url = RELAY, connect = connectGateway, 
       tell(`If device ${id} is approved later, remove it`);
       throw new Error('Not approved in time');
     }
-    try { first = await connect({ url, privateKey, bootstrapToken }, { connectTimeoutMs }); } catch (error) {
+    try { first = await connect({ url, privateKey, bootstrapToken }, { connectTimeoutMs, deadline: end }); } catch (error) {
       // Only a wait for approval is worth another try, or a line that dropped during one. Any other refusal is final.
       const held = error?.details?.code === 'PAIRING_REQUIRED';
       const dropped = waiting && !error?.code && !error?.details && DROPPED.includes(error?.message);

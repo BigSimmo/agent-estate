@@ -30,7 +30,7 @@ export function gatewayOrigin(env) {
 }
 
 // The hosting page swaps the token for a cookie, then asks once to go on without its own AI keys.
-async function pageCookie(origin, token, get) {
+async function pageCookie(origin, token, get, timeoutMs) {
   const jar = new Map();
   const keep = response => {
     for (const line of response.headers.getSetCookie()) {
@@ -39,7 +39,7 @@ async function pageCookie(origin, token, get) {
     }
     return [...jar].map(([name, value]) => `${name}=${value}`).join('; ');
   };
-  const options = { redirect: 'manual', signal: AbortSignal.timeout(PAGE_TIMEOUT_MS) };
+  const options = { redirect: 'manual', signal: AbortSignal.timeout(timeoutMs) };
   const first = await get(`${origin}/?token=${encodeURIComponent(token)}`, options);
   const cookie = keep(first);
   await first.body?.cancel();
@@ -69,19 +69,24 @@ export function cookieStore(folder) {
 export function openGateway({ origin, token, get = fetch, store = cookieStore() }) {
   let cookie = store.read(origin);
   let fresh = false;
-  const sign = async () => {
-    cookie = await pageCookie(origin, token, get);
+  const sign = async (timeoutMs = PAGE_TIMEOUT_MS) => {
+    cookie = await pageCookie(origin, token, get, timeoutMs);
     fresh = true;
     store.save(origin, cookie);
   };
   return async (device, options = {}) => {
-    if (!cookie) await sign();
+    const remaining = cap => {
+      const ms = Math.min(cap, (options.deadline ?? Infinity) - Date.now());
+      if (ms <= 0) throw new Error('Gateway timeout');
+      return ms;
+    };
+    if (!cookie) await sign(remaining(PAGE_TIMEOUT_MS));
     const connect = () => {
       const Cookie = cookie;
       class Socket extends WebSocket {
         constructor(url) { super(url, { headers: { Cookie, Origin: origin } }); }
       }
-      return connectGateway(device, { ...options, Socket });
+      return connectGateway(device, { ...options, Socket, connectTimeoutMs: remaining(options.connectTimeoutMs ?? 15_000) });
     };
     try { return await connect(); }
     catch (error) {
@@ -117,8 +122,8 @@ async function main(mode, env = process.env) {
   const file = join(env.SWITCHBOARD_STATE, 'openclaw-device.json');
   if (mode === 'pair') {
     // Both sign-ins share one page cookie. The second only proves the new login, so it may be tried again.
-    const connect = async device => {
-      for (let left = device.token ? 3 : 1; ; left--) try { return await open(device); } catch (error) { if (left < 2 || error.code || error.details) throw error; }
+    const connect = async (device, options) => {
+      for (let left = device.token ? 3 : 1; ; left--) try { return await open(device, options); } catch (error) { if (left < 2 || error.code || error.details) throw error; }
     };
     return process.stdout.write(`${await pair(await readInput(), file, { url: origin.replace(/^http/, 'ws'), connect, tell: text => process.stderr.write(`${text}\n`) })}\n`);
   }

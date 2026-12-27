@@ -304,6 +304,7 @@ test('the installed files are enough to start, and a missing or shared key stops
   const key = join(root, 'line.key');
   assert.equal(run({ SWITCHBOARD_STATE: root, SWITCHBOARD_KEY_FILE: key }).status, 1);
   writeFileSync(key, 'synthetic', { mode: 0o644 });
+  chmodSync(key, 0o644); // Restrictive umasks must not turn this shared-key fixture into a private one.
   const shared = run({ SWITCHBOARD_STATE: root, SWITCHBOARD_KEY_FILE: key });
   assert.deepEqual([shared.status, shared.stdout, shared.stderr], [1, '', 'Cloud line could not start.\n']);
   // Past the imports and the settings: the loaded programs refuse only what they are given.
@@ -311,4 +312,16 @@ test('the installed files are enough to start, and a missing or shared key stops
     const child = spawnSync(process.execPath, [join(root, 'vm/switchboard', name), ...args], { env: {}, input: '', encoding: 'utf8' });
     assert.deepEqual([child.status, child.stderr], [1, '']);
   }
+});
+
+test('an exhausted pairing budget stops the cloud handshake after page sign-in', async () => {
+  let visits = 0;
+  const open = openGateway({ origin: 'https://example.test', token: 'fake', get: async () => {
+    visits++;
+    await delay(15);
+    return new Response(null, { headers: { 'set-cookie': 'test=yes' } });
+  } });
+  await assert.rejects(open({ bootstrapToken: 'fake' }, { deadline: Date.now() + 10 }), /Gateway timeout/);
+  assert.ok(visits > 0);
+  await assert.rejects(open({ bootstrapToken: 'fake' }, { deadline: Date.now() - 1 }), /Gateway timeout/);
 });
