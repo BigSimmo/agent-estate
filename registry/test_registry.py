@@ -212,6 +212,49 @@ class RegistryTests(unittest.TestCase):
         self.assertNotIn("credentials", json.dumps(status["items"]))
         self.assertEqual(build.build("status", registry, as_of=date(2026, 12, 20)), status)
 
+    def test_status_view_counts_renew_on_without_leaking_credentials(self):
+        base = {"name": "Example", "source": "test", "owner": "own", "expiresOn": None}
+        registry = {
+            "connections": [
+                {"id": "c-overdue", **base, "renewOn": "2026-12-19"},
+                {"id": "c-today", **base, "renewOn": "2026-12-20"},
+                {"id": "c-day14", **base, "renewOn": "2027-01-03"},
+                {"id": "c-day15", **base, "renewOn": "2027-01-04"},
+                {"id": "c-day30", **base, "renewOn": "2027-01-19"},
+                {"id": "c-day31", **base, "renewOn": "2027-01-20"},
+                {"id": "c-none", **base, "renewOn": None},
+                {"id": "c-absent", **base},
+            ],
+            "credentials": [
+                {"id": "cred-overdue-id", "name": "Secret Overdue Token", "source": "test", "owner": "own", "expiresOn": None, "renewOn": "2026-12-01"},
+                {"id": "cred-today-id", "name": "Secret Today Key", "source": "test", "owner": "own", "expiresOn": None, "renewOn": "2026-12-20"},
+                {"id": "cred-day14-id", "name": "Secret Day 14 Key", "source": "test", "owner": "own", "expiresOn": None, "renewOn": "2027-01-03"},
+                {"id": "cred-day30-id", "name": "Secret Day 30 Key", "source": "test", "owner": "own", "expiresOn": None, "renewOn": "2027-01-19"},
+                {"id": "cred-day31-id", "name": "Secret Day 31 Key", "source": "test", "owner": "own", "expiresOn": None, "renewOn": "2027-01-20"},
+            ],
+            "renewals": [{"id": "r-ignored", "name": "Card", "source": "test", "owner": "own", "expiresOn": None, "renewOn": "2026-12-01"}],
+            "agents": [{"id": "a-ignored", "name": "Agent", "source": "test", "renewOn": "2026-12-01"}],
+        }
+        status = build.build("status", registry, as_of=date(2026, 12, 20))
+        self.assertEqual(status["counts"]["renewOverdue"], 2)
+        self.assertEqual(status["counts"]["renewDue14"], 4)
+        self.assertEqual(status["counts"]["renewDue30"], 7)
+        dumped = json.dumps(status)
+        for cred in registry["credentials"]:
+            self.assertNotIn(cred["id"], dumped)
+            self.assertNotIn(cred["name"], dumped)
+        self.assertTrue(all(item["kind"] != "credentials" for item in status["items"]))
+        self.assertNotIn("credentials", json.dumps(status["items"]))
+
+    def test_committed_status_view_leaks_no_credentials(self):
+        path = build.REGISTRY / "views" / "status.json"
+        raw = path.read_text(encoding="utf-8")
+        stored = json.loads(raw)
+        self.assertTrue(all(item["kind"] != "credentials" for item in stored["items"]))
+        for cred in build.load_registry()["credentials"]:
+            self.assertNotIn(cred["id"], raw)
+            self.assertNotIn(cred["name"], raw)
+
     def test_checked_on_is_allowed_in_every_category(self):
         for kind in build.KINDS:
             if kind in build.OPTIONAL_KINDS or kind in ("mailboxes", "servers"):
