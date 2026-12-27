@@ -179,6 +179,25 @@ test('tools: admission, ESTOP, company, state and hold checks', async (t) => {
     await isOff(role, names.filter(x => !permitted.includes(x)));
     await isOff("agent", names, { actor: { type: "agent" }, grant: { id: "conn-1" } });
   }
+  setAllow('conn-1 resume-limited # Existing operator\nconn-1 resume\n');
+  const limited = [
+    'paperclip_list_runs',
+    'paperclip_cancel_run',
+    'paperclip_pause_agent',
+    'paperclip_resume_agent',
+    'paperclip_clear_agent_error',
+  ];
+  assert.deepEqual(await seen(), [limited, limited]);
+  await isOff('limited resume', names.filter((name) => !limited.includes(name)));
+  await isOff('limited resume for agents', names, { actor: { type: 'agent' }, grant: { id: 'conn-1' } });
+  await assert.rejects(use('paperclip_cancel_run', { companyId: 'other' }), /not in the authorized company/);
+  beforeWrite = () => setAllow('conn-1 read\n');
+  await assert.rejects(use('paperclip_cancel_run'), /switched off/);
+  beforeWrite = () => {};
+  assert.ok(!calls.some((call) => call.startsWith('POST')));
+  setAllow('conn-1 resume-limited misspelled\nconn-1 resume\n');
+  await isOff('invalid limited role fails closed');
+
   // Legacy grants never inherit deployment access.
   setAllow('conn-1 # Claude\n');
   await isOff('resume not switched on', ['paperclip_resume_agent']);

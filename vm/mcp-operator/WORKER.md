@@ -21,6 +21,10 @@ Add one line per connection to the root-owned allow file described in README.md.
 | paperclip_worker_job | hidden | approved job only |
 | Logs, cancellation, pause, resume, clear error | hidden | hidden |
 
+For an older installation that exposes only list runs, cancel run, pause agent, resume agent and clear agent error, verify that tool list through the existing connection before deployment. Back up its allow file and verify an intake hold that survives a Paperclip restart. After draining, stop Paperclip and atomically set that connection's entry to `<connection-id> resume-limited`, preserving the file owner and mode. Install the reviewed patch before starting Paperclip again.
+
+Before reopening intake, verify those five tools on the existing connection and confirm that it cannot discover or call service status, logs, busy-task cancellation or worker tools. Use a separate `read` connection for worker checks. If verification fails, stop Paperclip while the hold is still in effect. Restore both the previous server patch and the original allow file before starting Paperclip again. Check the original tool list again before reopening intake.
+
 Legacy bare and resume entries keep their existing permissions. They cannot submit worker jobs. Removing a line revokes that role on the next call. This does not cancel a job already accepted by systemd.
 
 ## Install and verify
