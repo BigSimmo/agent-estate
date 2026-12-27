@@ -91,7 +91,7 @@ function fixture(t, original = ORIGINAL) {
     OWNER_APPROVAL_PUBKEYS_PATH: keyFile,
   };
   const run = (...args) => spawnSync(process.execPath, [script, ...args], { env, encoding: "utf8" });
-  return { root, dir, routes, run, target: path.join(dir, "capabilities.js"), keyFile };
+  return { root, dir, env, routes, run, target: path.join(dir, "capabilities.js"), keyFile };
 }
 
 function sign(record) {
@@ -112,6 +112,46 @@ test("apply, check, repeat and undo restore the stand-in connector", (t) => {
   assert.equal(fs.readFileSync(f.target, "utf8"), ORIGINAL);
   assert.equal(fs.readFileSync(f.routes, "utf8"), ROUTES);
   assert.equal(fs.existsSync(path.join(f.dir, "owner-change-capabilities.js")), false);
+});
+
+test("apply refuses to publish a stage with different ownership", (t) => {
+  const f = fixture(t);
+  const preload = path.join(f.root, "stage-ownership.mjs");
+  fs.writeFileSync(preload, `import fs from "node:fs";
+const lstat = fs.lstatSync;
+fs.lstatSync = (file, options) => {
+  const stat = lstat(file, options);
+  if (stat && String(file).includes(".mcp-owner-change-stage-")) stat.uid += 1;
+  return stat;
+};`);
+  const apply = spawnSync(process.execPath, ["--import", pathToFileURL(preload).href, script], {
+    env: f.env,
+    encoding: "utf8",
+  });
+  assert.equal(apply.status, 1, apply.stderr);
+  assert.match(apply.stderr, /staged package ownership or permissions differ/);
+  assert.equal(fs.readFileSync(f.target, "utf8"), ORIGINAL);
+  assert.equal(fs.readFileSync(f.routes, "utf8"), ROUTES);
+  assert.equal(fs.existsSync(path.join(f.dir, "owner-change-capabilities.js")), false);
+});
+
+test("undo restores the original app when the installed connector fails to load", (t) => {
+  const f = fixture(t);
+  const apply = f.run();
+  assert.equal(apply.status, 0, apply.stderr);
+  fs.appendFileSync(path.join(f.root, "node_modules/@paperclipai/server/dist/app.js"), `
+import { publicMcpCapabilities } from "./services/public-mcp/capabilities.js";
+if (publicMcpCapabilities.some(({ name }) => name === "paperclip_apply_verified_owner_change")) {
+  throw new Error("simulated failure of the installed connector");
+}
+`);
+  const check = f.run("--check");
+  assert.equal(check.status, 1, check.stderr);
+  assert.match(check.stderr, /simulated failure of the installed connector/);
+  const undo = f.run("--undo");
+  assert.equal(undo.status, 0, undo.stderr);
+  assert.equal(fs.readFileSync(f.target, "utf8"), ORIGINAL);
+  assert.equal(fs.readFileSync(f.routes, "utf8"), ROUTES);
 });
 
 test("a pre-existing verifier is preserved by apply and undo", (t) => {

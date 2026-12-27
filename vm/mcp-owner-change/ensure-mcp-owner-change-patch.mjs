@@ -85,7 +85,8 @@ if (mode !== "check") {
 }
 
 function loads(names) {
-  const urls = ["app.js", ...names].map((name) => pathToFileURL(full(name)).href);
+  // A staged rollback must be loadable even when the current app fails to import.
+  const urls = (mode === "undo" && names.length ? names : ["app.js", ...names]).map((name) => pathToFileURL(full(name)).href);
   const code = `for (const url of ${JSON.stringify(urls)}) await import(url); process.exit(0);`;
   try {
     execFileSync(process.execPath, ["--input-type=module", "-e", code], {
@@ -124,8 +125,15 @@ function publish(files, expected) {
       write(stagePath, text);
     }
     if (!loads(names.map(staged))) throw new Error("the changed server does not load");
-    for (const name of names) write(full(staged(name)), files[name]);
-    assertPackage(expected, metadata(owner));
+    const ownership = metadata(owner);
+    for (const name of names) {
+      const stageName = staged(name);
+      write(full(stageName), files[name]);
+      if (!sameMetadata(metadata(fileStat(stageName)), ownership)) {
+        throw new Error("staged package ownership or permissions differ from the original");
+      }
+    }
+    assertPackage(expected, ownership);
   } catch (error) {
     cleanUp();
     fail(error.message + "; package was not published");
