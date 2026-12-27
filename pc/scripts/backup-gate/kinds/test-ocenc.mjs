@@ -15,3 +15,28 @@ test('ocenc kind restores the real producer output (or skips if absent)', async 
   assert.ok(r.files >= 4);
   assert.equal(r.tamperRejected, true);
 });
+
+test('findProducer checks OCENC_PRODUCER, then agent-backups, then legacy openclaw-backups-enc', (t) => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ocenc-find-'));
+  const origHome = process.env.HOME;
+  const origProducer = process.env.OCENC_PRODUCER;
+  t.after(() => {
+    if (origHome === undefined) delete process.env.HOME; else process.env.HOME = origHome;
+    if (origProducer === undefined) delete process.env.OCENC_PRODUCER; else process.env.OCENC_PRODUCER = origProducer;
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+  delete process.env.OCENC_PRODUCER;
+  process.env.HOME = tmpDir;
+  const legacy = path.join(tmpDir, 'openclaw-backups-enc', 'tools', 'openclaw-backup.mjs');
+  const renamed = path.join(tmpDir, 'agent-backups', 'tools', 'openclaw-backup.mjs');
+  const explicit = path.join(tmpDir, 'explicit-backup.mjs');
+  fs.mkdirSync(path.dirname(legacy), { recursive: true });
+  fs.writeFileSync(legacy, '');
+  assert.equal(findProducer(), legacy);
+  fs.mkdirSync(path.dirname(renamed), { recursive: true });
+  fs.writeFileSync(renamed, '');
+  assert.equal(findProducer(), renamed);
+  fs.writeFileSync(explicit, '');
+  process.env.OCENC_PRODUCER = explicit;
+  assert.equal(findProducer(), explicit);
+});

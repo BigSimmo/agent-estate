@@ -104,7 +104,7 @@ test('monthly failure alert is opt-in, generic and preserves task exit status', 
       ...(enabled ? ['-AlertOnFailure'] : [])], { env: { ...process.env, TEST_NOTE: note }, encoding: 'utf8' });
     assert.equal(result.status, code, result.stderr);
     if (code && enabled) {
-      assert.equal(fs.readFileSync(note, 'utf8'), 'AMBER Monthly real restore drill failed (exit ' + code + '). Check the task and local receipt.');
+      assert.equal(fs.readFileSync(note, 'utf8'), 'RED Monthly real restore drill failed (exit ' + code + '). Check the task and local receipt.');
       assert.match(result.stderr, /Monthly restore drill alert failed\./);
       fs.unlinkSync(note);
     } else assert.equal(fs.existsSync(note), false);

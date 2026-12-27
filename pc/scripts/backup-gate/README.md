@@ -28,7 +28,7 @@ export async function check({ tmpDir })  // -> { kind, ok, files, msElapsed, ski
 ## Kinds
 
 - `ocenc` — Hermes/OpenClaw Cloud (OCBK1 -> gzip -> AES-256-GCM -> RSA-OAEP wrap -> OCENC1 -> base64 armor). Runs the
-  real `openclaw-backup.mjs` (found via `OCENC_PRODUCER`, else `~/openclaw-backups-enc/tools/openclaw-backup.mjs`, else `/home/user/openclaw-backups-enc/...`) with a throwaway RSA key and
+  real `openclaw-backup.mjs` (found via `OCENC_PRODUCER`, else `~/agent-backups/tools/openclaw-backup.mjs`, `/home/user/agent-backups/tools/openclaw-backup.mjs`, or legacy `openclaw-backups-enc/tools/openclaw-backup.mjs`) with a throwaway RSA key and
   restores with `lib/ocenc-decrypt.mjs`; also checks that a tampered byte is rejected.
 - `git-bundle` (reports as `wardflow-bundle`) — `git bundle create/verify`, clone, compare heads and file hashes.
 
@@ -54,7 +54,7 @@ Example: `{"paperclip":"D:\\Backups\\paperclip","hermes":"D:\\Backups\\hermes","
 ### Posting the result: `--post`
 
 `real-drill.mjs --apply --post https://edge.joshsimpson.me/api/backup-gate [--out FILE]` sends a counts-only result to the hub (Bearer token from env `EDGE_HUB_TOKEN`, supplied by `agentvault run`). `--post` is refused without `--apply` (a dry run restores nothing). The JSON is printed and `--out` written first; exit 3 if the post fails. Kinds are renamed `real-paperclip`, `real-ocenc` (or `real-hermes`, `real-openclaw`, `real-ocenc-<folder>`: lowercase letters, digits and hyphens only, max 40 characters, as the hub requires), `real-browsernode`, `real-wardflow-bundle`; backup names, ages and sizes are never sent.
-**Caveat:** the hub keeps one latest result (`backup-gate:latest`), so a real-drill post overwrites the synthetic gate's result and vice versa. A separate "real drill" tile needs a hub change (second KV key chosen by the `real-` kind prefix or the body's `source: "real-drill"` field, which the hub currently drops).
+**Separate key:** the hub stores real restore drills (`source: "real-drill"` or all kinds starting with `real-`) under `backup-gate:real-latest`, separate from the synthetic gate result (`backup-gate:latest`).
 
 ### Monthly real drill (`drill-via-agentvault.mjs`, `install-monthly-drill.ps1`)
 
@@ -76,7 +76,7 @@ powershell -File pc\scripts\backup-gate\install-monthly-drill.ps1 -Undo         
 
 **BrowserNode recovery from R2.** Keep the local source until a separate, approved encrypted copy exists. Confirm the independent passphrase is recoverable, and check the remote object and its published checksum. For an isolated restore use a private config with only `sources.browsernode` set to `{"type":"r2","bucket":"example-bucket","prefix":"browsernode/","offPc":true}`, read-only R2 credentials and a separate `DRILL_BROWSERNODE_PASSPHRASE` reference. This runner never creates a remote backup. Verify the receipt names BrowserNode and shows a current backup, R2 source, checksum match, restored files and complete cleanup. The offPc field alone is a configuration assertion.
 
-**Failure alerts.** Pass `-AlertOnFailure` to the installer or wrapper to route one generic AMBER note via notify-josh on a nonzero drill exit. This may relay externally under normal alert policy. The original exit code survives notification failure. Existing scheduled tasks remain unchanged. This does not detect a task that never launches or is terminated by the scheduler. Check for missing receipts separately.
+**Failure alerts.** Pass `-AlertOnFailure` to the installer or wrapper to route one generic RED note via notify-josh on a nonzero drill exit. This may relay externally under normal alert policy. The original exit code survives notification failure. Existing scheduled tasks remain unchanged. This does not detect a task that never launches or is terminated by the scheduler. Check for missing receipts separately.
 
 **Receipt:** `{checkedAt, ok, passed, failed, skipped, cleanupComplete, kinds:[{kind, ok, files, offPc, source, backup, sha256, msElapsed, reason?}]}`. `sha256` is `match`, or `none` when no checksum is published. `files` is 1 for a Hermes or OpenClaw backup in the W5 format, which holds one archive. Exit codes: 0 ok, 1 a kind failed or clean-up is incomplete, 2 bad arguments or config, 3 post failed, 127 script or node missing.
 
@@ -88,4 +88,4 @@ Tests (synthetic only): `node --test pc/scripts/backup-gate/test-drill-via-agent
 
 ### Sandbox kit (`sandbox-drill/`)
 
-A Windows Sandbox config plus script for a clean-machine drill with typed-in keys. See `sandbox-drill/README.md`. Its download fingerprints for MinGit and age are `FILL-ME` until pinned, and the script refuses to run until they are.
+A Windows Sandbox config plus script for a clean-machine drill with typed-in keys. See `sandbox-drill/README.md`. Its download fingerprints for Node, MinGit, and age are pinned in `sandbox-drill.ps1` (the script refuses to download if any is reset to `FILL-ME` or fails SHA-256 verification). `*.enc` files are split by `hermes`/`openclaw` subfolder or filename prefix so both restore separately.

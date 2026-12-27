@@ -12,6 +12,16 @@ const sources = [
     // Set retired: true after the JOSA-1048 cutover is verified.
   },
   { name: 'hermes-r2', check: 'r2', bucket: 'paperclip-backups', prefix: 'hermes/', maxAgeHours: 26 },
+  {
+    name: 'hermes-full-r2',
+    check: 'r2',
+    bucket: 'paperclip-backups',
+    prefix: 'hermes-full/',
+    keyPattern: /^hermes-full\/hermes-full-\d{8}T\d{6}Z\.enc$/,
+    // Reject empty, truncated, or .sha256-sized stubs.
+    minBytes: 1024,
+    maxAgeHours: 192,
+  },
 ];
 
 // A proof run may tighten the R2 age limit to make its alert fire.
@@ -63,7 +73,7 @@ function signR2List(host, path, query, { accessKeyId, secretAccessKey }, now) {
   };
 }
 
-async function newestR2Object({ bucket, prefix }, { fetch, now, credentials }) {
+async function newestR2Object({ bucket, prefix, keyPattern, minBytes }, { fetch, now, credentials }) {
   if (!/^[a-f0-9]{32}$/i.test(credentials.accountId) || !/^[a-z0-9][a-z0-9-]*[a-z0-9]$/.test(bucket)) {
     throw new Error('Invalid R2 account ID or bucket');
   }
@@ -72,6 +82,7 @@ async function newestR2Object({ bucket, prefix }, { fetch, now, credentials }) {
   const signal = AbortSignal.timeout(30_000);
   const seenTokens = new Set();
   const entities = { amp: '&', lt: '<', gt: '>', quot: '"', apos: "'" };
+  const unescapeXml = value => value.replace(/&(amp|lt|gt|quot|apos);/g, (_, name) => entities[name]);
   let continuation;
   let newest = null;
 
@@ -98,13 +109,29 @@ async function newestR2Object({ bucket, prefix }, { fetch, now, credentials }) {
     const truncated = list?.match(/<IsTruncated>(true|false)<\/IsTruncated>/)?.[1];
     if (!truncated) throw new Error('Invalid R2 list response');
     for (const [, object] of list.matchAll(/<Contents>([\s\S]*?)<\/Contents>/g)) {
+      if (keyPattern) {
+        const rawKey = object.match(/<Key>([^<]+)<\/Key>/)?.[1];
+        if (!rawKey) continue;
+        let decodedKey;
+        try {
+          decodedKey = decodeURIComponent(unescapeXml(rawKey).replace(/\+/g, '%20'));
+        } catch {
+          throw new Error('Invalid R2 object key');
+        }
+        if (!keyPattern.test(decodedKey)) continue;
+      }
+      if (minBytes !== undefined) {
+        const rawSize = object.match(/<Size>(\d+)<\/Size>/)?.[1];
+        const size = rawSize === undefined ? NaN : Number(rawSize);
+        if (!Number.isSafeInteger(size) || size < minBytes) continue;
+      }
       const modified = Date.parse(object.match(/<LastModified>([^<]+)<\/LastModified>/)?.[1]);
       if (!Number.isFinite(modified)) throw new Error('Missing or invalid R2 object timestamp');
       if (newest === null || modified > newest) newest = modified;
     }
     if (truncated === 'false') return newest;
-    continuation = list.match(/<NextContinuationToken>([^<]+)<\/NextContinuationToken>/)?.[1]
-      ?.replace(/&(amp|lt|gt|quot|apos);/g, (_, name) => entities[name]);
+    continuation = list.match(/<NextContinuationToken>([^<]+)<\/NextContinuationToken>/)?.[1];
+    continuation = continuation ? unescapeXml(continuation) : undefined;
     if (!continuation || seenTokens.has(continuation)) throw new Error('Invalid R2 pagination token');
     seenTokens.add(continuation);
   }

@@ -13,6 +13,7 @@ test('newest is picked by the timestamp in the name, for every kind', () => {
   const cases = {
     paperclip: ['paperclip-cloud-20260102-030000.tar.gz.age', 'paperclip-cloud-20260101-235959.tar.gz.age', 'paperclip-20270101-000000.sql.gz'],
     hermes: ['hermes-daily-20260102T192500Z.enc', 'hermes-daily-20260102T185701Z.enc', 'hermes-daily-20270101T000000Z.enc.sha256'],
+    'hermes-full': ['hermes-full-20260108T192500Z.enc', 'hermes-full-20260101T192500Z.enc', 'hermes-full-20270101T000000Z.enc.sha256', 'hermes-daily-20270101T000000Z.enc'],
     openclaw: ['openclaw-cloud-20260102T202500Z.enc', 'openclaw-cloud-20251231T202500Z.enc', 'hermes-daily-20270101T000000Z.enc'],
     browsernode: ['OpenClaw-BrowserNode-20260102-041940.ocbackup', 'OpenClaw-BrowserNode-20260101-041940.ocbackup'],
     wardflow: ['ward-flow-dedicated-2026-01-02T180001Z-Ab3dEf_-.bundle', 'ward-flow-dedicated-2026-01-02.bundle', 'ward-flow-2027-01-01T180001Z-Ab3dEfGh.bundle', 'ward-flow-dedicated-2027-01-01T180001Z-Ab3dEfGh.bundle.metadata'],

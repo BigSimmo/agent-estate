@@ -10,8 +10,13 @@ import { decryptOcenc, dearmor } from '../lib/ocenc-decrypt.mjs';
 import { sha256, runDirect, safeEnv } from '../lib/kind-util.mjs';
 
 export function findProducer() {
-  return [process.env.OCENC_PRODUCER, path.join(os.homedir(), 'openclaw-backups-enc', 'tools', 'openclaw-backup.mjs'),
-    '/home/user/openclaw-backups-enc/tools/openclaw-backup.mjs'].find((p) => p && fs.existsSync(p));
+  return [
+    process.env.OCENC_PRODUCER,
+    path.join(os.homedir(), 'agent-backups', 'tools', 'openclaw-backup.mjs'),
+    '/home/user/agent-backups/tools/openclaw-backup.mjs',
+    path.join(os.homedir(), 'openclaw-backups-enc', 'tools', 'openclaw-backup.mjs'),
+    '/home/user/openclaw-backups-enc/tools/openclaw-backup.mjs',
+  ].find((p) => p && fs.existsSync(p));
 }
 
 export async function check({ tmpDir }) {

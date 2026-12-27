@@ -229,7 +229,13 @@ def state(value, rc):
         finally:
             temp.unlink(missing_ok=True)
         msg = f'{time.strftime("%Y-%m-%dT%H:%M:%S%z")} PC tunnel: {value}'
-        with (D / 'tunnel.log').open('a') as log:
+        log_path = D / 'tunnel.log'
+        try:
+            if log_path.stat().st_size >= 1_048_576:
+                os.replace(log_path, D / 'tunnel.log.1')
+        except OSError:
+            pass
+        with log_path.open('a') as log:
             print(msg, file=log)
         print(msg, flush=True)
     return rc
@@ -436,16 +442,33 @@ def guard(parent):
         except BlockingIOError:
             print('repair_in_progress', file=sys.stderr, flush=True)
             return 75
-        try:
-            raw = read_config(D/'config')
-        except OSError:
-            raw = None
-        if raw is None:
+        def read_config_safe(path):
+            try:
+                return read_config(path)
+            except OSError:
+                return None
+
+        def check_preflight():
+            rc, _ = run(('python3', '-B', PREFLIGHT, 'check', '--route', 'pc',
+                         '--command', 'Write-Output PC_READY'), 4)
+            if rc == 75:
+                return state('maintenance-deferred', 0)
+            if rc == 3:
+                return state('safety-refused', 3)
+            if rc == 124:
+                return state('preflight-timeout', 124)
+            if rc:
+                return state('pc-unreachable', rc)
+            return None
+
+        ts_raw = read_config_safe(D/'config')
+        cf_raw = read_config_safe(CF/'config')
+        if ts_raw is None and cf_raw is None:
             return state('ssh-config-review-required', 75)
-        # Validate once, then hand these exact bytes to both OpenSSH invocations.
+        # Validate once, then hand these exact bytes to OpenSSH invocations.
         fd, config = tempfile.mkstemp(prefix='.tunnel-config-', dir=D)
         with os.fdopen(fd, 'wb') as file:
-            file.write(raw)
+            file.write(ts_raw if ts_raw is not None else cf_raw)
         ssh = (SSH, '-F', config, '-S', str(CM))
         check = (*ssh, '-O', 'check', 'pc')
         node = node_identity(CM)
@@ -472,30 +495,32 @@ def guard(parent):
             ready = status['BackendState'] == 'Running' and status['Self']['Online'] is True
         except (ValueError, KeyError, TypeError):
             ready = False
-        route, host = 'tailscale', 'pc'
-        if not ready or tailscale_marked_down():
+        candidates = []
+        ts_down = tailscale_marked_down()
+        if ready and not ts_down:
+            if ts_raw is not None:
+                candidates.append(('tailscale', 'pc', ts_raw))
+            if cf_raw is not None:
+                candidates.append(('cloudflare', 'pc-cf', cf_raw))
+        elif ready and ts_down:
+            if cf_raw is not None:
+                candidates.append(('cloudflare', 'pc-cf', cf_raw))
+            if ts_raw is not None:
+                candidates.append(('tailscale', 'pc', ts_raw))
+        elif cf_raw is not None:
             # Same checks, login key, pinned PC identity and socket. Only the path differs.
-            try:
-                raw = read_config(CF/'config')
-            except OSError:
-                raw = None
-            if raw is not None:
-                route, host = 'cloudflare', 'pc-cf'
-                Path(config).write_bytes(raw)
-            elif not ready:
-                # reconnect.py can start a service via an existing supervisor;
-                # that work is not a child and cannot be rolled back by this CLI.
-                return state('network-down', 75)
+            candidates.append(('cloudflare', 'pc-cf', cf_raw))
+        if not candidates:
+            # reconnect.py can start a service via an existing supervisor;
+            # that work is not a child and cannot be rolled back by this CLI.
+            return state('network-down' if not ready else 'ssh-config-review-required', 75)
         if node is None and os.path.lexists(CM):
             return state('socket-review-required', 75)
         # Keep the PC safety gate, but do not call the wrapper: it can recycle
         # a different live mux and start a detached helper before returning.
-        rc, _ = run(('python3', '-B', PREFLIGHT, 'check', '--route', 'pc',
-                     '--command', 'Write-Output PC_READY'), 4)
-        if rc == 75:
-            return state('maintenance-deferred', 0)
-        if rc:
-            return state('pc-unreachable', rc)
+        blocked = check_preflight()
+        if blocked is not None:
+            return blocked
         if node is not None:
             quarantine_orphan(node)
         if os.path.lexists(CM):
@@ -503,34 +528,61 @@ def guard(parent):
         checkpoint()
         if children():
             return state('transport-uncertain', 75)
-        master = sp.Popen((*ssh, *START, host), stdin=sp.DEVNULL, stdout=sp.DEVNULL,
-                          stderr=sp.DEVNULL, close_fds=True, start_new_session=True)
-        while master.poll() is None:
-            checkpoint()
-            if os.path.lexists(CM):
-                sock = CM.lstat()
-                if not stat.S_ISSOCK(sock.st_mode):
+        last_result = ('connection-unconfirmed', 75)
+        for idx, (route, host, candidate_raw) in enumerate(candidates):
+            if idx > 0:
+                blocked = check_preflight()
+                if blocked is not None:
+                    return blocked
+                if os.path.lexists(CM):
                     return state('socket-review-required', 75)
-                rc, data = run(check, 1, output=True, merge=True, master=master)
-                if rc != 0 or mux_pid(data) != master.pid:
-                    return state('connection-unconfirmed', 75)
-                value, rc = health(master.pid, master)
-                if rc:
-                    return state(value, rc)
-                after = CM.lstat()
-                if (master.poll() is not None or children() != [master.pid] or
-                        (sock.st_dev, sock.st_ino) != (after.st_dev, after.st_ino)):
-                    return state('connection-unconfirmed', 75)
-                rc = state(value, 0)
-                try:
-                    (D/'tunnel.route').write_text(route + '\n')  # a label only
-                except OSError:
-                    pass
+                if children():
+                    return state('transport-uncertain', 75)
+            Path(config).write_bytes(candidate_raw)
+            has_fallback = idx + 1 < len(candidates)
+            attempt_stop = min(DEADLINE, time.monotonic() + 4.0) if has_fallback else None
+            master = sp.Popen((*ssh, *START, host), stdin=sp.DEVNULL, stdout=sp.DEVNULL,
+                              stderr=sp.DEVNULL, close_fds=True, start_new_session=True)
+            attempt_result = ('connection-unconfirmed', 75)
+            while master.poll() is None:
                 checkpoint()
-                committed = True
-                return rc
-            time.sleep(.025)
-        return state('connection-unconfirmed', 75)
+                if attempt_stop is not None and time.monotonic() >= attempt_stop:
+                    attempt_result = ('connection-unconfirmed', 75)
+                    break
+                if os.path.lexists(CM):
+                    sock = CM.lstat()
+                    if not stat.S_ISSOCK(sock.st_mode):
+                        return state('socket-review-required', 75)
+                    rc, data = run(check, 1, output=True, merge=True, master=master)
+                    if rc != 0 or mux_pid(data) != master.pid:
+                        attempt_result = ('connection-unconfirmed', 75)
+                        break
+                    value, rc = health(master.pid, master)
+                    if rc:
+                        attempt_result = (value, rc)
+                        break
+                    after = CM.lstat()
+                    if (master.poll() is not None or children() != [master.pid] or
+                            (sock.st_dev, sock.st_ino) != (after.st_dev, after.st_ino)):
+                        attempt_result = ('connection-unconfirmed', 75)
+                        break
+                    rc = state(value, 0)
+                    try:
+                        (D/'tunnel.route').write_text(route + '\n')  # a label only
+                    except OSError:
+                        pass
+                    checkpoint()
+                    committed = True
+                    return rc
+                time.sleep(.025)
+            last_result = attempt_result
+            cleanup(master)
+            master = None
+            if has_fallback:
+                if os.path.lexists(CM):
+                    return state('socket-review-required', 75)
+                continue
+        return state(*last_result)
     except Cancelled:
         return 124
     except Uncertain:
