@@ -98,6 +98,12 @@ class ReviewAutocloseGuardTests(unittest.TestCase):
             "[PROOF] command=pytest exit_code=10",
             "[PROOF] command=pytest exit_code=unknown verified_at=2026-12-18",
             "[PROOF] command=pytest verified_at=2026-99-99",
+            "[PROOF] command=pytest exit_code=0 verified_at=unknown",
+            "[PROOF] command=pytest exit_code=0 exit_code=1",
+            "[PROOF] command=pytest verified_at=2026-12-18T00:00:00Z/unknown",
+            "[PROOF] command=pytest exit_code=0 exit_code=0",
+            "[PROOF] command=pytest verified_at=2026-12-18T00:00:00Z verified_at=2026-12-18T00:00:00Z",
+            "`[PROOF] command=pytest exit_code=0`",
         ):
             d = decide(issue, [{"body": body}])
             self.assertEqual(d["action"], "escalate", body)
@@ -107,6 +113,14 @@ class ReviewAutocloseGuardTests(unittest.TestCase):
         issue = {"title": "Routine check", "description": "Simple check", "kvLabels": {}}
         d = decide(issue, [{"body": "[PROOF] command=health-check verified_at=2026-12-19"}])
         self.assertEqual(d["action"], "close")
+
+    def test_accepts_dated_proof_in_backticks_or_with_trailing_punctuation(self) -> None:
+        for body in (
+            "`[PROOF] command=health-check verified_at=2026-12-19T01:02:03.456Z`",
+            "`[PROOF] command=health-check exit_code=0 verified_at=2026-12-19T01:02:03Z`.",
+            "[PROOF] command=health-check verified_at=2026-12-19T01:02:03+08:00.",
+        ):
+            self.assertEqual(decide(ROUTINE, [{"body": body}])["action"], "close", body)
 
     def test_full_comment_page_escalates(self) -> None:
         issue = {"title": "Routine check", "description": "Simple check", "kvLabels": {}}
