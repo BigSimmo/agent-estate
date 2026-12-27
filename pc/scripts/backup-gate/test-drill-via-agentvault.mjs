@@ -32,6 +32,9 @@ test('config problems are listed without repeating config values', () => {
   const p = configProblems(c).join('|');
   assert.match(p, /workRoot/); assert.match(p, /DRILL_AGE_IDENTITY/); assert.match(p, /R2_ENDPOINT_URL/); assert.doesNotMatch(p, /secretkind|example-/);
   assert.deepEqual(configProblems([]), ['config must be a JSON object']);
+  const cFull = example(); cFull.workRoot = os.tmpdir();
+  cFull.sources['hermes-full'] = { type: 'r2', bucket: 'b', prefix: 'hermes-full/', offPc: true };
+  assert.deepEqual(configProblems(cFull), ['sources has an unknown kind']);
 });
 
 test('one vault call per keyed kind with only its own key, none for Ward Flow; everything cleaned up', async (t) => {

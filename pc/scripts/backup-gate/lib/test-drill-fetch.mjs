@@ -4,7 +4,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { cleanUp, fetchLocal, findNewest, newestByName, newestFromListing, parseSha, stampOf } from './drill-fetch.mjs';
+import { DRILL_KINDS, cleanUp, fetchLocal, findNewest, newestByName, newestFromListing, parseSha, stampOf } from './drill-fetch.mjs';
 
 const mk = (t) => { const d = fs.mkdtempSync(path.join(os.tmpdir(), 'df-test-')); t.after(() => fs.rmSync(d, { recursive: true, force: true })); return d; };
 const sha = (s) => crypto.createHash('sha256').update(s).digest('hex');
@@ -22,6 +22,8 @@ test('newest is picked by the timestamp in the name, for every kind', () => {
     assert.equal(newestByName(kind, names).name, names[0], kind);
     assert.equal(newestByName(kind, [...names].reverse()).name, names[0], kind);
   }
+  assert.equal(DRILL_KINDS.includes('hermes-full'), false);
+  assert.deepEqual(DRILL_KINDS, ['paperclip', 'hermes', 'openclaw', 'browsernode', 'wardflow']);
   assert.equal(newestByName('hermes', ['notes.txt']), undefined);
   assert.equal(stampOf('nope', 'x'), undefined);
 });
