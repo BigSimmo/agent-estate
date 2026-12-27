@@ -250,6 +250,17 @@ test('fetch error after head known posts failure then rethrows', quiet(async () 
   assert.deepEqual(posts.map((p) => p.state), ['pending', 'failure']);
   assert.match(posts[1].description, /evaluation error/);
 }));
+test('scheduled evaluation errors replace an old success once and still fail on repeats', quiet(async () => {
+  const current = { [HEAD]: { state: 'success', description: 'old approval' } };
+  const { api, posts } = fakeApi({ failOn: '/comments', current });
+  const evaluate = () => processPr({ repo: 'o/r', number: 7, token: 't', config, api, onlyIfChanged: true });
+  await assert.rejects(evaluate, /500/);
+  assert.equal(posts.length, 1);
+  assert.equal(posts[0].state, 'failure');
+  current[HEAD] = posts[0];
+  await assert.rejects(evaluate, /500/);
+  assert.equal(posts.length, 1);
+}));
 test('deleted approval comment: re-evaluation without it fails (was success)', quiet(async () => {
   const approval = comment(`REVIEW: APPROVE ${HEAD}\nREVIEWER: agent-two`);
   const before = fakeApi({ comments: [approval] });

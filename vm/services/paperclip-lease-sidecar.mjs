@@ -644,7 +644,7 @@ export function createLeaseSidecarServer(userOptions = {}) {
       opts.log(`[sidecar] unclaimed queued=${queued} reasons=${JSON.stringify(counts).replace(/"/g, '')} activePc=${activePc}/${opts.maxPcGlobalWip}`);
     } catch { /* logging must never break a scan */ }
   }
-  // Queue budgets survive a restart: a small JSON file beside the state file, written at most every 5 s on change.
+  // Queue budgets survive a restart: a small JSON file beside the state file, normally written at most every 5 s on change.
   const queueWaitsFile = opts.stateFile?.trim() ? `${opts.stateFile}.queue-waits.json` : null;
   let queueWaitsWritten = null;
   let queueWaitsLastWriteAt = 0;
@@ -652,17 +652,19 @@ export function createLeaseSidecarServer(userOptions = {}) {
   function flushQueueWaits() {
     clearTimeout(queueWaitsTimer);
     queueWaitsTimer = null;
-    if (!queueWaitsFile) return;
+    if (!queueWaitsFile) return true;
     const body = JSON.stringify([...queueWaits]);
-    if (body === queueWaitsWritten) return;
+    if (body === queueWaitsWritten) return true;
     try {
       const tmp = `${queueWaitsFile}.${process.pid}.tmp`;
       writeFileSync(tmp, body);
       renameSync(tmp, queueWaitsFile);
       queueWaitsWritten = body;
       queueWaitsLastWriteAt = Date.now();
+      return true;
     } catch (err) {
       opts.log(`[sidecar] queue-waits write failed: ${err.code || 'error'}`);
+      return false;
     }
   }
   function persistQueueWaits() {
@@ -781,7 +783,12 @@ export function createLeaseSidecarServer(userOptions = {}) {
     const w = queueWaits.get(queueKey(rec));
     if (!w || w.alertedAt != null || w.alertPending) return;
     w.alertPending = true;
-    persistQueueWaits();
+    // Persist the marker before sending a POST that could succeed during a restart.
+    if (!flushQueueWaits()) {
+      w.alertPending = false;
+      persistQueueWaits();
+      return;
+    }
     const minutes = Math.round(waitedMs / 60_000);
     const marker = `queue-alert-key: ${queueKey(rec)}@${w.firstQueuedAt}`;
     const body = {

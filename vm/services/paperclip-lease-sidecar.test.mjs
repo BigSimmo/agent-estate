@@ -1115,6 +1115,20 @@ test('a cancelled run without a served result blocks drain; duplicate cancellati
   });
 });
 
+test('collecting tracked terminal results does not clear a drain accounting overflow', async () => {
+  await withSidecar({ maxRemoteRuns: 1 }, async (call) => {
+    for (const run of ['overflow-first', 'overflow-second']) {
+      assert.equal((await register(call, 'hermes-cloud', run)).status, 202);
+      assert.equal((await call('POST', `/remote-runs/${run}/cancel`, { token: 'hermes-cloud' })).json.status, 'cancelled');
+    }
+    assert.equal((await call('GET', '/remote-runs/overflow-first', { token: 'hermes-cloud' })).json.status, 'cancelled');
+    const { json } = await drain(call);
+    assert.equal(json.terminalUncollected, 0);
+    assert.equal(json.unknownRuns, 1);
+    assert.equal(json.sidecarIdle, false);
+  });
+});
+
 test('readiness requires worker auth and makes no upstream requests or boot reconciliation', async () => {
   const { createServer } = await import('node:http');
   let requests = 0;

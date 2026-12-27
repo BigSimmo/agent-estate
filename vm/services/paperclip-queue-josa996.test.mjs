@@ -28,6 +28,7 @@ async function harness(options, fn) {
     }
     if (req.method === 'POST' && url.pathname.endsWith('/issues')) {
       let raw = ''; for await (const c of req) raw += c;
+      ctl.beforePost?.();
       if (ctl.failPosts > 0) { ctl.failPosts--; res.writeHead(503); return res.end('{}'); }
       if (ctl.dropAfterCreate > 0) { ctl.dropAfterCreate--; posted.push(JSON.parse(raw)); return req.socket.destroy(); }
       posted.push(JSON.parse(raw));
@@ -374,6 +375,25 @@ test('(P2) an alert post in flight at restart is reconciled after reload, not po
       await register('codex', 'x-2', 'task-x');
       await settle();
       assert.equal(posted.length, 1, 'confirmed by reconciliation, so nothing more is raised');
+    });
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('the pending alert marker reaches disk before POST even when queue writes are throttled', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'josa996-pending-'));
+  const stateFile = join(dir, 'leases.json');
+  try {
+    await harness({ stateFile, maxQueueWaitMs: 120_000, queueWaitsFlushMs: 60_000 }, async ({ register, poll, clock, ctl, posted }) => {
+      let saved;
+      ctl.beforePost = () => { saved = JSON.parse(readFileSync(`${stateFile}.queue-waits.json`, 'utf8')); };
+      await register('codex', 'pending-1', 'task-pending');
+      clock.now += 121_000;
+      await poll('cloud-key');
+      await settle();
+      assert.equal(posted.length, 1);
+      assert.equal(saved.find(([key]) => key === 'task-pending')[1].alertPending, true);
     });
   } finally {
     rmSync(dir, { recursive: true, force: true });

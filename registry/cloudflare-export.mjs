@@ -189,7 +189,14 @@ export async function runExport({ fetch, token, outDir = "registry/cloudflare", 
   const accounts = (await c.list("/accounts")).map((a) => ({ id: a.id, name: a.name }));
   const zones = (await c.list("/zones")).map((z) => ({ id: z.id, name: z.name, accountId: z.account?.id ?? null }));
 
-  const extras = {}; // relative path -> text (opt-in)
+  const extras = {}; // relative path -> bytes or text (opt-in)
+  const extraPaths = new Set();
+  const addExtra = (relative, content) => {
+    const key = relative.toLowerCase();
+    if (extraPaths.has(key)) throw new Error("Cloudflare export has a duplicate output path");
+    extraPaths.add(key);
+    extras[relative] = content;
+  };
   const dns = [], routesByScript = {}, access = [], workers = [], pages = [], r2 = [];
   for (const z of zones) {
     for (const r of await c.list(`/zones/${z.id}/dns_records`)) {
@@ -201,10 +208,8 @@ export async function runExport({ fetch, token, outDir = "registry/cloudflare", 
       if (r.script) (routesByScript[r.script] ||= []).push(r.pattern);
     }
   }
-  const nameCounts = {};
-  for (const a of accounts) nameCounts[a.name] = (nameCounts[a.name] || 0) + 1;
   for (const a of accounts) {
-    const acctDir = safeFile(nameCounts[a.name] > 1 || !a.name ? `${a.name || "account"}-${a.id}` : a.name);
+    const acctDir = safeFile(a.id);
     for (const app of await c.list(`/accounts/${a.id}/access/apps`)) {
       const policies = (await c.list(`/accounts/${a.id}/access/apps/${app.id}/policies`)).map((p) =>
         ({ name: p.name, decision: p.decision, include: redactAccessRules(p.include), exclude: redactAccessRules(p.exclude), require: redactAccessRules(p.require) })
@@ -220,10 +225,10 @@ export async function runExport({ fetch, token, outDir = "registry/cloudflare", 
           const form = await new Response(src.buffer, { headers: { "content-type": src.contentType } }).formData();
           for (const [key, part] of form.entries()) {
             const bytes = typeof part === "string" ? Buffer.from(part, "utf8") : Buffer.from(await part.arrayBuffer());
-            extras[path.join("workers", acctDir, safeFile(name), safePartPath(typeof part === "string" ? key : part.name || key))] = bytes;
+            addExtra(path.join("workers", acctDir, safeFile(name), safePartPath(typeof part === "string" ? key : part.name || key)), bytes);
           }
         } else if (src) {
-          extras[path.join("workers", acctDir, `${safeFile(name)}.js`)] = src.buffer;
+          addExtra(path.join("workers", acctDir, `${safeFile(name)}.js`), src.buffer);
         }
       }
     }
@@ -231,7 +236,7 @@ export async function runExport({ fetch, token, outDir = "registry/cloudflare", 
       for (const db of await c.list(`/accounts/${a.id}/d1/database`)) {
         const rows = await c.d1Query(a.id, db.uuid || db.id, D1_SCHEMA_SQL);
         const ddl = rows.map((r) => String(r.sql).replace(/;?\s*$/, ";")).join("\n\n");
-        extras[path.join("d1", acctDir, `${safeFile(db.name)}.sql`)] = `-- D1 schema only (no data): ${db.name}\n${ddl}\n`;
+        addExtra(path.join("d1", acctDir, `${safeFile(db.name)}.sql`), `-- D1 schema only (no data): ${db.name}\n${ddl}\n`);
       }
     }
     for (const p of await c.list(`/accounts/${a.id}/pages/projects`, {}, (r) => r, PAGES_PER_PAGE)) {
