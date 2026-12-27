@@ -19,6 +19,7 @@ export const MCP_REVIEW_REQUIRED_MESSAGE =
   "A review is pending. Make the review decision in Paperclip before changing status or ownership.";
 
 const ACTIONS = new Set(["edit", "close-done"]);
+const TERMINAL_STATUSES = new Set(["done", "cancelled"]);
 
 export class ChangeError extends Error {
   constructor(code, message, extra = {}) {
@@ -214,34 +215,66 @@ function reviewEvidencePresent(issue) {
   return Boolean(evidence && evidence.complete === true && evidence.verdict === "APPROVE" && evidence.head);
 }
 
+function requestedStatus(action, change) {
+  if (action === "close-done") return "done";
+  return change?.status ?? null;
+}
+
+function needsCloseWorkflow(issue, action, change) {
+  const status = requestedStatus(action, change);
+  if (!TERMINAL_STATUSES.has(status)) return false;
+  return action === "close-done" || reviewPending(issue);
+}
+
+// Check every proposed field before any assignment. A refusal must leave the
+// issue, version, audit trail and receipt unchanged.
+export function validateProposedChange(issue, action, change) {
+  if (!ACTIONS.has(action)) throw new ChangeError("bad-action", "Action is not supported.");
+  if (change != null && (typeof change !== "object" || Array.isArray(change))) {
+    throw new ChangeError("bad-change", "The proposed change must be an object.");
+  }
+  if (change && "title" in change && typeof change.title !== "string") {
+    throw new ChangeError("bad-change", "Title must be a string.");
+  }
+  if (change && "description" in change && typeof change.description !== "string") {
+    throw new ChangeError("bad-change", "Description must be a string.");
+  }
+  if (change?.status === "in_progress") {
+    throw new ChangeError("in-progress-forbidden", "This path never sets a task to in_progress.");
+  }
+  if (needsCloseWorkflow(issue, action, change) && !reviewEvidencePresent(issue)) {
+    throw new ChangeError("missing-review-evidence", "Required review evidence is missing.");
+  }
+}
+
+function completeReviewStage(issue, recordId) {
+  issue.executionState = {
+    ...issue.executionState,
+    status: "completed",
+    lastDecisionId: `owner-accepted-${recordId}`,
+    lastDecisionOutcome: "approved",
+    completedStageIds: [...(issue.executionState?.completedStageIds ?? []), issue.executionState?.currentStageId].filter(Boolean),
+    currentStageType: null,
+    reviewAcceptedByOwnerApproval: true,
+  };
+}
+
 function applyNormalWorkflow(board, issue, request) {
+  validateProposedChange(issue, request.action, request.change);
+
   if (request.action === "edit") {
     if (typeof request.change?.title === "string") issue.title = request.change.title;
     if (typeof request.change?.description === "string") issue.description = request.change.description;
-    if (request.change?.status) {
-      if (request.change.status === "in_progress") {
-        throw new ChangeError("in-progress-forbidden", "This path never sets a task to in_progress.");
-      }
-      issue.status = request.change.status;
-    }
-  } else if (request.action === "close-done") {
-    if (!reviewEvidencePresent(issue)) {
-      throw new ChangeError("missing-review-evidence", "Required review evidence is missing.");
-    }
+  }
+
+  const nextStatus = requestedStatus(request.action, request.change);
+  if (needsCloseWorkflow(issue, request.action, request.change)) {
     // Owner approval accepts the already completed review. The evidence stays.
-    issue.executionState = {
-      ...issue.executionState,
-      status: "completed",
-      lastDecisionId: `owner-accepted-${request.recordId}`,
-      lastDecisionOutcome: "approved",
-      completedStageIds: [...(issue.executionState?.completedStageIds ?? []), issue.executionState?.currentStageId].filter(Boolean),
-      currentStageType: null,
-      reviewAcceptedByOwnerApproval: true,
-    };
-    issue.status = "done";
-    issue.completedAt = new Date(board.now).toISOString();
-  } else {
-    throw new ChangeError("bad-action", "Action is not supported.");
+    completeReviewStage(issue, request.recordId);
+  }
+  if (nextStatus) {
+    issue.status = nextStatus;
+    if (TERMINAL_STATUSES.has(nextStatus)) issue.completedAt = new Date(board.now).toISOString();
   }
 
   issue.updatedAt = new Date(board.now).toISOString();
@@ -286,9 +319,7 @@ export function applyVerifiedOwnerChange(board, input) {
     throw new ChangeError("issue-version-changed", "The issue changed after the approval was asked.");
   }
 
-  if (action === "close-done" && !reviewEvidencePresent(issue)) {
-    throw new ChangeError("missing-review-evidence", "Required review evidence is missing.");
-  }
+  validateProposedChange(issue, action, change);
 
   if (!record || record.kind !== "typed") {
     throw new ChangeError("typed-consent-required", "Only typed owner consent is accepted.");

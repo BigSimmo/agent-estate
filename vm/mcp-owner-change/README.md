@@ -17,8 +17,8 @@ JOSA-993 is the existing cross-channel approval task. The signed record, verifie
 3. The record is bound to:
    - target = the issue identifier
    - step = `paperclip-change.<action>.<version>.<executor>.<change-sha256>`
-4. Paperclip verifies the record with `verifyOwnerApprovalV2` (public key only), then checks ESTOP, the current issue version, the authorised executor, and, for a close, that independent review evidence already exists.
-5. An owner approval may accept an already completed review. It cannot invent missing review evidence, clear ESTOP, resume an agent, or set a task to `in_progress`.
+4. Paperclip verifies the record with `verifyOwnerApprovalV2` (public key only), then checks ESTOP, the current issue version, the authorised executor, and every proposed field, before changing anything.
+5. A terminal status (`done` or `cancelled`) uses the same review checks and execution-stage completion, whether the action is `close-done` or an edit. An owner approval may accept an already completed review. It cannot invent missing review evidence, clear ESTOP, resume an agent, or set a task to `in_progress`. A refused edit leaves the issue, version, audit trail and receipt unchanged.
 6. The same `requestId` returns the stored result. A lost response or a duplicate submit does not change the issue twice and does not wake the failed run.
 7. The audit comment records who approved (`josh`), who executed (the agent channel), the record id, the action and the outcome.
 
@@ -31,6 +31,10 @@ node --test vm/mcp-owner-change/verified-change.test.mjs
 ```
 
 The suite uses an isolated board. It does not call live Paperclip.
+
+## Where the live connector lives
+
+The Paperclip MCP connector source is not in this repository. It lives in `paperclipai/paperclip` under `server/src/services/public-mcp/` and is installed on the VM as `@paperclipai/server`. This repository only holds patches against that installed package, such as `vm/mcp-operator/`. This pull request does not add a connector operation, installer, or VM change. Wiring `applyVerifiedOwnerChange` into the live connector is a later step in that upstream package, after review.
 
 ## Rollout (later, after review)
 

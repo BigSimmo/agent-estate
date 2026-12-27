@@ -321,3 +321,107 @@ test("completed review evidence helper stays independent of the live issue", () 
   assert.equal(evidence.complete, true);
   assert.equal(evidence.verdict, "APPROVE");
 });
+
+test("an edit that sets done on a pending review uses the same close checks and stage completion", () => {
+  const board = createIsolatedBoard();
+  const issue = board.issues.get("JOSA-2090");
+  const change = { status: "done" };
+  const result = applyVerifiedOwnerChange(board, {
+    requestId: "edit-close-2090",
+    issueId: issue.id,
+    action: "edit",
+    change,
+    issueVersion: issueVersion(issue),
+    executor: "grok-bot",
+    record: typedRecord({
+      identifier: issue.identifier,
+      action: "edit",
+      change,
+      version: issueVersion(issue),
+      executor: "grok-bot",
+      words: "yes, mark JOSA-2090 done using the completed review",
+      id: "edit-close-2090",
+    }),
+    publicKeys: keys,
+    now: NOW,
+  });
+  const after = board.issues.get("JOSA-2090");
+  assert.equal(result.ok, true);
+  assert.equal(after.status, "done");
+  assert.equal(after.executionState.lastDecisionOutcome, "approved");
+  assert.equal(after.executionState.reviewAcceptedByOwnerApproval, true);
+  assert.equal(after.executionState.status, "completed");
+  assert.equal(after.failedRuns[0].preserved, true);
+  assert.equal(board.wakes.length, 0);
+});
+
+test("an edit that sets done without review evidence is refused and leaves the issue unchanged", () => {
+  const board = createIsolatedBoard({
+    reviewIssue: josa2090StyleIssue({ reviewEvidence: null }),
+  });
+  const issue = board.issues.get("JOSA-2090");
+  const before = structuredClone(issue);
+  const change = { status: "done", title: "Should not land" };
+  assert.throws(() => applyVerifiedOwnerChange(board, {
+    requestId: "edit-close-missing",
+    issueId: issue.id,
+    action: "edit",
+    change,
+    issueVersion: issueVersion(issue),
+    executor: "codex",
+    record: typedRecord({
+      identifier: issue.identifier,
+      action: "edit",
+      change,
+      version: issueVersion(issue),
+      executor: "codex",
+      words: "yes, mark JOSA-2090 done",
+      id: "edit-close-missing",
+    }),
+    publicKeys: keys,
+    now: NOW,
+  }), (err) => err.code === "missing-review-evidence");
+  const after = board.issues.get("JOSA-2090");
+  assert.equal(after.status, before.status);
+  assert.equal(after.title, before.title);
+  assert.equal(after.updatedAt, before.updatedAt);
+  assert.equal(after.executionState.lastDecisionId, null);
+  assert.equal(board.mutations, 0);
+  assert.equal(board.audit.length, 0);
+  assert.equal(board.receipts.size, 0);
+});
+
+test("an edit that mixes a title change with in_progress is refused before any mutation", () => {
+  const board = createIsolatedBoard();
+  const issue = board.issues.get("JOSA-EDIT");
+  const before = structuredClone(issue);
+  const change = { title: "Must not stick", description: "Must not stick either", status: "in_progress" };
+  assert.throws(() => applyVerifiedOwnerChange(board, {
+    requestId: "mixed-progress",
+    issueId: issue.id,
+    action: "edit",
+    change,
+    issueVersion: issueVersion(issue),
+    executor: "grok-bot",
+    record: typedRecord({
+      identifier: issue.identifier,
+      action: "edit",
+      change,
+      version: issueVersion(issue),
+      executor: "grok-bot",
+      words: "yes, start JOSA-EDIT and rename it",
+      id: "mixed-progress",
+    }),
+    publicKeys: keys,
+    now: NOW,
+  }), (err) => err.code === "in-progress-forbidden");
+  const after = board.issues.get("JOSA-EDIT");
+  assert.equal(after.title, before.title);
+  assert.equal(after.description, before.description);
+  assert.equal(after.status, before.status);
+  assert.equal(after.updatedAt, before.updatedAt);
+  assert.equal(after.comments.length, before.comments.length);
+  assert.equal(board.mutations, 0);
+  assert.equal(board.audit.length, 0);
+  assert.equal(board.receipts.size, 0);
+});
