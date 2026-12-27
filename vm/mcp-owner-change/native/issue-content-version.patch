@@ -1,0 +1,99 @@
+diff --git a/packages/shared/src/validators/issue.ts b/packages/shared/src/validators/issue.ts
+index 6be63e6..f4225ca 100644
+--- a/packages/shared/src/validators/issue.ts
++++ b/packages/shared/src/validators/issue.ts
+@@ -1086,6 +1086,12 @@ export const updateIssueSchema = objectWithoutDefaults(
+   .partial()
+   .extend({
+     expectedStatusVersion: z.number().int().nonnegative().optional(),
++    expectedIssueContent: z.object({
++      updatedAt: z.string().datetime(),
++      statusVersion: z.number().int().nonnegative(),
++      title: z.string(),
++      description: z.string().nullable(),
++    }).strict().optional(),
+     /** Reject a policy write if the policy changed after the caller read it. */
+     expectedExecutionPolicy: z.record(z.string(), z.unknown()).optional().nullable(),
+     requestDepth: issueRequestDepthInputSchema.optional(),
+diff --git a/server/src/routes/issues.ts b/server/src/routes/issues.ts
+index 9aed529..c74cde9 100644
+--- a/server/src/routes/issues.ts
++++ b/server/src/routes/issues.ts
+@@ -48,6 +48,7 @@ import {
+ } from "../services/issue-creation-source.js";
+ import { activeIssueInteractionCondition, readTaskQuestionContext } from "../services/issue-question-context.js";
+ import { setIssueTitle } from "../services/issue-title.js";
++import { matchesIssueContentVersion } from "../services/issue-content-version.js";
+ import { subscribeAllCompanyLiveEvents } from "../services/live-events.js";
+ import { setIssueTitleSchema } from "@paperclipai/shared";
+ import { resolveConfirmationFromComment } from "../services/confirmation-comment-resolution.js";
+@@ -15364,6 +15365,23 @@ export function issueRoutes(
+       );
+       if (!existing) return;
+       if (!(await assertIssueReadAllowed(req, res, existing))) return;
++      const expectedIssueContent = req.body.expectedIssueContent;
++      const assertExpectedIssueContent = (current: Parameters<typeof matchesIssueContentVersion>[0]) => {
++        if (expectedIssueContent !== undefined && !matchesIssueContentVersion(current, expectedIssueContent)) {
++          throw conflict("The issue changed. Read the issue again before editing its content.", {
++            code: "issue_content_version_changed",
++          });
++        }
++      };
++      if (expectedIssueContent !== undefined) {
++        if (
++          (req.body.title === undefined && req.body.description === undefined) ||
++          Object.keys(req.body).some((key) => key !== "expectedIssueContent" && key !== "title" && key !== "description")
++        ) {
++          throw unprocessable("expectedIssueContent requires a title or description only update");
++        }
++        assertExpectedIssueContent(existing);
++      }
+       const nativeStageApproval = await assertNativeRunKeepsOwnExecutionLock(req, existing, req.body.status, { allowStageApproval: true });
+       if (req.body.expectedStatusVersion !== undefined && (
+         existing.statusVersion !== req.body.expectedStatusVersion || existing.status !== "backlog"
+@@ -15458,6 +15476,7 @@ export function issueRoutes(
+         hiddenAt: hiddenAtRaw,
+         expectedExecutionPolicy,
+         expectedStatusVersion,
++        expectedIssueContent: _expectedIssueContent,
+         onBehalfOfUserId: _requestedOnBehalfOfUserId,
+         ...updateFields
+       } = req.body;
+@@ -16506,6 +16525,7 @@ export function issueRoutes(
+           updateFields.status === "done" ||
+           deferredNativeStageApproval);
+       const needsLockedIssueHook =
++        expectedIssueContent !== undefined ||
+         needsAgentResultSchemaLockGuard ||
+         validatedDescriptionOnlyFenceBlocks.length > 0;
+       const issueUpdateData = {
+@@ -16518,6 +16538,7 @@ export function issueRoutes(
+                 lockedIssue: typeof issueRows.$inferSelect,
+                 lockedPatch: Partial<typeof issueRows.$inferInsert>,
+               ) => {
++                assertExpectedIssueContent(lockedIssue);
+                 if (validatedDescriptionOnlyFenceBlocks.length > 0) {
+                   lockedPatch.schemaBlocks = dedupeSchemaBlocks([
+                     ...(Array.isArray(lockedIssue.schemaBlocks)
+diff --git a/server/src/services/issue-content-version.ts b/server/src/services/issue-content-version.ts
+new file mode 100644
+index 0000000..476c7db
+--- /dev/null
++++ b/server/src/services/issue-content-version.ts
+@@ -0,0 +1,16 @@
++type IssueContentVersion = {
++  updatedAt: string;
++  statusVersion: number;
++  title: string;
++  description: string | null;
++};
++
++export function matchesIssueContentVersion(
++  current: Omit<IssueContentVersion, "updatedAt"> & { updatedAt: Date },
++  expected: IssueContentVersion,
++): boolean {
++  return current.updatedAt.toISOString() === expected.updatedAt &&
++    current.statusVersion === expected.statusVersion &&
++    current.title === expected.title &&
++    current.description === expected.description;
++}
