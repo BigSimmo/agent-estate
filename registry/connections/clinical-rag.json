@@ -14,6 +14,6 @@
   "renewOn": "2026-12-24",
   "replacementPath": "issuer",
   "testCall": "list_library_status",
-  "place": "Cloud",
+  "place": "PC",
   "monitoring": "live"
 }
