@@ -2,8 +2,8 @@
 
 Source-only rescue snapshot of the A13 read-only MCP Workers and C115 MCP portal configuration (rescued from Antigravity scratch `a13-c115-prep` under Paperclip `JOSA-1131` / `B15-K11`).
 
-> **Deploying from this copy is NOT wired yet.**
-> Merging or editing files under `servers/` does not deploy to Cloudflare. No deploy workflow or live cutover is wired to this directory yet, and nothing live has been changed. Keep `package.json` deploy guards and live Cloudflare bindings untouched until a dedicated cutover PR verifies parity, backup, and rollback.
+> **Frozen pre-PR3 snapshot — superseded by `BigSimmo/edge-platform/a13-c115/`.**
+> Canonical deployable source for the 3 read-only A13 Workers (`josh-mcp-control`, `josh-mcp-comms`, `josh-mcp-broker`), shared guard, and C115 portal config now lives in `BigSimmo/edge-platform/a13-c115/`. Merging or editing files under `servers/` does not deploy to Cloudflare; no deploy workflow or live cutover is wired to this directory. Keep `package.json` deploy guards and live Cloudflare bindings untouched.
 
 ## Inventory
 
