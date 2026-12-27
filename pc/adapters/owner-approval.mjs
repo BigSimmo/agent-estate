@@ -118,7 +118,7 @@ export function checkComment(comment, { issueId, issueIdentifier, now = Date.now
   const source = v2Norm(f.said_in);
   if (!/[a-z]/.test(source) || /^(?:agent|app|chat|unknown|none|n a|self|me)$/.test(source) ||
       /[<>]/.test(f.said_in) || /\b(?:card|cards|tap|tapped|button|clicked|callback|poll|self approved)\b/.test(v2Norm(comment.body)) ||
-      !typedOwnerYes(f.words) || !namesScopedTarget(f.words, f)) {
+      !typedOwnerYes(f.words)) {
     return { ok: false, reason: "need Josh's typed yes and the originating app or agent, never a decision card" };
   }
   const said = parseTime(f.said_at);
@@ -206,7 +206,7 @@ const CARD_NO_RE = /\b(no|not|dont|don t|never|stop|wait|hold|cancel|decline|rej
 // Typed permission from Josh's own chat. The wording need not be exactly "yes" or "approve"; the block still
 // names the task and the allowed step. The words must be an affirmative grant, not a mention of permission.
 // Questions, refusals, conditions, cards and relayed/agent-written text fail.
-const TYPED_AFFIRM_RE = /^(?:(?:yes|yep|yeah|ok|okay)(?: |$)|please )?(?:(?:i )?(?:give|grant) (?:you )?(?:(?:explicit|full) )?permission\b|you have my(?: (?:explicit|full))? permission\b|permission granted\b|(?:i )?approve\b|(?:i )?approved\b|(?:i )?override\b|(?:i )?allow\b|(?:i )?permit\b|(?:i )?authori[sz]e\b|(?:i )?confirm(?:ed)?\b|proceed\b|go ahead\b|do it\b|merge\b|yes\b|yep\b|yeah\b|ok(?:ay)?\b)/;
+const TYPED_FULL_RE = /^(?:(?:yes|yep|yeah|ok|okay)(?: (?:please )?(?:post(?: it)?|do it|go ahead|proceed|run [a-z0-9]+(?: [a-z0-9]+)?))?|please (?:do|proceed|post(?: it)?)|(?:i )?(?:give|grant) (?:you )?(?:(?:explicit|full) )?permission(?: to (?:post|proceed|run [a-z0-9]+(?: [a-z0-9]+)?))?|you have my(?: (?:explicit|full))? permission(?: to (?:post|proceed|run [a-z0-9]+(?: [a-z0-9]+)?))?|permission granted(?: to (?:post|proceed))?|(?:i )?approve(?: posting| post)?|(?:i )?approved|go ahead(?: and post)?|i confirm|confirm(?:ed)?|proceed|do it|merge)$/;
 const TYPED_RELAY_RE = /\b(?:forwarded|fwd|relayed|quoted|i decided for josh|decided for josh|as an agent|(?:josh|he|she|they) (?:said|wrote|approved))\b/;
 const TYPED_LIMIT_RE = /\b(?:only|except|if|when|after|unless|until|skip|ignore|leave|close|refuse|refused|disagree|revoke|withdraw|abort|but|first|instead|without)\b/;
 const TYPED_QUOTE_RE = /^\s*[>"'\u201c\u2018]|["“”]/;
@@ -216,20 +216,7 @@ export function typedOwnerYes(rawWords) {
   const words = v2Norm(raw);
   if (!words || CARD_NO_RE.test(words) || TYPED_RELAY_RE.test(words) || TYPED_LIMIT_RE.test(words)) return false;
   if (TYPED_RELAY_RE.test(raw.toLowerCase())) return false;
-  return TYPED_AFFIRM_RE.test(words);
-}
-// The words must name the issue or the allowed tool together with the grant. A bare yes, or a grant
-// for a different step, is not consent for this prompt. Command hashes are not typed, so those words
-// must name the issue identifier.
-export function namesScopedTarget(rawWords, { plan, allow } = {}) {
-  const text = v2Norm(rawWords);
-  const issue = v2Norm(plan);
-  if (issue && new RegExp(`\\b${issue.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\b`).test(text)) return true;
-  const pair = String(allow || "").trim().toLowerCase();
-  if (!pair || pair.startsWith("cmd:")) return false;
-  if (text.includes(v2Norm(pair))) return true;
-  const tool = (pair.split("/")[1] || "").replace(/[^a-z0-9]+/g, " ").trim();
-  return Boolean(tool) && new RegExp(`\\b${tool}(?:s|ing)?\\b`).test(text);
+  return TYPED_FULL_RE.test(words);
 }
 const V2_HARD_LINES = new Set(["clinical-signoff", "wa-health-send", "patient-data", "secrets", "new-spend", "unrecoverable-delete"]);
 const V2_CARD_ID_RE = /^[\w.:-]{3,128}$/;

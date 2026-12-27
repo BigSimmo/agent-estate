@@ -911,7 +911,9 @@ test('owner override: the quoted words must name this PR and be newer than the l
     'I need permission for PR 7', 'waiting for approval on PR 7',
     'Yes, merge PR 9, skip PR 7', 'Yes, but only PR 9, PR 7 needs work', 'Yes, close PR 7',
     'Approve PR 9 (closes #7)', 'Yes, do PR 9 instead of PR 7', 'Yes, Josh said approve PR 7',
-    'Yes, "approve PR 7"']) {
+    'Yes, "approve PR 7"', 'Yes, merge PR 7 (not really)', 'Yes, approve PR 7 (do not merge)',
+    'Approve PR 7 (if CI passes)', 'Approve PR 9; PR 7 is broken', 'OK, check PR 7', 'Yes, drop PR 7',
+    'Approve PR 9, fixes #7']) {
     assert.equal(go2({ comments: [...two, self, words(text, 3)] }).state, 'failure', text);
     assert.equal(run({ comments: [self, words(text, 3)] }).state, 'failure', text);
   }

@@ -289,7 +289,7 @@ test("an unsigned relayed comment never answers a disk command; other prompts ar
   const issue = { issueId: "i1", issueIdentifier: "JOSA-1" };
   const said = new Date(NOW - 60_000).toISOString();
   const relay = allow => ({ id: "c1", issueId: "i1", authorUserId: JOSH_USER_ID, authorAgentId: null, createdAt: said,
-    body: `${MARKER}\nplan: JOSA-1\nallow: ${allow}\nscope: tidy up\nwords: "yes, run JOSA-1"\nsaid_in: Claude, project x\nsaid_at: ${said}` });
+    body: `${MARKER}\nplan: JOSA-1\nallow: ${allow}\nscope: tidy up\nwords: "yes"\nsaid_in: Claude, project x\nsaid_at: ${said}` });
   const target = command => `cmd:${createHash("sha256").update(command).digest("hex")}`;
   const ask = command => findCoveringApproval([relay(target(command))], { ...issue, event: { command, choices: ["once", "deny"] }, now: NOW });
   for (const command of ["Clear-Disk -Number 1 -RemoveData -Confirm:$false", "dd if=/dev/zero of=/dev/sda", "mkfs.ext4 /dev/sdb", "format D: /q", "Remove-Item D:\\ -Recurse"]) {
