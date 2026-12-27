@@ -2330,7 +2330,11 @@ export async function reportRunResult(issue, summary, disposition, options = {})
     const moveToReview = async (reviewComment) => (await stillOwns())
       ? patchStatus(await withQuestion({ status: "in_review", comment: reviewComment })) : { ok: false, status: 409 };
     if (pendingReview || disposition === "in_review") {
-      const result = await moveToReview(comment);
+      const reviewNote = "[paperclip-wrapper] Waiting for review.";
+      const reviewComment = !pendingReview && options.needsStatedDone
+        ? `${await fit(COMMENT_LIMIT - reviewNote.length - 2)}\n\n${reviewNote}`.trim()
+        : comment;
+      const result = await moveToReview(reviewComment);
       if (isInvalidDisposition(result)) return blockForReviewer();
       if (result.ok && pendingReview) {
         await triggerPendingApprovalAlert();
