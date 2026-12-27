@@ -1,6 +1,6 @@
 # Telegram routes
 
-Every Telegram route found in the repos on 20 Dec 2026, and what each is for. Josh decided on 19 Dec to keep and repair every Telegram route (`ai-rules/core-facts.md`: "Telegram approval routes are kept (Josh, 19 Dec 18:09)"; `cloudflare-edge-hub/HUB.md`: the route is kept).
+Every Telegram route found in the repos on 20 Dec 2026, and what each is for. Josh decided on 19 Dec to keep and repair every Telegram route (`ai-rules/core-facts.md`: "Telegram approval routes are kept (Josh, 19 Dec 18:09)"; `edge-platform/HUB.md`: the route is kept).
 
 No tokens, chat ids or bot names are listed here. Secrets live in Cloudflare Secrets Store and VM environment files, not in Git.
 
@@ -47,7 +47,7 @@ No tokens, chat ids or bot names are listed here. Secrets live in Cloudflare Sec
 
 ## Approval over Telegram
 
-The agent contract lets any chat Josh uses, Telegram included, carry his approval. Hard lines need his typed words naming the exact step. It never covers clearing ESTOP or resuming an agent (`ai-rules/AGENT-CONTRACT.md`). Older plans that removed or moved Telegram approval (`ai-rules/cloud/PLAN-HERMES-NO-TELEGRAM.md`, `PLAN-HERMES-OWNER-RELAY.md`) are history. Conflict to settle: `ai-rules/docs/AGENT-HANDBOOK.md` still calls Telegram a one-way emergency pager, while core-facts and the contract keep the approval routes; the handbook needs rewording.
+The agent contract lets any chat Josh uses, Telegram included, carry his approval. Hard lines need his typed words naming the exact step. It never covers clearing ESTOP or resuming an agent (`ai-rules/AGENT-CONTRACT.md`). Older plans that removed or moved Telegram approval (`ai-rules/cloud/PLAN-HERMES-NO-TELEGRAM.md`, `PLAN-HERMES-OWNER-RELAY.md`) are history. `ai-rules/docs/AGENT-HANDBOOK.md` is aligned: Telegram carries alerts and verified owner approvals via `channel_approval.py`, while ESTOP release and agent resume remain owner-only.
 
 ## Not recorded
 
