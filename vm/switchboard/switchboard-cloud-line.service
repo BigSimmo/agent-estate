@@ -1,0 +1,52 @@
+[Unit]
+Description=Switchboard answering line for Hermes Cloud and OpenClaw Cloud, and for the Paperclip board
+After=network-online.target tailscaled.service paperclip-cloud-worker.service
+Wants=network-online.target tailscaled.service
+# A line that keeps failing stops and leaves the work to the PC, rather than using up the day's 1Password reads.
+StartLimitIntervalSec=1h
+StartLimitBurst=6
+
+[Service]
+Type=simple
+# The service user that already signs in to both agents, with its own settings and secrets.
+User=paperclip-worker
+Group=paperclip-worker
+EnvironmentFile=/etc/paperclip/cloud-worker.env
+Environment=SWITCHBOARD_STATE=/var/lib/switchboard-line
+Environment=SWITCHBOARD_KEY_FILE=/run/switchboard-secrets/line.key
+Environment=SWITCHBOARD_PAPERCLIP_KEY_FILE=/run/switchboard-secrets/paperclip.key
+Environment=CLOUD_SECRETS_MAP=/etc/paperclip/switchboard-secrets.map
+Environment=CLOUD_SECRETS_DIR=/run/switchboard-secrets
+StateDirectory=switchboard-line
+StateDirectoryMode=0700
+# In memory only, and removed when the line stops.
+Environment=SWITCHBOARD_RUN=/run/switchboard-line
+RuntimeDirectory=switchboard-line
+RuntimeDirectoryMode=0700
+ExecStartPre=+/opt/paperclip/worker/fetch-cloud-secrets.sh
+ExecStart=/usr/bin/node /opt/switchboard-line/vm/switchboard/cloud-line.mjs
+Restart=always
+RestartSec=30
+# 80 means that the exchange refused the key. Trying again can't help.
+RestartPreventExitStatus=80
+# Only the line itself is told to stop. It gives a running answer up to 1.5 seconds to cancel.
+KillMode=mixed
+TimeoutStopSec=10
+MemoryMax=600M
+TasksMax=64
+CapabilityBoundingSet=
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+ReadOnlyPaths=/run/switchboard-secrets -/run/paperclip-secrets -/var/lib/paperclip-control
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true
+
+[Install]
+WantedBy=multi-user.target

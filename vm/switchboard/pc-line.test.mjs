@@ -81,7 +81,8 @@ test('PC recipes and tree terminator never inherit host credentials, extra paths
   start('openclaw-cloud')
   start('hermes-local')
   terminate({ pid: 123 })
-  assert.equal(calls.length, 3)
+  start('grok-bot')
+  assert.equal(calls.length, 4)
   assert.deepEqual(calls[0][2].stdio, ['pipe', 'pipe', 'ignore', 'ipc'])
   assert.deepEqual(calls[1][2].stdio, ['pipe', 'pipe', 'ignore'])
   assert.ok(calls[0][0].endsWith('\\nodejs\\node.exe'))
@@ -90,6 +91,9 @@ test('PC recipes and tree terminator never inherit host credentials, extra paths
   assert.ok(calls[1][0].endsWith('\\SwitchboardTrial\\standing\\hermes\\python\\python.exe'))
   assert.deepEqual(calls[1][1].slice(0, -1), ['-I', '-B', '-X', 'utf8'])
   assert.ok(calls[1][1].at(-1).endsWith('hermes-answer.py'))
+  // Grok Bot runs the same program, and only the added word picks its own login.
+  assert.equal(calls[3][0], calls[1][0])
+  assert.deepEqual(calls[3][1], [...calls[1][1], 'grok'])
   assert.equal(calls[2][0], 'C:\\Windows\\System32\\taskkill.exe')
   assert.deepEqual(calls[2][1], ['/PID', '123', '/T', '/F'])
   for (const [, , options] of calls) {

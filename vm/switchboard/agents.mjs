@@ -50,19 +50,20 @@ export const AGENT_DISPLAY_NAMES = Object.freeze({
 // Codex transport as hermes-local: Codex is that model and login. These are text-only model answers,
 // not full agent runs. Another agent's model never answers under a different agent's name.
 // openclaw-local has no runtime of its own (openclaw.cmd wraps the cloud gateway), so it is
-// answered by OpenClaw Cloud and says so. antigravity and grok-bot answer through a stateless
-// paid API call (api-answer.mjs) that refuses with 'signed out' until Josh's key exists.
-// claude-cli answers the same way through the Anthropic API, never the Claude Code CLI, because
-// built-in CLI mods keep running under --safe-mode and disableAllHooks (Josh's card, 24 Dec 2026).
+// answered by OpenClaw Cloud and says so. grok-bot answers with Grok's own model through Hermes, on
+// the Grok plan's own login (Josh, 26 Dec 2026: use the agents' own plans). antigravity answers
+// through Antigravity itself (agy-answer.mjs), on its own plan and login, with every tool that can act switched off.
+// claude-cli answers through Claude Code itself (claude-answer.mjs), on the Claude plan's own login, with no tools. Six parts
+// built into the program still load with hooks off, so it needs the owner's yes, which replaces the rule of 24 Dec 2026.
 export const SAFE_WAKE_RECIPES = Object.freeze({
   'openclaw-cloud': 'openclaw',
   'openclaw-local': 'openclaw',
   'hermes-local': 'hermes',
   'hermes-cloud': 'hermes-cloud',
   codex: 'hermes',
-  antigravity: 'gemini',
-  'grok-bot': 'xai',
-  'claude-cli': 'anthropic',
+  antigravity: 'antigravity',
+  'grok-bot': 'grok',
+  'claude-cli': 'claude',
 })
 
 export const SAFE_WAKE_AGENTS = Object.freeze(Object.keys(SAFE_WAKE_RECIPES))
@@ -80,7 +81,8 @@ const EXTRA_STOP_ALIASES = Object.freeze({
   'claude-cli': ['claude'],
   // codex answers through Hermes's runtime and login, so a Hermes stop also stops it.
   codex: ['hermes', 'hermes-local'],
-  'grok-bot': ['grok', 'grokbot'],
+  // grok-bot answers through Hermes's program with its own login, so a Hermes stop also stops it.
+  'grok-bot': ['grok', 'grokbot', 'hermes', 'hermes-local'],
   'hermes-cloud': ['hermes'],
   'hermes-local': ['hermes'],
   'openclaw-cloud': ['openclaw'],
@@ -98,9 +100,9 @@ export const ANSWER_LABELS = Object.freeze({
   'hermes-cloud': '[Hermes Cloud, answered by gpt-6.2-sol on its own login, text only] ',
   codex: '[Codex, answered by the Hermes model, text only] ',
   'openclaw-local': '[OpenClaw Local, answered by OpenClaw Cloud, text only] ',
-  antigravity: '[Antigravity, answered by the Gemini API, text only] ',
-  'grok-bot': '[Grok Bot, answered by the xAI Grok API, text only] ',
-  'claude-cli': '[Claude, answered by the Anthropic API, text only] ',
+  antigravity: '[Antigravity, answered by Gemini 4 Neon on its own plan, text only] ',
+  'grok-bot': '[Grok Bot, answered by Grok 4.6 on its own plan, text only] ',
+  'claude-cli': '[Claude, answered by Claude Sonnet 5.6 on its own plan, text only] ',
 })
 
 export function answerLabel(id) {

@@ -407,6 +407,31 @@ test("a valid renewal extends the watchdog; a later hang stops the child at the 
   } finally { sb.done(); }
 });
 
+for (const scenario of ["wrong lease", "missing lease", "lease expires before retry"]) {
+  test(`completion stays unresolved without a resend: ${scenario}`, async () => {
+    const sb = sandbox();
+    try {
+      let attempts = 0;
+      const side = fakeSidecar({
+        heartbeatBody: (id) => heartbeatReceipt(id, Date.now() + 500),
+        complete: () => ++attempts === 1 ? 503 : 200,
+        receipt: (action, id) => attempts === 1
+          ? { error: "ownership_unconfirmed", leaseId: scenario === "wrong lease" ? "other" : scenario === "missing lease" ? undefined : id }
+          : defaultReceipt(action, id),
+      });
+      const worker = makeWorker(sb, {
+        fetchFn: side.fetchFn, completionRetryMs: scenario === "lease expires before retry" ? 600 : 1,
+      });
+      const result = await worker.executeLease(remoteLease(), { runnerOverride: () => ({ exitCode: 0, stdout: "ok" }) });
+      assert.equal(attempts, 1);
+      assert.equal(result.status, "completion_unresolved");
+      assert.equal(worker.unresolvedCompletions, 1);
+      assert.ok(existsSync(result.runDir));
+      assert.equal(side.of("release").length, 0);
+    } finally { sb.done(); }
+  });
+}
+
 test("the same completion is sent again only while the sidecar says nothing is settled, and never after a stop", async () => {
   const run = async (codes, during) => {
     const sb = sandbox();

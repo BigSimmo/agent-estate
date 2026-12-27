@@ -170,6 +170,8 @@ export function detectNameSignals(rawText) {
  * Check a string or structured JSON payload against Option A `paperclip` tier.
  * Refuses ONLY when BOTH a UMRN/MRN signal and a name-like signal appear
  * anywhere in the payload (including across different fields like { title, body }).
+ * Detection also protects external logs and cross-field context. Only the route
+ * policy below knows whether the caller qualifies for the own-agent switches.
  */
 export function checkPaperclipPhiTier(payload, { canonicalCheck = checkObjectPatientData } = {}) {
   const entries = collectStrings(payload);

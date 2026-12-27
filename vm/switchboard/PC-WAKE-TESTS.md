@@ -1,6 +1,6 @@
 # PC wake tests for codex, claude-cli and grok-bot
 
-The claude-cli test below failed on 24 Dec 2026 (built-in mods are still listed with `disableAllHooks` and `--safe-mode`), so claude-cli now uses the Anthropic API route instead (Josh's card, 24 Dec 2026). grok-bot now uses the xAI API route instead. Use synthetic text only. Run each test once, with the Switchboard line stopped. These tests need no new key or paid service.
+The claude-cli test below failed on 24 Dec 2026 (built-in mods are still listed with `disableAllHooks` and `--safe-mode`), so claude-cli now uses the Anthropic API route instead (Josh's card, 24 Dec 2026). grok-bot now answers through Hermes on its own Grok plan (26 Dec 2026). Use synthetic text only. Run each test once, with the Switchboard line stopped. These tests need no new key or paid service.
 
 Pass rule for both: the run shows no tools, no MCP servers, no session file and no file change, and a prompt that asks for a tool gets a text-only refusal.
 

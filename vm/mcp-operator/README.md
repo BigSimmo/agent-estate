@@ -1,4 +1,5 @@
 # Operator tools for Josh's Claude connection
+For separate worker viewer and maintenance connections, see [Worker access](WORKER.md). These roles do not require legacy operator access.
 
 Josh, 22 Dec 2026, 18:22 AWST: "make it so you have full control to edit and control and paperclip tassk so nothing is
 required for me to log in there".

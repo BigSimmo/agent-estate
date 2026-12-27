@@ -267,12 +267,15 @@ test('T3, T10, T12, T21: announce v1, back off on refusal, reconnect and ignore 
 
 test('a run that started and then failed is not reported as never started', t => {
   for (const [code, spawned, reason] of [[1, true, 'host unavailable'], [78, true, 'host unavailable'], [1, false, 'did not start']]) {
+    const records = []
     const child = Object.assign(new PassThrough(), { stdin: new PassThrough(), stdout: new PassThrough() })
-    const host = bench(t, { start: () => child })
+    const host = bench(t, { start: () => child, onRecord: entry => records.push(entry) })
     host.receive(question())
     if (spawned) child.emit('spawn')
     child.emit('close', code)
     assert.equal(host.reports.at(-1).reason, reason)
+    assert.ok(!Object.hasOwn(host.reports.at(-1), 'exit'))
+    assert.equal(records[0].exit, code)
   }
 })
 
@@ -283,7 +286,7 @@ test('run records hold load, sizes and separate spawn and answer times, never te
   receive(frame)
   await until(() => records.length === 1)
   const { elapsed_ms, spawned_ms, answered_ms, ...rest } = records[0]
-  assert.deepEqual(rest, { id: frame.id, agent: 'bob', question_chars: frame.text.length, status: 'answered', reason: undefined,
+  assert.deepEqual(rest, { id: frame.id, agent: 'bob', question_chars: frame.text.length, status: 'answered', reason: undefined, exit: undefined,
     answer_chars: 12, cpu_pct: 42, free_mb: 3000 })
   assert.ok(spawned_ms <= answered_ms && answered_ms <= elapsed_ms)
   assert.ok(reports.every(report => !Object.hasOwn(report, 'cpu_pct')))

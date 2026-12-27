@@ -1,6 +1,6 @@
 # Money and limits
 
-What may be spent, how many jobs may run at once, how agents save tokens, and where each rule is enforced or written down. Amounts are quoted only where this repo or `ai-rules` already states them. Last read 20 Dec 2026.
+What may be spent, how many jobs may run at once, how agents save tokens, and where each rule is enforced or written down. Amounts are quoted only where this repo or `ai-rules` already states them. Last read 20 Dec 2026; Railway and standing allowances checked against `ai-rules/core-facts.md` on 27 Dec 2026.
 
 ## Spending
 
@@ -9,7 +9,8 @@ What may be spent, how many jobs may run at once, how agents save tokens, and wh
 | Paperclip monthly cap | AUD 60. Report and alert only. | `ai-rules/docs/STANDING-DECISIONS.md` (Costs and reporting); `ai-rules/core-facts.md` |
 | Paperclip spend meter | Daily report at 07:00 Perth, with one unassigned alert per monthly threshold. Remove `PAPERCLIP_SPEND_HUB_ISSUE_ID` from the sweeper environment to switch it off. | `registry/automations/paperclip-spend-meter.json`; `docs/automation-register.json` |
 | Paperclip org budget field | `budgetMonthlyCents` is set to 0 when the org is provisioned. What 0 means to Paperclip is not recorded. | `pc/scripts/provision-org.mjs` |
-| Railway | Alerts at 50%, 75% and 90%. Never a hard limit. No limit is set. | `ai-rules/global-rules.md` section 8; `ai-rules/core-facts.md` |
+| Railway | US$75 a month, alert only: alerts at 50%, 75% and 90%. Never a hard limit. | `ai-rules/global-rules.md` section 8; `ai-rules/core-facts.md` |
+| Standing allowances | A$5 a month per service and A$20 a month in total, with use reported. | `ai-rules/global-rules.md` section 8; `ai-rules/core-facts.md` |
 | Prepaid services (Browser Use Cloud, Composio) | Low-balance alert at US$2. Automatic top-up stays off. | `ai-rules/global-rules.md` section 8 |
 | Per-run spend | No per-run caps. Monitoring is report and alert only: agents report, remind and prepare; Josh pays. | `ai-rules/global-rules.md` section 8 |
 | Included subscriptions | Need no approval (including Supermemory Pro). | `ai-rules/global-rules.md` section 8 |

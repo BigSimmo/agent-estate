@@ -1696,6 +1696,26 @@ class FillCodeTests(unittest.TestCase):
             with self.subTest(host=host):
                 self.assertFalse(bu_session._is_code_sensitive_host(host))
 
+    def test_required_microsoft_hosts_refused_for_code_fill(self):
+        for host in ("login.microsoft.com", "login.microsoftonline.com", "login.windows.net",
+                     "login.live.com", "account.microsoft.com", "myaccount.microsoft.com",
+                     "portal.office.com", "sharepoint.com", "contoso.sharepoint.com",
+                     "contoso-my.sharepoint.com", "tenant.login.windows.net"):
+            with self.subTest(host=host):
+                self.assertTrue(bu_session._is_code_sensitive_host(host))
+        for host in ("notsharepoint.com", "sharepoint.com.attacker.net", "notlogin.live.com",
+                     "portal.office.com.evil.com"):
+            with self.subTest(host=host):
+                self.assertFalse(bu_session._is_code_sensitive_host(host))
+
+    def test_shared_microsoft_hosts_are_sensitive_origins(self):
+        for host in ("outlook.office.com", "outlook.office365.com", "login.microsoftonline.com",
+                     "login.microsoft.com", "login.windows.net", "myaccount.microsoft.com",
+                     "tenant.login.windows.net"):
+            with self.subTest(host=host):
+                self.assertTrue(bu_session._is_sensitive_origin(f"https://{host}/"))
+        self.assertFalse(bu_session._is_sensitive_origin("https://notlogin.windows.net/"))
+
     def test_site_env_must_be_registrable(self):
         for site in ("com", "localhost", "co.uk", "com.au", "net.au", "org.au", "gov.au", "edu.au", "co.nz",
                      "io", "10.0.0.1", "192.168.1.5", "::1"):

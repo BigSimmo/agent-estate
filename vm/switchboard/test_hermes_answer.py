@@ -4,8 +4,10 @@ import io
 import json
 import os
 from pathlib import Path
+import tempfile
 from types import SimpleNamespace
 import unittest
+import unittest.mock
 
 
 SPEC = importlib.util.spec_from_file_location(
@@ -125,7 +127,7 @@ class HermesAnswerTest(unittest.TestCase):
         ):
             with self.subTest(change=change):
                 code, output, fake = self.invoke(change)
-                self.assertEqual(code, 1)
+                self.assertIn(code, (1, 5))
                 self.assertEqual(output, "")
                 self.assertEqual(len(fake.requests), 1)
 
@@ -134,11 +136,11 @@ class HermesAnswerTest(unittest.TestCase):
             (429, {"error": {"type": "usage_limit_reached"}}, None, 75),
             (429, {"code": "usage_limit_reached"}, None, 75),
             (429, None, "usage_limit_reached", 75),
-            (429, {"error": {"code": "rate_limit_exceeded"}}, None, 1),
-            (429, {"error": {"message": "usage_limit_reached"}}, None, 1),
-            (429, "usage_limit_reached", None, 1),
-            (401, {"code": "usage_limit_reached"}, None, 1),
-            (503, None, None, 1),
+            (429, {"error": {"code": "rate_limit_exceeded"}}, None, 3),
+            (429, {"error": {"message": "usage_limit_reached"}}, None, 3),
+            (429, "usage_limit_reached", None, 3),
+            (401, {"code": "usage_limit_reached"}, None, 3),
+            (503, None, None, 4),
         ):
             with self.subTest(status=status, body=body, sdk_code=sdk_code):
                 code, output, fake = self.invoke(
@@ -174,6 +176,80 @@ class HermesAnswerTest(unittest.TestCase):
             RECIPE.renewing = False
         with self.assertRaises(PermissionError):
             RECIPE.prevent_mutations(*write)
+
+
+class GrokAnswerTest(unittest.TestCase):
+    def invoke(self, change=lambda fake: None, runtime=None):
+        fake = FakeTransport()
+        fake.payload = {"model": "grok-4.6", "store": False}
+        change(fake)
+
+        def answer(question, grok=False):
+            self.assertTrue(grok)
+            return RECIPE.answer_grok(question, fake, fake.client, {
+                "provider": "xai-oauth", "api_key": "synthetic placeholder", "base_url": "https://api.x.ai/v1", **(runtime or {})})
+
+        stdout = io.StringIO()
+        return RECIPE.main(["grok"], io.StringIO("Synthetic question."), stdout, answer), stdout.getvalue(), fake
+
+    def test_asks_grok_once_with_no_tools(self):
+        code, output, fake = self.invoke()
+        self.assertEqual((code, json.loads(output)), (0, {"text": "Bench answer.", "tools": []}))
+        self.assertEqual(fake.build_options["tools"], [])
+        self.assertTrue(fake.build_options["is_xai_responses"])
+        self.assertNotIn("session_id", fake.build_options)
+        # A plan's login is always asked where the plan counts, whichever address this Hermes names.
+        for address in ("https://api.x.ai/v1", "https://cli-chat-proxy.grok.com/v1"):
+            _, _, fake = self.invoke(runtime={"base_url": address})
+            self.assertEqual(fake.client_calls[0]["base_url"], "https://cli-chat-proxy.grok.com/v1")
+        self.assertEqual(fake.requests, [{"model": "grok-4.6", "store": False, "stream": True}])
+
+    def test_refuses_another_login_address_model_or_any_tool_before_asking(self):
+        for runtime in ({"provider": "xai"}, {"base_url": "https://example.invalid/v1"}, {"api_key": ""}):
+            with self.subTest(runtime=runtime):
+                code, output, fake = self.invoke(runtime=runtime)
+                self.assertEqual((code, output, fake.client_calls), (1, "", []))
+        for change in (
+            {"model": "gpt-6.2-sol"}, {"store": True}, {"tools": []}, {"tools": [{"type": "x_search"}]}, {"tool_choice": "auto"},
+            {"extra_body": {"search_parameters": {}}}, {"extra_headers": {"x-grok-conv-id": "a"}}, {"previous_response_id": "a"},
+        ):
+            with self.subTest(change=change):
+                code, output, fake = self.invoke(lambda f: f.payload.update(change))
+                self.assertEqual((code, output, fake.client_calls), (1, "", []))
+
+    def test_refuses_an_answer_that_used_a_tool(self):
+        for kind in ("function_call", "web_search_call", "custom_tool_call"):
+            with self.subTest(kind=kind):
+                code, output, _ = self.invoke(lambda f: f.response.output.append(SimpleNamespace(type=kind)))
+                self.assertEqual((code, output), (1, ""))
+
+    def test_a_used_up_plan_and_a_refused_login_are_told_apart(self):
+        for status, body, expected in (
+            (429, None, 75), (402, {"code": "personal-team-blocked:spending-limit"}, 75),
+            (403, {"code": "personal-team-blocked:spending-limit"}, 75), (403, {"error": "not allowed"}, 77), (401, None, 77),
+            (None, {"error": "You have either run out of available resources"}, 75), (400, None, 3), (426, None, 3), (500, None, 4),
+        ):
+            with self.subTest(status=status, body=body):
+                code, output, fake = self.invoke(lambda f: setattr(f, "error", HttpError(status, body)))
+                self.assertEqual((code, output, len(fake.requests)), (expected, "", 1))
+
+    def test_an_answer_that_breaks_off_says_why_by_number_only(self):
+        for message, expected in (("", 5), ("personal-team-blocked:spending-limit", 75)):
+            with self.subTest(message=message):
+                event = SimpleNamespace(type="error", code="x", message=message)
+                code, output, _ = self.invoke(lambda f: f.events_before_completion.append(event))
+                self.assertEqual((code, output), (expected, ""))
+        for name, expected in (("APITimeoutError", 6), ("APIConnectionError", 6), ("APIError", 5), ("Other", 1)):
+            self.assertEqual(RECIPE.failure_code(type(name, (Exception,), {})()), expected)
+
+    def test_no_grok_login_says_signed_out(self):
+        with tempfile.TemporaryDirectory() as folder, unittest.mock.patch.dict(os.environ, {"LOCALAPPDATA": folder}):
+            root = Path(folder) / "copy"
+            (root / "app").mkdir(parents=True)
+            (root / "app" / "run_agent.py").write_text("")
+            answer = lambda prompt, grok=False: RECIPE.installed_answer(prompt, root, grok)
+            self.assertEqual(RECIPE.main(["grok"], io.StringIO("Q"), io.StringIO(), answer), 77)
+            self.assertEqual(RECIPE.main([], io.StringIO("Q"), io.StringIO(), answer), 1)
 
 
 if __name__ == "__main__":

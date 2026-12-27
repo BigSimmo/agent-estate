@@ -94,6 +94,6 @@ test('the everyday host pins every installed file and script as committed', () =
   assert.deepEqual(pinned.map(([, name]) => name.replaceAll('\\', '/')).sort(), [...files].sort())
   for (const [, name, hash] of pinned) assert.equal(sha(name.replaceAll('\\', '/')), hash, name)
   const scripts = [...service.matchAll(/^\s*'(switchboard-[a-z-]+\.ps1)'='([0-9A-F]{64})'/gm)]
-  assert.equal(scripts.length, 9)
+  assert.equal(scripts.length, 10)
   for (const [, name, hash] of scripts) assert.equal(sha('pc/scripts/' + name), hash, name)
 })
