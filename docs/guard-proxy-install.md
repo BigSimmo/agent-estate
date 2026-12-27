@@ -16,3 +16,15 @@ sign-ins ran out about three hours later. The sign-in check below shows that str
 5. If it exits 1, undo at once: copy the backup back and restart.
 6. Confirm one real renewal: within the next few hours the Paperclip log shows `POST /mcp/oauth/token 200`. If the change
    touched sign-in, ask Josh to sign in once on the web.
+
+## Staged `vendor/` files and filter-switch scope
+
+`paperclip-guard-proxy.mjs` requires `/opt/paperclip/services/vendor/patient-filter.mjs` (and adjacent `sensitive-patterns.json`, exact byte-for-byte copies of `pc/worker/vendor/`) and fails closed at startup with `[paperclip-guard-proxy] FATAL (fail-closed): Missing required ./vendor/patient-filter.mjs` if absent — it never falls back to a weaker filter or skips screening.
+
+`paperclip_upload_scan` being `false` (default, Josh #12, 23 Dec 2026) does **not** turn off all Paperclip PHI/secret checks:
+
+| Surface | Switch | Effect when `paperclip_upload_scan` is `false` |
+| --- | --- | --- |
+| Attachment uploads (`isUpload`) | `paperclip_upload_scan` | Skips `scanUploadBody` **only** for a verified allowlisted own agent (`x-paperclip-upload-scanned: disabled`). Non-own and unverified callers are still scanned. |
+| Refusal/audit log text (`logTextIsSensitive`) | *(none — always on)* | Still runs `checkSecrets`, `checkPaperclipPhi`, and `redactObjectPatientData`; fails closed to `[redacted]` on error. |
+| MCP `tools/call` & REST `POST`/`PATCH`/`PUT` (`applyItem8RoutePolicy`) | `paperclip_privacy_filter` / `paperclip_secret_filter` / `outbound_secret_filter` | Unaffected by `paperclip_upload_scan`; core secrets/identifiers and unverified-caller restrictions remain enforced. |
