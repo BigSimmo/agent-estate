@@ -720,9 +720,11 @@ export function parseLastJsonLine(stdout) {
 // or, with no deadline, past the longest command timeout plus a margin.
 export const STALL_GRACE_MS = 10 * 60 * 1000;
 export const STALL_NO_DEADLINE_MS = (2 * 60 + 20) * 60 * 1000;
+export const MISSING_TOKEN_RECONCILE_CYCLES = 2;
+export const MISSING_TOKEN_MIN_MS = 10 * 60 * 1000;
 
 /**
- * Track progress across re-attach attempts. A stall warrants reconciliation, not a resend.
+ * Track progress across re-attach attempts. A stall or repeated missing-token wait warrants reconciliation, not a resend.
  */
 export function assessPendingProgress(record, waitOut, now = Date.now()) {
   const sig = typeof waitOut?.lastSig === "string" ? waitOut.lastSig : null;
@@ -738,7 +740,66 @@ export function assessPendingProgress(record, waitOut, now = Date.now()) {
     if (yielded && deadlineMs !== null) stalled = now >= deadlineMs + STALL_GRACE_MS;
     else stalled = now - unchangedSince >= STALL_NO_DEADLINE_MS;
   }
-  return { stalled, fields: { lastSig: sig, unchangedSince, lastYielded: yielded } };
+  const fields = { lastSig: sig, unchangedSince, lastYielded: yielded };
+  let tokenLost = false;
+  if (waitOut?.tokenMissing === true && waitOut?.hasActiveRun === false) {
+    const prevCycles = Number.isFinite(Number(record?.missingTokenCycles)) ? Math.max(0, Number(record.missingTokenCycles)) : 0;
+    const missingTokenCycles = prevCycles + 1;
+    const missingTokenSince = Number.isFinite(Number(record?.missingTokenSince)) && record.missingTokenSince !== null
+      ? Number(record.missingTokenSince)
+      : now;
+    fields.missingTokenCycles = missingTokenCycles;
+    fields.missingTokenSince = missingTokenSince;
+    tokenLost = missingTokenCycles >= MISSING_TOKEN_RECONCILE_CYCLES && now - missingTokenSince >= MISSING_TOKEN_MIN_MS;
+  } else if (Number(record?.missingTokenCycles) > 0) {
+    fields.missingTokenCycles = 0;
+    fields.missingTokenSince = null;
+  }
+  return { stalled, tokenLost, fields };
+}
+
+/** True only when a dpapi send explicitly proved nothing was sent to chat.send. */
+export function isDefiniteNotSent(res, out, expectedToken) {
+  return Boolean(
+    res && !res.timedOut && out?.ok === false && out?.notSent === true &&
+    out?.pending !== true && out?.lost !== true && out?.gatewayError !== true &&
+    (!out?.runToken || out.runToken === expectedToken),
+  );
+}
+
+/** Bounded, secret/PHI-screened gateway error detail for Paperclip reconciliation comments. */
+export function redactGatewayError(errorDetail) {
+  const full = String(errorDetail ?? "");
+  if (!full.trim()) return "";
+  const rawScan = hasSensitiveContent(full);
+  if (rawScan.blocked) return `[redacted by safety guard (${rawScan.reason})]`;
+  const normalized = full.replace(/\s+/g, " ").trim();
+  const normScan = hasSensitiveContent(normalized);
+  if (normScan.blocked) return `[redacted by safety guard (${normScan.reason})]`;
+  return normalized.slice(0, 600);
+}
+
+/** Replace prompt, session, wait, and token by exact flag position without scanning forwardedArgs. */
+export function buildFollowUpArgs(sendArgs, baseArgCount, { text, usedSlug, waitSeconds = null, contToken = null } = {}, fixedEnd = sendArgs.length) {
+  const contArgs = [...sendArgs];
+  const promptIdx = baseArgCount + 1;
+  if (promptIdx < fixedEnd) contArgs[promptIdx] = text;
+  for (let i = promptIdx + 1; i + 1 < fixedEnd; i += 1) {
+    const flag = contArgs[i];
+    if (flag === "--session" && usedSlug !== undefined) {
+      contArgs[i + 1] = usedSlug;
+      i += 1;
+    } else if (flag === "--wait" && waitSeconds !== null) {
+      contArgs[i + 1] = String(waitSeconds);
+      i += 1;
+    } else if (flag === "--token" && contToken !== null) {
+      contArgs[i + 1] = contToken;
+      i += 1;
+    } else if (flag === "--from" || flag === "--session-out") {
+      i += 1;
+    }
+  }
+  return contArgs;
 }
 
 export function classifyRewait(res) {
@@ -877,6 +938,18 @@ if (parsed.helpOnly) {
 const startedAt = Date.now();
 const stopForReconciliation = (reason) => {
   process.stderr.write(`[run-openclaw] Original dispatch needs reconciliation: ${reason}. No receipt cleared.\n`);
+  try {
+    recordBridgeTelemetry({
+      adapter: "run-openclaw",
+      model: `openclaw-${target}`,
+      transport: "dispatch-fence",
+      outcome: "dispatch_needs_reconciliation",
+      exitCode: 0,
+      durationMs: Date.now() - startedAt,
+      issueIdentifier: process.env.PAPERCLIP_TASK_ID || process.env.PAPERCLIP_ISSUE_ID || null,
+      worker: `openclaw-${target}`,
+    });
+  } catch { /* telemetry must never block dispatch fencing */ }
   // A failed Paperclip run can itself trigger a repair/retry on the newer issue.
   process.stdout.write(`${JSON.stringify({ ok: true, wrapper: "run-openclaw", target, skipped: "dispatch_needs_reconciliation" })}\n`);
   process.exit(0);
@@ -1136,11 +1209,13 @@ const parkPendingRun = async (summary, token) => {
   });
 };
 
-const reconcile = async (reason) => {
+const reconcile = async (reason, errorDetail = "") => {
   await requireCurrentOrigin();
+  const safeDetail = redactGatewayError(errorDetail);
+  const detailText = safeDetail ? ` Gateway detail: ${safeDetail}` : "";
   const reported = await reportRunResult(
     brief.issue,
-    `[openclaw-${target}] Original run needs reconciliation: ${reason}. No task was resent.`,
+    `[openclaw-${target}] Original run needs reconciliation: ${reason}.${detailText} No task was resent.`,
     "blocked",
     {
       wakeReason: brief.wakeReason,
@@ -1200,13 +1275,16 @@ if (pendingRun) {
       if (progress.stalled) {
         recordTelemetry(waitRes, `openclaw-${target}`, { outcome: "rewait_stalled" });
         await reconcile(`session ${pendingRun.sessionSlug} stalled beyond the progress deadline`);
-      } else if (progress.fields.lastSig) {
+      } else if (progress.tokenLost) {
+        recordTelemetry(waitRes, `openclaw-${target}`, { outcome: "rewait_token_missing" });
+        await reconcile(`run token was missing from session ${pendingRun.sessionSlug} with no active run`);
+      } else if (progress.fields.lastSig || progress.fields.missingTokenCycles !== undefined) {
         writePendingRun(runTarget, issueId, Object.assign(pendingRun, progress.fields));
       }
     }
     if (kind === "reconcile") {
       recordTelemetry(waitRes, `openclaw-${target}`, { outcome: "rewait_needs_reconciliation" });
-      await reconcile(`the gateway could not confirm the outcome of session ${pendingRun.sessionSlug}`);
+      await reconcile(`the gateway could not confirm the outcome of session ${pendingRun.sessionSlug}`, out?.gatewayError === true ? out.error : "");
     }
     if (kind === "final") {
       recordTelemetry(waitRes, out?.model ? String(out.model) : `openclaw-${target}`);
@@ -1446,9 +1524,28 @@ const sendKind = classifyRewait(res);
 if (reservationFile && routeMode === "dpapi" && sendOut?.runToken && sendOut.runToken !== runToken) {
   await reconcile("the gateway returned a different run token");
 }
+if (reservationFile && routeMode === "dpapi" && isDefiniteNotSent(res, sendOut, runToken)) {
+  releaseDispatch(reservationFile, runToken);
+  recordTelemetry(res, `openclaw-${target}`, {
+    outcome: "send_not_sent",
+    ...(route.routePresent ? { correlationId: route.correlationId, routeHops: route.hops } : {}),
+  });
+  const safeErr = redactGatewayError(sendOut?.error) || "pre-send failure";
+  const reported = await reportRunResult(
+    brief.issue,
+    `[openclaw-${target}] Nothing was sent (${safeErr}). The task can be tried again.`,
+    "blocked",
+    {
+      wakeReason: brief.wakeReason,
+      agentName: `openclaw-${target}`,
+      unblockAction: "Move the task back to todo to retry once the OpenClaw gateway is reachable.",
+    },
+  );
+  process.exit(reported ? 0 : 1);
+}
 if (reservationFile && (sendKind === "reconcile" ||
     (routeMode === "tray" && (res.timedOut || res.exitCode !== 0 || sendOut?.pending || !res.stdout?.trim())))) {
-  await reconcile("the send did not return a confirmed reply");
+  await reconcile("the send did not return a confirmed reply", sendOut?.gatewayError === true ? sendOut.error : "");
 }
 if (reservationFile && routeMode === "dpapi" && sendKind !== "final") {
   const usedSessionSlug = readSessionChoice(sessionOutFile, { keep: true }) ||
@@ -1497,13 +1594,23 @@ const sendFollowUp = async (instruction) => {
   // Last: the emergency stop may have been set since the first send.
   const budget = keepGoingOn ? resolveOpenClawRunBudgets({ runStartedAtMs: brief?.runStartedAtMs ?? startedAt }) : null;
   if (budget?.preExpired || checkFreezeMarker().frozen) return null;
-  const waitAt = sendArgs.indexOf("--wait") + 1;
-  const contArgs = sendArgs.map((a, i) =>
-    budget && i === waitAt ? String(budget.waitSeconds) : a === prompt ? text : a === runToken ? contToken : a === sessionSlug ? usedSlug : a);
+  const contArgs = buildFollowUpArgs(
+    sendArgs,
+    baseArgs.length,
+    {
+      text,
+      usedSlug,
+      waitSeconds: budget ? budget.waitSeconds : null,
+      contToken: routeMode === "dpapi" ? contToken : null,
+    },
+    sendArgs.length - forwardedArgs.length,
+  );
+  const prevToken = currentToken;
+  const prevRecord = keepGoingOn ? readRunRecord(reservationFile) : null;
   const followUp = { ...startingRecord, token: contToken, sessionSlug: usedSlug, startedAt: new Date().toISOString() };
   if (keepGoingOn) {
     let moved = null;
-    try { moved = moveReservation(reservationFile, currentToken, followUp); } catch { return null; } // Not saved: nothing is sent, and the reply in hand is still reported.
+    try { moved = moveReservation(reservationFile, prevToken, followUp); } catch { return null; } // Not saved: nothing is sent, and the reply in hand is still reported.
     if (!moved) await reconcile("the dispatch record changed during the run");
   }
   currentToken = contToken;
@@ -1513,6 +1620,16 @@ const sendFollowUp = async (instruction) => {
   await requireCurrentOrigin();
   const contOut = parseLastJsonLine(contRes.stdout);
   if (contOut?.runToken && contOut.runToken !== contToken) await reconcile("the gateway returned a different run token");
+  if (isDefiniteNotSent(contRes, contOut, contToken)) {
+    if (prevRecord && !prevRecord.unreadable) {
+      try { moveReservation(reservationFile, contToken, prevRecord); } catch { /* keep reservation fenced if restore fails */ }
+    }
+    currentToken = prevToken;
+    return contRes;
+  }
+  if (contOut?.gatewayError === true) {
+    await reconcile("the follow-up send did not return a confirmed reply", contOut.error);
+  }
   if (contRes.timedOut || contOut?.pending === true) {
     // Still working: park it like any long run, so its answer is collected instead of lost.
     writePendingRun(target, issueId, followUp);
