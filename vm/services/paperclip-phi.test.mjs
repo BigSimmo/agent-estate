@@ -230,26 +230,50 @@ test('checkSecrets allows placeholders, secret-store references, non-secret toke
 // shared CI runner cannot flake it while catastrophic regex backtracking (quadratic or worse)
 // still fails. `build(scale)` returns the payload for the given size multiplier.
 function bestOfMs(fn, runs = 5) {
-  let best = Infinity;
+  // Compare CPU time so scheduler delays do not distort the ratio. Keep the wall clock ceiling.
+  const usage = process.cpuUsage;
+  let cpu = Infinity;
+  let wall = Infinity;
   for (let i = 0; i < runs; i += 1) {
+    const before = usage();
     const t0 = performance.now();
     fn();
-    best = Math.min(best, performance.now() - t0);
+    wall = Math.min(wall, performance.now() - t0);
+    const { user, system } = usage(before);
+    cpu = Math.min(cpu, (user + system) / 1000);
   }
-  return best;
+  return { cpu, wall };
 }
+
+// process.cpuUsage() can advance only once per clock tick (about 15.6 ms on Windows), which is
+// coarser than these runs: a 4 ms run reads 0 and a 17 ms run reads 15.6, a false 15x ratio.
+// Use CPU time only where it is fine-grained; otherwise compare wall time as before.
+const cpuClockIsFine = (() => {
+  let prev = process.cpuUsage();
+  let step = Infinity;
+  const t0 = performance.now();
+  for (let seen = 0; seen < 20 && performance.now() - t0 < 50;) {
+    const now = process.cpuUsage();
+    const delta = now.user + now.system - (prev.user + prev.system);
+    if (delta > 0) { step = Math.min(step, delta); prev = now; seen += 1; }
+  }
+  return step <= 100; // microseconds
+})();
 
 function assertLinearTime(label, run, small, large, { factor = 4, maxRatio = 12, ceilingMs = 2000 } = {}) {
   run(small); // warm up JIT and regex compilation
   run(large);
-  const tSmall = Math.max(bestOfMs(() => run(small)), 1); // floor at 1 ms: below that is timer noise
-  const tLarge = bestOfMs(() => run(large));
+  const clock = cpuClockIsFine ? 'cpu' : 'wall';
+  const tSmall = Math.max(bestOfMs(() => run(small))[clock], 1); // floor at 1 ms: below that is timer noise
+  const measured = bestOfMs(() => run(large));
+  const tLarge = measured[clock];
+  const { wall } = measured;
   const ratio = tLarge / tSmall;
   assert.ok(
     ratio < maxRatio,
-    `${label}: ${factor}x input took ${ratio.toFixed(1)}x longer (${tSmall.toFixed(1)} ms -> ${tLarge.toFixed(1)} ms); expected < ${maxRatio}x`,
+    `${label}: ${factor}x input took ${ratio.toFixed(1)}x longer ${clock} time (${tSmall.toFixed(1)} ms -> ${tLarge.toFixed(1)} ms); expected < ${maxRatio}x`,
   );
-  assert.ok(tLarge < ceilingMs, `${label}: took ${tLarge.toFixed(0)} ms (ceiling ${ceilingMs} ms)`);
+  assert.ok(wall < ceilingMs, `${label}: took ${wall.toFixed(0)} ms (ceiling ${ceilingMs} ms)`);
 }
 
 test('checkSecrets secret_assignment is linear-time and ignores plain-word values (JOSA-1053)', () => {
