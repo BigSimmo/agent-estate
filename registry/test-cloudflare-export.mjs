@@ -322,6 +322,61 @@ test("Worker and D1 exports keep matching names in different accounts separate",
   assert.equal(r.summary.extras, 12);
 });
 
+test("legacy extras in an account-id destination refuse migration without writing or deleting", async () => {
+  for (const kind of ["workers", "d1"]) {
+    const dir = tmp(), legacyDir = path.join(dir, kind, "a1");
+    fs.mkdirSync(legacyDir, { recursive: true });
+    const legacy = path.join(legacyDir, kind === "workers" ? "legacy-only.js" : "legacy-only.sql");
+    fs.writeFileSync(legacy, "historical synthetic data");
+    const opts = { fetch: extrasFetch([]), token: TOKEN, outDir: dir, workerSource: true, d1Schema: true };
+    await assert.rejects(runExport(opts), /unmarked existing account directory/);
+    assert.equal(fs.readFileSync(legacy, "utf8"), "historical synthetic data");
+    assert.deepEqual(fs.readdirSync(legacyDir), [path.basename(legacy)]);
+    assert.ok(!fs.existsSync(path.join(dir, "accounts.json")));
+    await assert.rejects(runExport({ ...opts, dryRun: true }), /unmarked existing account directory/);
+    assert.ok(!fs.existsSync(path.join(dir, "accounts.json")));
+  }
+});
+
+test("empty optional exports still check legacy destinations without creating empty markers", async () => {
+  const base = extrasFetch([]);
+  const emptyFetch = async (url, init = {}) => {
+    const p = new URL(url).pathname.replace(/^\/client\/v4/, "");
+    if (p.endsWith("/workers/scripts") || p.endsWith("/d1/database"))
+      return new Response(JSON.stringify(page([])), { status: 200 });
+    return base(url, init);
+  };
+  for (const kind of ["workers", "d1"]) {
+    const dir = tmp(), legacyDir = path.join(dir, kind, "a1");
+    fs.mkdirSync(legacyDir, { recursive: true });
+    const legacy = path.join(legacyDir, "legacy-only.txt");
+    fs.writeFileSync(legacy, "historical synthetic data");
+    const opts = { fetch: emptyFetch, token: TOKEN, outDir: dir, workerSource: kind === "workers", d1Schema: kind === "d1" };
+    await assert.rejects(runExport(opts), /unmarked existing account directory/);
+    assert.equal(fs.readFileSync(legacy, "utf8"), "historical synthetic data");
+    assert.ok(!fs.existsSync(path.join(dir, "accounts.json")));
+    const fresh = tmp();
+    await runExport({ ...opts, outDir: fresh });
+    assert.ok(!fs.existsSync(path.join(fresh, kind)), "no directory or marker for a genuinely empty export");
+  }
+});
+
+test("marked account-id destinations allow same-account reruns, but not mismatched ownership", async () => {
+  const dir = tmp(), opts = { fetch: extrasFetch([]), token: TOKEN, outDir: dir, workerSource: true, d1Schema: true };
+  await runExport(opts);
+  const marker = kind => path.join(dir, kind, "a1", ".account-id");
+  for (const kind of ["workers", "d1"]) {
+    assert.deepEqual(JSON.parse(fs.readFileSync(marker(kind), "utf8")), { accountId: "a1" });
+  }
+  await runExport(opts);
+  assert.ok(fs.existsSync(path.join(dir, "workers", "a1", "with-repo.js")));
+  const originalAccounts = fs.readFileSync(path.join(dir, "accounts.json"), "utf8");
+  fs.writeFileSync(marker("d1"), JSON.stringify({ accountId: "other-account" }) + "\n");
+  await assert.rejects(runExport(opts), /ambiguous account directory/);
+  assert.equal(fs.readFileSync(path.join(dir, "accounts.json"), "utf8"), originalAccounts);
+  assert.deepEqual(JSON.parse(fs.readFileSync(marker("d1"), "utf8")), { accountId: "other-account" });
+});
+
 test("duplicate sanitised output paths refuse the export", async () => {
   const fetchMock = async (url, init) => {
     const p = new URL(url).pathname;
