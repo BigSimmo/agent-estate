@@ -126,7 +126,7 @@ def proof_line_ok(line: str) -> bool:
     """Require an unambiguous success field and validate each provided field."""
     exits = PROOF_EXIT_RE.findall(line)
     dates = PROOF_VERIFIED_RE.findall(line)
-    if exits and (len(exits) != 1 or exits[0].rstrip(".,;:'\"") != "0"):
+    if exits and (len(exits) != 1 or exits[0].rstrip(".,;:'\"`") != "0"):
         return False
     if not dates:
         return bool(exits)
