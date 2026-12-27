@@ -7,5 +7,7 @@
   "clients": [],
   "renewOn": "2026-12-31",
   "replacementPath": "identify",
-  "testCall": "list_organizations"
+  "testCall": "list_organizations",
+  "place": "Cloud",
+  "monitoring": "on-demand"
 }

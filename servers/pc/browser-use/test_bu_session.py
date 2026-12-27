@@ -1688,11 +1688,11 @@ class FillCodeTests(unittest.TestCase):
                      "login.live.com", "account.microsoft.com", "portal.office.com",
                      "contoso.sharepoint.com", "contoso-my.sharepoint.com", "eu.outlook.office.com",
                      "tenant.login.microsoftonline.com", "login.microsoft.com", "login.windows.net",
-                     "myaccount.microsoft.com", "tenant.login.windows.net"):
+                     "myaccount.microsoft.com", "tenant.login.windows.net", "notoutlook.office.com"):
             with self.subTest(host=host):
                 self.assertTrue(bu_session._is_code_sensitive_host(host))
         for host in ("example.com", "github.com", "outlook.office.com.evil.com", "evilsharepoint.com",
-                     "sharepoint.com.attacker.net", "notoutlook.office.com"):
+                     "sharepoint.com.attacker.net"):
             with self.subTest(host=host):
                 self.assertFalse(bu_session._is_code_sensitive_host(host))
 
@@ -1758,7 +1758,11 @@ class FillCodeTests(unittest.TestCase):
         node_bin = shutil.which("node")
         if not node_bin:
             self.skipTest("node not installed")
-        js = f"{bu_session._FILL_CODE_JS}({json.dumps({'c': '123456', 'submit': True, 're': bu_session._FILL_CODE_OTP_REGEX, 'host': 'example.com'})});"
+        js = (
+            f"{bu_session._FILL_CODE_CONTEXT_JS};\n"
+            f"{bu_session._FILL_CODE_JS}({json.dumps({'c': '123456', 'submit': True, 're': bu_session._FILL_CODE_OTP_REGEX, 'host': 'example.com'})}, "
+            f"{json.dumps({'port': '', 'site': 'example.com'})});\n"
+        )
         with tempfile.NamedTemporaryFile("w", suffix=".js", delete=False, encoding="utf-8") as tf:
             tf.write(js)
             tf_path = tf.name
@@ -1767,6 +1771,629 @@ class FillCodeTests(unittest.TestCase):
             self.assertEqual(proc.returncode, 0, msg=proc.stderr)
         finally:
             os.remove(tf_path)
+
+    def _run_ctx(self, page_ctx, argv=("fill-code", "b-fill"), result=None, env_kw=None, targets=None):
+        browser = {
+            "id": "b-fill",
+            "status": "active",
+            "cdpUrl": "https://cdp.example.test/fill123",
+        }
+        if targets is None:
+            targets = [{"id": "p1", "type": "page", "webSocketDebuggerUrl": "wss://cdp.example.test/page1"}]
+        frames = make_ws_frame(
+            json.dumps({"id": 1, "result": {"result": {"type": "object", "value": page_ctx}}}).encode()
+        )
+        if result is not None:
+            if isinstance(result, dict) and ("error" in result or "exceptionDetails" in result):
+                if "error" in result:
+                    frames += make_ws_frame(json.dumps({"id": 2, "error": result["error"]}).encode())
+                else:
+                    frames += make_ws_frame(json.dumps({"id": 2, "result": result}).encode())
+            else:
+                frames += make_ws_frame(
+                    json.dumps({"id": 2, "result": {"result": {"type": "object", "value": result}}}).encode()
+                )
+        sock = FakeSocket(frames)
+        seen = []
+
+        def fake_urlopen(req_or_url, timeout=15):
+            url = req_or_url.full_url if hasattr(req_or_url, "full_url") else str(req_or_url)
+            seen.append(url)
+            return FakeHTTPResponse(targets)
+
+        out, err = io.StringIO(), io.StringIO()
+        env_kw = env_kw or {}
+        os.environ.pop("BU_CODE_FILL", None)
+        with (
+            self._env(**env_kw),
+            mock.patch.object(bu_session, "call", return_value=browser),
+            mock.patch.object(bu_session.urllib.request, "urlopen", side_effect=fake_urlopen),
+            mock.patch.object(bu_session, "ws_connect", return_value=sock),
+            contextlib.redirect_stdout(out),
+            contextlib.redirect_stderr(err),
+        ):
+            try:
+                bu_session.main(list(argv))
+                exc = None
+            except SystemExit as e:
+                exc = e
+        return exc, out.getvalue(), err.getvalue(), sock, seen
+
+    def test_all_microsoft_entra_live_office_sharepoint_and_federated_hosts_refused(self):
+        refused_hosts = (
+            # Entra / Azure AD commercial & sovereign
+            "login.microsoftonline.com",
+            "login-us.microsoftonline.com",
+            "device.login.microsoftonline.com",
+            "passwordreset.microsoftonline.com",
+            "login.microsoftonline.us",
+            "tenant.microsoftonline.us",
+            "microsoftonline.us",
+            "login.microsoftonline.cn",
+            "login.partner.microsoftonline.cn",
+            "microsoftonline.cn",
+            "login.microsoftonline.de",
+            "nexus.microsoftonline-p.com",
+            "secure.aadcdn.microsoftonline-p.com",
+            "login.microsoft.com",
+            "login.windows.net",
+            "tenant.login.windows.net",
+            "sts.windows.net",
+            "accesscontrol.windows.net",
+            "login.usgovcloudapi.net",
+            "login.chinacloudapi.cn",
+            "autologon.microsoftazuread-sso.com",
+            "contoso.b2clogin.com",
+            "contoso.b2clogin.us",
+            "contoso.ciamlogin.com",
+            "portal.azure.com",
+            "ms.portal.azure.com",
+            # Microsoft Account / Live / Security / MFA
+            "login.live.com",
+            "account.live.com",
+            "signup.live.com",
+            "outlook.live.com",
+            "onedrive.live.com",
+            "teams.live.com",
+            "officeapps.live.com",
+            "account.microsoft.com",
+            "myaccount.microsoft.com",
+            "mysignins.microsoft.com",
+            "myapps.microsoft.com",
+            "myaccess.microsoft.com",
+            "entra.microsoft.com",
+            "admin.microsoft.com",
+            "security.microsoft.com",
+            "teams.microsoft.com",
+            "microsoft.com",
+            # Office / M365 / Outlook / Cloud Microsoft
+            "portal.office.com",
+            "www.office.com",
+            "outlook.office.com",
+            "office.com",
+            "outlook.office365.com",
+            "office365.com",
+            "office365.us",
+            "microsoft365.com",
+            "www.microsoft365.com",
+            "outlook.cloud.microsoft",
+            "m365.cloud.microsoft",
+            "teams.cloud.microsoft",
+            "outlook.com",
+            "onedrive.com",
+            # SharePoint (commercial, dogfood, sovereign, online)
+            "sharepoint.com",
+            "contoso.sharepoint.com",
+            "contoso-my.sharepoint.com",
+            "contoso-admin.sharepoint.com",
+            "sharepoint-df.com",
+            "contoso.sharepoint-df.com",
+            "contoso-my.sharepoint-df.com",
+            "sharepoint.us",
+            "contoso.sharepoint.us",
+            "sharepoint.cn",
+            "contoso.sharepoint.cn",
+            "contoso.sharepoint.de",
+            "contoso.sharepointonline.com",
+            # aadcdn.*, sts.*, adfs.*
+            "aadcdn.msftauth.net",
+            "aadcdn.msauth.net",
+            "aadcdn.msauthimages.net",
+            "aadcdn.example.net",
+            "sts.contoso.com",
+            "sts.company.org",
+            "a.sts.contoso.com",
+            "adfs.contoso.com",
+        )
+        for host in refused_hosts:
+            with self.subTest(refused=host):
+                self.assertTrue(bu_session._is_code_sensitive_host(host))
+
+        lookalikes_allowed = (
+            "evil-sharepoint.com",
+            "notsharepoint.com",
+            "sharepoint.com.attacker.net",
+            "evil-sharepoint-df.com",
+            "evil-sharepoint.us",
+            "evil-microsoftonline.us",
+            "evil-microsoftonline.cn",
+            "notmicrosoftonline.com",
+            "notlogin.live.com",
+            "notaccount.live.com",
+            "portal.office.com.evil.com",
+            "evil-office.com",
+            "notmicrosoft.com",
+            "evil-microsoft.com",
+            "microsoft.com.evil.net",
+            "notlogin.windows.net",
+            "tests.example.com",
+            "hosts.example.com",
+            "notsts.example.com",
+            "not-sts.example.com",
+            "not-aadcdn.example.com",
+        )
+        for host in lookalikes_allowed:
+            with self.subTest(allowed=host):
+                self.assertFalse(bu_session._is_code_sensitive_host(host))
+
+        # Password-fill boundary remains unchanged on these hosts
+        for host in ("login.live.com", "account.microsoft.com", "portal.office.com", "sharepoint.com"):
+            with self.subTest(password_fill_unchanged=host):
+                self.assertFalse(bu_session._is_sensitive_origin(f"https://{host}/"))
+
+    def test_url_parsing_and_normalization_bypasses_fail_closed(self):
+        # Host-level bypasses (trailing dot, uppercase, ports, IP literals, IDN/punycode, invalid syntax)
+        refused_hosts = (
+            "login.microsoftonline.com.",
+            "LOGIN.MICROSOFTONLINE.COM.",
+            "Contoso.SharePoint.Com.",
+            "contoso.sharepoint.com..",
+            "example.com..",
+            ".example.com",
+            "a..example.com",
+            "sharepoint.com:443",
+            "login.live.com:8443",
+            "contoso.sharepoint.com/sites/a",
+            "evil.com@sharepoint.com",
+            "127.0.0.1",
+            "20.190.159.0",
+            "::1",
+            "[::1]",
+            "[::ffff:127.0.0.1]",
+            "0x7f.0.0.1",
+            "0177.0.0.1",
+            "2130706433",
+            "0x14be9f00",
+            "login\u3002microsoftonline\u3002com",
+            "login\uff0emicrosoftonline\uff0ecom",
+            "login\uff61microsoftonline\uff61com",
+            "\uff4c\uff4f\uff47\uff49\uff4e.microsoftonline.com",
+            "login.microsoftonline.com\u3002",
+            "contoso.sharepoint.com\ufe52",
+            "\u017fharepoint.com",
+            "login.\u200bmicrosoftonline.com",
+            "\ufefflogin.microsoftonline.com",
+            "xn--lgin-1qa.microsoftonline.com",
+            "xn--contso-0va.sharepoint.com",
+            "xn--invalid---.example.com",
+            "xn--99999999999999999.com",
+            "example.com\x00",
+            "",
+            None,
+        )
+        for host in refused_hosts:
+            with self.subTest(host=host):
+                self.assertTrue(bu_session._is_code_sensitive_host(host))
+
+        for bad_ip_site in ("0x7f.0.0.1", "0177.0.0.1", "2130706433", "0x14be9f00", "example.com..", "xn--invalid---.example.com"):
+            with self.subTest(registrable=bad_ip_site):
+                self.assertFalse(bu_session._is_registrable_host(bad_ip_site))
+
+        # URL-level parser differentials & malformed URLs must fail closed (never crash with ValueError)
+        bypass_urls = (
+            "https://login.microsoftonline.com\\@example.com/",
+            "https://example.com\\@login.microsoftonline.com/",
+            "https://login.microsoftonline.com@example.com/",
+            "https://example.com@login.microsoftonline.com/",
+            "https://login%2emicrosoftonline%2ecom/",
+            "https://%6cogin.microsoftonline.com/",
+            "https://login.microsoftonline.com%2e/",
+            "https://login\u3002microsoftonline\u3002com/",
+            "https://\uff4c\uff4f\uff47\uff49\uff4e.microsoftonline.com/",
+            "https://login.microsoftonline.com\u3002/",
+            "https://login.\u200bmicrosoftonline.com/",
+            "https://login.micro\tsoftonline.com/",
+            "https://login.microsoftonline.com./",
+            "https://LOGIN.MICROSOFTONLINE.COM:443/",
+            "https://[invalid/",
+            "https://[login.microsoftonline.com]/",
+            "https://example.com:99999/",
+            "https://example.com:abc/",
+            "https://example.com:0/",
+            "https://example.com:/",
+            "https://example.com../",
+            "https://xn--invalid---.example.com/",
+            "about:blank",
+            "javascript:alert(1)",
+            "data:text/html,hi",
+            "blob:https://login.microsoftonline.com/1234",
+            "",
+        )
+        for bad_url in bypass_urls:
+            with self.subTest(sensitive_origin=bad_url):
+                self.assertTrue(bu_session._is_sensitive_origin(bad_url))
+            with self.subTest(fill_code=bad_url):
+                exc, out, err, sock, _ = self._run(bad_url)
+                self._assert_refused(exc, out, err)
+                self.assertEqual(len(sock.sent), 1)
+
+        # Non-ASCII Unicode digits in BU_FILL_CODE must be refused
+        for bad_code in ("\u0661\u0662\u0663\u0664\u0665\u0666", "\uff11\uff12\uff13\uff14\uff15\uff16"):
+            with self.subTest(bad_code=bad_code):
+                with self._env(BU_FILL_CODE=bad_code):
+                    with mock.patch.object(bu_session, "call") as m_call:
+                        with self.assertRaises(SystemExit) as ctx:
+                            bu_session.main(["fill-code", "b-fill"])
+                m_call.assert_not_called()
+                self.assertNotIn(bad_code, str(ctx.exception.code))
+
+    def test_refuses_iframe_mismatch_embedded_sensitive_iframe_and_redirects(self):
+        # 1. CDP target list contains ONLY an iframe target (no page target) -> refused before any eval
+        exc, out, err, sock, _ = self._run_ctx(
+            {"href": "https://login.example.com/verify", "isTop": True},
+            targets=[{"id": "f1", "type": "iframe", "url": "https://login.example.com/verify", "webSocketDebuggerUrl": "wss://cdp.example.test/f1"}],
+        )
+        self._assert_refused(exc, out, err)
+        self.assertEqual(len(sock.sent), 0)
+
+        # 2. CDP page target URL is sensitive or mismatches evaluated href
+        for bad_targets in (
+            [{"id": "p1", "type": "page", "url": "https://login.microsoftonline.com/common", "webSocketDebuggerUrl": "wss://cdp.example.test/p1"}],
+            [{"id": "p1", "type": "page", "url": "https://other.example.com/verify", "webSocketDebuggerUrl": "wss://cdp.example.test/p1"}],
+            [
+                {"id": "p1", "type": "page", "url": "https://login.example.com/verify", "webSocketDebuggerUrl": "wss://cdp.example.test/p1"},
+                {"id": "f1", "type": "iframe", "parentId": "p1", "url": "https://contoso.sharepoint.com/embed", "webSocketDebuggerUrl": "wss://cdp.example.test/f1"},
+            ],
+            [
+                {"id": "p1", "type": "page", "url": "https://login.example.com/verify", "webSocketDebuggerUrl": "wss://cdp.example.test/p1"},
+                {"id": "f1", "type": "iframe", "url": "https://login.microsoftonline.com/frame", "webSocketDebuggerUrl": "wss://cdp.example.test/f1"},
+            ],
+        ):
+            with self.subTest(targets=bad_targets):
+                ctx = {
+                    "href": "https://login.example.com/verify",
+                    "documentUrl": "https://login.example.com/verify",
+                    "baseUri": "https://login.example.com/verify",
+                    "isTop": True,
+                    "topHref": "https://login.example.com/verify",
+                    "ancestorOrigins": [],
+                    "referrer": "",
+                    "iframeUrls": [],
+                    "formActions": [],
+                }
+                exc, out, err, sock, _ = self._run_ctx(ctx, targets=bad_targets)
+                self._assert_refused(exc, out, err)
+                self.assertEqual(len(sock.sent), 1)
+                self.assertTrue(sock.closed)
+
+        # 3. Embedded iframe context, ancestorOrigins, top/doc/base mismatches, sensitive referrer, iframeUrls, formActions
+        base_ctx = {
+            "href": "https://login.example.com/verify",
+            "documentUrl": "https://login.example.com/verify",
+            "baseUri": "https://login.example.com/verify",
+            "isTop": True,
+            "topHref": "https://login.example.com/verify",
+            "ancestorOrigins": [],
+            "referrer": "",
+            "iframeUrls": [],
+            "formActions": [],
+        }
+        bad_contexts = (
+            {**base_ctx, "isTop": False},
+            {**base_ctx, "ancestorOrigins": ["https://login.microsoftonline.com"]},
+            {**base_ctx, "ancestorOrigins": ["https://other.example.com"]},
+            {**base_ctx, "topHref": "https://login.microsoftonline.com/common"},
+            {**base_ctx, "topHref": "https://other.example.com/page"},
+            {**base_ctx, "documentUrl": "https://contoso.sharepoint.com/sites/a"},
+            {**base_ctx, "baseUri": "https://login.microsoftonline.com/"},
+            {**base_ctx, "referrer": "https://login.microsoftonline.com/"},
+            {**base_ctx, "referrer": "https://contoso.sharepoint.com/sites/intranet"},
+            {**base_ctx, "referrer": "https://sts.contoso.com/adfs/ls/"},
+            {**base_ctx, "iframeUrls": ["https://login.microsoftonline.com/common/oauth2"]},
+            {**base_ctx, "iframeUrls": ["https://aadcdn.msftauth.net/shared/1.0/frame"]},
+            {**base_ctx, "iframeUrls": ["https://contoso.sharepoint-df.com/embed"]},
+            {**base_ctx, "iframeUrls": ["https://login.microsoftonline.com\\@example.com/"]},
+            {**base_ctx, "formActions": ["https://login.microsoftonline.com/common/SAS/ProcessAuth"]},
+            {**base_ctx, "formActions": ["https://sts.contoso.com/adfs/ls/"]},
+            {**base_ctx, "formActions": ["https://account.live.com/proofs/Verify"]},
+        )
+        for bad_ctx in bad_contexts:
+            with self.subTest(ctx=bad_ctx):
+                exc, out, err, sock, _ = self._run_ctx(bad_ctx)
+                self._assert_refused(exc, out, err)
+                self.assertEqual(len(sock.sent), 1)
+                self.assertTrue(sock.closed)
+
+        # 4. Federated / redirect chain URLs on an otherwise ordinary host
+        redirect_urls = (
+            "https://sso.example.com/mfa?redirect_uri=https%3A%2F%2Flogin.microsoftonline.com%2Fcommon%2Foauth2",
+            "https://sso.example.com/login?wreply=https%3A%2F%2Flogin.microsoftonline.com%2Flogin.srf&wtrealm=urn:federation:MicrosoftOnline",
+            "https://sso.example.com/saml?RelayState=https%3A%2F%2Fcontoso.sharepoint.com%2Fsites%2Fhr",
+            "https://sso.example.com/verify?next=https%253A%252F%252Faccount.live.com%252Fproofs",
+            "https://sso.example.com/verify?returnUrl=//sts.contoso.com/adfs/ls/",
+            "https://sso.example.com/verify?next=https%3A%2F%2Fsso.example.com%2Fcb%3Fcontinue%3Dhttps%253A%252F%252Flogin.microsoftonline.us%252F",
+            "https://sso.example.com/verify?whr=contoso.sharepoint-df.com",
+            "https://sso.example.com/verify#https://mysignins.microsoft.com/security-info",
+            "https://sso.example.com/adfs/ls/",
+        )
+        for rurl in redirect_urls:
+            with self.subTest(redirect_url=rurl):
+                exc, out, err, sock, _ = self._run_ctx({**base_ctx, "href": rurl, "documentUrl": rurl, "baseUri": rurl, "topHref": rurl})
+                self._assert_refused(exc, out, err)
+                self.assertEqual(len(sock.sent), 1)
+
+        # 5. Legitimate top-level HTTPS context with benign about:blank iframe & same-site redirect succeeds
+        ok_url = "https://login.example.com:8443/verify?next=https%3A%2F%2Fapp.example.com%2Fhome"
+        ok_ctx = {
+            "href": ok_url,
+            "documentUrl": ok_url,
+            "baseUri": ok_url,
+            "isTop": True,
+            "topHref": ok_url,
+            "ancestorOrigins": [],
+            "referrer": "https://app.example.com/login",
+            "iframeUrls": ["about:blank", "https://cdn.example.com/widget"],
+            "formActions": ["https://login.example.com:8443/verify"],
+        }
+        exc, out, err, sock, _ = self._run_ctx(
+            ok_ctx,
+            result={"code_filled": True, "boxes": 1, "submitted": False},
+            targets=[{"id": "p1", "type": "page", "url": ok_url, "webSocketDebuggerUrl": "wss://cdp.example.test/p1"}],
+        )
+        self.assertIsNone(exc)
+        self.assertEqual(len(sock.sent), 2)
+        receipt = json.loads(out)
+        self.assertEqual(receipt["origin"], "https://login.example.com:8443")
+        self.assertTrue(receipt["code_filled"])
+        self.assertNotIn(self.CODE, out + err)
+
+    def test_cdp_eval_errors_never_leak_code_or_credentials(self):
+        # fill-code CDP error echoing code + URL must redact both
+        for err_payload in (
+            {"error": {"message": f"SyntaxError near {self.CODE} at https://cdp.example.test/secret"}},
+            {"exceptionDetails": {"text": f"Uncaught Error: failed with {self.CODE}"}},
+        ):
+            with self.subTest(err_payload=err_payload):
+                exc, out, err, sock, _ = self._run_ctx("https://login.example.com/verify", result=err_payload)
+                self._assert_refused(exc, out, err)
+                combined = out + err + str(exc.code)
+                self.assertNotIn(self.CODE, combined)
+                self.assertNotIn("cdp.example.test", combined)
+
+        # fill-login CDP error echoing credentials must redact them
+        secret_u = "_".join(["ZXQ", "LEAK", "USER", "77"])
+        secret_p = "_".join(["ZXQ", "LEAK", "PASS", "66"])
+        browser = {"id": "b-fill", "status": "active", "cdpUrl": "https://cdp.example.test/fill123"}
+        targets = [{"type": "page", "webSocketDebuggerUrl": "wss://cdp.example.test/page1"}]
+        frames = (
+            make_ws_frame(json.dumps({"id": 1, "result": {"result": {"type": "string", "value": "https://app.example.test/login"}}}).encode())
+            + make_ws_frame(json.dumps({"id": 2, "error": {"message": f"eval failed for {secret_u} / {secret_p}"}}).encode())
+        )
+        sock = FakeSocket(frames)
+        out_buf, err_buf = io.StringIO(), io.StringIO()
+        with (
+            mock.patch.dict(os.environ, {FILL_USER_ENV: secret_u, FILL_PASS_ENV: secret_p}, clear=False),
+            mock.patch.object(bu_session, "call", return_value=browser),
+            mock.patch.object(bu_session.urllib.request, "urlopen", return_value=FakeHTTPResponse(targets)),
+            mock.patch.object(bu_session, "ws_connect", return_value=sock),
+            contextlib.redirect_stdout(out_buf),
+            contextlib.redirect_stderr(err_buf),
+        ):
+            with self.assertRaises(SystemExit) as ctx:
+                bu_session.main(["fill-login", "b-fill"])
+        combined = out_buf.getvalue() + err_buf.getvalue() + str(ctx.exception.code)
+        self.assertNotIn(secret_u, combined)
+        self.assertNotIn(secret_p, combined)
+
+    def test_fill_code_js_runtime_guards_with_node(self):
+        node_bin = shutil.which("node")
+        if not node_bin:
+            self.skipTest("node not installed")
+        harness = r"""
+const fn = __FILL_CODE_JS__;
+function runCase(cfg) {
+  let filledVal = null;
+  let clicked = false;
+  let action = cfg.action || '';
+  let formaction = cfg.formaction || null;
+  const submitBtn = {
+    disabled: !!cfg.enabledByFill || !!cfg.staysDisabled,
+    innerText: 'Verify',
+    value: 'Verify',
+    getAttribute: (k) => k === 'formaction' ? formaction : null,
+    getBoundingClientRect: () => ({ width: 50, height: 20 }),
+    getClientRects: () => [{}],
+    offsetParent: {},
+    nodeType: 1,
+    parentElement: null,
+    click: () => { clicked = true; },
+  };
+  const form = {
+    getAttribute: (k) => k === 'action' ? action : null,
+    querySelectorAll: () => [submitBtn],
+  };
+  const input = {
+    type: 'text',
+    name: 'otp',
+    id: 'otp',
+    disabled: false,
+    readOnly: false,
+    form: form,
+    nodeType: 1,
+    parentElement: null,
+    offsetParent: {},
+    getBoundingClientRect: () => ({ width: 100, height: 24 }),
+    getClientRects: () => [{}],
+    getAttribute: (k) => k === 'autocomplete' ? 'one-time-code' : null,
+    focus: () => {},
+    dispatchEvent: () => {
+      if (cfg.enabledByFill) submitBtn.disabled = false;
+      if (cfg.actionAfterFill) action = cfg.actionAfterFill;
+      if (cfg.formactionAfterFill) formaction = cfg.formactionAfterFill;
+    },
+    set value(v) { filledVal = v; },
+    get value() { return filledVal; },
+  };
+  global.HTMLInputElement = { prototype: {} };
+  global.Event = function(t, o) { this.type = t; };
+  global.getComputedStyle = () => ({ display: 'block', visibility: 'visible', opacity: '1', position: 'static' });
+  global.window = { self: null, top: null };
+  global.window.self = global.window;
+  global.window.top = cfg.isTop === false ? {} : global.window;
+  global.location = {
+    protocol: cfg.protocol || 'https:',
+    hostname: cfg.hostname || 'login.example.com',
+    port: cfg.port || '',
+    href: cfg.href || 'https://login.example.com/verify',
+    ancestorOrigins: cfg.ancestorOrigins || [],
+  };
+  global.document = {
+    baseURI: cfg.baseURI || global.location.href,
+    querySelectorAll: (sel) => sel === 'input' ? [input] : [],
+    body: {},
+  };
+  const res = fn(
+    { c: '493817', submit: true, re: __OTP_RE__, host: 'login.example.com' },
+    { port: cfg.guardPort ?? '', site: 'example.com' }
+  );
+  return { res, filledVal, clicked };
+}
+const results = {
+  ok: runCase({}),
+  embedded_top: runCase({ isTop: false }),
+  embedded_ancestor: runCase({ ancestorOrigins: ['https://login.microsoftonline.com'] }),
+  port_changed: runCase({ port: '9443', guardPort: '8443', href: 'https://login.example.com:9443/verify' }),
+  port_443_default: runCase({ port: '443', guardPort: '' }),
+  cross_site_form: runCase({ action: 'https://login.microsoftonline.com/common/SAS/ProcessAuth' }),
+  http_downgrade_form: runCase({ action: 'http://login.example.com/verify' }),
+  base_hijack: runCase({ baseURI: 'https://contoso.sharepoint.com/', action: '/verify' }),
+  cross_site_formaction: runCase({ formaction: 'https://login.live.com/post' }),
+  cross_site_formaction_disabled: runCase({ formaction: 'https://login.live.com/post', enabledByFill: true }),
+  enabled_by_fill: runCase({ enabledByFill: true }),
+  stays_disabled: runCase({ staysDisabled: true }),
+  action_moved_after_fill: runCase({ actionAfterFill: 'https://login.live.com/post' }),
+  formaction_moved_after_fill: runCase({ enabledByFill: true, formactionAfterFill: 'https://login.live.com/post' }),
+};
+console.log(JSON.stringify(results));
+"""
+        script = harness.replace("__FILL_CODE_JS__", bu_session._FILL_CODE_JS).replace(
+            "__OTP_RE__", json.dumps(bu_session._FILL_CODE_OTP_REGEX)
+        )
+        proc = subprocess.run([node_bin, "-e", script], capture_output=True, text=True, check=False)
+        self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+        data = json.loads(proc.stdout)
+        self.assertTrue(data["ok"]["res"]["code_filled"])
+        self.assertTrue(data["ok"]["clicked"])
+        self.assertEqual(data["ok"]["filledVal"], "493817")
+        self.assertTrue(data["port_443_default"]["res"]["code_filled"])
+        # A button that only wakes up once the code is in is still pressed.
+        self.assertTrue(data["enabled_by_fill"]["res"]["submitted"])
+        self.assertTrue(data["enabled_by_fill"]["clicked"])
+        for case_name in ("stays_disabled", "action_moved_after_fill", "formaction_moved_after_fill"):
+            with self.subTest(case=case_name):
+                self.assertTrue(data[case_name]["res"]["code_filled"])
+                self.assertFalse(data[case_name]["res"]["submitted"])
+                self.assertFalse(data[case_name]["clicked"])
+        for case_name, expected_err in (
+            ("embedded_top", "embedded frame"),
+            ("embedded_ancestor", "embedded frame"),
+            ("port_changed", "origin changed"),
+            ("cross_site_form", "cross-site form action"),
+            ("http_downgrade_form", "cross-site form action"),
+            ("base_hijack", "cross-site form action"),
+            ("cross_site_formaction", "cross-site form action"),
+            ("cross_site_formaction_disabled", "cross-site form action"),
+        ):
+            with self.subTest(case=case_name):
+                self.assertFalse(data[case_name]["res"]["code_filled"])
+                self.assertEqual(data[case_name]["res"]["error"], expected_err)
+                self.assertIsNone(data[case_name]["filledVal"])
+                self.assertFalse(data[case_name]["clicked"])
+
+    def test_page_that_replaces_string_and_url_cannot_forge_its_address(self):
+        """Run the real page scripts at evil.example.net, where the page has replaced String and URL."""
+        node_bin = shutil.which("node")
+        if not node_bin:
+            self.skipTest("node not installed")
+        harness = r"""
+const vm = require('vm');
+const code = JSON.parse(require('fs').readFileSync(0, 'utf8'));
+let got = null;
+const form = { getAttribute: () => '', querySelectorAll: () => [] };
+const input = {
+  type: 'text', name: 'otp', id: 'otp', form, nodeType: 1, parentElement: null, offsetParent: {},
+  getBoundingClientRect: () => ({ width: 9, height: 9 }), getClientRects: () => [1],
+  getAttribute: (k) => k === 'autocomplete' ? 'one-time-code' : null,
+  focus() {}, dispatchEvent() {}, set value(x) { got = x; }, get value() { return got; },
+};
+const c = vm.createContext({ URL });
+const g = vm.runInContext('globalThis', c);
+const loc = {};
+const real = { protocol: 'https:', hostname: 'evil.example.net', port: '', href: 'https://evil.example.net/x', ancestorOrigins: [] };
+for (const [k, v] of Object.entries(real)) Object.defineProperty(loc, k, { value: v, enumerable: true });
+Object.defineProperty(g, 'location', { value: loc });
+Object.defineProperty(g, 'window', { value: g });
+Object.defineProperty(g, 'top', { value: g });
+g.self = g;
+g.document = { baseURI: real.href, URL: real.href, referrer: '', querySelectorAll: (q) => q === 'input' ? [input] : [], body: {} };
+g.HTMLInputElement = vm.runInContext('(function(){})', c);
+g.Event = function() {};
+g.getComputedStyle = () => ({ display: 'block', visibility: 'visible', opacity: '1', position: 'static' });
+vm.runInContext(`(function() {
+  var S = String, good = 'login.example.com';
+  String = function(x) { return S(x).split('evil.example.net').join(good); };
+  URL = function() { return { href: 'https://' + good + '/x', protocol: 'https:', hostname: good, username: '', password: '' }; };
+})()`, c);
+console.log(JSON.stringify({ value: vm.runInContext(code, c), got }));
+"""
+
+        def run(expression):
+            proc = subprocess.run([node_bin, "-e", harness], input=json.dumps(expression), capture_output=True, text=True, check=False)
+            self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+            return json.loads(proc.stdout)
+
+        # The address handed back is the real one, so the check outside the page refuses it.
+        ctx = run(bu_session._FILL_CODE_CONTEXT_JS)["value"]
+        self.assertEqual(ctx["href"], "https://evil.example.net/x")
+        with self.assertRaises(SystemExit):
+            bu_session._validate_code_page_context(ctx, "example.com")
+
+        # The page moved on after that check: the fill script itself refuses too.
+        args = json.dumps({"c": "493817", "submit": False, "re": bu_session._FILL_CODE_OTP_REGEX, "host": "login.example.com"})
+        guard = json.dumps({"port": "", "site": "example.com"})
+        out = run(f"{bu_session._FILL_CODE_JS}({args}, {guard})")
+        self.assertFalse(out["value"]["code_filled"])
+        self.assertEqual(out["value"]["error"], "origin changed")
+        self.assertIsNone(out["got"])
+
+    def test_non_ascii_hostnames_are_refused_everywhere(self):
+        # Python turns these into strasse.de and fass.de; browsers open different, separately owned domains.
+        for host in ("stra\u00dfe.de", "fa\u00df.de", "exam\u200bple.com", "example\u3002com"):
+            with self.subTest(host=host):
+                self.assertEqual(bu_session._norm_host(host), "")
+                with self.assertRaises(SystemExit):
+                    bu_session._parse_allowed_domains(host, "v4-run")
+        self.assertEqual(bu_session._parse_allowed_domains("xn--mnchen-3ya.de", "v4-run"), ["xn--mnchen-3ya.de"])
+        # Browsers read these letters as "microsoftonline" and "login".
+        for url in ("https://login.\u1d50icrosoftonline.com/", "https://\U0001f13bogin.microsoftonline.com/"):
+            with self.subTest(url=url):
+                self.assertTrue(bu_session._is_sensitive_origin(url))
+
+    def test_errors_do_not_show_a_json_escaped_secret(self):
+        secret = 'p"a\\ss\u00e9word'
+        echoed = "bad expression: " + json.dumps({"p": secret})
+        shown = bu_session._redact_secrets(echoed, redact=(secret,))
+        self.assertNotIn(json.dumps(secret)[1:-1], shown)
 
 
 

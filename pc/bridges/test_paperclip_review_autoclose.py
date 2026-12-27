@@ -103,7 +103,13 @@ class ReviewAutocloseGuardTests(unittest.TestCase):
             "[PROOF] command=pytest verified_at=2026-12-18T00:00:00Z/unknown",
             "[PROOF] command=pytest exit_code=0 exit_code=0",
             "[PROOF] command=pytest verified_at=2026-12-18T00:00:00Z verified_at=2026-12-18T00:00:00Z",
-            "`[PROOF] command=pytest exit_code=0`",
+            "`[PROOF] command=pytest exit_code=1`",
+            "`[PROOF] command=pytest exit_code=00`",
+            "`[PROOF] command=pytest exit_code=unknown`",
+            "`[PROOF] command=pytest exit_code=`",
+            "`[PROOF] command=pytest exit_code=0 exit_code=1`",
+            "`[PROOF] command=pytest exit_code=0 exit_code=0`",
+            "[PROOF] command=pytest exit_code=`0`",
         ):
             d = decide(issue, [{"body": body}])
             self.assertEqual(d["action"], "escalate", body)
@@ -119,6 +125,8 @@ class ReviewAutocloseGuardTests(unittest.TestCase):
             "`[PROOF] command=health-check verified_at=2026-12-19T01:02:03.456Z`",
             "`[PROOF] command=health-check exit_code=0 verified_at=2026-12-19T01:02:03Z`.",
             "[PROOF] command=health-check verified_at=2026-12-19T01:02:03+08:00.",
+            "`[PROOF] command=pytest exit_code=0`",
+            "`[PROOF] command=pytest exit_code=0`.",
         ):
             self.assertEqual(decide(ROUTINE, [{"body": body}])["action"], "close", body)
 
