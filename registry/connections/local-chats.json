@@ -8,5 +8,7 @@
     "codex"
   ],
   "renewOn": "2027-01-14",
-  "replacementPath": "identify"
+  "replacementPath": "identify",
+  "place": "PC",
+  "monitoring": "on-demand"
 }

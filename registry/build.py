@@ -13,6 +13,9 @@ OPTIONAL_KINDS = ("renewals", "incidents", "data-map")
 # Registers that are views of their own: never part of status, dashboard or Paperclip inventories.
 SEPARATE_KINDS = ("incidents", "data-map")
 PRIVACY_CLASSES = ("public", "internal", "private", "work-mail", "patient")
+PLACES = ("PC", "VM", "Cloud")
+MONITORING_MODES = ("live", "paused", "on-demand", "passive", "paid-unprobed", "sensitive")
+SYSTEM_MAP_KINDS = ("agents", "servers", "connections", "browser-routes")
 DIGIT_RUN = re.compile(r"\d{6,}")
 ITEM_ID = re.compile(r"[a-z0-9][a-z0-9_-]*")
 EXPECTED_VERSION = re.compile(r"[A-Za-z0-9][A-Za-z0-9._+:/-]{0,63}")
@@ -97,6 +100,8 @@ def load_category(kind, category):
         ):
             raise ValueError(f"{path}: missing name or source")
         allowed = {"name", "source", "checkedOn"}
+        if kind in SYSTEM_MAP_KINDS:
+            allowed.update(("place", "monitoring"))
         if kind in ('credentials', 'connections'):
             allowed.update(('renewOn', 'replacementPath'))
         if 'removeOn' in item:
@@ -118,6 +123,11 @@ def load_category(kind, category):
         for key in ("testCall", "version"):
             if key in item and (not isinstance(item[key], str) or not item[key].strip()):
                 raise ValueError(f"{path}: {key} must be a non-empty string")
+        if kind in SYSTEM_MAP_KINDS:
+            if "place" in item and item["place"] not in PLACES:
+                raise ValueError(f"{path}: place must be one of {', '.join(PLACES)}")
+            if "monitoring" in item and item["monitoring"] not in MONITORING_MODES:
+                raise ValueError(f"{path}: monitoring must be one of {', '.join(MONITORING_MODES)}")
         if "agentBrowser" in item and (
             not isinstance(item["agentBrowser"], str)
             or not re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,38}[a-z0-9])?", item["agentBrowser"])
@@ -388,6 +398,8 @@ def hub_checks(registry):
 
 def dashboard_item(kind, item):
     fields = ["id", "name"]
+    if kind in SYSTEM_MAP_KINDS:
+        fields.extend(("place", "monitoring"))
     if kind == "agents":
         fields.extend(("status", "agentBrowser"))
     if kind == "connections":

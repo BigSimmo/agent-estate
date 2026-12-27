@@ -1,4 +1,6 @@
 {
   "name": "Claude.ai",
-  "source": "https://github.com/BigSimmo/ai-rules/blob/0fdcdf50/global-rules.md"
+  "source": "https://github.com/BigSimmo/ai-rules/blob/0fdcdf50/global-rules.md",
+  "place": "Cloud",
+  "monitoring": "passive"
 }

@@ -8,5 +8,7 @@
     "hermes_local"
   ],
   "renewOn": "2027-01-10",
-  "replacementPath": "identify"
+  "replacementPath": "identify",
+  "place": "Cloud",
+  "monitoring": "live"
 }
