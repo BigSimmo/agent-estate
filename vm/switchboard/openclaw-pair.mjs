@@ -43,15 +43,17 @@ export async function pair(code, file, { url = RELAY, connect = connectGateway, 
     throw new Error('Not approved in time');
   };
   while (!first) {
-    const connectTimeoutMs = Math.min(15_000, end - Date.now());
-    if (!(connectTimeoutMs > 0)) expire();
+    const budget = end - Date.now();
+    if (!(budget > 0)) expire();
+    const clamped = budget < 15_000;
+    const connectTimeoutMs = clamped ? budget : 15_000;
     tried = true;
     try { first = await connect({ url, privateKey, bootstrapToken }, { connectTimeoutMs, deadline: end }); } catch (error) {
       // Only a wait for approval is worth another try, or a line that dropped during one. Any other refusal is final.
       const held = error?.details?.code === 'PAIRING_REQUIRED';
-      const dropped = waiting && !error?.code && !error?.details && DROPPED.includes(error?.message);
-      const timedOut = !error?.code && !error?.details && error?.message === 'Gateway timeout' && !(Date.now() < end);
-      if (!held && !dropped && !timedOut) throw error;
+      const transport = !error?.code && !error?.details && DROPPED.includes(error?.message);
+      if (!error?.code && !error?.details && error?.message === 'Gateway timeout' && (clamped || !(Date.now() < end))) expire();
+      if (!held && !(waiting && transport)) throw error;
       const left = end - Date.now();
       if (!(left > 0)) expire();
       if (!waiting) tell(`Waiting for approval of device ${id}`);

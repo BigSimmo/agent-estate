@@ -339,6 +339,12 @@ test('an exhausted pairing budget stops the cloud handshake after page sign-in',
   await assert.rejects(aborting({ bootstrapToken: 'fake' }, { deadline: Date.now() + 10 }), /^Error: Gateway timeout$/);
   const broken = openGateway({ origin: 'https://example.test', token: 'page-secret-999', get: async url => { throw new TypeError(`fetch failed for ${url}`); } });
   await assert.rejects(broken({ bootstrapToken: 'fake' }), /^Error: Gateway unavailable$/);
+  const cancelAbort = openGateway({ origin: 'https://example.test', token: 'page-secret-999', get: async (_, { signal }) => ({
+    status: 302,
+    headers: { getSetCookie: () => ['test=yes'] },
+    body: { async cancel() { await waitAbort(signal); throw signal.reason; } },
+  }) });
+  await assert.rejects(cancelAbort({ bootstrapToken: 'fake' }, { deadline: Date.now() + 10 }), /^Error: Gateway timeout$/);
 });
 
 test('cloud pairing only prints fixed reason codes or texts, and recovers if the page cookie expires mid-wait', { skip }, async t => {

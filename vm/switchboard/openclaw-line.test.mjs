@@ -101,9 +101,12 @@ test('a device that must be approved first keeps its key and asks again with the
   refusals = Infinity;
   await assert.rejects(pair(code, other, { ...options, waitMs: 20 }), /Not approved in time/);
   refusal = 'AUTH_BOOTSTRAP_TOKEN_INVALID';
-  gateway.connects.length = 0;
-  await assert.rejects(pair(code, other, options), error => error.details.code === refusal);
-  assert.equal(gateway.connects.length, 1, 'any other refusal is final');
+  const refused = await startGateway(() => undefined, {
+    refuse: () => ({ error: { code: 'NOT_PAIRED', details: { code: refusal } } }),
+  });
+  t.after(() => refused.close());
+  await assert.rejects(pair(code, other, { ...options, url: refused.url }), error => error.details.code === refusal);
+  assert.equal(refused.connects.length, 1, 'any other refusal is final');
   assert.equal(reason({ details: { code: 'LOOKS_LIKE_A_CODE_BUT_ISNT' } }), 'unexpected error');
   assert.equal(reason({ details: { code: 'secret-code' }, message: `Unexpected token in "${code}"` }), 'unexpected error');
 
@@ -172,21 +175,26 @@ test('a late approval after the deadline is closed and refused, and missing scop
   await assert.rejects(pair(code, file, { connect: noScopes, waitMs: 1_000 }), /^Error: Not paired$/);
   assert.deepEqual([stopped, existsSync(file)], [1, false]);
 
-  // A first-attempt timeout before the overall deadline fails as Gateway timeout; one at the deadline is Not approved in time.
+  // A first-attempt timeout before the overall deadline fails as Gateway timeout; a deadline-clamped or expired one is Not approved in time.
   let earlyTries = 0;
   await assert.rejects(pair(code, file, {
     connect: async () => { earlyTries += 1; throw new Error('Gateway timeout'); },
     waitMs: 60_000,
   }), /^Error: Gateway timeout$/);
   assert.equal(earlyTries, 1);
-  const expiredTold = [];
-  await assert.rejects(pair(code, file, {
-    connect: async () => { t.mock.timers.setTime(2_000_000 + 1_000); throw new Error('Gateway timeout'); },
-    tell: text => expiredTold.push(text),
-    waitMs: 1_000,
-  }), /^Error: Not approved in time$/);
-  assert.equal(expiredTold.length, 1);
-  assert.match(expiredTold[0], /^If device [0-9a-f]{64} is approved later, remove it$/);
+  for (const [waitMs, elapsed] of [[1_000, 999], [60_000, 60_000]]) {
+    t.mock.timers.setTime(2_000_000);
+    const expiredTold = [];
+    let count = 0;
+    await assert.rejects(pair(code, file, {
+      connect: async () => { count += 1; t.mock.timers.setTime(2_000_000 + elapsed); throw new Error('Gateway timeout'); },
+      tell: text => expiredTold.push(text),
+      waitMs,
+    }), /^Error: Not approved in time$/);
+    assert.equal(count, 1);
+    assert.equal(expiredTold.length, 1);
+    assert.match(expiredTold[0], /^If device [0-9a-f]{64} is approved later, remove it$/);
+  }
 
   const cli = fileURLToPath(new URL('./openclaw-pair.mjs', import.meta.url));
   for (const input of ['not-valid-secret-code-12345', 'a'.repeat(9000)]) {

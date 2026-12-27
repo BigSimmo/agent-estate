@@ -56,7 +56,7 @@ async function pageCookie(origin, token, get, timeoutMs) {
     throw new Error('Gateway unavailable');
   }
   const cookie = keep(first);
-  await first.body?.cancel();
+  await first.body?.cancel().catch(() => {});
   if (![200, 302, 303].includes(first.status) || !cookie) throw new Error('Gateway page refused');
   if (options.signal.aborted) throw new Error('Gateway timeout');
   try {
