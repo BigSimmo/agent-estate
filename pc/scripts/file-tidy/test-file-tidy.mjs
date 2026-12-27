@@ -151,3 +151,10 @@ test('retention CLI rejects --months that is not a plain whole number', () => {
     assert.equal(p.status, 2, JSON.stringify(m));
   }
 });
+
+test('cloud-only file is a gap exclusively in two-way verification', () => {
+  const shared = { path: 'a', size: 1, md5: md5('a') };
+  const remote = [shared, { ...shared, path: 'b' }];
+  assert.equal(compare([shared], remote).gaps, 0);
+  assert.equal(compare([shared], remote, { bidirectional: true }).gaps, 1);
+});

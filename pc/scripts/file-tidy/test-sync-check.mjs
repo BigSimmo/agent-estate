@@ -39,7 +39,7 @@ test('missing, changed and cloud-only files are all reported, both directions, w
   assert.equal(p.counts.missing, 1);
   assert.equal(p.counts['mismatch-md5'], 1);
   assert.equal(p.remoteOnly, 1);
-  assert.equal(p.gaps, 2);
+  assert.equal(p.gaps, 3);
   assert.ok(!readFileSync(reportFile, 'utf8').includes(SECRET_NAME));
   assert.deepEqual([snapshot(pc), snapshot(cloud)], before);
 });
