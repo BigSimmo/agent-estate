@@ -2,6 +2,9 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import http from "node:http";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { taskDeadlineNote } from "./run-budget.mjs";
 import { computeRemainingRunTimeoutMs, deadlineNote, ensureRunComment, execChecked, hasSensitiveContent, postRunComment, reportRunResult, resolvePaperclipMcpBypass, resolvePaperclipTaskBrief } from "./paperclip-run-helper.mjs";
 import * as cloud from "./run-hermes-cloud.mjs";
@@ -688,41 +691,58 @@ test("run report does not mark done over a human cancel", async () => {
   });
 });
 
-test("hasSensitiveContent allows WA Health text, mail-domain mentions and bare UMRNs while blocking UMRN near a name, other patient IDs, and secrets", () => {
-  assert.deepEqual(
-    hasSensitiveContent("JOSA-41: Keep WA Health PERMISSIONS.md Draft-Only rules with zero new restrictions."),
-    { blocked: false, reason: null },
-  );
-  assert.deepEqual(
-    hasSensitiveContent("Policy rule: never log a patient UMRN or Medicare number in Paperclip comments."),
-    { blocked: false, reason: null },
-  );
-  // Josh, 19 Dec 2026: health.wa.gov.au mentions and a bare UMRN no longer block dispatch.
-  assert.equal(hasSensitiveContent("From: clinic@health.wa.gov.au\nSubject: Outpatient referral").blocked, false);
-  assert.equal(hasSensitiveContent("WA Health roster from rostering@health.wa.gov.au").blocked, false);
-  assert.equal(hasSensitiveContent("Patient UMRN 1234567 needs follow-up").blocked, false);
-  assert.equal(hasSensitiveContent("check UMRN A1234567 in the Ward Flow fixture").blocked, false);
-  assert.equal(hasSensitiveContent("Joshua Simpson JOSA-1332 2026-12-20T11:09:00+08:00 port 3101").blocked, false);
-  assert.equal(hasSensitiveContent("Joshua Simpson a1234567-3612-4f2f-8694-3938c1e048e8").blocked, false);
-  // A UMRN/MRN next to a likely patient name stays refused.
-  for (const phi of ["UMRN A1234567 for Jane Citizen", "Mrs Jane Smith MRN 1234567", "CITIZEN, Jane UMRN: 7654321",
-    "Jane Citizen UMRN A1234567-0000-0000-0000-000000000000",
-    "Jane Citizen MRN 1234567-0000-0000-0000-000000000000",
-    // A non-RFC UUID-shaped token with a UMRN-shaped first group no longer hides a bare UMRN.
-    "Jane Citizen A1234567-0000-0000-0000-000000000000", "Jane Citizen f7654321-1111-2222-3333-444444444444",
-    // PR 301 review: a kept non-RFC token between the name words must not hide a separate record number.
-    "Jane a1234567-0000-0000-0000-000000000000 Citizen A1234567", "John_a1234567-0000-0000-0000-000000000000_Smith A1234567",
-    "Citizen_Jane_A1234567.pdf", "Patient: Jane Citizen\nnotes...\nUMRN 1234567",
-    // 19 Dec 2026 review fix: overlapping pairs, comma form, all caps and initials.
-    "Patient John Smith UMRN 1234567", "Needs John Smith, MRN: 7654321", "Smith, John UMRN 1234567",
-    "JOHN SMITH UMRN 1234567", "J. Smith UMRN 1234567", "Mary-Jane Smith MRN 12345678", "Anna Smith-Jones UMRN 1234567",
-    "Smith-Jones, Anna UMRN 1234567"]) {
-    assert.deepEqual(hasSensitiveContent(phi), { blocked: true, reason: "patient_identifier_umrn" }, phi);
+test("hasSensitiveContent honors #12 default-off and, when opted in, allows WA Health text/bare UMRNs while blocking UMRN near a name, other patient IDs, and secrets", () => {
+  const prevPath = process.env.JOSH_FILTER_SWITCHES_PATH;
+  const swDir = fs.mkdtempSync(path.join(os.tmpdir(), "run-helper-sw-"));
+  const swFileOff = path.join(swDir, "switches-off.json");
+  const swFileOn = path.join(swDir, "switches-on.json");
+  try {
+    fs.writeFileSync(swFileOff, JSON.stringify({ paperclip_privacy_filter: false, paperclip_secret_filter: false }));
+    process.env.JOSH_FILTER_SWITCHES_PATH = swFileOff;
+    assert.deepEqual(hasSensitiveContent("UMRN A1234567 for Jane Citizen"), { blocked: false, reason: null });
+    assert.deepEqual(hasSensitiveContent("Token " + "pcp" + "_example_secret_123456"), { blocked: false, reason: null });
+
+    fs.writeFileSync(swFileOn, JSON.stringify({ paperclip_privacy_filter: true, paperclip_secret_filter: true }));
+    process.env.JOSH_FILTER_SWITCHES_PATH = swFileOn;
+    assert.deepEqual(
+      hasSensitiveContent("JOSA-41: Keep WA Health PERMISSIONS.md Draft-Only rules with zero new restrictions."),
+      { blocked: false, reason: null },
+    );
+    assert.deepEqual(
+      hasSensitiveContent("Policy rule: never log a patient UMRN or Medicare number in Paperclip comments."),
+      { blocked: false, reason: null },
+    );
+    // Josh, 19 Dec 2026: health.wa.gov.au mentions and a bare UMRN no longer block dispatch.
+    assert.equal(hasSensitiveContent("From: clinic@health.wa.gov.au\nSubject: Outpatient referral").blocked, false);
+    assert.equal(hasSensitiveContent("WA Health roster from rostering@health.wa.gov.au").blocked, false);
+    assert.equal(hasSensitiveContent("Patient UMRN 1234567 needs follow-up").blocked, false);
+    assert.equal(hasSensitiveContent("check UMRN A1234567 in the Ward Flow fixture").blocked, false);
+    assert.equal(hasSensitiveContent("Joshua Simpson JOSA-1332 2026-12-20T11:09:00+08:00 port 3101").blocked, false);
+    assert.equal(hasSensitiveContent("Joshua Simpson a1234567-3612-4f2f-8694-3938c1e048e8").blocked, false);
+    // A UMRN/MRN next to a likely patient name stays refused when paperclip_privacy_filter is enabled.
+    for (const phi of ["UMRN A1234567 for Jane Citizen", "Mrs Jane Smith MRN 1234567", "CITIZEN, Jane UMRN: 7654321",
+      "Jane Citizen UMRN A1234567-0000-0000-0000-000000000000",
+      "Jane Citizen MRN 1234567-0000-0000-0000-000000000000",
+      // A non-RFC UUID-shaped token with a UMRN-shaped first group no longer hides a bare UMRN.
+      "Jane Citizen A1234567-0000-0000-0000-000000000000", "Jane Citizen f7654321-1111-2222-3333-444444444444",
+      // PR 301 review: a kept non-RFC token between the name words must not hide a separate record number.
+      "Jane a1234567-0000-0000-0000-000000000000 Citizen A1234567", "John_a1234567-0000-0000-0000-000000000000_Smith A1234567",
+      "Citizen_Jane_A1234567.pdf", "Patient: Jane Citizen\nnotes...\nUMRN 1234567",
+      // 19 Dec 2026 review fix: overlapping pairs, comma form, all caps and initials.
+      "Patient John Smith UMRN 1234567", "Needs John Smith, MRN: 7654321", "Smith, John UMRN 1234567",
+      "JOHN SMITH UMRN 1234567", "J. Smith UMRN 1234567", "Mary-Jane Smith MRN 12345678", "Anna Smith-Jones UMRN 1234567",
+      "Smith-Jones, Anna UMRN 1234567"]) {
+      assert.deepEqual(hasSensitiveContent(phi), { blocked: true, reason: "patient_identifier_umrn" }, phi);
+    }
+    assert.equal(hasSensitiveContent("Medicare 2123 45678 1 expiry 09/28").blocked, true);
+    assert.equal(hasSensitiveContent("General WA Health email body about clinic").blocked, false);
+    assert.equal(hasSensitiveContent("WA Health clinic memo mentioned in paperclip").blocked, false);
+    assert.equal(hasSensitiveContent("Token " + "pcp" + "_example_secret_123456").blocked, true);
+  } finally {
+    if (prevPath === undefined) delete process.env.JOSH_FILTER_SWITCHES_PATH;
+    else process.env.JOSH_FILTER_SWITCHES_PATH = prevPath;
+    fs.rmSync(swDir, { recursive: true, force: true });
   }
-  assert.equal(hasSensitiveContent("Medicare 2123 45678 1 expiry 09/28").blocked, true);
-  assert.equal(hasSensitiveContent("General WA Health email body about clinic").blocked, false);
-  assert.equal(hasSensitiveContent("WA Health clinic memo mentioned in paperclip").blocked, false);
-  assert.equal(hasSensitiveContent("Token " + "pcp" + "_example_secret_123456").blocked, true);
 });
 
 test("@mention wakeReason posts concise comment without changing issue status or ownership", async () => {
@@ -1637,12 +1657,23 @@ test("a long reply is kept whole as a document, and the comment says so", async 
   }
 });
 
-test("a long reply the secret guard refuses is never attached", async () => {
-  const issue = makeBaseIssue();
-  await withMockPaperclip(completionHandler(issue), async (requests) => {
-    await reportRunResult(issue, `${"x ".repeat(3000)} ghp_${"A1b2".repeat(9)}`, "done");
-    assert.equal(requests.some(({ method }) => method === "PUT"), false);
-  });
+test("a long reply the secret guard refuses is never attached (when paperclip_secret_filter is enabled)", async () => {
+  const prevPath = process.env.JOSH_FILTER_SWITCHES_PATH;
+  const swDir = fs.mkdtempSync(path.join(os.tmpdir(), "run-helper-sw-"));
+  const swFile = path.join(swDir, "switches.json");
+  fs.writeFileSync(swFile, JSON.stringify({ paperclip_secret_filter: true }));
+  process.env.JOSH_FILTER_SWITCHES_PATH = swFile;
+  try {
+    const issue = makeBaseIssue();
+    await withMockPaperclip(completionHandler(issue), async (requests) => {
+      await reportRunResult(issue, `${"x ".repeat(3000)} ghp_${"A1b2".repeat(9)}`, "done");
+      assert.equal(requests.some(({ method }) => method === "PUT"), false);
+    });
+  } finally {
+    if (prevPath === undefined) delete process.env.JOSH_FILTER_SWITCHES_PATH;
+    else process.env.JOSH_FILTER_SWITCHES_PATH = prevPath;
+    fs.rmSync(swDir, { recursive: true, force: true });
+  }
 });
 
 test("the brief names each author and quotes comments and documents as information", async () => {

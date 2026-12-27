@@ -13,6 +13,16 @@ const localEvidence = new URL("./paperclip-completion-evidence.mjs", import.meta
 const { assignmentCompletionEvidence, assignmentEvidencePlan, isNonFinalEvidence, isNonFinalResult, PROOF_LINE } = await import(
   existsSync(localEvidence) ? localEvidence.href : new URL("../../vm/services/paperclip-completion-evidence.mjs", import.meta.url).href
 );
+const workerSwitchesUrl = new URL("../worker/filter-switches.mjs", import.meta.url);
+let paperclipFilterEnabled = (name) => name === "outbound_secret_filter" || name === "mail_wa_health_draft_only";
+if (existsSync(workerSwitchesUrl)) {
+  try {
+    const mod = await import(workerSwitchesUrl.href);
+    if (typeof mod.isFilterEnabled === "function") paperclipFilterEnabled = mod.isFilterEnabled;
+  } catch {
+    // Fall back to #12 defaults when worker switches module is unavailable.
+  }
+}
 export { isNonFinalEvidence };
 
 // JOSA-560: the same file also runs on the Linux cloud VM (paperclip-cloud-worker). The Windows defaults below are
@@ -730,6 +740,7 @@ function umrnMatchNearName(scanText, re) {
 }
 
 export function umrnNearName(text) {
+  if (!paperclipFilterEnabled("paperclip_privacy_filter")) return false;
   const input = String(text ?? "").replace(/[\u200B-\u200D\uFEFF\u00AD]/g, "");
   // Labelled UMRN/MRN stays visible even when the value is UUID-shaped. UUID and JOSA
   // exemptions apply only to the bare letter+7-digit check, matching paperclip-phi.mjs.
@@ -747,12 +758,16 @@ export function umrnNearName(text) {
  */
 export function hasSensitiveContent(text, { labelCheck = null } = {}) {
   const input = String(text ?? "");
-  for (const pat of HARD_SENSITIVE_PATTERNS) {
-    if (pat.regex.test(input)) {
-      return { blocked: true, reason: pat.name };
+  if (paperclipFilterEnabled("paperclip_secret_filter")) {
+    for (const pat of HARD_SENSITIVE_PATTERNS) {
+      if (pat.regex.test(input)) {
+        return { blocked: true, reason: pat.name };
+      }
     }
   }
-  if (umrnNearName(input)) return { blocked: true, reason: "patient_identifier_umrn" };
+  if (paperclipFilterEnabled("paperclip_privacy_filter") && umrnNearName(input)) {
+    return { blocked: true, reason: "patient_identifier_umrn" };
+  }
   return { blocked: false, reason: null };
 }
 

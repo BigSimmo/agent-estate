@@ -307,3 +307,26 @@ test("Item 8: every Paperclip agent in the registry is on both own-agent allowli
   }
   assert.deepEqual(OWN_AGENT_ALLOWLIST, vm.OWN_AGENT_ALLOWLIST);
 });
+
+test("Josh #12: checkPaperclipPhiTier honors paperclip_privacy_filter=false while external callers keep outbound_secret_filter", () => {
+  const prevPath = process.env.JOSH_FILTER_SWITCHES_PATH;
+  const offDir = fs.mkdtempSync(path.join(os.tmpdir(), "suite-switch-off-"));
+  const offFile = path.join(offDir, "filter-switches.json");
+  fs.writeFileSync(offFile, JSON.stringify({ paperclip_privacy_filter: false, paperclip_secret_filter: false }));
+  process.env.JOSH_FILTER_SWITCHES_PATH = offFile;
+  try {
+    const phiOff = checkPaperclipPhiTier("Patient: Avery Example | UMRN: A1234567");
+    assert.equal(phiOff.allowed, true);
+    assert.equal(phiOff.reason, "disabled");
+    assert.equal(phiOff.canonicalBlocked, false);
+
+    // External/unverified caller must STILL be blocked by outbound_secret_filter (hard line).
+    const ext = applyItem8RoutePolicy("api_key = sk-proj-AbCdEfGhIjKlMnOpQrStUvWx012345", null, { nowMs: Date.now() });
+    assert.equal(ext.allowed, false);
+    assert.equal(ext.hidden, true);
+    assert.equal(ext.outcome, "blocked_secret");
+  } finally {
+    process.env.JOSH_FILTER_SWITCHES_PATH = prevPath;
+    fs.rmSync(offDir, { recursive: true, force: true });
+  }
+});

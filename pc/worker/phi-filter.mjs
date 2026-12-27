@@ -172,6 +172,19 @@ export function detectNameSignals(rawText) {
  * anywhere in the payload (including across different fields like { title, body }).
  */
 export function checkPaperclipPhiTier(payload, { canonicalCheck = checkObjectPatientData } = {}) {
+  // Josh #12 (23 Dec 2026): Paperclip has no run-blocking privacy filter when paperclip_privacy_filter is off (default).
+  // External/public route guards (outbound_secret_filter) stay strictly on.
+  if (!isFilterEnabled("paperclip_privacy_filter")) {
+    return {
+      allowed: true,
+      tier: "paperclip",
+      reason: "disabled",
+      umrnHits: [],
+      nameHits: [],
+      canonicalBlocked: false,
+      canonicalReasons: [],
+    };
+  }
   const entries = collectStrings(payload);
   const umrnHits = [];
   const nameHits = [];
