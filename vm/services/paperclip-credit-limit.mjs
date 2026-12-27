@@ -130,7 +130,12 @@ export async function runOnce({ env = process.env, fetcher = fetch, nowMs = Date
       }
       const nextCursor = typeof payload?.nextCursor === 'string' && payload.nextCursor ? payload.nextCursor : null;
       // Stop cleanly if the server ignored offset/cursor (repeated cursor/page or no IDs); never fail closed on history length.
-      if (nextCursor && !seenCursors.has(nextCursor)) { seenCursors.add(nextCursor); cursor = nextCursor; continue; }
+      if (nextCursor) {
+        if (seenCursors.has(nextCursor)) break;
+        seenCursors.add(nextCursor);
+        cursor = nextCursor;
+        continue;
+      }
       if (added === 0) break;
     }
     return false;

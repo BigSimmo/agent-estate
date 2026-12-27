@@ -482,6 +482,32 @@ class WaitModeTests(unittest.TestCase):
         self.assertTrue(out["lost"])
         self.assertEqual(out["reason"], "stale")
 
+    def test_unattributed_history_preserves_active_run_past_stale_window(self):
+        now = 1_800_000_000.0
+        FakeGW.history = [user("[run:other] task", 1), assistant("Unrelated.", 2)]
+        FakeGW.uptime_ms = None
+        FakeGW.history_active = True
+        try:
+            with mock.patch.object(self.mod.time, "time", lambda: now):
+                code, out = run(self.mod, ["wait", "--session", "josa-1", "--token", "abc123",
+                                           "--wait", "10", "--started-at", str(int(now - 10_000))])
+            self.assertEqual(code, 1)
+            self.assertTrue(out["pending"])
+            self.assertTrue(out["tokenMissing"])
+            self.assertTrue(out["hasActiveRun"])
+            self.assertNotIn("lost", out)
+
+            # A confirmed gateway restart after started_at still reports lost even if sessionInfo reports active.
+            FakeGW.uptime_ms = 60_000
+            with mock.patch.object(self.mod.time, "time", lambda: now):
+                code, out = run(self.mod, ["wait", "--session", "josa-1", "--token", "abc123",
+                                           "--wait", "10", "--started-at", str(int(now - 600))])
+            self.assertEqual(code, 1)
+            self.assertTrue(out["lost"])
+            self.assertEqual(out["reason"], "gateway_restarted")
+        finally:
+            FakeGW.history_active = False
+
     def test_long_reply_preserves_trailing_proof_and_caps_by_utf8_bytes(self):
         proof = "[PROOF] command=check exit_code=0"
         long_text = ("A" * 20_000) + "\n" + proof

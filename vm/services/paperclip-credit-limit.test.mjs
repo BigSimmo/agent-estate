@@ -262,6 +262,29 @@ test('200+ historical heartbeat runs never fail closed, while paginated schedule
   const out2 = await runOnce({ env, fetcher, nowMs: MIDDAY, stateFile, estop: () => ({ active: false }), balance: () => 13800 });
   assert.deepEqual(out2.actions, [{ agent: 'codex', action: 'waiting_for_its_job' }]);
   assert.ok(calls.some((c) => c.includes('offset=200')));
+
+  // Server loops nextCursor even with distinct IDs: must break immediately (2 heartbeat-runs calls) and pause.
+  const stateFile3 = join(mkdtempSync(join(tmpdir(), 'credit-')), 'state.json');
+  let cursorCalls = 0;
+  const fetcher3 = async (url) => {
+    const p = url.split('3101')[1];
+    const reply = (json) => ({ ok: true, status: 200, json: async () => json });
+    if (p.endsWith('/agents')) return reply([{ id: 'id-codex', name: 'codex', status: 'idle', pausedAt: null }]);
+    if (p.endsWith('/pause')) return reply({ status: 'paused', pausedAt: new Date(MIDDAY).toISOString() });
+    if (p.includes('/live-runs')) return reply([]);
+    if (p.includes('/heartbeat-runs')) {
+      cursorCalls++;
+      return reply({
+        runs: Array.from({ length: 200 }, (_, i) => ({ id: `c-${cursorCalls}-${i}`, agentId: 'id-codex', status: 'succeeded' })),
+        nextCursor: 'loop-cursor',
+      });
+    }
+    throw new Error(`unexpected call ${p}`);
+  };
+  await runOnce({ env, fetcher: fetcher3, nowMs: MIDDAY, stateFile: stateFile3, estop: () => ({ active: false }), balance: () => 15000 });
+  const out3 = await runOnce({ env, fetcher: fetcher3, nowMs: MIDDAY, stateFile: stateFile3, estop: () => ({ active: false }), balance: () => 13800 });
+  assert.equal(cursorCalls, 2);
+  assert.deepEqual(out3.actions, [{ agent: 'codex', action: 'paused' }]);
 });
 
 test('the balance reader takes one credit balance and refuses anything else', () => {
