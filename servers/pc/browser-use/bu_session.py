@@ -1037,7 +1037,7 @@ def _select_cdp_target(targets, *, page_only=False):
             return t
     return None
 
-def _connect_cdp_ws(cdp_url, i, *, page_only=False, timeout=15):
+def _connect_cdp_ws(cdp_url, i, *, page_only=False, timeout=15, return_meta=False):
     try:
         with urllib.request.urlopen(cdp_url.rstrip("/") + "/json/list", timeout=timeout) as r:
             targets = json.load(r)
@@ -1047,11 +1047,14 @@ def _connect_cdp_ws(cdp_url, i, *, page_only=False, timeout=15):
     if not target:
         raise RuntimeError(f"No active CDP page target found for browser {i}.")
     try:
-        return ws_connect(target["webSocketDebuggerUrl"])
+        sock = ws_connect(target["webSocketDebuggerUrl"])
     except Exception as e:
         raise RuntimeError(f"Failed to connect to CDP target for browser {i}: {type(e).__name__}")
+    if return_meta:
+        return sock, target, targets
+    return sock
 
-def _open_active_page_ws(i):
+def _open_active_page_ws(i, *, page_only=False, return_meta=False):
     b = call("GET", f"/api/v4/browsers/{i}")
     if not isinstance(b, dict):
         sys.exit(f"Invalid browser response for {i}.")
@@ -1062,19 +1065,32 @@ def _open_active_page_ws(i):
     if not cdp_url:
         sys.exit(f"Browser {i} has no cdpUrl.")
     try:
-        s = _connect_cdp_ws(cdp_url, i)
+        res = _connect_cdp_ws(cdp_url, i, page_only=page_only, return_meta=return_meta)
     except RuntimeError as e:
         sys.exit(str(e))
-    return b.get("id") or i, s
+    browser_id = b.get("id") or i
+    if return_meta:
+        sock, target, targets = res
+        return browser_id, sock, target, targets
+    return browser_id, res
 
-def _eval_ws(s, cmd_id, i, expression):
+def _redact_secrets(text, redact=()):
+    s = str(text or "")
+    for secret in redact or ():
+        if secret and isinstance(secret, str):
+            # An error can echo the expression, where the secret is JSON-escaped.
+            for form in {secret, json.dumps(secret)[1:-1]}:
+                s = s.replace(form, "[redacted]")
+    return _sanitize_error_detail(s)
+
+def _eval_ws(s, cmd_id, i, expression, *, redact=()):
     res = cmd(s, cmd_id, "Runtime.evaluate", {"expression": expression, "returnByValue": True})
     if isinstance(res, dict) and "error" in res:
-        msg = (res.get("error") or {}).get("message", "unknown error")
+        msg = _redact_secrets((res.get("error") or {}).get("message", "unknown error"), redact=redact)
         sys.exit(f"CDP Runtime.evaluate error for browser {i}: {msg}")
     result = (res.get("result") or {}) if isinstance(res, dict) else {}
     if "exceptionDetails" in result:
-        desc = (result.get("exceptionDetails") or {}).get("text") or "JS evaluation exception"
+        desc = _redact_secrets((result.get("exceptionDetails") or {}).get("text") or "JS evaluation exception", redact=redact)
         sys.exit(f"CDP page evaluation failed for browser {i}: {desc}")
     return (result.get("result") or {}).get("value")
 
@@ -1409,17 +1425,139 @@ _SENSITIVE_DOMAINS = (
 _SENSITIVE_HOST_LABELS = ("webmail", "bank", "medicare")
 
 
-def _is_sensitive_origin(url):
-    """Return True if URL is non-http(s), missing host/netloc, or on a sensitive domain/host label."""
-    if not url or not isinstance(url, str) or not url.strip():
+_ASCII_CONTROL_RE = re.compile(r"[\x00-\x1f\x7f]")
+_IPV4_NUM_LABEL_RE = re.compile(r"^(?:0[xX][0-9a-fA-F]+|0[0-7]*|[1-9][0-9]*)$")
+_HOST_LABEL_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
+
+
+def _is_ip_literal(host):
+    """True for IPv4, IPv6 (bracketed or bare), or WHATWG numeric/octal/hex IPv4 literals."""
+    if not host or not isinstance(host, str):
+        return False
+    h = host.strip()
+    if not h:
+        return False
+    unb = h[1:-1] if (h.startswith("[") and h.endswith("]")) else h
+    try:
+        ipaddress.ip_address(unb)
         return True
-    u = urllib.parse.urlsplit(url.strip())
+    except ValueError:
+        pass
+    parts = h.rstrip(".").split(".")
+    if 1 <= len(parts) <= 4 and all(_IPV4_NUM_LABEL_RE.fullmatch(p) for p in parts):
+        return True
+    if parts and parts[-1].isdigit():
+        return True
+    return False
+
+
+def _normalize_hostname(host, *, allow_ip=False, allow_single_label=False):
+    """Normalize a bare hostname to lowercase ASCII (IDNA/punycode validated) or return None."""
+    if not host or not isinstance(host, str):
+        return None
+    raw = host.strip()
+    if not raw or _ASCII_CONTROL_RE.search(raw) or any(ch.isspace() for ch in raw):
+        return None
+    if not raw.isascii():
+        return None  # punycode only: Python's IDNA2003 and browsers can turn the same name into different hosts
+    if any(ch in raw for ch in ("/", "\\", "?", "#", "@", "%")):
+        return None
+    if ":" in raw:
+        if not allow_ip:
+            return None
+        unb = raw[1:-1] if (raw.startswith("[") and raw.endswith("]")) else raw
+        try:
+            ip = ipaddress.ip_address(unb)
+        except ValueError:
+            return None
+        return ip.compressed.lower() if ip.version == 6 else None
+    if "[" in raw or "]" in raw:
+        return None
+    if _is_ip_literal(raw):
+        if not allow_ip:
+            return None
+        try:
+            ip = ipaddress.ip_address(raw)
+        except ValueError:
+            return None
+        return ip.compressed.lower()
+    if raw.endswith("."):
+        raw = raw[:-1]
+    if not raw or raw.startswith(".") or raw.endswith(".") or ".." in raw:
+        return None
+    try:
+        ascii_host = raw.encode("idna").decode("ascii").lower()
+    except UnicodeError:
+        return None
+    if ascii_host.endswith("."):
+        ascii_host = ascii_host[:-1]
+    if (
+        not ascii_host
+        or len(ascii_host) > 253
+        or ascii_host.startswith(".")
+        or ascii_host.endswith(".")
+        or ".." in ascii_host
+    ):
+        return None
+    if _is_ip_literal(ascii_host):
+        if not allow_ip:
+            return None
+        try:
+            return ipaddress.ip_address(ascii_host).compressed.lower()
+        except ValueError:
+            return None
+    labels = ascii_host.split(".")
+    if not allow_single_label and len(labels) < 2:
+        return None
+    for lbl in labels:
+        if not _HOST_LABEL_RE.fullmatch(lbl):
+            return None
+        if lbl.startswith("xn--"):
+            try:
+                lbl.encode("ascii").decode("idna")
+            except UnicodeError:
+                return None
+    return ascii_host
+
+
+def _parse_http_url(url, *, allowed_schemes=("http", "https"), allow_ip=True, allow_single_label=True):
+    """Fail-closed parser for http(s) URLs. Returns (scheme, norm_host, port, split) or None."""
+    if not url or not isinstance(url, str):
+        return None
+    s = url.strip()
+    if not s or _ASCII_CONTROL_RE.search(s):
+        return None
+    try:
+        u = urllib.parse.urlsplit(s)
+    except ValueError:
+        return None
     scheme = (u.scheme or "").lower()
-    if scheme not in ("http", "https") or not u.netloc:
-        return True
-    host = (u.hostname or "").lower().rstrip(".")
+    if scheme not in allowed_schemes or not u.netloc:
+        return None
+    if any(ch in u.netloc for ch in ("\\", "@", "%")) or any(ch.isspace() for ch in u.netloc):
+        return None
+    if u.netloc.endswith(":"):
+        return None
+    try:
+        port = u.port
+    except ValueError:
+        return None
+    if port is not None and not (1 <= port <= 65535):
+        return None
+    if ("[" in u.netloc or "]" in u.netloc) and not allow_ip:
+        return None
+    host = _normalize_hostname(u.hostname, allow_ip=allow_ip, allow_single_label=allow_single_label)
     if not host:
+        return None
+    return scheme, host, port, u
+
+
+def _is_sensitive_origin(url):
+    """Return True if URL is non-http(s), malformed, missing host/netloc, or on a sensitive domain/host label."""
+    parsed = _parse_http_url(url, allowed_schemes=("http", "https"), allow_ip=True, allow_single_label=True)
+    if parsed is None:
         return True
+    _scheme, host, _port, _u = parsed
     for domain in _SENSITIVE_DOMAINS:
         if host == domain or host.endswith("." + domain):
             return True
@@ -1434,17 +1572,14 @@ def _validate_url_origin(url, action):
     """Validate that url uses http(s) with a host and is not a sensitive origin; exit on failure."""
     if not url or not isinstance(url, str) or not url.strip():
         sys.exit(f"Refusing {action}: URL is missing.")
-    u = urllib.parse.urlsplit(url.strip())
-    scheme = (u.scheme or "").lower()
-    if scheme not in ("http", "https"):
-        sys.exit(f"Refusing {action}: unsupported URL scheme {scheme!r}.")
-    host = (u.hostname or "").lower().rstrip(".")
-    if not u.netloc or not host:
-        sys.exit(f"Refusing {action}: URL host is missing.")
+    parsed = _parse_http_url(url, allowed_schemes=("http", "https"), allow_ip=True, allow_single_label=True)
+    if parsed is None:
+        sys.exit(f"Refusing {action}: invalid or unsupported URL.")
+    scheme, host, port, _u = parsed
     if _is_sensitive_origin(url):
         sys.exit(f"Refusing {action}: sensitive origin ({host}).")
     host_fmt = f"[{host}]" if ":" in host else host
-    return f"{scheme}://{host_fmt}" + (f":{u.port}" if u.port else "")
+    return f"{scheme}://{host_fmt}" + (f":{port}" if port else "")
 
 _FILL_LOGIN_JS = r"""(function(args) {
   try {
@@ -1564,12 +1699,65 @@ _CODE_ONLY_SENSITIVE_LABELS = frozenset((
     "bank", "banking", "pay", "payment", "payments", "paypal", "checkout", "health",
     "hospital", "clinic", "medicare", "mygov", "webmail", "mail", "1password", "ato", "centrelink",
 ))
-# Microsoft sign-in and work-content surfaces (work webmail, SharePoint): host or any subdomain.
+# Exact dot-separated DNS labels (not hyphen sub-tokens) for Microsoft auth CDN and federated STS/ADFS hosts.
+_CODE_ONLY_SENSITIVE_DOT_LABELS = frozenset(("aadcdn", "sts", "adfs"))
+# Microsoft sign-in, Entra/Azure AD, Live, Office/M365, Outlook, and SharePoint surfaces: host or any subdomain.
 _CODE_ONLY_SENSITIVE_DOMAINS = (
     "health.wa.gov.au",
-    "outlook.office.com", "outlook.office365.com", "login.microsoftonline.com", "login.live.com",
-    "account.microsoft.com", "portal.office.com", "sharepoint.com",
-    "login.microsoft.com", "login.windows.net", "myaccount.microsoft.com",
+    # Microsoft identity, Entra ID / Azure AD (commercial and sovereign clouds)
+    "microsoft.com",
+    "microsoftonline.com",
+    "microsoftonline.us",
+    "microsoftonline.cn",
+    "microsoftonline.de",
+    "microsoftonline-p.com",
+    "microsoftonline-p.net",
+    "login.windows.net",
+    "sts.windows.net",
+    "accesscontrol.windows.net",
+    "login.usgovcloudapi.net",
+    "login.chinacloudapi.cn",
+    "microsoftazuread-sso.com",
+    "msauth.net",
+    "msftauth.net",
+    "msauthimages.net",
+    "msftauthimages.net",
+    "msidentity.com",
+    "b2clogin.com",
+    "b2clogin.us",
+    "b2clogin.cn",
+    "ciamlogin.com",
+    "portal.azure.com",
+    "portal.azure.us",
+    "portal.azure.cn",
+    # Microsoft Live / consumer sign-in, account, mail, OneDrive, Teams, Office apps
+    "login.live.com",
+    "account.live.com",
+    "signup.live.com",
+    "auth.live.com",
+    "outlook.live.com",
+    "onedrive.live.com",
+    "teams.live.com",
+    "officeapps.live.com",
+    "login.live.net",
+    "account.live.net",
+    # Office / Microsoft 365 / Outlook / OneDrive / Cloud Microsoft
+    "office.com",
+    "office365.com",
+    "office365.us",
+    "office.net",
+    "microsoft365.com",
+    "microsoft365.us",
+    "cloud.microsoft",
+    "outlook.com",
+    "onedrive.com",
+    # SharePoint (commercial, dogfood/preview, sovereign, online)
+    "sharepoint.com",
+    "sharepoint-df.com",
+    "sharepoint.us",
+    "sharepoint.cn",
+    "sharepoint.de",
+    "sharepointonline.com",
 )
 # Brand-style hosts: substring match on each host label (and hyphen token) for these stems.
 # "pay" is the exception: it only matches as a label prefix or suffix (paypal, applepay,
@@ -1582,14 +1770,124 @@ _CODE_PUBLIC_SUFFIXES = frozenset((
     "co.nz", "org.nz", "net.nz", "govt.nz", "ac.nz", "co.jp", "co.in", "co.za", "com.br", "com.cn", "com.sg",
     "com.hk", "co.kr", "com.mx", "com.tr", "com.ar", "co.id", "co.il",
 ))
-_CODE_RE = re.compile(r"^\d{6,8}$")
+_CODE_RE = re.compile(r"^[0-9]{6,8}$")
 _CODE_OFF_VALUES = ("off", "0", "false", "no")
+_REDIRECT_PARAM_NAMES = frozenset((
+    "redirect", "redirect_uri", "redirect_url", "redirecturl", "return", "returnurl",
+    "return_url", "returnto", "return_to", "next", "continue", "goto", "target",
+    "relaystate", "wreply", "wtrealm", "whr", "ru", "rru", "callback", "callback_url",
+    "url", "dest", "destination", "service", "resource", "reply", "post_logout_redirect_uri",
+))
+_FEDERATION_SENSITIVE_URNS = (
+    "urn:federation:microsoftonline",
+    "urn:microsoft:adfs",
+    "urn:msft:",
+)
+_FILL_CODE_SAFE_ERRORS = frozenset((
+    "origin changed",
+    "embedded frame",
+    "cross-site form action",
+    "no single one-time-code field found",
+    "fill failed",
+))
 
-_FILL_CODE_JS = r"""(function(args) {
+_FILL_CODE_CONTEXT_JS = r"""(function() {
+  var iframeUrls = [];
   try {
-    var curHost = String(location.hostname || '').toLowerCase().replace(/\.+$/, '');
-    if (location.protocol !== 'https:' || !args.host || curHost !== String(args.host).toLowerCase().replace(/\.+$/, '')) {
+    var frames = document.querySelectorAll('iframe, frame');
+    for (var i = 0; i < frames.length; i++) {
+      var src = frames[i].getAttribute('src') || frames[i].src || '';
+      if (src) {
+        try { iframeUrls.push(new URL(src, document.baseURI || location.href).href); } catch (e) { iframeUrls.push(String(src)); }
+      }
+    }
+  } catch (e) {}
+  var formActions = [];
+  try {
+    var els = document.querySelectorAll('form[action], button[formaction], input[formaction]');
+    for (var j = 0; j < els.length; j++) {
+      var act = els[j].getAttribute('action') || els[j].getAttribute('formaction') || '';
+      if (act) {
+        try { formActions.push(new URL(act, document.baseURI || location.href).href); } catch (e) { formActions.push(String(act)); }
+      }
+    }
+  } catch (e) {}
+  var ancestorOrigins = [];
+  try {
+    if (location.ancestorOrigins) {
+      for (var k = 0; k < location.ancestorOrigins.length; k++) {
+        ancestorOrigins.push(String(location.ancestorOrigins[k]));
+      }
+    }
+  } catch (e) {}
+  var isTop = false;
+  var topHref = '';
+  try {
+    isTop = (window.self === window.top);
+    if (isTop) {
+      topHref = String(location.href || '');
+    } else {
+      try { topHref = String(window.top.location.href || ''); } catch (e) { topHref = ''; }
+    }
+  } catch (e) {
+    isTop = false;
+  }
+  return {
+    href: location.href,  // raw: a page can replace String(), but not location.href
+    documentUrl: String(document.URL || ''),
+    baseUri: String(document.baseURI || ''),
+    isTop: isTop,
+    topHref: topHref,
+    ancestorOrigins: ancestorOrigins,
+    referrer: String(document.referrer || ''),
+    iframeUrls: iframeUrls,
+    formActions: formActions
+  };
+})()"""
+
+_FILL_CODE_JS = r"""(function(args, guard) {
+  try {
+    if (typeof window === 'undefined' || window.self !== window.top) {
+      return { code_filled: false, boxes: 0, submitted: false, error: 'embedded frame' };
+    }
+    if (location.ancestorOrigins && location.ancestorOrigins.length > 0) {
+      return { code_filled: false, boxes: 0, submitted: false, error: 'embedded frame' };
+    }
+    var curHost = String(location.hostname || '').toLowerCase().replace(/\.$/, '');
+    var expHost = String((args && args.host) || '').toLowerCase().replace(/\.$/, '');
+    // Raw comparison: a page can replace String() and string methods, but not location.hostname.
+    var rawExp = (args && args.host) || '';
+    var rawOk = location.hostname === rawExp || location.hostname === rawExp + '.';
+    if (location.protocol !== 'https:' || !expHost || curHost !== expHost || !rawOk) {
       return { code_filled: false, boxes: 0, submitted: false, error: 'origin changed' };
+    }
+    if (guard && typeof guard.port === 'string') {
+      var curPort = String(location.port || '');
+      if (curPort === '443') curPort = '';
+      if (curPort !== guard.port) {
+        return { code_filled: false, boxes: 0, submitted: false, error: 'origin changed' };
+      }
+    }
+    function hostInSite(h, s) {
+      h = String(h || '').toLowerCase().replace(/\.$/, '');
+      s = String(s || '').toLowerCase().replace(/\.$/, '');
+      return !!h && !!s && (h === s || (h.length > s.length + 1 && h.slice(-(s.length + 1)) === '.' + s));
+    }
+    function actionAllowed(rawAction) {
+      if (!guard || !guard.site) return true;
+      var base = String((typeof document !== 'undefined' && document.baseURI) || location.href || '');
+      var target = rawAction ? String(rawAction) : base;
+      if (!target) return true;
+      try {
+        var u = new URL(target, base || location.href);
+        if (u.protocol !== 'https:' || u.username || u.password) return false;
+        return hostInSite(u.hostname, guard.site);
+      } catch (e) {
+        return false;
+      }
+    }
+    if (!actionAllowed('')) {
+      return { code_filled: false, boxes: 0, submitted: false, error: 'cross-site form action' };
     }
     function isVisible(el) {
       if (!el || !el.getBoundingClientRect) return false;
@@ -1679,22 +1977,41 @@ _FILL_CODE_JS = r"""(function(args) {
     if (boxes.length === 0 || (boxes.length > 1 && boxes.length !== code.length)) {
       return { code_filled: false, boxes: 0, submitted: false, error: 'no single one-time-code field found' };
     }
+    var anchor = boxes[boxes.length - 1];
+    var form = anchor.form || (anchor.closest ? anchor.closest('form') : null);
+    if (form) {
+      var rawAct = form.getAttribute ? form.getAttribute('action') : '';
+      if (!actionAllowed(rawAct)) {
+        return { code_filled: false, boxes: 0, submitted: false, error: 'cross-site form action' };
+      }
+    }
+    var badBtn = /resend|send again|new code|cancel|back/i;
+    function submitButtons() {
+      return Array.prototype.slice.call(form.querySelectorAll('button[type="submit"],input[type="submit"]')).filter(function(el) {
+        return !badBtn.test(el.innerText || el.value || el.getAttribute('aria-label') || '');
+      });
+    }
+    function buttonAllowed(el) {
+      var rawFa = el.getAttribute ? el.getAttribute('formaction') : '';
+      return !rawFa || actionAllowed(rawFa);
+    }
+    // Before the code goes in, no button that could send it may point off-site, greyed out or not.
+    if (args.submit && form && !submitButtons().every(buttonAllowed)) {
+      return { code_filled: false, boxes: 0, submitted: false, error: 'cross-site form action' };
+    }
     if (boxes.length === 1) {
       setNativeValue(boxes[0], code);
     } else {
       for (var d = 0; d < boxes.length; d++) setNativeValue(boxes[d], code.charAt(d));
     }
     var submitted = false;
-    if (args.submit) {
-      var anchor = boxes[boxes.length - 1];
-      var form = anchor.form || (anchor.closest ? anchor.closest('form') : null);
-      var badBtn = /resend|send again|new code|cancel|back/i;
-      if (form) {
-        var btns = form.querySelectorAll('button[type="submit"],input[type="submit"]');
-        for (var b = 0; b < btns.length; b++) {
-          var bt = (btns[b].innerText || btns[b].value || btns[b].getAttribute('aria-label') || '');
-          if (isVisible(btns[b]) && !btns[b].disabled && !badBtn.test(bt)) { btns[b].click(); submitted = true; break; }
-        }
+    if (args.submit && form) {
+      // Chosen after filling: many forms enable the button only then. The page may also have changed, so check again.
+      var ready = submitButtons().filter(function(el) { return !el.disabled && isVisible(el); });
+      var actNow = form.getAttribute ? form.getAttribute('action') : '';
+      if (ready.length && actionAllowed(actNow) && buttonAllowed(ready[0])) {
+        ready[0].click();
+        submitted = true;
       }
     }
     return { code_filled: true, boxes: boxes.length, submitted: submitted };
@@ -1710,11 +2027,11 @@ def _code_fill_enabled():
 
 
 def _norm_host(host):
-    return (host or "").strip().lower().rstrip(".")
+    return _normalize_hostname(host, allow_ip=False, allow_single_label=False) or ""
 
 
 def _is_code_sensitive_host(host):
-    """Stricter code-only sensitivity check on a bare hostname (True = refuse)."""
+    """Stricter code-only sensitivity check on a bare hostname (True = refuse, fail closed)."""
     host = _norm_host(host)
     if not host:
         return True
@@ -1726,7 +2043,10 @@ def _is_code_sensitive_host(host):
     for dom in _CODE_ONLY_SENSITIVE_DOMAINS:
         if host == dom or host.endswith("." + dom):
             return True
-    toks = [tok for part in host.split(".") for tok in [part] + part.split("-") if tok]
+    dot_labels = host.split(".")
+    if set(dot_labels) & _CODE_ONLY_SENSITIVE_DOT_LABELS:
+        return True
+    toks = [tok for part in dot_labels for tok in [part] + part.split("-") if tok]
     if set(toks) & _CODE_ONLY_SENSITIVE_LABELS:
         return True
     for tok in toks:
@@ -1740,12 +2060,7 @@ def _is_code_sensitive_host(host):
 def _is_registrable_host(host):
     """True for a registrable domain (not a bare label, public suffix or IP literal)."""
     host = _norm_host(host)
-    try:
-        ipaddress.ip_address(host.strip("[]"))
-        return False
-    except ValueError:
-        pass
-    if host.replace(".", "").isdigit():
+    if not host:
         return False
     labels = host.split(".")
     if len(labels) < 2 or not all(labels):
@@ -1758,23 +2073,192 @@ def _host_in_site(host, site):
     return bool(host) and bool(site) and (host == site or host.endswith("." + site))
 
 
-def _validate_code_origin(url, site):
-    """Validate the active page for fill-code; return origin. Never mentions the code."""
+def _check_redirect_value(val, param_name="", _depth=0):
+    if not val or not isinstance(val, str):
+        return False
+    seen = set()
+    cur = val.strip()
+    for _ in range(3):
+        if not cur or cur in seen:
+            break
+        seen.add(cur)
+        low = cur.lower()
+        if any(urn in low for urn in _FEDERATION_SENSITIVE_URNS):
+            return True
+        if low.startswith(("http://", "https://", "//", "blob:")):
+            cand = "https:" + cur if low.startswith("//") else cur
+            if cand.lower().startswith("blob:"):
+                cand = cand[5:].strip()
+            parsed = _parse_http_url(cand, allowed_schemes=("http", "https"), allow_ip=True, allow_single_label=True)
+            if parsed is None:
+                return True
+            _scheme, host, _port, nested_u = parsed
+            if _is_code_sensitive_host(host):
+                return True
+            if (nested_u.path or "").lower().startswith("/adfs/"):
+                return True
+            if _depth < 2 and _has_sensitive_redirect_target(nested_u, _depth=_depth + 1):
+                return True
+        elif param_name in _REDIRECT_PARAM_NAMES and not cur.startswith("/"):
+            lead = cur.split("/", 1)[0].split("?", 1)[0].split("#", 1)[0]
+            norm_lead = _norm_host(lead)
+            if norm_lead and _is_code_sensitive_host(norm_lead):
+                return True
+        nxt = urllib.parse.unquote(cur).strip()
+        if nxt == cur:
+            break
+        cur = nxt
+    return False
+
+
+def _has_sensitive_redirect_target(u, _depth=0):
+    """True if URL query/fragment carries a redirect or federation target on a code-sensitive host."""
+    for raw_part in (u.query, u.fragment):
+        if not raw_part:
+            continue
+        if _check_redirect_value(raw_part, _depth=_depth):
+            return True
+        for k, v in urllib.parse.parse_qsl(raw_part, keep_blank_values=True):
+            if _check_redirect_value(v, param_name=(k or "").strip().lower(), _depth=_depth):
+                return True
+    return False
+
+
+def _url_references_code_sensitive_host(raw_url, *, fail_closed_on_non_web=False):
+    """True if raw_url targets a code-sensitive host or malformed http(s)/protocol-relative URL."""
+    if not raw_url or not isinstance(raw_url, str):
+        return fail_closed_on_non_web
+    s = raw_url.strip()
+    if not s:
+        return fail_closed_on_non_web
+    if _ASCII_CONTROL_RE.search(s):
+        return True
+    low = s.lower()
+    if any(urn in low for urn in _FEDERATION_SENSITIVE_URNS):
+        return True
+    if low.startswith("blob:"):
+        s = s[5:].strip()
+        low = s.lower()
+    if low.startswith("//"):
+        s = "https:" + s
+        low = s.lower()
+    if low.startswith(("http://", "https://")):
+        parsed = _parse_http_url(s, allowed_schemes=("http", "https"), allow_ip=True, allow_single_label=True)
+        if parsed is None:
+            return True
+        _scheme, host, _port, u = parsed
+        if _is_code_sensitive_host(host):
+            return True
+        if (u.path or "").lower().startswith("/adfs/"):
+            return True
+        if _has_sensitive_redirect_target(u, _depth=1):
+            return True
+        return False
+    return fail_closed_on_non_web
+
+
+def _parse_and_validate_code_origin(url, site):
+    """Validate an active page URL for fill-code; return (origin, host, norm_port). Never mentions the code."""
     if not url or not isinstance(url, str) or not url.strip():
         sys.exit("Refusing fill-code: URL is missing.")
-    u = urllib.parse.urlsplit(url.strip())
-    scheme = (u.scheme or "").lower()
-    if scheme != "https":
+    s = url.strip()
+    if _ASCII_CONTROL_RE.search(s):
+        sys.exit("Refusing fill-code: invalid URL.")
+    try:
+        u_raw = urllib.parse.urlsplit(s)
+    except ValueError:
+        sys.exit("Refusing fill-code: invalid URL.")
+    if (u_raw.scheme or "").lower() != "https":
         sys.exit("Refusing fill-code: https pages only.")
-    host = _norm_host(u.hostname)
-    if not u.netloc or not host:
-        sys.exit("Refusing fill-code: URL host is missing.")
+    parsed = _parse_http_url(s, allowed_schemes=("https",), allow_ip=False, allow_single_label=False)
+    if parsed is None:
+        sys.exit("Refusing fill-code: invalid or unsupported URL host.")
+    _scheme, host, port, u = parsed
     if _is_code_sensitive_host(host):
         sys.exit(f"Refusing fill-code: sensitive origin ({host}).")
+    if (u.path or "").lower().startswith("/adfs/"):
+        sys.exit(f"Refusing fill-code: federated sign-in path on ({host}).")
+    if _has_sensitive_redirect_target(u):
+        sys.exit(f"Refusing fill-code: page redirects to or federates with a sensitive origin ({host}).")
     if not _host_in_site(host, site):
         sys.exit(f"Refusing fill-code: page host ({host}) does not match BU_FILL_CODE_SITE.")
-    host_fmt = f"[{host}]" if ":" in host else host
-    return f"https://{host_fmt}" + (f":{u.port}" if u.port else "")
+    origin = f"https://{host}" + (f":{port}" if port else "")
+    norm_port = "" if port in (None, 443) else str(port)
+    return origin, host, norm_port
+
+
+def _validate_code_origin(url, site):
+    """Validate the active page for fill-code; return origin. Never mentions the code."""
+    origin, _host, _port = _parse_and_validate_code_origin(url, site)
+    return origin
+
+
+def _validate_code_page_context(page_ctx, site, *, target=None, targets=()):
+    """Validate top-level page, iframe state, CDP targets, referrer, embedded iframes, and form actions."""
+    target_id = target.get("id") if isinstance(target, dict) else None
+    target_url = target.get("url") if isinstance(target, dict) else None
+    if isinstance(target_url, str) and target_url.strip():
+        if _url_references_code_sensitive_host(target_url, fail_closed_on_non_web=False):
+            sys.exit("Refusing fill-code: CDP page target is a sensitive origin.")
+    if isinstance(targets, list):
+        for t in targets:
+            if not isinstance(t, dict) or t.get("type") != "iframe":
+                continue
+            parent_id = t.get("parentId")
+            if target_id and parent_id and parent_id != target_id:
+                continue
+            t_url = t.get("url")
+            if isinstance(t_url, str) and t_url.strip():
+                if _url_references_code_sensitive_host(t_url, fail_closed_on_non_web=False):
+                    sys.exit("Refusing fill-code: page contains a sensitive iframe target.")
+
+    if isinstance(page_ctx, str):
+        origin, page_host, norm_port = _parse_and_validate_code_origin(page_ctx, site)
+    elif isinstance(page_ctx, dict):
+        if page_ctx.get("isTop") is not True:
+            sys.exit("Refusing fill-code: active context is not a top-level window.")
+        ancestors = page_ctx.get("ancestorOrigins")
+        if ancestors is not None and (not isinstance(ancestors, list) or len(ancestors) > 0):
+            sys.exit("Refusing fill-code: embedded iframe context is not allowed.")
+        origin, page_host, norm_port = _parse_and_validate_code_origin(page_ctx.get("href"), site)
+        for label, extra_url in (
+            ("top-level", page_ctx.get("topHref")),
+            ("document", page_ctx.get("documentUrl")),
+            ("base", page_ctx.get("baseUri")),
+        ):
+            if extra_url is not None and str(extra_url).strip():
+                _eo, extra_host, extra_port = _parse_and_validate_code_origin(extra_url, site)
+                if extra_host != page_host or extra_port != norm_port:
+                    sys.exit(f"Refusing fill-code: {label} URL does not match active origin.")
+        referrer = page_ctx.get("referrer")
+        if isinstance(referrer, str) and referrer.strip():
+            if _url_references_code_sensitive_host(referrer, fail_closed_on_non_web=False):
+                sys.exit("Refusing fill-code: page referrer is a sensitive origin.")
+        iframe_urls = page_ctx.get("iframeUrls")
+        if iframe_urls is not None:
+            if not isinstance(iframe_urls, list):
+                sys.exit("Refusing fill-code: invalid iframe metadata.")
+            for f_url in iframe_urls:
+                if isinstance(f_url, str) and f_url.strip():
+                    if _url_references_code_sensitive_host(f_url, fail_closed_on_non_web=False):
+                        sys.exit("Refusing fill-code: page embeds a sensitive iframe.")
+        form_actions = page_ctx.get("formActions")
+        if form_actions is not None:
+            if not isinstance(form_actions, list):
+                sys.exit("Refusing fill-code: invalid form metadata.")
+            for act_url in form_actions:
+                if isinstance(act_url, str) and act_url.strip():
+                    if _url_references_code_sensitive_host(act_url, fail_closed_on_non_web=False):
+                        sys.exit("Refusing fill-code: page form targets a sensitive origin.")
+    else:
+        sys.exit("Refusing fill-code: invalid page context.")
+
+    if isinstance(target_url, str) and target_url.strip().lower().startswith(("http://", "https://")):
+        _to, t_host, t_port = _parse_and_validate_code_origin(target_url, site)
+        if t_host != page_host or t_port != norm_port:
+            sys.exit("Refusing fill-code: CDP target URL does not match active page origin.")
+
+    return origin, page_host, norm_port
 
 
 def fill_code(i, submit=False):
@@ -1790,19 +2274,21 @@ def fill_code(i, submit=False):
         sys.exit("Refusing fill-code: BU_FILL_CODE_SITE must be a registrable domain, not a public suffix or IP.")
     if _is_code_sensitive_host(site):
         sys.exit(f"Refusing fill-code: BU_FILL_CODE_SITE is a sensitive site ({site}).")
-    browser_id, s = _open_active_page_ws(i)
+    browser_id, s, target, targets = _open_active_page_ws(i, page_only=True, return_meta=True)
     try:
-        current_url = _eval_ws(s, 1, i, "location.href")
-        origin = _validate_code_origin(current_url, site)
-        page_host = _norm_host(urllib.parse.urlsplit(current_url.strip()).hostname)
+        page_ctx = _eval_ws(s, 1, i, _FILL_CODE_CONTEXT_JS)
+        origin, page_host, norm_port = _validate_code_page_context(page_ctx, site, target=target, targets=targets)
         args_json = json.dumps({"c": code, "submit": bool(submit), "re": _FILL_CODE_OTP_REGEX, "host": page_host})
-        val = _eval_ws(s, 2, i, f"{_FILL_CODE_JS}({args_json})")
+        guard_json = json.dumps({"port": norm_port, "site": site})
+        val = _eval_ws(s, 2, i, f"{_FILL_CODE_JS}({args_json}, {guard_json})", redact=(code,))
     finally:
         s.close()
     if not isinstance(val, dict):
         sys.exit(f"Unexpected CDP response for browser {i}.")
     if not val.get("code_filled"):
-        sys.exit("Refusing fill-code: no single one-time-code field found.")
+        err = val.get("error") if isinstance(val.get("error"), str) else ""
+        reason = err if err in _FILL_CODE_SAFE_ERRORS else "no single one-time-code field found"
+        sys.exit(f"Refusing fill-code: {reason}.")
     out = {
         "browser_id": browser_id,
         "origin": origin,
@@ -1856,11 +2342,12 @@ def _parse_allowed_domains(raw, action):
     domains = []
     seen = set()
     for part in raw.split(","):
-        host = part.strip().lower().rstrip(".")
-        if not host:
+        raw_part = part.strip()
+        if not raw_part:
             sys.exit(f"Refusing {action}: empty domain entry.")
-        if not _DOMAIN_LABEL_RE.fullmatch(host):
-            sys.exit(f"Refusing {action}: invalid bare hostname {host!r} (no scheme, port, wildcard, or path).")
+        host = _normalize_hostname(raw_part, allow_ip=False, allow_single_label=False)
+        if not host or not _DOMAIN_LABEL_RE.fullmatch(host):
+            sys.exit(f"Refusing {action}: invalid bare hostname {raw_part!r} (no scheme, port, wildcard, or path).")
         if _is_sensitive_origin(f"https://{host}/"):
             sys.exit(f"Refusing {action}: sensitive origin ({host}).")
         if host not in seen:
@@ -2175,12 +2662,12 @@ def fill_login(i, submit=False):
     password = os.environ.get("BU_FILL_PASSWORD") or ""
     if not username and not password:
         sys.exit("BU_FILL_USERNAME and BU_FILL_PASSWORD are both empty; refusing fill-login.")
-    browser_id, s = _open_active_page_ws(i)
+    browser_id, s = _open_active_page_ws(i, page_only=True)
     try:
         current_url = _eval_ws(s, 1, i, "location.href")
         origin = _validate_fill_origin(current_url)
         args_json = json.dumps({"u": username, "p": password, "submit": bool(submit)})
-        val = _eval_ws(s, 2, i, f"{_FILL_LOGIN_JS}({args_json})")
+        val = _eval_ws(s, 2, i, f"{_FILL_LOGIN_JS}({args_json})", redact=(username, password))
     finally:
         s.close()
     if not isinstance(val, dict):
