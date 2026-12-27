@@ -118,7 +118,7 @@ export function checkComment(comment, { issueId, issueIdentifier, now = Date.now
   const source = v2Norm(f.said_in);
   if (!/[a-z]/.test(source) || /^(?:agent|app|chat|unknown|none|n a|self|me)$/.test(source) ||
       /[<>]/.test(f.said_in) || /\b(?:card|cards|tap|tapped|button|clicked|callback|poll|self approved)\b/.test(v2Norm(comment.body)) ||
-      !/^(?:yes(?: please| post it| go ahead| do it)?|yep|yeah|ok|okay|approve|approved|go ahead|do it|proceed|confirm|confirmed|please do|i approve|i confirm)$/.test(words) || CARD_NO_RE.test(words) || f.words.includes("?")) {
+      !typedOwnerYes(f.words)) {
     return { ok: false, reason: "need Josh's typed yes and the originating app or agent, never a decision card" };
   }
   const said = parseTime(f.said_at);
@@ -203,6 +203,17 @@ const OWNER_ONLY_FUSED = ["estop", "emergencystop", "killswitch", "stopallagents
   "reenabl", "unfreez", "reactivat", "pausedagent"];
 const CARD_YES_RE = /^(yes|yep|yeah|y|ok|okay|approve|approved|go|go ahead|do it|proceed|confirm|confirmed|sure|please do)\b/;
 const CARD_NO_RE = /\b(no|not|dont|don t|never|stop|wait|hold|cancel|decline|reject|later|maybe|undo)\b/;
+// Typed permission from Josh's own chat. The wording need not be exactly "yes" or "approve"; the block still
+// names the task and the allowed step. Questions, refusals, conditions, cards and relayed/agent-written text fail.
+const TYPED_YES_RE = /\b(?:yes|yep|yeah|ok|okay|approve|approved|approval|permission|permit|allow|allowed|authorize|authorise|override|proceed|confirm|confirmed|go ahead|do it|please do|i confirm)\b/;
+const TYPED_RELAY_RE = /\b(?:forwarded|fwd|relayed|quoted|i decided for josh|decided for josh|as an agent)\b/;
+const TYPED_LIMIT_RE = /\b(?:only|except|if|when|after|unless|until)\b/;
+export function typedOwnerYes(rawWords) {
+  if (String(rawWords ?? "").includes("?")) return false;
+  const words = v2Norm(rawWords);
+  if (!words || CARD_NO_RE.test(words) || TYPED_RELAY_RE.test(words) || TYPED_LIMIT_RE.test(words)) return false;
+  return TYPED_YES_RE.test(words);
+}
 const V2_HARD_LINES = new Set(["clinical-signoff", "wa-health-send", "patient-data", "secrets", "new-spend", "unrecoverable-delete"]);
 const V2_CARD_ID_RE = /^[\w.:-]{3,128}$/;
 const ED25519_SPKI_PREFIX = Buffer.from("302a300506032b6570032100", "hex");

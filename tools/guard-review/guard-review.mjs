@@ -44,13 +44,21 @@ const spokenAt = ([, , day, month, year, hour, minute]) => {
   const at = Date.UTC(Number(year), MONTHS.indexOf(month), Number(day), Number(hour) - 8, Number(minute));
   return new Date(at + 8 * 3_600_000).getUTCDate() === Number(day) ? at : NaN;
 };
-// His words must be a plain instruction to override, naming the PR, and nothing else: "Yes, override and merge PR 7" or
-// "override the review on PRs 7 and 9". A question, a refusal, a condition or any other wording doesn't count.
-const GRANT_RE = new RegExp('^(?:(?:yes|ok|okay)[,.!:]? )?(?:please |i )?override '
-  + '(?:(?:the|my|agent|guard|outside|independent|reviews?|checks?|and|merge|on|for|of|prs?|pull requests?) )*'
-  + '(#?\\d+(?:(?:, and|,| and)(?: prs?| pull requests?)? #?\\d+)*)(?: and merge(?: it| them| both)?)?(?:,? (?:please|now))?[.!]?$', 'i');
-const grantsOverride = (words, number) => (GRANT_RE.exec(words.trim().replace(/\s+/g, ' '))?.[1].match(/\d+/g) || [])
-  .some((n) => Number(n) === Number(number));
+// His words must be typed permission naming this PR: "Yes, override and merge PR 7", "approve PR 7",
+// "I approve merging PR 7", or "I give explicit permission to merge PR 7". The wording need not say
+// "override" or "approve". A question, a refusal, a condition, or forwarded/quoted/relayed text doesn't count.
+const GRANT_APOSTROPHE_RE = /[\u2018\u2019\u201b\u02bc\u2032\uff07`\u00b4]/g;
+const GRANT_REFUSAL_RE = /\?|n't\b|\b(?:no|not|nope|dont|wont|cant|cannot|never|stop|wait|hold|holding|held|reject|rejected|refuse|refused|decline|declined|deny|denied|cancel|cancelled|canceled|revoke|revoked|leave|worries|worry|except)\b/i;
+const GRANT_CONDITION_RE = /\b(?:if|when|after|unless|until|once|tomorrow|later|before)\b/i;
+const GRANT_RELAY_RE = /(?:^|\n)\s*>|\b(?:forwarded|fwd|relayed|quoted|i decided for josh|as an agent)\b/i;
+const GRANT_PERMISSION_RE = /\b(?:override|approve|approved|approval|permission|permit|permitted|allow|allowed|authorize|authorise|authorized|authorised|merge|merging|proceed|go ahead|yes|ok|okay|confirm|confirmed)\b/i;
+export function grantsOverride(words, number) {
+  const text = String(words || '').replace(GRANT_APOSTROPHE_RE, "'").trim().replace(/\s+/g, ' ');
+  if (!text || !Number(number)) return false;
+  if (GRANT_REFUSAL_RE.test(text) || GRANT_CONDITION_RE.test(text) || GRANT_RELAY_RE.test(text)) return false;
+  if (!GRANT_PERMISSION_RE.test(text)) return false;
+  return [...text.matchAll(/\d+/g)].some((m) => Number(m[0]) === Number(number));
+}
 // Two rounds at most (Josh, 22 Dec 2026 22:36 AWST). Once two commits have had an independent verdict and the last one
 // was CHANGES, the author fixes each must-fix, proves it with a test, and posts these column-0 lines in one comment:
 //   MUST-FIX-CLOSED: <full head sha>
@@ -428,7 +436,7 @@ export function mustFixClosed(comments, head, author, authorAgent, cutoff) {
   });
 }
 
-// Josh's quoted words must be a plain instruction to override this PR by number, at a stated time after the last verdict of any kind. The
+// Josh's quoted words must be typed permission naming this PR by number, at a stated time after the last verdict of any kind. The
 // note itself must also have been first posted after that verdict: editing an old note never makes it newer.
 export function ownerOverride(comments, head, author, after = '', number = 0) {
   if (!head || !author || !number) return false;

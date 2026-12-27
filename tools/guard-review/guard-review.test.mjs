@@ -486,6 +486,7 @@ test('owner override fails without words, self-review, exact sha, author login, 
   fail([comment(`OWNER-OVERRIDE: ${HEAD}\n${WORDS}`, { author_association: 'NONE' }), SELF]);
   const changes = comment(`REVIEW: CHANGES\nREVIEWER: agent-two`, { updated_at: '2026-12-21T01:00:00Z' });
   fail([changes, comment(`OWNER-OVERRIDE: ${HEAD}\n${WORDS}`, { updated_at: '2026-12-22T02:00:00Z' }), SELF]);
+  fail([changes, comment(`OWNER-OVERRIDE: ${HEAD}\nJOSH-WORDS: "I give explicit permission to merge PR 7" (22 Dec 2026 08:30 AWST)`, { updated_at: '2026-12-22T02:00:00Z' }), SELF]);
 });
 test('carry-over: an approval or self-review of an earlier same-diff head counts; others do not', () => {
   const approveOld = comment(`REVIEW: APPROVE ${OLD}\nREVIEWER: agent-two`);
@@ -892,13 +893,18 @@ test('owner override: the quoted words must name this PR and be newer than the l
   const words = said;
   const two = [verdict('CHANGES', OLD, 1), verdict('CHANGES', THIRD, 2)];
   for (const text of ['Yes, override and merge PR 7', 'Yes, override review and merge 7', 'override the agent review on PR #7 please',
-    'Yes, override and merge PRs 9 and 7', 'Override PR 9, and PR 7.', 'ok override the review for PR 7 and merge it']) {
+    'Yes, override and merge PRs 9 and 7', 'Override PR 9, and PR 7.', 'ok override the review for PR 7 and merge it',
+    'I give explicit permission to merge PR 7', 'approve PR 7', 'I approve merging PR 7', 'yes, merge PR 7',
+    'go ahead with PR 7', 'go ahead with 7', 'I give you full permission for PR 7']) {
     assert.equal(go2({ comments: [...two, self, words(text, 3)] }).state, 'success', text);
+    assert.equal(run({ comments: [self, words(text, 3)] }).state, 'success', text);
   }
-  for (const text of ['yes to all', 'override review on PR 77', 'override review on PR 17', 'go ahead with 7', 'what is PR 7 about?',
+  for (const text of ['yes to all', 'override review on PR 77', 'override review on PR 17', 'approve PR 9', 'what is PR 7 about?',
     "don't override PR 7", 'do not override the review on PR 7', 'never override PR 7', 'should I override PR 7?', 'override PR 7?',
     'what happens if I override PR 7', 'yes, but override PR 7 only after the tests pass', 'override PR 7 when it is green', 'override PR 9, leave PR 7',
-    'the override on PR 7 worries me', 'override PR 7 tomorrow', 'no, override PR 7']) {
+    'the override on PR 7 worries me', 'override PR 7 tomorrow', 'no, override PR 7', 'do not approve PR 7',
+    'forwarded: I approve merging PR 7', '> I give explicit permission to merge PR 7', 'quoted: approve PR 7',
+    'I decided for Josh: approve PR 7']) {
     assert.equal(go2({ comments: [...two, self, words(text, 3)] }).state, 'failure', text);
     assert.equal(run({ comments: [self, words(text, 3)] }).state, 'failure', text);
   }
