@@ -1188,14 +1188,46 @@ const CANNOT_REVIEW_NOTICE = "[paperclip-wrapper] This agent cannot review, so n
 const REPAIR_COMMENT_PAGE = 100;
 
 // The one ending a reply states, with the reason beside it or on the next line. Two status lines are not one ending.
-const STATUS_LINE = /^[\s*_`#|-]*status[*_`]*\s*:[ \t*_`]*(done|blocked|in_review|in_progress)\b[ \t*_`]*(?:[-:.,(\u2013\u2014][ \t]*(.*))?$/i;
-function statedEnding(text) {
-  const lines = String(text ?? "").split(/\r?\n/);
+const STATUS_LINE = /^[\s*_`#|-]*(?:status[*_`]*\s*:[ \t*_`]*(done|blocked|in_review|in_progress)|outcome[*_`]*\s*:[ \t*_`]*(blocked))\b[ \t*_`]*(?:[-:.,(\u2013\u2014][ \t]*(.*))?$/i;
+
+function stripFencedLines(text) {
+  let fence;
+  const out = [];
+  for (const line of String(text ?? "").split(/\r?\n/)) {
+    const marker = line.match(/^\s*(`{3,}|~{3,})(.*)$/);
+    if (marker) {
+      const token = marker[1];
+      const rest = marker[2];
+      if (!fence) {
+        if (!rest.includes(token)) fence = token;
+      } else if (token[0] === fence[0] && token.length >= fence.length && !rest.trim()) {
+        fence = undefined;
+      }
+      continue;
+    }
+    if (!fence) out.push(line);
+  }
+  return out;
+}
+
+export function parseStatedEnding(text) {
+  let body = String(text ?? "").replace(/^\s+/, "");
+  body = body.replace(/^\[HERMES_ROUTE [^\n]*\](?:\r?\n|$)/, "").replace(/^\s+/, "");
+  body = body.replace(/^\[[a-z0-9_-]+\]\s+(?:Completed run|Run result)\s*:(?:[ \t]*\r?\n|[ \t]*)/i, "");
+  const lines = stripFencedLines(body);
   const found = lines.flatMap((line, index) => STATUS_LINE.test(line) ? [index] : []);
-  if (found.length !== 1) return null;
-  const [, status, beside] = lines[found[0]].match(STATUS_LINE);
-  const reason = (beside || lines.slice(found[0] + 1).find((line) => line.trim()) || "").replace(/\s+/g, " ").trim();
-  return { status: status.toLowerCase(), reason: reason.slice(0, 240) };
+  if (found.length === 0) return { ending: null, conflict: false };
+  if (found.length > 1) return { ending: null, conflict: true };
+  const match = lines[found[0]].match(STATUS_LINE);
+  const status = (match[1] || match[2]).toLowerCase();
+  const beside = (match[3] || "").replace(/[*_`]+$/g, "").trim();
+  const nextLine = lines.slice(found[0] + 1).find((line) => line.trim()) || "";
+  const reason = (beside || nextLine).replace(/\s+/g, " ").trim();
+  return { ending: { status, reason: reason.slice(0, 240) }, conflict: false };
+}
+
+export function statedEnding(text) {
+  return parseStatedEnding(text).ending;
 }
 
 // The one line an agent uses when only Josh can clear the job. It goes into labels and his brief, so it carries no
@@ -1411,20 +1443,44 @@ export async function resolvePaperclipTaskBrief({ parsedArgs, isLegacyResult, su
     : undefined;
 
   if (result || (repairWake && !canRecordDisposition)) {
-    const dispositionRecorded = result ? await reportRunResult(full, result.body, "done", {
-      wakeReason,
-      inlineProofOnly: true,
-      evidenceSourceRunId: repairWake ? retryOfRunId : process.env.PAPERCLIP_RUN_ID?.trim(),
-    }) : true;
+    let dispositionRecorded = true;
+    if (result) {
+      if (isBlockedRunReport(result.body)) {
+        const reason = statedEnding(agentResultText(result.body))?.reason;
+        dispositionRecorded = await reportRunResult(full, result.body, "blocked", {
+          wakeReason,
+          unblockAction: reason || "Inspect the recorded blocker in the prior run comment before resuming.",
+        });
+      } else {
+        dispositionRecorded = await reportRunResult(full, result.body, "done", {
+          wakeReason,
+          inlineProofOnly: true,
+          evidenceSourceRunId: repairWake ? retryOfRunId : process.env.PAPERCLIP_RUN_ID?.trim(),
+        });
+      }
+    }
     return { issue: full, prompt: null, dispositionRecorded, wakeReason };
   }
   if (repairWake) {
     // The finished run can also have ended as blocked or for review without that being recorded.
     const ended = cmts.filter((comment) => isResultFromRun(comment, agentId, retryOfRunId) &&
       Date.parse(comment.createdAt) >= Date.parse(full.startedAt))
-      .map((comment) => ({ body: comment.body, status: statedEnding(agentResultText(comment.body))?.status })).find(({ status }) => status);
+      .map((comment) => {
+        const ending = statedEnding(agentResultText(comment.body));
+        return {
+          body: comment.body,
+          status: ending?.status,
+          reason: ending?.reason || "",
+        };
+      })
+      .find(({ status }) => status);
     if (["blocked", "in_review"].includes(ended?.status)) {
-      const dispositionRecorded = await reportRunResult(full, ended.body, ended.status, { wakeReason });
+      const dispositionRecorded = await reportRunResult(full, ended.body, ended.status, {
+        wakeReason,
+        ...(ended.status === "blocked"
+          ? { unblockAction: ended.reason || "Inspect the recorded blocker in the prior run comment before resuming." }
+          : {}),
+      });
       return { issue: full, prompt: null, dispositionRecorded, wakeReason };
     }
     // Close-only request with no receipt from this agent since checkout. Never re-run or
@@ -1685,6 +1741,65 @@ function isPidAlive(pid) {
   } catch (err) {
     return err?.code === "EPERM";
   }
+}
+
+export const DEFAULT_ACTIVE_RUNS_ROOT =
+  process.env.PAPERCLIP_ACTIVE_RUNS_DIR?.trim() ||
+  (IS_WINDOWS
+    ? "C:\\Users\\joshs\\.paperclip\\adapters\\.active-runs"
+    : path.join(homedir(), ".paperclip", "adapters", ".active-runs"));
+const ACTIVE_RUN_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+export function registerActiveRun({
+  issue = null,
+  activeRunsRoot = DEFAULT_ACTIVE_RUNS_ROOT,
+  env = process.env,
+  pid = process.pid,
+} = {}) {
+  const runId = String(env?.PAPERCLIP_RUN_ID || "").trim();
+  const agentId = String(env?.PAPERCLIP_AGENT_ID || "").trim();
+  if (!ACTIVE_RUN_UUID_RE.test(runId) || !ACTIVE_RUN_UUID_RE.test(agentId)) {
+    return { filePath: "", cleanup() {} };
+  }
+  let filePath = "";
+  try {
+    const dir = path.join(activeRunsRoot, agentId);
+    mkdirSync(dir, { recursive: true });
+    filePath = path.join(dir, `${runId}.json`);
+    writeFileSync(
+      filePath,
+      JSON.stringify({
+        runId,
+        agentId,
+        issueId: issue?.id || null,
+        issueIdentifier: issue?.identifier || null,
+        pid,
+        startedAt: new Date().toISOString(),
+      }),
+      "utf8",
+    );
+  } catch {
+    filePath = "";
+  }
+  return {
+    filePath,
+    cleanup() {
+      try {
+        if (filePath && existsSync(filePath)) unlinkSync(filePath);
+      } catch {
+        // Ignore active-run unlink errors so adapter exit is never disrupted.
+      }
+      try {
+        cleanupStaleActiveRuns(activeRunsRoot);
+      } catch {
+        // Ignore stale-run sweep errors.
+      }
+    },
+  };
+}
+
+export function isBlockedRunReport(text) {
+  return statedEnding(text)?.status === "blocked";
 }
 
 export function cleanupStaleActiveRuns(activeRunsDir, maxAgeMs = 30 * 60 * 1000) {
@@ -2071,10 +2186,14 @@ export async function reportRunResult(issue, summary, disposition, options = {})
 
   const cleaned = agentResultText(summary);
   const diagnosticOnly = isAckOnlyIssue(issue) || isAckOnlyIssue(current.body) || isNonFinalResult(cleaned ?? "");
-  // "Status: blocked" from these adapters is an ending, not just a comment. Codex already passes it as one.
+  // "Status: blocked" / "Outcome: BLOCKED" from these adapters is an ending, not just a comment.
+  // ACK-only issues stay comment-only regardless of stated status lines.
   const stated = statedEnding(cleaned);
-  if (options.needsStatedDone && disposition === "done" && stated?.status === "blocked" &&
-      !isAckOnlyIssue(issue) && !isAckOnlyIssue(current.body)) disposition = "blocked";
+  if (options.needsStatedDone && (isAckOnlyIssue(issue) || isAckOnlyIssue(current.body))) {
+    if (disposition === "blocked" || disposition === "in_review") disposition = "done";
+  } else if (options.needsStatedDone && disposition === "done" && stated?.status === "blocked") {
+    disposition = "blocked";
+  }
   const fullText = cleaned === null ? "[paperclip-wrapper] Run output redacted by the secret/PHI guard." : withoutCompletionProof(cleaned);
   const emptyReply = cleaned !== null && !completionProof(cleaned) && EMPTY_REPLY.test(fullText.replace(/[\u200b-\u200f\u2060\ufeff]/g, ""));
   let attached;
@@ -2241,7 +2360,11 @@ export async function reportRunResult(issue, summary, disposition, options = {})
     const moveToReview = async (reviewComment) => (await stillOwns())
       ? patchStatus(await withQuestion({ status: "in_review", comment: reviewComment })) : { ok: false, status: 409 };
     if (pendingReview || disposition === "in_review") {
-      const result = await moveToReview(comment);
+      const reviewNote = "[paperclip-wrapper] Waiting for review.";
+      const reviewComment = !pendingReview && options.needsStatedDone
+        ? `${await fit(COMMENT_LIMIT - reviewNote.length - 2)}\n\n${reviewNote}`.trim()
+        : comment;
+      const result = await moveToReview(reviewComment);
       if (isInvalidDisposition(result)) return blockForReviewer();
       if (result.ok && pendingReview) {
         await triggerPendingApprovalAlert();
