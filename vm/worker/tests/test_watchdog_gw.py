@@ -194,6 +194,57 @@ class ConnectHandshake(unittest.TestCase):
     def test_red_never_leaks_the_token(self):
         g, _ = self.make()
         self.assertEqual(g.red('error with the-token inside'), 'error with <tok> inside')
+        g.token = 'a+b/c=d'
+        self.assertEqual(g.red('url ?token=a%2Bb%2Fc%3Dd and a%2bb%2fc%3dd and a+b/c=d'), 'url ?token=<tok> and <tok> and <tok>')
+
+    def test_recv_rejects_oversized_frame_and_fragmented_message(self):
+        g, server = self.make()
+        # Single frame header claiming > 16 MiB without sending payload bytes.
+        huge_header = bytes([0x81, 127]) + struct.pack('>Q', gw.MAX_WS_MESSAGE_BYTES + 1)
+        server.sendall(huge_header)
+        with self.assertRaisesRegex(ValueError, 'frame too large'):
+            g.recv(time.monotonic() + 2)
+
+        g2, server2 = self.make()
+        half = gw.MAX_WS_MESSAGE_BYTES // 2 + 1
+        frag_head = bytes([0x01, 127]) + struct.pack('>Q', half)
+        cont_head = bytes([0x80, 127]) + struct.pack('>Q', half)
+        # Send fragments in a thread so socketpair buffer never blocks.
+        import threading
+        def blast():
+            try:
+                server2.sendall(frag_head + (b'a' * half))
+                server2.sendall(cont_head + (b'b' * half))
+            except OSError:
+                pass
+        t = threading.Thread(target=blast, daemon=True)
+        t.start()
+        with self.assertRaisesRegex(ValueError, 'message too large'):
+            g2.recv(time.monotonic() + 10)
+        t.join(2)
+
+    def test_ws_connect_respects_shared_deadline(self):
+        from unittest import mock
+        with mock.patch.object(gw, 'upstream_cookie') as mock_cookie:
+            with self.assertRaises(TimeoutError):
+                gw.ws_connect('example.com', 'tok', 'a2V5', deadline=time.monotonic() - 1)
+            mock_cookie.assert_not_called()
+
+    def test_confirm_no_model_keys_logs_error_and_respects_expired_deadline(self):
+        import http.cookies
+        import io
+        from unittest import mock
+        parsed = http.cookies.SimpleCookie('s=1')
+        err = io.StringIO()
+        with mock.patch.object(gw, 'tls_connect', side_effect=OSError('host-secret')), mock.patch.object(sys, 'stderr', err):
+            res = gw._confirm_no_model_keys('example.com', 's=1', parsed, deadline=time.monotonic() + 5)
+        self.assertEqual(res, 's=1')
+        self.assertIn('OSError', err.getvalue())
+        self.assertNotIn('host-secret', err.getvalue())
+        self.assertNotIn('example.com', err.getvalue())
+        with mock.patch.object(gw, 'tls_connect', side_effect=TimeoutError('slow')):
+            with self.assertRaises(TimeoutError):
+                gw._confirm_no_model_keys('example.com', 's=1', parsed, deadline=time.monotonic() - 1)
 
     def test_deadline_expiry_raises(self):
         g, _ = self.make()

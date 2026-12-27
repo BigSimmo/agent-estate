@@ -1,8 +1,11 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
+import { audit, parseToml, parseYaml } from "./mcp-config-audit.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const script = join(here, "mcp-config-audit.mjs");
@@ -97,3 +100,85 @@ for (const f of ["malformed.toml", "malformed.yaml", "malformed.json", "does-not
     assert.match(r.stderr, /mcp-config-audit:/);
   });
 }
+
+test("stdio portal wrappers, exact host equality, mail hints, tool lists, and Bearer redaction", () => {
+  const dir = mkdtempSync(join(tmpdir(), "mcp-audit-"));
+  try {
+    const cfgPath = join(dir, "audit.json");
+    const cfg = {
+      mcpServers: {
+        wrapper: {
+          command: "npx",
+          args: ["mcp-remote", "https://mcp-portal.joshsimpson.me/mcp", "--header", "Authorization: Bearer tok123"],
+          enabledTools: ["wa_health_search"],
+        },
+        excluded: {
+          url: "https://mcp-portal.joshsimpson.me/mcp",
+          enabledTools: ["outlook_list", "search_docs"],
+          excludedTools: ["outlook_list"],
+        },
+        partialExclude: {
+          url: "https://mcp-portal.joshsimpson.me/mcp",
+          enabledTools: ["mail_outlook_list", "mail_send"],
+          excludedTools: ["mail_send"],
+        },
+        spoofedHost: { url: "https://evil-josh-mcp-gateway.example/mcp" },
+        "josh-mcp-gateway": { url: "https://evil.example/mcp" },
+        "fake-josh-mcp-gateway": { command: "npx", args: ["local-server", "X-API-Key: shortsecret"] },
+        "wa-health-portal": { url: "https://mcp-portal.joshsimpson.me/mcp" },
+      },
+    };
+    writeFileSync(cfgPath, JSON.stringify(cfg));
+    const r = spawnSync(process.execPath, [script, "--config", cfgPath], { encoding: "utf8" });
+    assert.equal(r.status, 3);
+    assert.ok(!r.stdout.includes("tok123"));
+    assert.ok(!r.stdout.includes("shortsecret"));
+    const rep = JSON.parse(r.stdout.split("\n").filter((l) => !l.startsWith("[PROOF]")).join("\n"));
+    const s = byName(rep);
+    assert.equal(s.wrapper.class, "portal");
+    assert.equal(s.wrapper.transport, "stdio");
+    assert.deepEqual(s.wrapper.args, ["mcp-remote", "https://mcp-portal.joshsimpson.me/mcp", "--header", "Authorization: Bearer [REDACTED]"]);
+    assert.equal(s.spoofedHost.class, "other");
+    assert.equal(s["josh-mcp-gateway"].class, "other");
+    assert.equal(s["fake-josh-mcp-gateway"].class, "local");
+    assert.deepEqual(s["fake-josh-mcp-gateway"].args, ["local-server", "X-API-Key: [REDACTED]"]);
+    assert.deepEqual(rep.flags.map((f) => f.server).sort(), ["partialExclude", "wa-health-portal", "wrapper"]);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("TOML array-of-tables and YAML block scalars parse cleanly", () => {
+  const toml = `
+[[items]]
+name = "one"
+[items.meta]
+ok = true
+[[items]]
+name = "two"
+
+[mcp_servers.portal]
+url = "https://mcp-portal.joshsimpson.me/mcp"
+`;
+  const parsedToml = parseToml(toml);
+  assert.equal(parsedToml.items.length, 2);
+  assert.equal(parsedToml.items[0].meta.ok, true);
+  assert.equal(audit("codex.toml", toml, "codex").counts.portal, 1);
+
+  const yaml = `
+notes: |
+  line one # keep hash
+  line two
+summary: >-
+  folded
+  text
+mcp_servers:
+  remote:
+    url: https://mcp.joshsimpson.me/mcp
+`;
+  const parsedYaml = parseYaml(yaml);
+  assert.equal(parsedYaml.notes, "line one # keep hash\nline two\n");
+  assert.equal(parsedYaml.summary, "folded text");
+  assert.equal(audit("hermes.yaml", yaml, "hermes").counts.gateway, 1);
+  assert.throws(() => parseYaml("bad: &anchor value\n"), /unsupported YAML construct/);
+});

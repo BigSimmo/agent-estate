@@ -222,13 +222,83 @@ test('a damaged state file stops the job instead of starting the day again', asy
   await assert.rejects(b.pass(15000));
 });
 
+test('a zero balance pauses agents and alerts even when daily delta is below pauseAt', async () => {
+  const b = bench();
+  await b.pass(500);
+  const out = await b.pass(0);
+  assert.equal(out.alert, 'sent');
+  assert.match(b.issue.title, /balance reached 0/);
+  assert.deepEqual(b.writes, ['agents/id-codex/pause', 'agents/id-openclaw-cloud/pause', 'companies/c/issues']);
+  // Still 0 the next day: keep paused instead of resuming.
+  await b.pass(0, NEXT_DAY);
+  assert.equal(b.agent('codex').status, 'paused');
+  assert.equal(b.writes.some((w) => w.endsWith('/resume')), false);
+});
+
+test('200+ historical heartbeat runs never fail closed, while paginated scheduled_retry still blocks pause', async () => {
+  const history = Array.from({ length: 200 }, (_, i) => ({ id: `r-${i}`, agentId: 'id-codex', status: 'succeeded' }));
+  // Server ignores offset and repeats page 1: must NOT fail closed as runs_unreadable.
+  const b1 = bench({ recent: history });
+  await b1.pass(15000);
+  const out1 = await b1.pass(13800);
+  assert.equal(b1.agent('codex').status, 'paused');
+  assert.equal(out1.actions.some((a) => a.action === 'runs_unreadable'), false);
+
+  // Server paginates offset=200 and exposes a scheduled_retry on page 2: must wait.
+  const stateFile = join(mkdtempSync(join(tmpdir(), 'credit-')), 'state.json');
+  const calls = [];
+  const fetcher = async (url) => {
+    const p = url.split('3101')[1];
+    calls.push(p);
+    const reply = (json) => ({ ok: true, status: 200, json: async () => json });
+    if (p.endsWith('/agents')) return reply([{ id: 'id-codex', name: 'codex', status: 'idle', pausedAt: null }]);
+    if (p.includes('/live-runs')) return reply([]);
+    if (p.includes('/heartbeat-runs')) {
+      return reply(p.includes('offset=200') ? [{ id: 'r-200', agentId: 'id-codex', status: 'scheduled_retry' }] : history);
+    }
+    throw new Error(`unexpected call ${p}`);
+  };
+  await runOnce({ env, fetcher, nowMs: MIDDAY, stateFile, estop: () => ({ active: false }), balance: () => 15000 });
+  const out2 = await runOnce({ env, fetcher, nowMs: MIDDAY, stateFile, estop: () => ({ active: false }), balance: () => 13800 });
+  assert.deepEqual(out2.actions, [{ agent: 'codex', action: 'waiting_for_its_job' }]);
+  assert.ok(calls.some((c) => c.includes('offset=200')));
+});
+
 test('the balance reader takes one credit balance and refuses anything else', () => {
   const file = fileURLToPath(new URL('../worker/adapters/openclaw-credit-balance.py', import.meta.url));
-  const read = (payload) => execFileSync('python', ['-c', `import importlib.util as u, json, sys
+  const py = process.platform === 'win32' ? 'python' : 'python3';
+  const read = (payload) => execFileSync(py, ['-c', `import importlib.util as u, json, sys
 s = u.spec_from_file_location("r", sys.argv[1]); m = u.module_from_spec(s); s.loader.exec_module(m)
 try: print(m.credits_from(json.loads(sys.argv[2])))
 except ValueError: print("refused")`, file, JSON.stringify(payload)], { encoding: 'utf8' }).trim();
   const row = (amount, unit = 'credits') => ({ type: 'balance', unit, amount });
   assert.equal(read({ providers: [{ billing: [row(15374.84)] }] }), '15374.84');
   for (const billing of [[], [row(1), row(2)], [row('5')], [row(5, 'usd')], [row(true)]]) assert.equal(read({ providers: [{ billing }] }), 'refused');
+
+  // Validates sys.argv[1] and writes through a PID-suffixed .tmp path.
+  const checkCli = execFileSync(py, ['-c', `import importlib.util as u, json, os, pathlib, sys, tempfile
+script = sys.argv[1]
+s = u.spec_from_file_location("r", script); m = u.module_from_spec(s); s.loader.exec_module(m)
+with tempfile.TemporaryDirectory() as d:
+    target = pathlib.Path(d) / "balance.json"
+    sys.argv = [script]
+    assert m.main() == 2
+    sys.argv = [script, "   "]
+    assert m.main() == 2
+    seen = []
+    real_replace = os.replace
+    def spy(src, dst):
+        seen.append(str(src))
+        return real_replace(src, dst)
+    m.read = lambda: {"credits": 12.5}
+    os.replace = spy
+    try:
+        sys.argv = [script, str(target)]
+        assert m.main() == 0
+    finally:
+        os.replace = real_replace
+    assert len(seen) == 1 and seen[0].endswith(f".{os.getpid()}.tmp")
+    assert json.loads(target.read_text(encoding="utf-8"))["credits"] == 12.5
+print("CLI_OK")`, file], { encoding: 'utf8' }).trim();
+  assert.equal(checkCli, 'CLI_OK');
 });

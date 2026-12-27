@@ -5,9 +5,13 @@ import os from "node:os";
 import path from "node:path";
 import {
   assessPendingProgress,
+  buildFollowUpArgs,
   classifyRewait,
   clearPendingRun,
   evaluateOpenClawOutput,
+  isDefiniteNotSent,
+  MISSING_TOKEN_MIN_MS,
+  redactGatewayError,
   resolveEarlyStop,
   planEarlyStop,
   isEarlyStop,
@@ -313,4 +317,63 @@ test("continuation across wakes: stop, continue once, next wake's stop escalates
 test("the continuation cap mirrors the sweeper's DEFAULT_MAX_CONTINUATIONS_PER_ISSUE", async () => {
   const { DEFAULT_MAX_CONTINUATIONS_PER_ISSUE } = await import("../../vm/services/paperclip-sweeper.mjs");
   assert.equal(PC_CAP, DEFAULT_MAX_CONTINUATIONS_PER_ISSUE);
+});
+
+test("missing-token waits reconcile after repeated inactive misses and reset when token returns or run is active", () => {
+  const t0 = Date.parse("2026-12-27T00:00:00Z");
+  let rec = { token: "t" };
+  // Active run does not increment missing cycles.
+  let r = assessPendingProgress(rec, { pending: true, tokenMissing: true, hasActiveRun: true }, t0);
+  assert.equal(r.tokenLost, false);
+  assert.equal(r.fields.missingTokenCycles, undefined);
+  // First inactive miss records cycle 1.
+  r = assessPendingProgress(rec, { pending: true, tokenMissing: true, hasActiveRun: false }, t0);
+  assert.equal(r.tokenLost, false);
+  assert.equal(r.fields.missingTokenCycles, 1);
+  assert.equal(r.fields.missingTokenSince, t0);
+  rec = { ...rec, ...r.fields };
+  // Too soon on second miss: still waits.
+  r = assessPendingProgress(rec, { pending: true, tokenMissing: true, hasActiveRun: false }, t0 + 60_000);
+  assert.equal(r.tokenLost, false);
+  // Second inactive miss past minimum window triggers reconciliation.
+  r = assessPendingProgress(rec, { pending: true, tokenMissing: true, hasActiveRun: false }, t0 + MISSING_TOKEN_MIN_MS);
+  assert.equal(r.tokenLost, true);
+  assert.equal(r.fields.missingTokenCycles, 2);
+  // Token reappearing resets missing cycles.
+  r = assessPendingProgress({ ...rec, ...r.fields }, { pending: true, lastSig: "abc" }, t0 + MISSING_TOKEN_MIN_MS + 1000);
+  assert.equal(r.tokenLost, false);
+  assert.equal(r.fields.missingTokenCycles, 0);
+  assert.equal(r.fields.missingTokenSince, null);
+});
+
+test("isDefiniteNotSent, redactGatewayError, and buildFollowUpArgs behave safely", () => {
+  assert.equal(isDefiniteNotSent({ timedOut: false }, { ok: false, notSent: true }, "tok1"), true);
+  assert.equal(isDefiniteNotSent({ timedOut: true }, { ok: false, notSent: true }, "tok1"), false);
+  assert.equal(isDefiniteNotSent({ timedOut: false }, { ok: false, notSent: true, pending: true }, "tok1"), false);
+  assert.equal(isDefiniteNotSent({ timedOut: false }, { ok: false, notSent: true, gatewayError: true }, "tok1"), false);
+  assert.equal(isDefiniteNotSent({ timedOut: false }, { ok: false, notSent: true, runToken: "other" }, "tok1"), false);
+  assert.equal(isDefiniteNotSent({ timedOut: false }, { ok: false }, "tok1"), false);
+
+  assert.equal(redactGatewayError("insufficient_balance: add credits"), "insufficient_balance: add credits");
+  assert.match(redactGatewayError("bad key sk-1234567890abcdefghijklmnop"), /^\[redacted by safety guard \(/);
+  assert.equal(redactGatewayError("   "), "");
+
+  // Index-based replacement must not touch forwardedArgs even when values collide with prompt/token/session.
+  const sendArgs = [
+    "-B", "openclaw-dpapi-task.py", "send", "same-token",
+    "--from", "paperclip-cloud", "--session", "same-token", "--wait", "780", "--token", "same-token",
+    "--extra", "same-token", "--session", "forwarded-session",
+  ];
+  const fixedEnd = sendArgs.length - 4;
+  const contArgs = buildFollowUpArgs(
+    sendArgs,
+    2,
+    { text: "follow-up", usedSlug: "new-slug", waitSeconds: 300, contToken: "new-token" },
+    fixedEnd,
+  );
+  assert.deepEqual(contArgs, [
+    "-B", "openclaw-dpapi-task.py", "send", "follow-up",
+    "--from", "paperclip-cloud", "--session", "new-slug", "--wait", "300", "--token", "new-token",
+    "--extra", "same-token", "--session", "forwarded-session",
+  ]);
 });

@@ -2,6 +2,7 @@
 """OpenClaw task/history helper using the paired DPAPI operator identity (watchdog_gw)."""
 
 import hashlib
+import inspect
 import json
 import os
 import pathlib
@@ -251,16 +252,35 @@ def safe_close(gw):
             pass
 
 
-def connect_with_retry(attempts=3, connect_timeout_s=25.0, backoff_s=1.5):
+def open_gw(deadline=None):
+    if deadline is not None:
+        try:
+            sig = inspect.signature(watchdog_gw.GW)
+        except (TypeError, ValueError):
+            sig = None
+        if sig is not None and ("deadline" in sig.parameters or any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+        )):
+            return watchdog_gw.GW(deadline=deadline)
+    return watchdog_gw.GW()
+
+
+def connect_with_retry(attempts=3, connect_timeout_s=25.0, backoff_s=1.5, deadline=None):
     """Connect to the OpenClaw gateway via DPAPI identity with bounded retry and clean socket close."""
     last_err = "unknown connect error"
     last_redact = None
     for attempt in range(1, max(1, attempts) + 1):
+        if deadline is not None and deadline - time.monotonic() <= 0:
+            last_err = "TimeoutError: connect deadline expired"
+            break
         g = None
         try:
-            g = watchdog_gw.GW()
+            step_deadline = time.monotonic() + connect_timeout_s
+            if deadline is not None:
+                step_deadline = min(deadline, step_deadline)
+            g = open_gw(deadline=step_deadline)
             last_redact = g.red
-            conn = g.connect(time.monotonic() + connect_timeout_s)
+            conn = g.connect(step_deadline)
             if isinstance(conn, dict) and conn.get("ok"):
                 return g, conn, last_redact
             last_err = f"connect failed: {conn}"
@@ -268,16 +288,29 @@ def connect_with_retry(attempts=3, connect_timeout_s=25.0, backoff_s=1.5):
             last_err = f"{type(exc).__name__}: {exc}"
         safe_close(g)
         if attempt < attempts:
-            time.sleep(backoff_s * attempt)
+            wait = backoff_s * attempt
+            if deadline is not None:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                wait = min(wait, remaining)
+            if wait > 0:
+                time.sleep(wait)
     return None, {"ok": False, "error": last_err}, last_redact
 
 
-def call_read_with_retry(state, method, params, timeout_s=25.0, attempts=2):
+def call_read_with_retry(state, method, params, timeout_s=25.0, attempts=2, deadline=None, reconnect_attempts=2):
     """Run an idempotent read RPC, reconnecting cleanly on transient socket/timeout failure."""
     last_err = None
     for attempt in range(1, max(1, attempts) + 1):
+        if deadline is not None and deadline - time.monotonic() <= 0:
+            last_err = last_err or "TimeoutError: read deadline expired"
+            break
         try:
-            resp = state["g"].call(method, params, time.monotonic() + timeout_s)
+            call_deadline = time.monotonic() + timeout_s
+            if deadline is not None:
+                call_deadline = min(deadline, call_deadline)
+            resp = state["g"].call(method, params, call_deadline)
             if isinstance(resp, dict) and resp.get("ok"):
                 return resp
             last_err = resp
@@ -287,8 +320,22 @@ def call_read_with_retry(state, method, params, timeout_s=25.0, attempts=2):
             safe_close(state["g"])
             state["g"] = None
             state["version"] = {}  # it may have dropped because it is being updated
-            time.sleep(1.5)
-            g, conn, redact = connect_with_retry(attempts=2, connect_timeout_s=25.0, backoff_s=1.5)
+            if deadline is not None:
+                remaining = deadline - time.monotonic()
+                if remaining <= 2.0:
+                    break
+                sleep_s = min(1.5, max(0.0, remaining - 2.0))
+                if sleep_s > 0:
+                    time.sleep(sleep_s)
+                g, conn, redact = connect_with_retry(
+                    attempts=reconnect_attempts,
+                    connect_timeout_s=min(25.0, max(0.5, deadline - time.monotonic())),
+                    backoff_s=1.0,
+                    deadline=deadline,
+                )
+            else:
+                time.sleep(1.5)
+                g, conn, redact = connect_with_retry(attempts=reconnect_attempts, connect_timeout_s=25.0, backoff_s=1.5)
             if redact is not None:
                 state["redact"] = redact
             if g is None:
@@ -304,9 +351,12 @@ def call_read_with_retry(state, method, params, timeout_s=25.0, attempts=2):
 REQUIRED_GUARDS = ("josh-estop-guard", "vital-path-guard", "shared-guard")
 
 
-def guard_check(state):
+def guard_check(state, deadline=None):
     """Return {"guardsOk", "guardsMissing"}; guardsOk is None when the gateway gave no usable plugin list."""
-    resp = call_read_with_retry(state, "plugins.list", {}, timeout_s=5.0, attempts=2)
+    resp = call_read_with_retry(
+        state, "plugins.list", {},
+        timeout_s=5.0, attempts=2, deadline=deadline, reconnect_attempts=1,
+    )
     payload = resp.get("payload") if isinstance(resp, dict) and resp.get("ok") else None
     plugins = payload.get("plugins") if isinstance(payload, dict) else None
     if not isinstance(plugins, list):
@@ -449,6 +499,18 @@ def scoped_history(resp, session_key):
     return None
 
 
+MAX_REPLY_BYTES = 120_000
+
+
+def cap_reply_utf8(text, max_bytes=MAX_REPLY_BYTES):
+    """Cap reply text by UTF-8 byte length on a character boundary without splitting code points."""
+    raw = str(text or "")
+    encoded = raw.encode("utf-8")
+    if len(encoded) <= max_bytes:
+        return raw, False
+    return encoded[:max_bytes].decode("utf-8", errors="ignore"), True
+
+
 def poll_for_final(state, session_key, select_new, wait_s, token, history_limit=50, started_at=None):
     """Poll the run's chat history for a confirmed reply or a stable reply on older gateways.
 
@@ -572,35 +634,43 @@ def poll_for_final(state, session_key, select_new, wait_s, token, history_limit=
             stable_since = now
         if confirmed or now - stable_since >= 12.0:
             reply_status = classify_reply_status(reply_text, stop_reason=stop, msg=last_msg)
-            emit(
-                {
-                    "ok": True,
-                    "sessionKey": session_key,
-                    "runToken": token,
-                    "model": last_msg.get("model"),
-                    "status": reply_status,
-                    "stopReason": "error" if last_msg.get("error") or last_msg.get("errorMessage") else stop,
-                    "reply": reply_text[:8000],
-                },
-                0,
-                state["redact"],
-            )
+            reply_capped, reply_truncated = cap_reply_utf8(reply_text)
+            payload = {
+                "ok": True,
+                "sessionKey": session_key,
+                "runToken": token,
+                "model": last_msg.get("model"),
+                "status": reply_status,
+                "stopReason": "error" if last_msg.get("error") or last_msg.get("errorMessage") else stop,
+                "reply": reply_capped,
+            }
+            if reply_truncated:
+                payload["truncated"] = True
+            emit(payload, 0, state["redact"])
 
+    extra = {}
     if started_at:
         # Re-attach only: before reporting "still running", make sure the run can still finish.
         last = None
         poll = call_read_with_retry(state, "chat.history", params, timeout_s=25.0, attempts=2)
-        if scoped_history(poll, session_key) is not None:
+        history = scoped_history(poll, session_key)
+        history_ok = history is not None
+        if history_ok:
+            session_info = history.get("sessionInfo")
+            session_active = isinstance(session_info, dict) and session_info.get("hasActiveRun") is True
             last = select_new(unwrap_messages(poll))
+            if last is None:
+                extra = {"tokenMissing": True, "hasActiveRun": session_active}
             # Never reuse a stale progress signature after losing the token.
             last_window = last or []
         # Only judge the run from a successful, fresh read; on a failed read stay pending.
-        reason = run_looks_dead(state, last, started_at) if last is not None else None
+        # Run run_looks_dead() even when select_new() returns None so a restart or stale run is detected.
+        reason = run_looks_dead(state, last, started_at) if history_ok else None
         if reason:
             emit({"ok": False, "lost": True, "reason": reason, "sessionKey": session_key, "runToken": token,
                   "error": f"run can no longer finish ({reason})"}, 1, state["redact"])
     emit({"ok": False, "pending": True, "sessionKey": session_key, "runToken": token,
-          "error": f"no final reply within {wait_s}s", **progress_marker(last_window)}, 1, state["redact"])
+          "error": f"no final reply within {wait_s}s", **progress_marker(last_window), **extra}, 1, state["redact"])
 
 
 YIELDED_RE = re.compile(r'"status"\s*:\s*"yielded"', re.IGNORECASE)
@@ -738,20 +808,33 @@ def main():
     state = {"g": None, "redact": None, "token": None, "version": {}}
     send_succeeded = False
     try:
-        g, conn, redact = connect_with_retry(attempts=3, connect_timeout_s=25.0, backoff_s=1.5)
+        guard_deadline = time.monotonic() + 34.0 if mode == "guards" else None
+        if mode == "guards":
+            g, conn, redact = connect_with_retry(attempts=1, connect_timeout_s=25.0, backoff_s=0.0, deadline=guard_deadline)
+        else:
+            g, conn, redact = connect_with_retry(attempts=3, connect_timeout_s=25.0, backoff_s=1.5)
         state["g"] = g
         state["redact"] = redact
         state["boot_at"] = hello_boot_at(conn)
         state["version"] = hello_version(conn)
         if g is None:
-            emit({"ok": False, "sessionKey": session_key, "error": f"gateway connect failed: {conn.get('error')}"}, 1, state["redact"])
+            emit(
+                {
+                    "ok": False,
+                    "sessionKey": session_key,
+                    **({"notSent": True} if mode == "send" else {}),
+                    "error": f"gateway connect failed: {conn.get('error')}",
+                },
+                1,
+                state["redact"],
+            )
         hello = conn.get("payload")
         features = hello.get("features") if isinstance(hello, dict) else None
         methods = features.get("methods") if isinstance(features, dict) else None
         state["agent_wait"] = isinstance(methods, list) and "agent.wait" in methods
 
         if mode == "guards":
-            check = guard_check(state)
+            check = guard_check(state, deadline=guard_deadline)
             ok = check["guardsOk"] is True
             emit({"ok": ok, **check, **state["version"], **({} if ok else {"error": guard_error(check)})}, 0 if ok else 1, state["redact"])
 
@@ -791,7 +874,7 @@ def main():
 
         task_text = args[1] if len(args) > 1 else ""
         if not task_text or task_text.startswith("--"):
-            emit({"ok": False, "sessionKey": session_key, "error": "no task text"}, 1, state["redact"])
+            emit({"ok": False, "sessionKey": session_key, "notSent": True, "error": "no task text"}, 1, state["redact"])
 
         wait_s = max(10, min(parse_int(get_opt(args, "--wait", "180"), 180), 780))
         token = safe_name(get_opt(args, "--token", "")) or uuid.uuid4().hex[:16]
@@ -806,9 +889,9 @@ def main():
             if not isinstance(hist_before, dict) or not hist_before.get("ok"):
                 if is_archived_error(hist_before):
                     continue
-                emit({"ok": False, "sessionKey": session_key, "error": f"baseline history failed: {hist_before}"}, 1, state["redact"])
+                emit({"ok": False, "sessionKey": session_key, "notSent": True, "error": f"baseline history failed: {hist_before}"}, 1, state["redact"])
             if scoped_history(hist_before, session_key) is None:
-                emit({"ok": False, "sessionKey": session_key, "error": "baseline history did not match the requested session"}, 1, state["redact"])
+                emit({"ok": False, "sessionKey": session_key, "notSent": True, "error": "baseline history did not match the requested session"}, 1, state["redact"])
             before_msgs = [m for m in unwrap_messages(hist_before) if isinstance(m, dict)]
             if any(owns_run_message(msg, token) for msg in before_msgs):
                 # A caller retry may arrive after the original turn was admitted or archived.
@@ -842,7 +925,7 @@ def main():
                 continue
             emit({"ok": False, "sessionKey": session_key, "error": f"send failed: {send_res}"}, 1, state["redact"])
         else:
-            emit({"ok": False, "sessionKey": session_key, "archived": True,
+            emit({"ok": False, "sessionKey": session_key, "archived": True, "notSent": True,
                   "error": f"every follow-on chat for {session_slug} is archived"}, 1, state["redact"])
         state["token"] = token
 

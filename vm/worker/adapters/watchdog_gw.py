@@ -34,12 +34,22 @@ RPC_TIMEOUT = 20
 HANDSHAKE_TIMEOUT = 25
 CONNECT_TIMEOUT = 10
 LIMIT = 16384
+MAX_WS_MESSAGE_BYTES = 16 * 1024 * 1024
 CLIENT = {'id': 'cli', 'version': '1.0.0', 'platform': 'linux', 'mode': 'cli', 'displayName': 'Paperclip Cloud Worker'}
 
 DEFAULT_TOKEN_FILE = '/run/paperclip-secrets/openclaw-cloud.token'
 DEFAULT_KEY_FILE = '/run/paperclip-secrets/openclaw-device.key'
 DEFAULT_CONFIG_FILE = '/etc/paperclip/openclaw-cloud.json'
 _HOST_RE = re.compile(r'[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?')
+
+
+def _remaining_timeout(deadline, cap):
+    if deadline is None:
+        return cap
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise TimeoutError('gateway connect deadline expired')
+    return min(cap, remaining)
 
 
 class UpstreamRefused(ValueError):
@@ -136,23 +146,26 @@ def accept_for(key):
     return base64.b64encode(hashlib.sha1((key + GUID).encode('ascii')).digest()).decode('ascii')
 
 
-def tls_connect(host, timeout=CONNECT_TIMEOUT):
-    raw = socket.create_connection((host, 443), timeout=timeout)
+def tls_connect(host, timeout=CONNECT_TIMEOUT, deadline=None):
+    t = _remaining_timeout(deadline, timeout)
+    raw = socket.create_connection((host, 443), timeout=t)
     try:
         raw.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         raw.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
-        raw.settimeout(timeout)
+        raw.settimeout(_remaining_timeout(deadline, timeout))
         return ssl.create_default_context().wrap_socket(raw, server_hostname=host)
     except BaseException:
         raw.close()
         raise
 
 
-def raw_head(sock, timeout=CONNECT_TIMEOUT):
+def raw_head(sock, timeout=CONNECT_TIMEOUT, deadline=None):
     data = b''
-    deadline = time.monotonic() + timeout
+    end = time.monotonic() + timeout
+    if deadline is not None:
+        end = min(end, deadline)
     while b'\r\n\r\n' not in data:
-        remaining = deadline - time.monotonic()
+        remaining = end - time.monotonic()
         if remaining <= 0:
             raise TimeoutError('header timeout')
         sock.settimeout(remaining)
@@ -167,8 +180,8 @@ def raw_head(sock, timeout=CONNECT_TIMEOUT):
     return lines[0], [tuple(x.strip() for x in line.split(':', 1)) for line in lines[1:] if ':' in line], tail
 
 
-def headers_read(sock, timeout=CONNECT_TIMEOUT):
-    first, pairs, tail = raw_head(sock, timeout)
+def headers_read(sock, timeout=CONNECT_TIMEOUT, deadline=None):
+    first, pairs, tail = raw_head(sock, timeout, deadline=deadline)
     fields = {}
     for name, value in pairs:
         name = name.lower()
@@ -188,13 +201,13 @@ def _cookie_from(first, fields):
     return status, parsed
 
 
-def upstream_cookie(host, token):
+def upstream_cookie(host, token, deadline=None):
     """Exchange the token for the gateway's session cookie (same exchange the PC relay performs)."""
-    sock = tls_connect(host)
+    sock = tls_connect(host, deadline=deadline)
     try:
-        sock.settimeout(HANDSHAKE_TIMEOUT)
+        sock.settimeout(_remaining_timeout(deadline, HANDSHAKE_TIMEOUT))
         sock.sendall(('GET /?token=' + quote(token, safe='') + ' HTTP/1.1\r\nHost: ' + host + '\r\nConnection: close\r\n\r\n').encode('ascii'))
-        first, fields, _ = raw_head(sock, timeout=HANDSHAKE_TIMEOUT)
+        first, fields, _ = raw_head(sock, timeout=HANDSHAKE_TIMEOUT, deadline=deadline)
     finally:
         sock.close()
     status, parsed = _cookie_from(first, fields)
@@ -203,21 +216,21 @@ def upstream_cookie(host, token):
     cookie = '; '.join(m.OutputString(attrs=[]) for m in parsed.values())
     if any(ord(ch) < 32 or ord(ch) >= 127 for ch in cookie):
         raise UpstreamRefused(status)
-    return _confirm_no_model_keys(host, cookie, parsed)
+    return _confirm_no_model_keys(host, cookie, parsed, deadline=deadline)
 
 
-def _confirm_no_model_keys(host, cookie, parsed):
+def _confirm_no_model_keys(host, cookie, parsed, deadline=None):
     """Submit the host's "Continue Without AI" form, as the PC relay does, so WebSocket upgrades succeed."""
     body = b'next=%2F'
     req = ('POST /confirm-no-model-keys HTTP/1.1\r\nHost: ' + host + '\r\nOrigin: https://' + host + '\r\nCookie: ' + cookie +
            '\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: ' + str(len(body)) +
            '\r\nConnection: close\r\n\r\n').encode('ascii') + body
     try:
-        sock = tls_connect(host)
+        sock = tls_connect(host, deadline=deadline)
         try:
-            sock.settimeout(HANDSHAKE_TIMEOUT)
+            sock.settimeout(_remaining_timeout(deadline, HANDSHAKE_TIMEOUT))
             sock.sendall(req)
-            _, fields, _ = raw_head(sock, timeout=HANDSHAKE_TIMEOUT)
+            _, fields, _ = raw_head(sock, timeout=HANDSHAKE_TIMEOUT, deadline=deadline)
         finally:
             sock.close()
         updated = False
@@ -229,21 +242,27 @@ def _confirm_no_model_keys(host, cookie, parsed):
             confirmed = '; '.join(m.OutputString(attrs=[]) for m in parsed.values())
             if confirmed and not any(ord(ch) < 32 or ord(ch) >= 127 for ch in confirmed):
                 return confirmed
-    except Exception:
-        pass
+    except TimeoutError:
+        if deadline is not None and time.monotonic() >= deadline:
+            raise
+        sys.stderr.write('[watchdog_gw] confirm-no-model-keys timed out\n')
+    except Exception as exc:
+        # Exception class only: never log host, cookie, or response text.
+        sys.stderr.write(f'[watchdog_gw] confirm-no-model-keys skipped ({type(exc).__name__})\n')
     return cookie
 
 
-def ws_connect(host, token, key_b64):
+def ws_connect(host, token, key_b64, deadline=None):
     """Open the gateway WebSocket; returns (socket, bytes already read after the 101 response)."""
     for attempt in range(2):
-        cookie = upstream_cookie(host, token)
-        sock = tls_connect(host)
+        _remaining_timeout(deadline, HANDSHAKE_TIMEOUT)
+        cookie = upstream_cookie(host, token, deadline=deadline)
+        sock = tls_connect(host, deadline=deadline)
         try:
-            sock.settimeout(HANDSHAKE_TIMEOUT)
+            sock.settimeout(_remaining_timeout(deadline, HANDSHAKE_TIMEOUT))
             sock.sendall(('GET / HTTP/1.1\r\nHost: ' + host + '\r\nOrigin: https://' + host + '\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n'
                           'Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: ' + key_b64 + '\r\nCookie: ' + cookie + '\r\n\r\n').encode('latin-1'))
-            first, h, tail = headers_read(sock, timeout=HANDSHAKE_TIMEOUT)
+            first, h, tail = headers_read(sock, timeout=HANDSHAKE_TIMEOUT, deadline=deadline)
             words = first.split(' ', 2)
             status = words[1] if len(words) > 1 else 'invalid'
             if status != '101':
@@ -266,16 +285,22 @@ def signing_payload(did, ts, token, nonce, scopes=None):
 
 
 class GW:
-    def __init__(self, create=False):
+    def __init__(self, create=False, deadline=None):
         self.token = read_token()
         host = read_host()
         self.key = load_key(create)
-        self.sock, tail = ws_connect(host, self.token, base64.b64encode(secrets.token_bytes(16)).decode())
+        self.sock, tail = ws_connect(host, self.token, base64.b64encode(secrets.token_bytes(16)).decode(), deadline=deadline)
         self.buf = bytearray(tail)
         self.n = 0
 
     def red(self, s):
-        return s.replace(self.token, '<tok>')
+        if not self.token:
+            return s
+        out = s.replace(self.token, '<tok>')
+        encoded = quote(self.token, safe='')
+        if encoded and encoded != self.token:
+            out = re.sub(re.escape(encoded), '<tok>', out, flags=re.IGNORECASE)
+        return out
 
     def _set_timeout(self, deadline):
         remaining = deadline - time.monotonic()
@@ -304,6 +329,8 @@ class GW:
                 ln = struct.unpack('>H', self._recvn(2, deadline))[0]
             elif ln == 127:
                 ln = struct.unpack('>Q', self._recvn(8, deadline))[0]
+            if ln > MAX_WS_MESSAGE_BYTES:
+                raise ValueError('websocket frame too large')
             data = self._recvn(ln, deadline)
             op = b1 & 15
             if op == 9:
@@ -313,6 +340,8 @@ class GW:
                 continue  # a Pong is a control frame, not part of the JSON reply
             if op == 8:
                 raise EOFError('closed ' + data[2:].decode('utf-8', 'replace'))
+            if len(msg) + len(data) > MAX_WS_MESSAGE_BYTES:
+                raise ValueError('websocket message too large')
             msg += data
             if b1 & 128:
                 return json.loads(msg)
