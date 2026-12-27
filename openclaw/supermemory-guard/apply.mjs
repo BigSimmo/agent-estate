@@ -14,11 +14,11 @@
 import { chmodSync, copyFileSync, existsSync, mkdirSync, readFileSync, realpathSync, renameSync, statSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { DEAD_URL } from './supermemory-guard.mjs';
+import { DEAD_URL, loadCheck } from './supermemory-guard.mjs';
 
 export const START = '/* >>> agent-estate memory guard >>> */';
 export const END = '/* <<< agent-estate memory guard <<< */';
-const GUARD_FILES = ['supermemory-guard.mjs', 'patient-filter.mjs', 'sensitive-patterns.json'];
+const GUARD_FILES = ['supermemory-guard.mjs', 'filter-switches.mjs', 'patient-filter.mjs', 'sensitive-patterns.json'];
 
 // parseConfig and buildCaptureHandler are function declarations in the bundle, so they can be replaced from inside the
 // same file before register() runs. A guard that cannot load throws, and the plugin does not load.
@@ -81,17 +81,29 @@ export function run(argv) {
   const guard = arg('--guard');
   const backup = arg('--backup');
   const config = arg('--config');
-  if (!['check', 'apply', 'remove'].includes(mode) || !plugin) throw new Error('Usage: apply.mjs check|apply|remove --plugin <dir> [--guard <dir>] [--config <openclaw.json>] [--backup <dir>]');
+  const allowUnfiltered = rest.includes('--allow-unfiltered');
+  if (!['check', 'apply', 'remove'].includes(mode) || !plugin) throw new Error('Usage: apply.mjs check|apply|remove --plugin <dir> [--guard <dir>] [--config <openclaw.json>] [--backup <dir>] [--allow-unfiltered]');
   const target = path.join(plugin, 'dist', 'index.js');
   const text = readFileSync(target, 'utf8');
   if (mode === 'remove') {
+    if (allowUnfiltered && !config) throw new Error('--config <openclaw.json> is required with --allow-unfiltered');
+    if (config && !allowUnfiltered && !isDead(config)) {
+      throw new Error(`The plugin baseUrl in --config is not ${DEAD_URL}, so removing the guard would send unfiltered. Nothing was changed.`);
+    }
+    const dead = config ? isDead(config) : undefined;
     if (!text.includes(START)) {
       switchOff(text, guard);
+      if (allowUnfiltered && dead === false) {
+        return [0, 'not installed; UNFILTERED: baseUrl in --config is not dead (this script never writes openclaw.json)'];
+      }
       return [0, guard ? 'not installed; the saving switch is off' : 'not installed; add --guard <dir> to turn the saving switch off too'];
     }
     const plain = strip(text);
     switchOff(text, guard);
     write(target, plain);
+    if (allowUnfiltered) {
+      return [0, `removed with --allow-unfiltered; ${dead ? `baseUrl (${DEAD_URL}) is still in --config — take it out via the gateway to finish an UNFILTERED undo` : 'UNFILTERED: baseUrl in --config is not dead'} (this script never writes openclaw.json)`];
+    }
     return [0, `removed; nothing at all will be sent until baseUrl (${DEAD_URL}) is also taken out of the OpenClaw config, which completes the undo`];
   }
   if (!guard || !path.isAbsolute(guard)) throw new Error('--guard must be an absolute path');
@@ -103,7 +115,9 @@ export function run(argv) {
   const wanted = strip(text) + block(guard);
   if (mode === 'check') {
     if (text !== wanted) return [1, 'NOT INSTALLED OR CHANGED'];
-    return dead ? [0, 'installed'] : [1, `NOT INSTALLED: ${unset}`];
+    if (!dead) return [1, `NOT INSTALLED: ${unset}`];
+    const check = loadCheck(guard);
+    return check.blocked ? [0, 'installed'] : [1, `NOT INSTALLED: ${check.reason}`];
   }
   if (!dead) throw new Error(`Set this first: ${unset}`);
   if (!backup) throw new Error('apply needs --backup');

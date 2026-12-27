@@ -110,7 +110,8 @@ const LABELLED_NUMBER_RE = /(?<![A-Za-z])(?:u?mrn|urn)s?(?:[\s:=#"',|*_[(-]|no\b
 // A Health WA mail address: the text came from, or is about, work mail.
 const WORK_ADDRESS_RE = /@(?:[\w-]+\.)*health\.wa\.gov\.au/i;
 // Tools that read Health WA mail or patient records: the local Outlook tools, the Josh Mail connector and search_everywhere (it returns mail snippets), by any prefix.
-const PATIENT_TOOL_RE = /outlook|patient|health[_-]?wa|wa[_-]?health|josh[ _-]?mail|(?:^|[^a-z])mail[_-]|documents_search|search[ _-]?everywhere/i;
+// mail_notifications only switches alerts, and the Hermes guard leaves it out too.
+const PATIENT_TOOL_RE = /^(?!(?:.*_)?mail_notifications$).*(?:outlook|patient|health[_-]?wa|wa[_-]?health|josh[ _-]?mail|(?:^|[^a-z])mail[_-]|documents_search|search[ _-]?everywhere)/i;
 
 const visible = (text) => text.replace(INVISIBLE_RE, '').normalize('NFKC');
 // The text as it reads once JSON held inside JSON, to any depth, is opened.
@@ -147,8 +148,9 @@ function mapped(value, change, texts, keys, depth = 0, label = '') {
 }
 
 /** True when `value` must not be sent, read any of three ways: as written, cleaned, and with nested JSON opened. */
-// `extra` adds this guard's own hospital number and work mail checks (part of the patient filter).
-export function flagged(value, stopped, { extra = true } = {}) {
+// `extra` adds this guard's own hospital number check (part of the patient filter).
+// `workAddress` adds the Health WA mail address check (always on per core.md, even when memory_patient_filter is off).
+export function flagged(value, stopped, { extra = true, workAddress = true } = {}) {
   const seen = new Set();
   for (const change of [(text) => text, visible, opened]) {
     const texts = [];
@@ -158,37 +160,55 @@ export function flagged(value, stopped, { extra = true } = {}) {
     if (seen.has(same)) continue;
     seen.add(same);
     if (stopped(view) || [...keys].some((key) => stopped(key))) return true;
-    if (extra && texts.some((text) => UMRN_RE.test(text) || LABELLED_NUMBER_RE.test(text) || WORK_ADDRESS_RE.test(text))) return true;
+    if (texts.some((text) => (extra && (UMRN_RE.test(text) || LABELLED_NUMBER_RE.test(text))) || (workAddress && WORK_ADDRESS_RE.test(text)))) return true;
   }
   return false;
 }
 
 // Made-up values only, put together here so that no file holds a whole one. Returns '' when the filter works.
-function selfTest(check) {
+function selfTest(check, hasCoreNonPatientReason) {
   const number = ['A', '12', '34', '567'].join('');
   const card = ['2', '123', '45670', '1'].join('');
+  const patient = `Patient: Jane Citizen, UMRN ${number}`;
+  const medicare = { medicare: card };
+  const password = `password: ${['Zebra', 'Quartz', '8841'].join('-')}`;
   const mustBlock = {
-    'a name beside a hospital number': `Patient: Jane Citizen, UMRN ${number}`,
+    'a name beside a hospital number': patient,
     'a name and a hospital number in separate fields': { name: 'Jane Citizen', umrn: number },
     'a Medicare number in JSON text': JSON.stringify({ medicareNumber: card }),
-    'a Medicare number in a field': { medicare: card },
-    'a password': `password: ${['Zebra', 'Quartz', '8841'].join('-')}`,
+    'a Medicare number in a field': medicare,
+    'a password': password,
   };
+  const results = {};
   for (const [label, value] of Object.entries(mustBlock)) {
-    if (check(value)?.blocked !== true) return `it did not stop ${label}`;
+    const result = check(value);
+    if (result?.blocked !== true) return `it did not stop ${label}`;
+    results[label] = result;
   }
   if (check('The clinic roster is printed on blue paper every second Tuesday.')?.blocked !== false) return 'it stopped an ordinary sentence';
+  if (hasCoreNonPatientReason !== undefined) {
+    if (typeof hasCoreNonPatientReason !== 'function') return 'it is missing hasCoreNonPatientReason';
+    if (!hasCoreNonPatientReason(results['a password'].reasons || [])) return 'hasCoreNonPatientReason did not flag a password';
+    if (!hasCoreNonPatientReason(results['a Medicare number in a field'].reasons || [])) return 'hasCoreNonPatientReason did not flag a Medicare number';
+    if (hasCoreNonPatientReason(results['a name beside a hospital number'].reasons || [])) return 'hasCoreNonPatientReason flagged a patient-only match';
+  }
   return '';
 }
 
 // { blocked(value) -> boolean, reason: '' } for a working filter, else { blocked: null, reason }.
 export function loadCheck(folder = HERE) {
   try {
-    const filter = createRequire(import.meta.url)(path.join(folder, 'patient-filter.mjs'));
+    const req = createRequire(import.meta.url);
+    const filterPath = path.join(folder, 'patient-filter.mjs');
+    delete req.cache[req.resolve(filterPath)];
+    const filter = req(filterPath);
     const spec = filter.loadPatientSpec(path.join(folder, 'sensitive-patterns.json'));
     if (!spec || spec.degraded !== false) return { blocked: null, reason: 'patient filter patterns are missing or invalid' };
+    if (typeof filter.hasCoreNonPatientReason !== 'function') {
+      return { blocked: null, reason: 'patient filter is missing hasCoreNonPatientReason' };
+    }
     const check = (value) => filter.checkObjectPatientData(value, { tier: filter.CORE_FILTER_TIER, spec });
-    const problem = selfTest(check);
+    const problem = selfTest(check, filter.hasCoreNonPatientReason);
     if (problem) return { blocked: null, reason: `patient filter failed its self-test: ${problem}` };
     // Anything but a clear "not blocked" counts as blocked.
     const stopped = (value) => {
@@ -205,7 +225,7 @@ export function loadCheck(folder = HERE) {
       return !Array.isArray(reasons) || reasons.length === 0 || Boolean(filter.hasCoreNonPatientReason(reasons));
     };
     const blocked = (value, { patient = true } = {}) => {
-      try { return patient ? flagged(value, stopped) : flagged(value, coreStopped, { extra: false }); } catch { return true; }
+      try { return patient ? flagged(value, stopped) : flagged(value, coreStopped, { extra: false, workAddress: true }); } catch { return true; }
     };
     return { blocked, reason: '' };
   } catch {
@@ -277,10 +297,15 @@ export function usedPatientTool(value, depth = 0) {
 function sessionMarks(folder) {
   const dir = path.join(folder, 'mail-sessions');
   const held = new Set();
-  let works = true;
+  let probeOk = true;
+  let failedOp = false;
   const nameOf = (kind, value) => createHash('sha256').update(`${kind}:${value}`).digest('hex');
+  const probeWrite = () => {
+    try { mkdirSync(dir, { recursive: true, mode: 0o700 }); writeFileSync(path.join(dir, 'can-write'), '', { mode: 0o600 }); probeOk = true; } catch { probeOk = false; }
+    return probeOk;
+  };
   const write = (name, text = '') => {
-    try { mkdirSync(dir, { recursive: true, mode: 0o700 }); writeFileSync(path.join(dir, name), text, { mode: 0o600 }); } catch { works = false; }
+    try { mkdirSync(dir, { recursive: true, mode: 0o700 }); writeFileSync(path.join(dir, name), text, { mode: 0o600 }); } catch { failedOp = true; }
   };
   const marked = (name) => held.has(name) || existsSync(path.join(dir, name));
   // The chat itself and the chats that started it, nearest first.
@@ -290,15 +315,15 @@ function sessionMarks(folder) {
       names.push(next);
       const link = path.join(dir, `${next}.from`);
       next = '';
-      try { if (existsSync(link)) next = readFileSync(link, 'utf8'); } catch { works = false; }
+      try { if (existsSync(link)) next = readFileSync(link, 'utf8'); } catch { failedOp = true; }
     }
     return names;
   };
   const mark = (name) => { if (!marked(name)) write(name); held.add(name); };
   const namesOf = ({ id, key }) => [...(id ? [nameOf('id', id)] : []), ...(key ? line(nameOf('chat', key)) : [])];
-  write('can-write');
+  probeWrite();
   return {
-    works: () => works,
+    works: () => !failedOp && (probeOk || probeWrite()),
     has: (chat) => namesOf(chat).some(marked),
     add: (chat) => namesOf(chat).forEach(mark),
     helper(child, parent) {
@@ -311,9 +336,19 @@ function sessionMarks(folder) {
     clear(key) {
       const name = nameOf('chat', key);
       held.delete(name);
-      try { rmSync(path.join(dir, name), { force: true }); } catch { works = false; }
+      try { rmSync(path.join(dir, name), { force: true }); } catch { failedOp = true; }
     },
   };
+}
+
+function extractBaseUrl(args) {
+  // Legacy plugin constructor passes (apiKey, containerTag, baseUrl); v5 may pass a single options object.
+  if (args.length >= 3 && args[2] !== undefined) return args[2];
+  if (args.length === 1 && args[0] && typeof args[0] === 'object' && !Array.isArray(args[0])) {
+    if (Object.hasOwn(args[0], 'baseUrl')) return args[0].baseUrl;
+    if (Object.hasOwn(args[0], 'baseURL')) return args[0].baseURL;
+  }
+  return undefined;
 }
 
 /**
@@ -346,8 +381,8 @@ export function installGuard({ Client, parseConfig, buildCaptureHandler, registe
   // Everything else the client can do. Its own debug log would hold the text, so this runs first.
   for (const name of Object.getOwnPropertyNames(proto)) {
     const call = Object.getOwnPropertyDescriptor(proto, name).value;
-    // getContainerTag only reads a setting back.
-    if (['constructor', 'addMemory', 'search', 'getProfile', 'getContainerTag'].includes(name) || typeof call !== 'function') continue;
+    // getContainerTag and getNamespace only read a setting back.
+    if (['constructor', 'addMemory', 'search', 'getProfile', 'getContainerTag', 'getNamespace'].includes(name) || typeof call !== 'function') continue;
     proto[name] = function guardedCall(...args) {
       const why = hasText(args) ? refuse(this, args) : closed(this);
       if (why) throw new Error(`Not sent: ${why}`);
@@ -400,8 +435,10 @@ export function installGuard({ Client, parseConfig, buildCaptureHandler, registe
     if (child && parent) marks.helper(child, parent);
   };
   const mayCapture = (messages, ctx) => {
-    if (usedPatientTool(messages)) marks.add(chatOf(ctx));
-    return autoCaptureEnabled(folder) && marks.works() && !marks.has(chatOf(ctx)) && !usedPatientTool(messages) && !isProbeTurn(messages);
+    const used = usedPatientTool(messages);
+    if (used) marks.add(chatOf(ctx));
+    const isMarked = marks.has(chatOf(ctx));
+    return autoCaptureEnabled(folder) && !used && !isMarked && !isProbeTurn(messages) && marks.works();
   };
 
   return {
@@ -415,7 +452,7 @@ export function installGuard({ Client, parseConfig, buildCaptureHandler, registe
     },
     status: { version: VERSION, filterOk: Boolean(blocked), reason },
     Client: class extends Client {
-      constructor(...args) { super(...args); builtWith.set(this, args[2]); }
+      constructor(...args) { super(...args); builtWith.set(this, extractBaseUrl(args)); }
     },
     parseConfig: (raw, ...rest) => {
       const armed = raw?.baseUrl === DEAD_URL;

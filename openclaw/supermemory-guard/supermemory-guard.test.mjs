@@ -58,6 +58,7 @@ function setUp({ plugin = PLUGIN, autosave = { autoCapture: true }, change, appl
   writeFileSync(path.join(paths.plugin, 'package.json'), '{"type":"module"}');
   writeFileSync(paths.target, plugin);
   copyFileSync(path.join(HERE, 'supermemory-guard.mjs'), path.join(paths.guard, 'supermemory-guard.mjs'));
+  copyFileSync(path.join(HERE, 'filter-switches.mjs'), path.join(paths.guard, 'filter-switches.mjs'));
   for (const name of ['patient-filter.mjs', 'sensitive-patterns.json']) copyFileSync(path.join(FILTER_DIR, name), path.join(paths.guard, name));
   if (autosave !== undefined) writeFileSync(path.join(paths.guard, 'autosave.json'), JSON.stringify(autosave));
   paths.config = path.join(base, 'openclaw.json');
@@ -189,13 +190,13 @@ test('the inline switch reader (no filter-switches.mjs beside the guard) uses th
     if (prev === undefined) delete process.env.JOSH_FILTER_SWITCHES_PATH;
     else process.env.JOSH_FILTER_SWITCHES_PATH = prev;
   });
-  const paths = setUp({ autosave: { autoCapture: false } });
+  const paths = setUp({ autosave: { autoCapture: false }, change: (p) => unlinkSync(path.join(p.guard, 'filter-switches.mjs')) });
   const file = path.join(paths.base, 'filter-switches.json');
   process.env.JOSH_FILTER_SWITCHES_PATH = file;
   writeFileSync(file, '{not json');
   assert.equal((await load(paths, t, undefined, '?malformed')).cfg.autoCapture, true, 'a malformed switch file means the defaults');
   writeFileSync(file, JSON.stringify({ memory_auto_capture: false }));
-  const p = await load(setUp(), t, undefined, '?off');
+  const p = await load(setUp({ change: (q) => unlinkSync(path.join(q.guard, 'filter-switches.mjs')) }), t, undefined, '?off');
   assert.equal(p.cfg.autoCapture, false, 'the switch file wins over autosave.json');
 });
 
@@ -477,4 +478,178 @@ test('the published bundle', { skip: !REAL_DIR && 'OPENCLAW_PLUGIN_DIR is not se
     assert.deepEqual(urls, []);
     assert.ok(!logged.join(' ').includes(CLEAN));
   });
+});
+
+test('mail_notifications is excluded like Hermes while mail_notifications_read and mail tools stay blocked', async (t) => {
+  const { installGuard } = await import('./supermemory-guard.mjs');
+  const paths = setUp();
+  const hooks = {};
+  class FakeClient {
+    constructor(_k, _t, _u) {}
+    getNamespace() { return 'ns_1'; }
+    async addMemory(text) { return { saved: text }; }
+    async search(q) { return [q]; }
+    async getProfile() { return {}; }
+  }
+  const wrapped = installGuard({
+    Client: FakeClient,
+    parseConfig: (raw) => ({ ...raw, autoCapture: true, debug: true }),
+    buildCaptureHandler: () => async () => 'captured',
+    register(api) { return api; },
+    folder: paths.guard,
+    warn: () => {},
+  });
+  wrapped.register({ on: (name, fn) => { hooks[name] = fn; } });
+  const handler = wrapped.buildCaptureHandler();
+  for (const name of ['mail_notifications', 'mcp_outlook_mail_notifications', 'gmail__search']) {
+    const ctx = { sessionId: `ok-${name}` };
+    hooks.before_tool_call({ toolName: name }, ctx);
+    assert.equal(hooks.before_tool_call({ toolName: 'supermemory_store' }, ctx), undefined, name);
+    assert.equal(await handler(turn(CLEAN, 'Noted.'), ctx), 'captured', name);
+  }
+  for (const name of ['mail_notifications_read', 'mail-notifications', 'mcp_josh_mail_mail_search', 'mail_read']) {
+    const ctx = { sessionId: `bad-${name}` };
+    hooks.before_tool_call({ toolName: name }, ctx);
+    assert.equal(hooks.before_tool_call({ toolName: 'supermemory_store' }, ctx)?.block, true, name);
+    assert.equal(await handler(turn(CLEAN, 'Noted.'), ctx), undefined, name);
+  }
+});
+
+test('v5 options constructor and getNamespace are supported while preserving DEAD_URL/REAL_URL checks', async () => {
+  const { installGuard } = await import('./supermemory-guard.mjs');
+  const paths = setUp();
+  class V5Client {
+    constructor(optsOrKey, _tag, _url) { this.opts = optsOrKey; }
+    getNamespace() { return 'ns_v5'; }
+    async addMemory(text) { return { saved: text }; }
+    async search(q) { return [q]; }
+    async getProfile() { return {}; }
+  }
+  const wrapped = installGuard({
+    Client: V5Client,
+    parseConfig: (raw) => ({ ...raw, autoCapture: false, debug: true }),
+    buildCaptureHandler: () => async () => 'captured',
+    register: () => {},
+    folder: paths.guard,
+    warn: () => {},
+  });
+  const goodLower = new wrapped.Client({ apiKey: 'k', namespace: 'ns', baseUrl: REAL_URL });
+  const goodUpper = new wrapped.Client({ apiKey: 'k', namespace: 'ns', baseURL: REAL_URL });
+  const deadObj = new wrapped.Client({ apiKey: 'k', namespace: 'ns', baseUrl: DEAD_URL });
+  const deadPos = new wrapped.Client('k', 'ns', DEAD_URL);
+  const badObjWithDeadPos = new wrapped.Client({ baseUrl: REAL_URL }, 'ns', DEAD_URL);
+  assert.equal(goodLower.getNamespace(), 'ns_v5');
+  assert.equal((await goodLower.addMemory(CLEAN)).saved, CLEAN);
+  assert.equal((await goodUpper.addMemory(CLEAN)).saved, CLEAN);
+  for (const c of [deadObj, deadPos, badObjWithDeadPos]) {
+    await assert.rejects(() => c.addMemory(CLEAN), /^Error: Not saved: /);
+  }
+});
+
+test('WA Health mail addresses stay blocked during hot-reload even when memory_patient_filter is false', async () => {
+  const { installGuard } = await import('./supermemory-guard.mjs');
+  const paths = setUp();
+  const switchesFile = path.join(paths.base, 'filter-switches.json');
+  const prevEnv = process.env.JOSH_FILTER_SWITCHES_PATH;
+  process.env.JOSH_FILTER_SWITCHES_PATH = switchesFile;
+  try {
+    class FakeClient {
+      constructor(_k, _t, _u) {}
+      async addMemory(text) { return { saved: text }; }
+      async search(q) { return [q]; }
+      async getProfile() { return {}; }
+    }
+    const wrapped = installGuard({
+      Client: FakeClient,
+      parseConfig: (raw) => ({ ...raw, autoCapture: true, debug: true }),
+      buildCaptureHandler: () => async () => 'captured',
+      register: () => {},
+      folder: paths.guard,
+      warn: () => {},
+    });
+    const client = new wrapped.Client('k', 't', REAL_URL);
+    const workMail = `Reply to ${['made.up', 'health.wa.gov.au'].join('@')}`;
+    const patient = `Patient: ${NAME}, UMRN ${NUMBER}`;
+    writeFileSync(switchesFile, JSON.stringify({ memory_auto_capture: true, memory_patient_filter: false }));
+    await new Promise((r) => setTimeout(r, 300));
+    assert.equal((await client.addMemory(patient)).saved, patient);
+    await assert.rejects(() => client.addMemory(workMail), /^Error: Not saved: /);
+    assert.deepEqual(await client.search(workMail), []);
+    await assert.rejects(() => client.addMemory(SECRET), /^Error: Not saved: /);
+  } finally {
+    if (prevEnv === undefined) delete process.env.JOSH_FILTER_SWITCHES_PATH;
+    else process.env.JOSH_FILTER_SWITCHES_PATH = prevEnv;
+  }
+});
+
+test('sessionMarks re-probes can-write only, keeps held marks, and stays fail-closed after a real write/read error', async () => {
+  const { installGuard } = await import('./supermemory-guard.mjs');
+  const box = setUp();
+  const marksPath = path.join(box.guard, 'mail-sessions');
+  writeFileSync(marksPath, 'blocker-file');
+  const hooks = {};
+  class FakeClient {
+    constructor(_k, _t, _u) {}
+    async addMemory(text) { return { saved: text }; }
+    async search(q) { return [q]; }
+    async getProfile() { return {}; }
+  }
+  const wrapped = installGuard({
+    Client: FakeClient,
+    parseConfig: (raw) => ({ ...raw, autoCapture: true, debug: true }),
+    buildCaptureHandler: () => async () => 'captured',
+    register(api) { return api; },
+    folder: box.guard,
+    warn: () => {},
+  });
+  wrapped.register({ on: (name, fn) => { hooks[name] = fn; } });
+  const handler = wrapped.buildCaptureHandler();
+  assert.equal(await handler(turn(CLEAN, 'Noted.'), { sessionId: 's1' }), undefined);
+  // Taint s2 while unwritable? First remove blocker so can-write recovers.
+  rmSync(marksPath, { force: true });
+  assert.equal(await handler(turn(CLEAN, 'Noted.'), { sessionId: 's1' }), 'captured');
+  // Now mark s2 via a mail tool, verify held mark persists, then simulate a .from read error via a directory.
+  hooks.before_tool_call({ toolName: 'mail_read' }, { sessionId: 's2', sessionKey: 'agent:main:s2' });
+  const crypto = await import('node:crypto');
+  const chatHash = crypto.createHash('sha256').update('chat:agent:main:s3').digest('hex');
+  mkdirSync(path.join(marksPath, `${chatHash}.from`), { recursive: true });
+  assert.equal(await handler(turn(CLEAN, 'Noted.'), { sessionId: 's3', sessionKey: 'agent:main:s3' }), undefined);
+  // Remove the bad .from dir; because a real line() read failed, works() must stay fail-closed.
+  rmSync(path.join(marksPath, `${chatHash}.from`), { recursive: true, force: true });
+  assert.equal(await handler(turn(CLEAN, 'Noted.'), { sessionId: 's4' }), undefined);
+  assert.equal(hooks.before_tool_call({ toolName: 'supermemory_store' }, { sessionId: 's2' })?.block, true);
+});
+
+test('apply.mjs requires filter-switches.mjs, checks self-test, and gates remove when --config baseUrl is not dead', () => {
+  const paths = setUp({ apply: false });
+  unlinkSync(path.join(paths.guard, 'filter-switches.mjs'));
+  assert.throws(() => run(['apply', ...paths.args, '--backup', paths.backup]), /filter-switches\.mjs/);
+  copyFileSync(path.join(HERE, 'filter-switches.mjs'), path.join(paths.guard, 'filter-switches.mjs'));
+  assert.deepEqual(run(['apply', ...paths.args, '--backup', paths.backup]), [0, 'applied']);
+  assert.deepEqual(run(['check', ...paths.args]), [0, 'installed']);
+  const badPaths = setUp({
+    change: (p) => {
+      const orig = readFileSync(path.join(p.guard, 'patient-filter.mjs'), 'utf8');
+      writeFileSync(path.join(p.guard, 'patient-filter.mjs'), orig.replace('function hasCoreNonPatientReason', 'function _missingCore'));
+    },
+  });
+  const [chkCode, chkSaid] = run(['check', ...badPaths.args]);
+  assert.equal(chkCode, 1);
+  assert.match(chkSaid, /hasCoreNonPatientReason/);
+  const installed = readFileSync(paths.target, 'utf8');
+  // Live/missing baseUrl in --config blocks remove unless --allow-unfiltered is passed; config is never written.
+  writeConfig(paths.config, { baseUrl: REAL_URL });
+  const beforeCfg = readFileSync(paths.config, 'utf8');
+  assert.throws(() => run(['remove', '--plugin', paths.plugin, '--config', paths.config]), /not http:\/\/127\.0\.0\.1:9/);
+  assert.equal(readFileSync(paths.target, 'utf8'), installed);
+  assert.throws(() => run(['remove', '--plugin', paths.plugin, '--allow-unfiltered']), /--config/);
+  const [rmCode, rmSaid] = run(['remove', '--plugin', paths.plugin, '--config', paths.config, '--allow-unfiltered']);
+  assert.equal(rmCode, 0);
+  assert.match(rmSaid, /UNFILTERED/);
+  assert.equal(readFileSync(paths.config, 'utf8'), beforeCfg);
+  assert.equal(readFileSync(paths.target, 'utf8'), PLUGIN);
+  // With DEAD_URL in --config, remove succeeds without --allow-unfiltered.
+  writeConfig(paths.config, { baseUrl: DEAD_URL });
+  assert.deepEqual(run(['apply', ...paths.args, '--backup', `${paths.backup}-re`]), [0, 'applied']);
+  assert.match(run(['remove', '--plugin', paths.plugin, '--config', paths.config])[1], /^removed; nothing at all will be sent/);
 });

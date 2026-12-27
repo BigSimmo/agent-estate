@@ -23,13 +23,17 @@ test("guard: every hard pattern blocks, by name", () => {
     bearer_literal: "Authorization: Bear" + "er abcdef123456",
     notion_token: "ntn_" + "A".repeat(14),
     sk_token: "sk-ant-" + "a".repeat(24),
+    xai_token: "xai-" + "x".repeat(20),
     github_pat: "ghp_" + "a".repeat(24),
     pem_private_key: "-----BEGIN RSA PRIVATE KEY-----",
     wa_health_domain: "mail me at someone@health.wa.gov.au",
     patient_umrn: "UMRN 1234567 attended today",
+    patient_identifier_medicare: "Medicare number 2123 45678 1",
     patient_ihi: "IHI number 8003 6000",
   };
   for (const [name, text] of Object.entries(cases)) assert.equal(checkSensitive(text), name, name);
+  assert.equal(checkSensitive("sk-svcacct-" + "s".repeat(20)), "sk_token");
+  assert.equal(checkSensitive("sk-proj-" + "p".repeat(16)), "sk_token");
   assert.equal(checkSensitive("Refactor the sidecar and run the tests."), null);
 });
 
@@ -72,12 +76,18 @@ test("signing: canonical bytes are ASCII-escaped, sorted, compact", () => {
 
 test("signing: fails closed on a missing, revoked, expired or wrong-sender key", () => {
   const dir = keyDir();
+  const nowMs = Date.parse("2026-12-27T12:00:00Z");
   try {
     assert.throws(() => loadSigningKey("paperclip", { env: {} }), (e) => e.reason === "missing_caller_key");
     assert.throws(() => loadSigningKey("paperclip", { keyFile: join(dir, "nope.json") }), (e) => e.reason === "missing_keyring_file");
     assert.throws(() => loadSigningKey("codex", { keyFile: ring(dir) }), (e) => e instanceof CallerIdentityError && e.reason === "sender_key_not_found");
     assert.throws(() => loadSigningKey("paperclip", { keyFile: ring(dir, { active: false }) }), (e) => e.reason === "sender_key_not_found");
-    assert.throws(() => loadSigningKey("paperclip", { keyFile: ring(dir, { expires_at: 1 }) }), (e) => e.reason === "sender_key_not_found");
+    assert.throws(() => loadSigningKey("paperclip", { keyFile: ring(dir, { expires_at: 1 }), nowMs }), (e) => e.reason === "sender_key_not_found");
+    assert.throws(() => loadSigningKey("paperclip", { keyFile: ring(dir, { expires_at: "2026-12-01T00:00:00Z" }), nowMs }), (e) => e.reason === "sender_key_not_found");
+    assert.throws(() => loadSigningKey("paperclip", { keyFile: ring(dir, { expires_at: "not-a-date" }), nowMs }), (e) => e.reason === "sender_key_not_found");
+    assert.throws(() => loadSigningKey("paperclip", { keyFile: ring(dir, { expires_at: "2026-02-31T00:00:00Z" }), nowMs }), (e) => e.reason === "sender_key_not_found");
+    assert.equal(loadSigningKey("paperclip", { keyFile: ring(dir, { expires_at: "2027-01-10T00:00:00Z" }), nowMs }).keyId, "paperclip-cloud-test");
+    assert.equal(loadSigningKey("paperclip", { keyFile: ring(dir, { expires_at: Math.floor(nowMs / 1000) + 60 }), nowMs }).keyId, "paperclip-cloud-test");
     assert.throws(() => loadSigningKey("paperclip", { keyFile: ring(dir, { secret_hex: "abcd" }) }), (e) => e.reason === "invalid_key_format");
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
@@ -291,4 +301,30 @@ test("ssh: uses only the VM's own key and a pinned known_hosts when configured",
   assert.ok(args.includes("StrictHostKeyChecking=yes"));
   assert.ok(args.includes("-i") && args.includes("/run/paperclip-secrets/hermes-cloud-ssh.key"));
   assert.ok(args.includes("BatchMode=yes"));
+});
+
+test("health url derives from HERMES_CLOUD_SSH_HOST and sshRun caps stderr at 64 KB", async () => {
+  const { DEFAULT_HEALTH_URL, defaultHealthUrl, sshRun } = await import("../adapters/dispatch-cloud.mjs");
+  const { EventEmitter } = await import("node:events");
+  assert.equal(defaultHealthUrl({}), DEFAULT_HEALTH_URL);
+  assert.equal(defaultHealthUrl({ HERMES_CLOUD_SSH_HOST: "hermes-cloud" }), DEFAULT_HEALTH_URL);
+  assert.equal(defaultHealthUrl({ HERMES_CLOUD_SSH_HOST: "alt-hermes.example.ts.net" }), "https://alt-hermes.example.ts.net/health");
+  assert.equal(defaultHealthUrl({ HERMES_CLOUD_SSH_HOST: "https://alt-hermes.example.ts.net/" }), "https://alt-hermes.example.ts.net/health");
+  const spawnFn = () => {
+    const child = new EventEmitter();
+    child.stdout = new EventEmitter();
+    child.stderr = new EventEmitter();
+    child.stdin = Object.assign(new EventEmitter(), { end() {
+      child.stderr.emit("data", Buffer.alloc(40 * 1024, "e"));
+      child.stderr.emit("data", Buffer.alloc(40 * 1024, "f"));
+      child.emit("close", 1);
+    } });
+    child.kill = () => {};
+    return child;
+  };
+  const res = await sshRun({ mode: "health" }, { timeoutSec: 5, spawnFn });
+  assert.equal(res.rc, 1);
+  assert.match(res.stderr, /\[stderr truncated at 64 KB\]$/);
+  const bodyOnly = res.stderr.replace(/\n\[stderr truncated at 64 KB\]$/, "");
+  assert.equal(Buffer.byteLength(bodyOnly, "utf8"), 64 * 1024);
 });

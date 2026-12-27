@@ -30,26 +30,36 @@ const sharedHelper = existsSync(new URL("./paperclip-run-helper.mjs", import.met
 const { checkAndAdvanceRoute, checkFreezeMarker, normalizeAgentId } = await import(sharedHelper);
 
 export const DEFAULT_HEALTH_URL = "https://hermes-cloud-pc-persistent.tail24aece.ts.net/health";
+export function defaultHealthUrl(env = process.env) {
+  const host = String(env.HERMES_CLOUD_SSH_HOST || "").trim().replace(/\/+$/, "");
+  if (!host || host === "hermes-cloud") return DEFAULT_HEALTH_URL;
+  if (/^https?:\/\//i.test(host)) return host.endsWith("/health") ? host : `${host}/health`;
+  return `https://${host}/health`;
+}
 export const REMOTE_COMMAND = "/opt/data/bin/api-run";
 const PROTOCOL_VERSION = "hermes-id-v1";
 const DOMAIN_SEPARATOR = "HERMES-CALLER-IDENTITY-V1\n";
 const NONCE_RE = /^[A-Za-z0-9_-]{16,128}$/;
 const HEX_SECRET_RE = /^(?:[0-9a-fA-F]{2}){16,}$/;
+const MAX_STDERR_BYTES = 64 * 1024;
 
 // ---------------------------------------------------------------- dispatch guard (same words/patterns as the PC)
 
-// _dispatch-cloud-api.py SENSITIVE_PATTERNS, name for name.
+// _dispatch-cloud-api.py SENSITIVE_PATTERNS plus missing paperclip-run-helper.mjs hard detectors (ADV-HERMES-02).
+// Keep wa_health_domain and bare patient_umrn until the owner answers C1-04.
 const PCP = "pcp" + "_";
 const BEARER = "Bear" + "er";
 export const SENSITIVE_PATTERNS = [
   ["paperclip_token", new RegExp(PCP, "i")],
   ["bearer_literal", new RegExp(`${BEARER}\\s+[A-Za-z0-9._~+/=-]{6,}`, "i")],
   ["notion_token", /\bntn_[A-Za-z0-9_-]{12,}\b/],
-  ["sk_token", /\bsk-(?:proj-|ant-|live-)?[A-Za-z0-9_-]{20,}\b/],
+  ["sk_token", /\bsk-(?:proj-|ant-|live-|svcacct-)?[A-Za-z0-9_-]{16,}\b/],
+  ["xai_token", /\bxai-[A-Za-z0-9_-]{16,}\b/],
   ["github_pat", /\b(?:ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})\b/],
   ["pem_private_key", /-----BEGIN [A-Z ]*PRIVATE KEY-----/],
   ["wa_health_domain", /\bhealth\.wa\.gov\.au\b/i],
   ["patient_umrn", /\bumrn\b/i],
+  ["patient_identifier_medicare", /\bmedicare\s*(?:card|number|no\.?|id|#|:)?\s*(?:#|:)?\s*(?:\d[\s-]?){6,11}\b/i],
   ["patient_ihi", /\bihi\s*(?:number|id|#|:)/i],
 ];
 
@@ -133,6 +143,24 @@ export function canonicalSigningBytes(fields) {
   return Buffer.from(DOMAIN_SEPARATOR + asciiJson(sorted), "utf8");
 }
 
+function parseExpiryEpochSec(value) {
+  if (typeof value === "number") return Number.isFinite(value) ? value : NaN;
+  if (typeof value !== "string") return NaN;
+  const s = value.trim();
+  if (!s) return NaN;
+  if (/^\d+(?:\.\d+)?$/.test(s)) return Number(s);
+  const iso = /^(\d{4})-(\d{2})-(\d{2})(?:[T ](\d{2}):(\d{2})(?::(\d{2})(?:\.\d+)?)?(Z|[+-]\d{2}:?\d{2})?)?$/.exec(s);
+  if (iso) {
+    const [, y, mo, d, h = "00", mi = "00", sec = "00", tz] = iso;
+    const year = Number(y), month = Number(mo), day = Number(d);
+    const probe = new Date(Date.UTC(year, month - 1, day, Number(h), Number(mi), Number(sec)));
+    if (probe.getUTCFullYear() !== year || probe.getUTCMonth() !== month - 1 || probe.getUTCDate() !== day) return NaN;
+    if (tz === undefined && s.includes("T")) return NaN;
+  }
+  const ms = Date.parse(s.replace(" ", "T").replace(/([+-]\d{2})(\d{2})$/, "$1:$2"));
+  return Number.isFinite(ms) ? ms / 1000 : NaN;
+}
+
 export function loadSigningKey(sender, { keyFile, env = process.env, nowMs = Date.now() } = {}) {
   const norm = normalizeAgentId(sender);
   if (!norm) throw new CallerIdentityError(403, "missing_sender", "Sender label is required");
@@ -148,7 +176,10 @@ export function loadSigningKey(sender, { keyFile, env = process.env, nowMs = Dat
   for (const [kid, entry] of Object.entries(ring)) {
     if (!entry || typeof entry !== "object") continue;
     if (entry.active === false) continue;
-    if (entry.expires_at != null && Math.floor(nowMs / 1000) >= Number(entry.expires_at)) continue;
+    if (entry.expires_at != null) {
+      const expSec = parseExpiryEpochSec(entry.expires_at);
+      if (!Number.isFinite(expSec) || nowMs >= expSec * 1000) continue;
+    }
     const senders = Array.isArray(entry.allowed_senders) ? entry.allowed_senders : entry.sender ? [entry.sender] : [];
     if (!senders.map(normalizeAgentId).includes(norm)) continue;
     let secret;
@@ -243,7 +274,7 @@ export function sshArgs(env = process.env) {
 }
 
 async function probeDirectHealth(env, timeoutMs = 5000) {
-  let url = String(env.HERMES_CLOUD_HEALTH_URL || env.HERMES_CLOUD_LOOPBACK_URL || DEFAULT_HEALTH_URL).trim().replace(/\/+$/, "");
+  let url = String(env.HERMES_CLOUD_HEALTH_URL || env.HERMES_CLOUD_LOOPBACK_URL || defaultHealthUrl(env)).trim().replace(/\/+$/, "");
   if (!url) return null;
   if (!url.endsWith("/health")) url += "/health";
   try {
@@ -262,7 +293,9 @@ async function probeDirectHealth(env, timeoutMs = 5000) {
 export function sshRun(payload, { timeoutSec, env = process.env, spawnFn = spawn, onAccepted = () => {} }) {
   return new Promise((resolve) => {
     const lines = [];
-    let stderr = "";
+    const stderrChunks = [];
+    let stderrBytes = 0;
+    let stderrTruncated = false;
     let accepted = null;
     let settled = false;
     let timedOut = false;
@@ -271,7 +304,8 @@ export function sshRun(payload, { timeoutSec, env = process.env, spawnFn = spawn
       if (settled) return;
       settled = true;
       clearTimeout(timer);
-      resolve({ lines, stderr: stderr.trim(), accepted, timedOut, ...extra });
+      const stderr = (Buffer.concat(stderrChunks).toString("utf8") + (stderrTruncated ? "\n[stderr truncated at 64 KB]" : "")).trim();
+      resolve({ lines, stderr, accepted, timedOut, ...extra });
     };
     const timer = setTimeout(() => {
       timedOut = true;
@@ -294,7 +328,14 @@ export function sshRun(payload, { timeoutSec, env = process.env, spawnFn = spawn
         } else if (s) lines.push(s);
       }
     });
-    child.stderr.on("data", (c) => { stderr += c.toString("utf8"); });
+    child.stderr.on("data", (c) => {
+      if (stderrBytes >= MAX_STDERR_BYTES) { stderrTruncated = true; return; }
+      const chunk = Buffer.isBuffer(c) ? c : Buffer.from(String(c), "utf8");
+      const keep = chunk.subarray(0, MAX_STDERR_BYTES - stderrBytes);
+      stderrChunks.push(keep);
+      stderrBytes += keep.length;
+      if (keep.length < chunk.length) stderrTruncated = true;
+    });
     child.on("error", (err) => finish({ rc: null, error: err }));
     child.on("close", (code) => {
       const tail = buf.trim();

@@ -168,6 +168,7 @@ class Guarded(unittest.TestCase):
         (self.home / "supermemory").mkdir(parents=True)
         self.config_file("supermemory.json", {"api_mode": "made-up", "auto_capture": False})
         shutil.copy(HERE / "supermemory_guard.py", self.guard)
+        shutil.copy(HERE / "filter_switches.py", self.guard)
         for name in ("patient_filter.py", "sensitive-patterns.json"):
             shutil.copy(FILTER_DIR / name, self.guard)
 
@@ -363,7 +364,15 @@ class WorkingFilter(Guarded):
         for child, private in (("read-mail", True), ("", True), ("ordinary", False)):
             provider = self.module.SupermemoryMemoryProvider.__new__(self.module.SupermemoryMemoryProvider)
             provider.private = False
-            provider.on_delegation("made-up task", "The meeting moved.", child_session_id=child)
+            if child == "":
+                with self.assertLogs("supermemory_guard", "WARNING") as logs:
+                    provider.on_delegation("made-up task", "The meeting moved.", child_session_id=child)
+                joined = " ".join(logs.output)
+                self.assertIn("child_session_id", joined)
+                self.assertNotIn("made-up task", joined)
+                self.assertNotIn("The meeting moved.", joined)
+            else:
+                provider.on_delegation("made-up task", "The meeting moved.", child_session_id=child)
             self.assertEqual(provider.private, private, child)
 
     def test_a_config_with_a_byte_order_mark_is_read(self):
@@ -602,6 +611,31 @@ class PluginChanges(Guarded):
             self.install()
         self.assertEqual(self.target.read_bytes(), PLUGIN.encode())
         self.assertNotIn("base_url", self.stored())
+
+    def test_apply_requires_filter_switches_and_check_verifies_has_core_non_patient_reason(self):
+        (self.guard / "filter_switches.py").unlink()
+        with self.assertRaises(SystemExit):
+            self.install()
+        shutil.copy(HERE / "filter_switches.py", self.guard)
+        self.install()
+        self.assertEqual(self.check(), (0, "installed"))
+        # Strip has_core_non_patient_reason and confirm both load_check and apply check reject it.
+        orig = (self.guard / "patient_filter.py").read_text(encoding="utf-8")
+        (self.guard / "patient_filter.py").write_text(
+            orig.replace("def has_core_non_patient_reason", "def _removed_has_core"), encoding="utf-8"
+        )
+        code, said = self.check()
+        self.assertEqual(code, 1)
+        self.assertIn("has_core_non_patient_reason", said)
+
+    def test_work_address_stays_blocked_when_patient_flag_is_false(self):
+        guard = load(self.guard / "supermemory_guard.py", "guard_work_addr_test")
+        blocked, reason = guard.load_check(self.guard / "patient_filter.py")
+        self.assertEqual(reason, "")
+        self.assertFalse(blocked(f"Patient: {NAME}, UMRN {NUMBER}", patient=False))
+        self.assertTrue(blocked("Reply to " + "made.up@" + "health.wa.gov.au", patient=False))
+        self.assertTrue(blocked("Reply to " + "made.up@" + "sub.health.wa.gov.au", patient=False))
+        self.assertTrue(blocked(SECRET, patient=False))
 
 
 if __name__ == "__main__":

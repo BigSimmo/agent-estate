@@ -137,10 +137,15 @@ test("missing, ambiguous, mismatched and owner-only requests fail closed", () =>
   for (const event of [{ command: " " }, { command, choices: ["deny"] }, { command: "agent-unpause" }, { command: "estop" }]) {
     assert.equal(approvalTarget(event), null);
   }
-  for (const fields of [{ said_in: "Claude decision card tap" }, { words: "yes (button)" }, { words: "no" },
-    { words: "yes, wait" }, { words: "yes except this" }, { words: "yes only read" }, { words: "I decided for Josh" }, { said_in: "agent" }, { kind: "card" }, { allow: "cmd:abc" }]) {
-    assert.equal(checkComment(comment({ body: body({ allow, ...fields }) }), opts).ok, false);
+  for (const fields of [{ said_in: "Claude decision card tap" }, { said_in: "Claude card" }, { said_in: "poll chat" },
+    { words: "yes (button)" }, { words: "yes card" }, { words: "yes poll" }, { scope: "button click" }, { scope: "tap card" },
+    { words: "no" }, { words: "yes, wait" }, { words: "yes except this" }, { words: "yes only read" },
+    { words: "I decided for Josh" }, { said_in: "agent" }, { kind: "card" }, { allow: "cmd:abc" }]) {
+    assert.equal(checkComment(comment({ body: body({ allow, ...fields }) }), opts).ok, false, JSON.stringify(fields));
   }
+  assert.equal(checkComment(comment({ body: "card tap\n" + body({ allow }) }), opts).ok, false);
+  assert.equal(checkComment(comment({ body: body({ allow, scope: "update card UI and poll worker" }) }), opts).ok, true);
+  assert.equal(checkComment(comment({ body: body({ allow, said_at: "2026-02-31T10:00:00+08:00" }) }), opts).ok, false);
 });
 
 test("relay binds the run, generation and prompt, claims before sending, and never retries an uncertain result", async t => {

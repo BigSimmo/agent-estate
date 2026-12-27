@@ -12,12 +12,12 @@ Puts the shared patient filter in front of everything the OpenClaw Supermemory p
 
 **Updates.** The plugin's own `baseUrl` setting is `http://127.0.0.1:9`, where nothing listens. Only the guard swaps in the real address (`https://api.supermemory.ai`, fixed in the guard), and only when the filter works. An update that drops the guard block therefore sends no memory text anywhere: automatic saves, saves an agent asks for, searches, profile and forget all fail until the guard is put back. `apply.mjs check` reports the missing block. The plugin's `debug` setting is forced off by the guard. The plugin's update check still asks npm for its latest version number; it carries no text.
 
-Saving automatically follows `memory_auto_capture` in the shared switch file (`JOSH_FILTER_SWITCHES_PATH`, else `/data/.openclaw/filter-switches.json`, read live). With no switch file, `{"autoCapture": false}` in `autosave.json` in the guard folder still turns it off; otherwise the shared default applies, which is on (Josh, 23 Dec 2026). `memory_patient_filter` (default on) is read from the same file for the patient filter. Turning it off lifts only the patient rule: secrets and the rest of the shared core filter (card, bank, TFN, Medicare, passport) still stop the text, and nothing is sent while the filter is missing or broken. The switch covers saving only: recall still sends each clean prompt as a search. Keep `autoCapture` `false` in the OpenClaw config.
+Saving automatically follows `memory_auto_capture` in the shared switch file (`JOSH_FILTER_SWITCHES_PATH`, else `/data/.openclaw/filter-switches.json`, read live). With no switch file, `{"autoCapture": false}` in `autosave.json` in the guard folder still turns it off; otherwise the shared default applies, which is on (Josh, 23 Dec 2026). `memory_patient_filter` (default on) is read from the same file for the patient filter. Turning it off lifts only the patient rule: secrets, Health WA mail addresses (`@health.wa.gov.au`, a save rule rather than content screening), and the rest of the shared core filter (card, bank, TFN, Medicare, passport) still stop the text, and nothing is sent while the filter is missing or broken. The switch covers saving only: recall still sends each clean prompt as a search. Keep `autoCapture` `false` in the OpenClaw config.
 
 ## Install (needs its own go-ahead; not done by merging)
 
 1. In the OpenClaw config set `plugins.entries["openclaw-supermemory"].config.baseUrl` to `http://127.0.0.1:9` and `autoCapture` to `false`. Do this through the gateway, which owns the file. Memory stops working from here until step 4.
-2. Make a guard folder outside the plugin, for example `/data/.openclaw/patient-filter/`, with `supermemory-guard.mjs` from here and `patient-filter.mjs` and `sensitive-patterns.json` from the same ai-rules commit.
+2. Make a guard folder outside the plugin, for example `/data/.openclaw/patient-filter/`, with `supermemory-guard.mjs` and `filter-switches.mjs` from here and `patient-filter.mjs` and `sensitive-patterns.json` from the same ai-rules commit.
 3. `node apply.mjs apply --plugin <installed plugin folder> --guard /data/.openclaw/patient-filter --config <openclaw.json> --backup <new backup folder>`. It only reads the config, which must be plain JSON, and refuses if step 1 is not done.
 4. Reload the gateway when it is idle, then check the log has no `supermemory guard:` warning. Never reset or recreate the container.
 5. Saving automatically is on by default. To keep it off, set `memory_auto_capture` to `false` in the switch file, or with no switch file write `{"autoCapture": false}` to `autosave.json` in the guard folder, and reload once more.
@@ -26,8 +26,8 @@ After a plugin update, run `apply.mjs check` with the same `--plugin`, `--guard`
 
 ## Undo
 
-1. `node apply.mjs remove --plugin <installed plugin folder>`, then reload. This takes the block out and turns off `autosave.json` (add `--guard <guard folder>` if an update already dropped the block, or the switch stays on). Nothing at all is sent after this.
-2. Full undo: also take `baseUrl` out of the OpenClaw config and reload. The plugin then works as published, with **no filter**.
+1. `node apply.mjs remove --plugin <installed plugin folder> --config <openclaw.json>`, then reload. It checks (read-only) that `baseUrl` in `--config` is still `http://127.0.0.1:9` and refuses to remove the guard if it is not (unless `--allow-unfiltered` is passed explicitly). This takes the block out and turns off `autosave.json` (add `--guard <guard folder>` if an update already dropped the block, or the switch stays on). Nothing at all is sent after this.
+2. Full undo (unfiltered): pass `--allow-unfiltered --config <openclaw.json>` to `remove` (note: this script never writes `openclaw.json`), then take `baseUrl` out of the OpenClaw config through the gateway and reload. The plugin then works as published, with **no filter**.
 
 ## What this does not cover
 

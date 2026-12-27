@@ -386,7 +386,7 @@ function upstreamRequest(upstreamHost, upstreamPort, method, path, headers = {},
         });
       },
     );
-    req.setTimeout(10_000, () => req.destroy(new Error('Upstream lookup timed out')));
+    req.setTimeout(20_000, () => req.destroy(new Error('Upstream lookup timed out')));
     req.on('error', reject);
     req.end(body);
   });
@@ -670,7 +670,8 @@ function forwardToUpstream(req, rawBody, res, opts, onWritten) {
       method: req.method,
       path: req.url,
       headers,
-      timeout: isSse ? SSE_TIMEOUT_MS : 60_000,
+      // Aligned with paperclip-run-helper.mjs PAPERCLIP_RUN_WRITE_TIMEOUT_MS max cap (120s).
+      timeout: isSse ? SSE_TIMEOUT_MS : 120_000,
     },
     (upRes) => {
       if (isSse) {
@@ -1563,24 +1564,7 @@ export function createGuardProxyServer(userOptions = {}) {
               forwardBody = Buffer.from(JSON.stringify(parsedBody), 'utf8');
             }
           }
-
-          const policy = applyItem8RoutePolicy(parsedBody.params, toItem8CallerAuth(caller), item8OptionsFor(caller));
-          if (!policy.allowed) {
-            if (policy.outcome === 'blocked_secret') {
-              return sendRefusal(res, 422, { error: 'secret_blocked', reasons: policy.reasons }, { method, pathname, caller, req, tool: toolName });
-            }
-            return sendRefusal(
-              res,
-              422,
-              { error: 'phi_blocked', outcome: policy.outcome, reasons: policy.reasons || [] },
-              { method, pathname, caller, req, tool: toolName },
-            );
-          }
-          if (policy.masked) {
-            parsedBody.params = policy.value;
-            forwardBody = Buffer.from(JSON.stringify(parsedBody), 'utf8');
-            res.setHeader('x-paperclip-patient-masked', '1');
-          }
+          // Step 4 below runs applyItem8RoutePolicy once across the full parsedBody (including params).
         }
       }
 
@@ -1634,7 +1618,7 @@ export function createGuardProxyServer(userOptions = {}) {
     }
   });
 
-  server.requestTimeout = 60_000;
+  server.requestTimeout = 120_000;
   server.headersTimeout = 15_000;
 
   // Board live updates use a WebSocket at /api/companies/<id>/events/ws. Forward only GET upgrades on exactly

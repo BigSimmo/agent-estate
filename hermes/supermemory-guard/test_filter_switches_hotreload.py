@@ -139,10 +139,15 @@ class TestHermesFilterSwitchesHotReload(unittest.TestCase):
         time.sleep(0.3)
         self.assertEqual(provider._capture(), "captured")
         self.assertIsNotNone(client.add_memory(patient_text))
-        # Secrets (outbound_secret_filter, a hard line) and the shared core filter still stop the text.
+        # Secrets (outbound_secret_filter, a hard line), WA Health mail addresses (save rule), and the shared core filter still stop the text.
         secret_text = "password: " + "Zebra" + "-Quartz" + "-8841"
+        work_mail_text = "Reply to " + "made.up@" + "health.wa.gov.au"
         with self.assertRaises(guard.MemoryGuardBlocked):
             client.add_memory(secret_text)
+        with self.assertRaises(guard.MemoryGuardBlocked):
+            client.add_memory(work_mail_text)
+        self.assertIsNone(client.write_document(work_mail_text))
+        self.assertEqual(client.search_memories(work_mail_text), [])
         self.assertIsNone(client.write_document('{"medicare": "' + "2" + "123" + "45670" + "1" + '"}'))
 
         # Flip memory_patient_filter back ON live (no restart)

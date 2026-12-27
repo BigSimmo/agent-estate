@@ -160,10 +160,11 @@ def _mapped(value: Any, change: Callable[[str], str], texts: list[str], depth: i
     return text
 
 
-def flagged(value: Any, blocked: Callable[[Any], bool], extra: bool = True) -> bool:
+def flagged(value: Any, blocked: Callable[[Any], bool], extra: bool = True, *, work_address: bool = True) -> bool:
     """True when `value` must not be sent, read any of three ways: as written, cleaned, and with nested JSON opened.
 
-    `extra` adds this guard's own hospital number and work mail checks (part of the patient filter)."""
+    `extra` adds this guard's own hospital number check (part of the patient filter).
+    `work_address` adds the Health WA mail address check (always on per core.md, even when memory_patient_filter is off)."""
     seen: list[Any] = []
     for change in (str, _visible, _opened):
         texts: list[str] = []
@@ -171,7 +172,10 @@ def flagged(value: Any, blocked: Callable[[Any], bool], extra: bool = True) -> b
         if (view, texts) in seen:
             continue
         seen.append((view, texts))
-        if blocked(view) or (extra and any(_HOSPITAL_NUMBER_RE.search(text) or _WORK_ADDRESS_RE.search(text) for text in texts)):
+        if blocked(view) or any(
+            (extra and _HOSPITAL_NUMBER_RE.search(text)) or (work_address and _WORK_ADDRESS_RE.search(text))
+            for text in texts
+        ):
             return True
         if any(blocked(key) for key in _keys(view)):
             return True
@@ -184,22 +188,37 @@ def _keys(value: Any) -> set[str]:
     return set().union(*(_keys(item) for item in value)) if isinstance(value, list) else set()
 
 
-def _self_test(check: Callable[[Any], dict]) -> str:
+def _self_test(check: Callable[[Any], dict], has_core_non_patient_reason: Callable[[Any], bool] | None = None) -> str:
     """Made-up values only, put together here so that no file holds a whole one. Returns "" when the filter works."""
     number = "A" + "12" + "34" + "567"
     card = "2" + "123" + "45670" + "1"
+    patient = f"Patient: Jane Citizen, UMRN {number}"
+    password = "password: " + "Zebra" + "-Quartz" + "-8841"
+    medicare = {"medicare": card}
     must_block = {
-        "a name beside a hospital number": f"Patient: Jane Citizen, UMRN {number}",
+        "a name beside a hospital number": patient,
         "a name and a hospital number in separate fields": {"name": "Jane Citizen", "umrn": number},
         "a Medicare number in JSON text": '{"medicareNumber": "' + card + '"}',
-        "a Medicare number in a field": {"medicare": card},
-        "a password": "password: " + "Zebra" + "-Quartz" + "-8841",
+        "a Medicare number in a field": medicare,
+        "a password": password,
     }
+    results = {}
     for label, value in must_block.items():
-        if check(value).get("blocked") is not True:
+        result = check(value)
+        if result.get("blocked") is not True:
             return f"it did not stop {label}"
+        results[label] = result
     if check("The clinic roster is printed on blue paper every second Tuesday.").get("blocked") is not False:
         return "it stopped an ordinary sentence"
+    if has_core_non_patient_reason is not None:
+        if not callable(has_core_non_patient_reason):
+            return "it is missing has_core_non_patient_reason"
+        if not has_core_non_patient_reason(results["a password"].get("reasons") or []):
+            return "has_core_non_patient_reason did not flag a password"
+        if not has_core_non_patient_reason(results["a Medicare number in a field"].get("reasons") or []):
+            return "has_core_non_patient_reason did not flag a Medicare number"
+        if has_core_non_patient_reason(results["a name beside a hospital number"].get("reasons") or []):
+            return "has_core_non_patient_reason flagged a patient-only match"
     return ""
 
 
@@ -219,7 +238,10 @@ def load_check(filter_path: Path) -> tuple[Callable[[Any], bool] | None, str]:
         def check(value: Any) -> dict:
             return module.check_object_patient_data(value, tier=module.CORE_FILTER_TIER, spec=patterns)
 
-        problem = _self_test(check)
+        has_core = getattr(module, "has_core_non_patient_reason", None)
+        if not callable(has_core):
+            return None, "patient filter is missing has_core_non_patient_reason"
+        problem = _self_test(check, has_core)
     except Exception as exc:  # any failure means "no filter"; the text of the error is not needed
         return None, f"patient filter could not be used ({type(exc).__name__})"
     if problem:
@@ -239,11 +261,11 @@ def load_check(filter_path: Path) -> tuple[Callable[[Any], bool] | None, str]:
         if result.get("blocked") is False:
             return False
         reasons = result.get("reasons")
-        return not isinstance(reasons, list) or not reasons or bool(module.has_core_non_patient_reason(reasons))
+        return not isinstance(reasons, list) or not reasons or bool(has_core(reasons))
 
     def blocked(value: Any, patient: bool = True) -> bool:
         try:
-            return flagged(value, stopped) if patient else flagged(value, core_stopped, extra=False)
+            return flagged(value, stopped) if patient else flagged(value, core_stopped, extra=False, work_address=True)
         except Exception:
             return True
 
@@ -384,7 +406,10 @@ def install(plugin: dict, filter_path: Path | str) -> dict:
     delegated = getattr(provider, "on_delegation", None)
 
     def guarded_delegation(self, task, result, *, child_session_id="", **kwargs):
-        if not child_session_id or self._load_private_session(child_session_id):
+        if not child_session_id:
+            logger.warning("Supermemory guard: delegation missing child_session_id; marking parent session private")
+            self._mark_private_session()
+        elif self._load_private_session(child_session_id):
             self._mark_private_session()
         return delegated(self, task, result, child_session_id=child_session_id, **kwargs) if delegated else None
     provider.on_delegation = guarded_delegation
