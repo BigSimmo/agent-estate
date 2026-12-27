@@ -11,22 +11,38 @@ param(
   [Parameter(Mandatory)][string]$ConfigPath,
   [Parameter(Mandatory)][string]$ReceiptDir,
   [switch]$Post,
+  [switch]$AlertOnFailure,
   [string]$HubUrl = 'https://edge.joshsimpson.me/api/backup-gate'
 )
 $ErrorActionPreference = 'Stop'
+function Complete-Drill([int]$Code) {
+  if ($AlertOnFailure -and $Code -ne 0) {
+    try {
+      $ErrorActionPreference = 'Stop'
+      $notify = Join-Path $PSScriptRoot '..\notify-josh.ps1'
+      $global:LASTEXITCODE = 0
+      & $notify -Note "AMBER Monthly real restore drill failed (exit $Code). Check the task and local receipt." | Out-Null
+      # Check the notifier's exit code too: $? alone may not reflect a script's nonzero exit.
+      if (-not $? -or $LASTEXITCODE -ne 0) { throw 'Notifier failed' }
+    } catch {
+      [Console]::Error.WriteLine('Monthly restore drill alert failed.')
+    }
+  }
+  exit $Code
+}
 try {
   $script = Join-Path $RepoPath 'pc\scripts\backup-gate\drill-via-agentvault.mjs'
-  if (-not (Test-Path -LiteralPath $script)) { [Console]::Error.WriteLine("drill-via-agentvault.mjs not found under $RepoPath"); exit 127 }
-  if (-not (Get-Command node -ErrorAction SilentlyContinue)) { [Console]::Error.WriteLine('node not found on PATH'); exit 127 }
+  if (-not (Test-Path -LiteralPath $script)) { [Console]::Error.WriteLine("drill-via-agentvault.mjs not found under $RepoPath"); Complete-Drill 127 }
+  if (-not (Get-Command node -ErrorAction SilentlyContinue)) { [Console]::Error.WriteLine('node not found on PATH'); Complete-Drill 127 }
   New-Item -ItemType Directory -Force -Path $ReceiptDir | Out-Null
   $out = Join-Path $ReceiptDir ('real-drill-{0}-{1}.json' -f (Get-Date -Format 'yyyyMMdd-HHmmss'), [guid]::NewGuid().ToString('N'))
 } catch {
   [Console]::Error.WriteLine($_.Exception.Message)
-  exit 127
+  Complete-Drill 127
 }
 $nodeArgs = @($script, '--config', $ConfigPath, '--out', $out)
 if ($Post) { $nodeArgs += @('--post', $HubUrl) }
 $ErrorActionPreference = 'Continue'
 & node @nodeArgs
 $code = $LASTEXITCODE   # capture immediately, before anything else can overwrite it
-exit $code
+Complete-Drill $code

@@ -6,7 +6,7 @@
    .\install-monthly-drill.ps1 -Undo           # removes only that task
 
  The task runs on day 1 of each month at 10:00 (this PC's local time, so the PC must be on Perth time), as the
- current user, not elevated. If the PC was off at 10:00 it runs when next available. It only writes receipts to
+ current user, not elevated. If the PC was off at 10:00 it runs when next available. With -AlertOnFailure it routes a generic AMBER via notify-josh. It writes receipts to
  -ReceiptDir; with -Post it also posts counts to the hub (off by default). No secrets are stored in the task or in
  these scripts. The config and receipts default to %USERPROFILE%\.estate-drill, not AppData: a folder that a packaged
  desktop app creates under AppData is private to that app, so Task Scheduler would not see it.
@@ -17,6 +17,7 @@ param(
   [switch]$Install,
   [switch]$Undo,
   [switch]$Post,
+  [switch]$AlertOnFailure,
   [string]$HubUrl = 'https://edge.joshsimpson.me/api/backup-gate',
   [string]$ConfigPath,
   [string]$ReceiptDir,
@@ -50,6 +51,7 @@ function Q([string]$s) { '"' + ($s -replace '"', '\"') + '"' }
 
 $arguments = '-NoProfile -ExecutionPolicy Bypass -File {0} -RepoPath {1} -ConfigPath {2} -ReceiptDir {3}' -f (Q $Wrapper), (Q $RepoPath), (Q $ConfigPath), (Q $ReceiptDir)
 if ($Post) { $arguments += ' -Post -HubUrl {0}' -f (Q $HubUrl) }
+if ($AlertOnFailure) { $arguments += ' -AlertOnFailure' }
 $user = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
 $now = Get-Date
 $first = (Get-Date -Year $now.Year -Month $now.Month -Day 1 -Hour 10 -Minute 0 -Second 0 -Millisecond 0).AddMonths(1)
