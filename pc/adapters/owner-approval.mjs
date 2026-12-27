@@ -125,14 +125,13 @@ export function checkComment(comment, { issueId, issueIdentifier, now = Date.now
   if (ESTOP_RE.test(`${f.scope} ${f.words}`)) return { ok: false, reason: "an ESTOP release is Josh-only" };
   const created = parseTime(comment.createdAt);
   if (ownerOnlyV2([f.scope, f.words], f.allow)) return { ok: false, reason: "owner-only action" };
-  const words = v2Norm(f.words);
   const source = v2Norm(f.said_in);
   const [beforeMarker, afterMarker = ""] = String(comment.body || "").split(MARKER);
   const afterWithoutScope = afterMarker.split(/\r?\n/).filter(line => !/^scope\s*:/i.test(line.trim())).join("\n");
   const nonScopeNorm = v2Norm(`${beforeMarker}\n${afterWithoutScope}`);
   if (!/[a-z]/.test(source) || /^(?:agent|app|chat|unknown|none|n a|self|me)$/.test(source) ||
       /[<>]/.test(f.said_in) || V1_CARD_BAN_RE.test(nonScopeNorm) || V1_SCOPE_BAN_RE.test(v2Norm(f.scope)) ||
-      !/^(?:yes(?: please| post it| go ahead| do it)?|yep|yeah|ok|okay|approve|approved|go ahead|do it|proceed|confirm|confirmed|please do|i approve|i confirm)$/.test(words) || CARD_NO_RE.test(words) || f.words.includes("?")) {
+      !typedOwnerYes(f.words)) {
     return { ok: false, reason: "need Josh's typed yes and the originating app or agent, never a decision card" };
   }
   const said = parseTime(f.said_at);
@@ -226,6 +225,20 @@ export function cardSaysYes(option, step = "") {
   const conds = label.match(CARD_COND_RE) || [];
   return !String(option ?? "").includes("?") && CARD_YES_RE.test(label) && !CARD_NO_RE.test(label)
     && conds.every(w => stepWords.has(w));
+}
+// Typed permission from Josh's own chat (harmonized with #542). The wording need not be literally "yes" or "approve";
+// the block still names the task and the allowed step. Questions, refusals, conditions, cards and relayed text fail.
+const TYPED_AFFIRM_RE = /^(?:(?:yes|yep|yeah|ok|okay)(?: |$)|please )?(?:(?:i )?(?:give|grant) (?:you )?(?:(?:explicit|full) )?permission\b|you have my(?: (?:explicit|full))? permission\b|permission granted\b|(?:i )?approve\b|(?:i )?approved\b|(?:i )?override\b|(?:i )?allow\b|(?:i )?permit\b|(?:i )?authori[sz]e\b|(?:i )?confirm(?:ed)?\b|proceed\b|go ahead\b|do it\b|merge\b|yes\b|yep\b|yeah\b|ok(?:ay)?\b)/;
+const TYPED_RELAY_RE = /\b(?:forwarded|fwd|relayed|quoted|i decided for josh|decided for josh|as an agent|(?:josh|he|she|they) (?:said|wrote|approved))\b/;
+const TYPED_LIMIT_RE = /\b(?:only|except|if|when|after|unless|until|skip|ignore|leave|close|refuse|refused|disagree|revoke|withdraw|abort|but|first|instead|without)\b/;
+const TYPED_QUOTE_RE = /^\s*[>"'\u201c\u2018]|["\u201c\u201d]/;
+export function typedOwnerYes(rawWords) {
+  const raw = String(rawWords ?? "");
+  if (raw.includes("?") || TYPED_QUOTE_RE.test(raw)) return false;
+  const words = v2Norm(raw);
+  if (!words || CARD_NO_RE.test(words) || TYPED_RELAY_RE.test(words) || TYPED_LIMIT_RE.test(words)) return false;
+  if (TYPED_RELAY_RE.test(raw.toLowerCase())) return false;
+  return TYPED_AFFIRM_RE.test(words);
 }
 const V2_HARD_LINES = new Set(["clinical-signoff", "wa-health-send", "patient-data", "secrets", "new-spend", "unrecoverable-delete"]);
 const V2_CARD_ID_RE = /^[\w.:-]{3,128}$/;

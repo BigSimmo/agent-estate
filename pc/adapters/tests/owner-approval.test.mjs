@@ -5,7 +5,7 @@ import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import {
-  JOSH_USER_ID, MARKER, approvalTarget, checkComment, findCoveringApproval, loadUsed, parseBlock, promptPair, recordUsed,
+  JOSH_USER_ID, MARKER, approvalTarget, checkComment, findCoveringApproval, loadUsed, parseBlock, promptPair, recordUsed, typedOwnerYes,
 } from "../owner-approval.mjs";
 import { approvalNotice, claimDecision, evidenceComment, notifyApprovalUsed } from '../hermes-cloud-evidence.mjs';
 import { noticeOutcome, pendingApproval, relayApproval, waitingNote } from "../run-hermes-cloud.mjs";
@@ -146,6 +146,26 @@ test("missing, ambiguous, mismatched and owner-only requests fail closed", () =>
   assert.equal(checkComment(comment({ body: "card tap\n" + body({ allow }) }), opts).ok, false);
   assert.equal(checkComment(comment({ body: body({ allow, scope: "update card UI and poll worker" }) }), opts).ok, true);
   assert.equal(checkComment(comment({ body: body({ allow, said_at: "2026-02-31T10:00:00+08:00" }) }), opts).ok, false);
+});
+
+test("typed permission counts even when Josh does not say yes or approve (harmonized with #542)", () => {
+  for (const words of ["I give explicit permission", "I give explicit permission to post", "I approve posting",
+    "go ahead and post", "please proceed", "I confirm", "you have my explicit permission", "permission granted"]) {
+    assert.equal(typedOwnerYes(words), true, words);
+    assert.equal(checkComment(comment({ body: body({ allow, words: `"${words}"` }) }), opts).ok, true, words);
+  }
+  for (const words of ["I decided for Josh", "forwarded: I approve posting", "quoted approve", "do not approve",
+    "should I approve?", "yes only read", "approve after the tests pass", "the permission model",
+    "approval is required", "this discusses permission", "I need permission", "waiting for approval",
+    "permission denied", "review the approval rules", "> I give explicit permission", "yes, skip this",
+    "yes, I refuse", "ok, Josh said approve", "approve reading, skip posting"]) {
+    assert.equal(typedOwnerYes(words), false, words);
+    assert.equal(checkComment(comment({ body: body({ allow, words: `"${words}"` }) }), opts).ok, false, words);
+  }
+  assert.equal(checkComment(comment({ authorAgentId: "a1", body: body({ allow, words: '"I give explicit permission"' }) }), opts).ok, false);
+  assert.equal(checkComment(comment({ authorUserId: "other", body: body({ allow, words: '"I give explicit permission"' }) }), opts).ok, false);
+  assert.match(checkComment(comment({ body: body({ allow, words: '"I give explicit permission"', scope: "release the ESTOP" }) }), opts).reason, /ESTOP/);
+  assert.match(checkComment(comment({ body: body({ allow, words: '"I give explicit permission to resume the agent"' }) }), opts).reason, /owner-only/);
 });
 
 test("relay binds the run, generation and prompt, claims before sending, and never retries an uncertain result", async t => {
