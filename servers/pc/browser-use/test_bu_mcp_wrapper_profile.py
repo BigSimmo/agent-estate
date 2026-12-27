@@ -12,11 +12,14 @@ ns = {"start_remote_daemon": lambda name="remote", profileName=None, **kw: calls
 exec(w.PATCH_CELL, ns)
 f = ns["start_remote_daemon"]
 for kw in ARGS:
+    # Simulate a separate wrapper-authorised start for each profile case.
+    ns["_bu_wrap_allow_start"] = True
     try:
         f("x", **kw)
         print("ok", calls[-1])
     except RuntimeError as e:
         print("refused")
+    assert not ns["_bu_wrap_allow_start"]
 """
 
 
@@ -26,6 +29,7 @@ def run(env_extra, args):
     env["BU_TEST_NO_SIDE_EFFECTS"] = "1"
     code = "ARGS = %r\n" % (args,) + CODE % HERE
     out = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True, timeout=60)
+    out.check_returncode()
     return out.stdout.split("\n")[:-1], out.stderr
 
 
