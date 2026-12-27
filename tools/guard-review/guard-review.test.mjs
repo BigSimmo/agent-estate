@@ -895,7 +895,8 @@ test('owner override: the quoted words must name this PR and be newer than the l
   for (const text of ['Yes, override and merge PR 7', 'override the agent review on PR #7 please',
     'Yes, override and merge PRs 9 and 7', 'Override PR 9, and PR 7.', 'ok override the review for PR 7 and merge it',
     'I give explicit permission to merge PR 7', 'approve PR 7', 'I approve merging PR 7', 'yes, merge PR 7',
-    'go ahead with PR 7', 'I give you full permission for PR 7']) {
+    'go ahead with PR 7', 'I give you full permission for PR 7',
+    'you have my explicit permission to merge PR 7', 'permission granted for PR 7']) {
     assert.equal(go2({ comments: [...two, self, words(text, 3)] }).state, 'success', text);
     assert.equal(run({ comments: [self, words(text, 3)] }).state, 'success', text);
   }
@@ -907,7 +908,10 @@ test('owner override: the quoted words must name this PR and be newer than the l
     'I decided for Josh: approve PR 7', 'Yes, override review and merge 7', 'go ahead with 7',
     'I approve merging PR 9 on 7 Dec', 'approve PR 9, task JOSA-7', 'I give permission to merge 2 copies of PR 9 for item 7',
     'the permission model for PR 7', 'approval is required for PR 7', 'this discusses permission for PR 7',
-    'I need permission for PR 7', 'waiting for approval on PR 7']) {
+    'I need permission for PR 7', 'waiting for approval on PR 7',
+    'Yes, merge PR 9, skip PR 7', 'Yes, but only PR 9, PR 7 needs work', 'Yes, close PR 7',
+    'Approve PR 9 (closes #7)', 'Yes, do PR 9 instead of PR 7', 'Yes, Josh said approve PR 7',
+    'Yes, "approve PR 7"']) {
     assert.equal(go2({ comments: [...two, self, words(text, 3)] }).state, 'failure', text);
     assert.equal(run({ comments: [self, words(text, 3)] }).state, 'failure', text);
   }

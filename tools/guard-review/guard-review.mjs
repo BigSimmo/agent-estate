@@ -49,14 +49,15 @@ const spokenAt = ([, , day, month, year, hour, minute]) => {
 // "override" or "approve". A question, a refusal, a condition, a discussion of permission, a bare number,
 // or forwarded/quoted/relayed text doesn't count.
 const GRANT_APOSTROPHE_RE = /[\u2018\u2019\u201b\u02bc\u2032\uff07`\u00b4]/g;
-const GRANT_REFUSAL_RE = /\?|n't\b|\b(?:no|not|nope|dont|wont|cant|cannot|never|stop|wait|hold|holding|held|reject|rejected|refuse|refused|decline|declined|deny|denied|cancel|cancelled|canceled|revoke|revoked|leave|worries|worry|except)\b/i;
-const GRANT_CONDITION_RE = /\b(?:if|when|after|unless|until|once|tomorrow|later|before)\b/i;
-const GRANT_RELAY_RE = /(?:^|\n)\s*>|\b(?:forwarded|fwd|relayed|quoted|i decided for josh|as an agent)\b/i;
-const GRANT_AFFIRM_RE = /^(?:(?:yes|yep|yeah|ok|okay)\b[,.]?\s*)?(?:please\s+)?(?:i\s+)?(?:(?:give|grant)\s+(?:you\s+)?(?:(?:explicit|full)\s+)?permission\b|approve\b|approved\b|override\b|allow\b|permit\b|authori[sz]e\b|confirm(?:ed)?\b|proceed\b|go ahead\b|do it\b|merge\b|yes\b|yep\b|yeah\b|ok(?:ay)?\b)/i;
+const GRANT_REFUSAL_RE = /\?|n't\b|\b(?:no|not|nope|dont|wont|cant|cannot|never|stop|wait|hold|holding|held|reject|rejected|refuse|refused|decline|declined|deny|denied|cancel|cancelled|canceled|revoke|revoked|leave|worries|worry|except|skip|close|ignore|abandon|instead|but|only|without|disagree|withdraw|abort)\b/i;
+const GRANT_CONDITION_RE = /\b(?:if|when|after|unless|until|once|tomorrow|later|before|first)\b/i;
+const GRANT_RELAY_RE = /(?:^|\n)\s*>|["“”]|'(?:[^']*)'|\b(?:forwarded|fwd|relayed|quoted|i decided for josh|as an agent|(?:josh|he|she|they)\s+(?:said|wrote|approved))\b/i;
+const GRANT_AFFIRM_RE = /^(?:(?:yes|yep|yeah|ok|okay)\b[,.]?\s+)?(?:please\s+)?(?:(?:i\s+)?(?:give|grant)\s+(?:you\s+)?(?:(?:explicit|full)\s+)?permission\b|you have my(?:\s+(?:explicit|full))?\s+permission\b|permission granted\b|(?:i\s+)?approve\b|(?:i\s+)?approved\b|(?:i\s+)?override\b|(?:i\s+)?allow\b|(?:i\s+)?permit\b|(?:i\s+)?authori[sz]e\b|(?:i\s+)?confirm(?:ed)?\b|(?:please\s+)?proceed\b|go ahead\b|do it\b|merge\b|yes\b|yep\b|yeah\b|ok(?:ay)?\b)/i;
 const PR_MARKER_RE = /(?:\b(?:pull\s+requests?|prs?)\b|#|\/pull\/)/gi;
+const grantClause = (text) => String(text || '').replace(/\([^)]*\)/g, ' ').replace(/\s+/g, ' ').trim();
 export function explicitPrNumbers(text) {
   const found = new Set();
-  const src = String(text || '');
+  const src = grantClause(text);
   PR_MARKER_RE.lastIndex = 0;
   let m;
   while ((m = PR_MARKER_RE.exec(src))) {
@@ -70,9 +71,11 @@ export function explicitPrNumbers(text) {
 export function grantsOverride(words, number) {
   const text = String(words || '').replace(GRANT_APOSTROPHE_RE, "'").trim().replace(/\s+/g, ' ');
   if (!text || !Number(number)) return false;
-  if (GRANT_REFUSAL_RE.test(text) || GRANT_CONDITION_RE.test(text) || GRANT_RELAY_RE.test(text)) return false;
-  if (!GRANT_AFFIRM_RE.test(text)) return false;
-  return explicitPrNumbers(text).has(Number(number));
+  if (GRANT_RELAY_RE.test(text)) return false;
+  const clause = grantClause(text);
+  if (GRANT_REFUSAL_RE.test(clause) || GRANT_CONDITION_RE.test(clause)) return false;
+  if (!GRANT_AFFIRM_RE.test(clause)) return false;
+  return explicitPrNumbers(clause).has(Number(number));
 }
 // Two rounds at most (Josh, 22 Dec 2026 22:36 AWST). Once two commits have had an independent verdict and the last one
 // was CHANGES, the author fixes each must-fix, proves it with a test, and posts these column-0 lines in one comment:

@@ -206,13 +206,16 @@ const CARD_NO_RE = /\b(no|not|dont|don t|never|stop|wait|hold|cancel|decline|rej
 // Typed permission from Josh's own chat. The wording need not be exactly "yes" or "approve"; the block still
 // names the task and the allowed step. The words must be an affirmative grant, not a mention of permission.
 // Questions, refusals, conditions, cards and relayed/agent-written text fail.
-const TYPED_AFFIRM_RE = /^(?:(?:yes|yep|yeah|ok|okay)(?: |$))?(?:please )?(?:i )?(?:(?:give|grant) (?:you )?(?:(?:explicit|full) )?permission\b|approve\b|approved\b|override\b|allow\b|permit\b|authori[sz]e\b|confirm(?:ed)?\b|proceed\b|go ahead\b|do it\b|merge\b|yes\b|yep\b|yeah\b|ok(?:ay)?\b)/;
-const TYPED_RELAY_RE = /\b(?:forwarded|fwd|relayed|quoted|i decided for josh|decided for josh|as an agent)\b/;
-const TYPED_LIMIT_RE = /\b(?:only|except|if|when|after|unless|until)\b/;
+const TYPED_AFFIRM_RE = /^(?:(?:yes|yep|yeah|ok|okay)(?: |$)|please )?(?:(?:i )?(?:give|grant) (?:you )?(?:(?:explicit|full) )?permission\b|you have my(?: (?:explicit|full))? permission\b|permission granted\b|(?:i )?approve\b|(?:i )?approved\b|(?:i )?override\b|(?:i )?allow\b|(?:i )?permit\b|(?:i )?authori[sz]e\b|(?:i )?confirm(?:ed)?\b|proceed\b|go ahead\b|do it\b|merge\b|yes\b|yep\b|yeah\b|ok(?:ay)?\b)/;
+const TYPED_RELAY_RE = /\b(?:forwarded|fwd|relayed|quoted|i decided for josh|decided for josh|as an agent|(?:josh|he|she|they) (?:said|wrote|approved))\b/;
+const TYPED_LIMIT_RE = /\b(?:only|except|if|when|after|unless|until|skip|ignore|leave|close|refuse|refused|disagree|revoke|withdraw|abort|but|first|instead|without)\b/;
+const TYPED_QUOTE_RE = /^\s*[>"'\u201c\u2018]|["“”]/;
 export function typedOwnerYes(rawWords) {
-  if (String(rawWords ?? "").includes("?")) return false;
-  const words = v2Norm(rawWords);
+  const raw = String(rawWords ?? "");
+  if (raw.includes("?") || TYPED_QUOTE_RE.test(raw)) return false;
+  const words = v2Norm(raw);
   if (!words || CARD_NO_RE.test(words) || TYPED_RELAY_RE.test(words) || TYPED_LIMIT_RE.test(words)) return false;
+  if (TYPED_RELAY_RE.test(raw.toLowerCase())) return false;
   return TYPED_AFFIRM_RE.test(words);
 }
 const V2_HARD_LINES = new Set(["clinical-signoff", "wa-health-send", "patient-data", "secrets", "new-spend", "unrecoverable-delete"]);

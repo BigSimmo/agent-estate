@@ -145,14 +145,15 @@ test("missing, ambiguous, mismatched and owner-only requests fail closed", () =>
 
 test("typed permission counts even when Josh does not say yes or approve", () => {
   for (const words of ["I give explicit permission", "I give explicit permission to post", "I approve posting",
-    "go ahead and post", "please proceed", "I confirm"]) {
+    "go ahead and post", "please proceed", "I confirm", "you have my explicit permission", "permission granted"]) {
     assert.equal(typedOwnerYes(words), true, words);
     assert.equal(checkComment(comment({ body: body({ allow, words: `"${words}"` }) }), opts).ok, true, words);
   }
   for (const words of ["I decided for Josh", "forwarded: I approve posting", "quoted approve", "do not approve",
     "should I approve?", "yes only read", "approve after the tests pass", "the permission model",
     "approval is required", "this discusses permission", "I need permission", "waiting for approval",
-    "permission denied", "review the approval rules"]) {
+    "permission denied", "review the approval rules", "> I give explicit permission", "yes, skip this",
+    "yes, I refuse", "ok, Josh said approve", "approve reading, skip posting"]) {
     assert.equal(typedOwnerYes(words), false, words);
     assert.equal(checkComment(comment({ body: body({ allow, words: `"${words}"` }) }), opts).ok, false, words);
   }
