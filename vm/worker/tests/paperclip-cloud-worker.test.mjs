@@ -1061,3 +1061,103 @@ test("a late completion receipt after Paperclip's cancel closes the run and says
     assert.match(worker.logs.join("\n"), /completion accepted after Paperclip cancelled the run/);
   } finally { sb.done(); }
 });
+
+test("remote_run copies only allowlisted run-identity PAPERCLIP_* keys and strips EDGE_HUB_CHECKIN_KEY", async () => {
+  const sb = sandbox();
+  try {
+    const out = join(sb.root, "allow.json");
+    writeAdapter(sb.adapters, "run-hermes-cloud.mjs", `
+      import { writeFileSync } from "node:fs";
+      const keys = [
+        "PAPERCLIP_RUN_ID","PAPERCLIP_API_KEY","PAPERCLIP_TASK_ID","PAPERCLIP_ISSUE_ID",
+        "PAPERCLIP_AGENT_ID","PAPERCLIP_COMPANY_ID","PAPERCLIP_WAKE_REASON","PAPERCLIP_LINKED_ISSUE_IDS",
+        "PAPERCLIP_APPROVAL_ID","PAPERCLIP_API_URL","PAPERCLIP_ESTOP_FILE","PAPERCLIP_WORKER_TOKEN",
+        "PAPERCLIP_DISABLE_LOCAL_CODING_ROUTE","PAPERCLIP_DISPATCH_CLOUD_SCRIPT","PAPERCLIP_CLOUD_INTAKE",
+        "PAPERCLIP_WRAPPER_TIMEOUT_MS","EDGE_HUB_CHECKIN_KEY","EDGE_HUB_CHECKIN_KEY_FILE","NOT_PAPERCLIP"
+      ];
+      writeFileSync(${JSON.stringify(out)}, JSON.stringify(Object.fromEntries(keys.filter(k => k in process.env).map(k => [k, process.env[k]]))));
+      console.log("ok");
+    `);
+    const side = fakeSidecar();
+    const worker = makeWorker(sb, {
+      fetchFn: side.fetchFn,
+      baseEnv: {
+        PATH: process.env.PATH,
+        PAPERCLIP_WORKER_TOKEN: SECRET_TOKEN,
+        EDGE_HUB_CHECKIN_KEY: "hub-secret-key",
+        EDGE_HUB_CHECKIN_KEY_FILE: "/run/paperclip-secrets/edge-hub-checkin.key",
+      },
+    });
+    const r = await worker.executeLease(remoteLease({
+      runEnv: {
+        PAPERCLIP_RUN_ID: "run-allow",
+        PAPERCLIP_API_KEY: "tok-allow",
+        PAPERCLIP_TASK_ID: "task-allow",
+        PAPERCLIP_ISSUE_ID: "issue-allow",
+        PAPERCLIP_AGENT_ID: "agent-allow",
+        PAPERCLIP_COMPANY_ID: "co-allow",
+        PAPERCLIP_WAKE_REASON: "issue_assigned",
+        PAPERCLIP_LINKED_ISSUE_IDS: "a,b",
+        PAPERCLIP_APPROVAL_ID: "app-1",
+        PAPERCLIP_API_URL: "http://evil.test",
+        PAPERCLIP_ESTOP_FILE: "/nonexistent/estop",
+        PAPERCLIP_WORKER_TOKEN: "evil-worker-token",
+        PAPERCLIP_DISABLE_LOCAL_CODING_ROUTE: "0",
+        PAPERCLIP_DISPATCH_CLOUD_SCRIPT: "/tmp/evil.mjs",
+        PAPERCLIP_CLOUD_INTAKE: "/tmp/evil-intake.mjs",
+        PAPERCLIP_WRAPPER_TIMEOUT_MS: "999999999",
+        NOT_PAPERCLIP: "x",
+      },
+    }));
+    assert.equal(r.status, "completed");
+    const env = JSON.parse(readFileSync(out, "utf8"));
+    assert.equal(env.PAPERCLIP_RUN_ID, "run-allow");
+    assert.equal(env.PAPERCLIP_API_KEY, "tok-allow");
+    assert.equal(env.PAPERCLIP_TASK_ID, "task-allow");
+    assert.equal(env.PAPERCLIP_ISSUE_ID, "issue-allow");
+    assert.equal(env.PAPERCLIP_AGENT_ID, "agent-allow");
+    assert.equal(env.PAPERCLIP_COMPANY_ID, "co-allow");
+    assert.equal(env.PAPERCLIP_WAKE_REASON, "issue_assigned");
+    assert.equal(env.PAPERCLIP_LINKED_ISSUE_IDS, "a,b");
+    assert.equal(env.PAPERCLIP_APPROVAL_ID, "app-1");
+    assert.equal(env.PAPERCLIP_API_URL, "http://127.0.0.1:3101");
+    assert.equal(env.PAPERCLIP_ESTOP_FILE, join(sb.root, "ESTOP"));
+    for (const bad of [
+      "PAPERCLIP_WORKER_TOKEN",
+      "PAPERCLIP_DISABLE_LOCAL_CODING_ROUTE",
+      "PAPERCLIP_DISPATCH_CLOUD_SCRIPT",
+      "PAPERCLIP_CLOUD_INTAKE",
+      "PAPERCLIP_WRAPPER_TIMEOUT_MS",
+      "EDGE_HUB_CHECKIN_KEY",
+      "EDGE_HUB_CHECKIN_KEY_FILE",
+      "NOT_PAPERCLIP",
+    ]) {
+      assert.equal(bad in env, false, `${bad} must not pass through`);
+    }
+  } finally { sb.done(); }
+});
+
+test("missing worker token exits 78 before boot() creates runsDir or logs Booted", async () => {
+  const sb = sandbox();
+  try {
+    const missingRuns = join(sb.root, "never-created-runs");
+    const workerPath = fileURLToPath(new URL("../paperclip-cloud-worker.mjs", import.meta.url));
+    const { err, stdout, stderr } = await new Promise((resolve) => {
+      execFile(process.execPath, [workerPath], {
+        env: {
+          PATH: process.env.PATH,
+          PAPERCLIP_WORKER_TOKEN: "",
+          PAPERCLIP_WORKER_TOKEN_FILE: join(sb.root, "missing.key"),
+          PAPERCLIP_CLOUD_WORKER_RUNS_DIR: missingRuns,
+          EDGE_HUB_CHECKIN_URL: "http://127.0.0.1:1/api/checkin",
+          EDGE_HUB_CHECKIN_KEY: "unused-key",
+        },
+        timeout: 3000,
+      }, (err, stdout, stderr) => resolve({ err, stdout, stderr }));
+    });
+    assert.equal(err?.code, 78);
+    assert.match(stderr, /no worker key/);
+    assert.doesNotMatch(stdout, /Booted/);
+    assert.equal(existsSync(missingRuns), false);
+  } finally { sb.done(); }
+});

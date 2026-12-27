@@ -85,7 +85,7 @@ prune_keep_two() {
 
 make_scratch() {
     scratch=$(mktemp -d -- "$env_file.cutover.XXXXXXXX")
-    trap 'rm -f -- "$scratch/snapshot" "$scratch/restored" "$scratch/env" "$scratch/preflip"; rmdir -- "$scratch"' EXIT
+    trap 'rm -f -- "$scratch/snapshot" "$scratch/restored" "$scratch/env" "$scratch/preflip" ${db_snap:+"$db_snap"}; rmdir -- "$scratch"' EXIT
 }
 
 # Reads one env assignment's value from a file without printing it (quotes stripped).
@@ -137,7 +137,7 @@ drain_check() {
     [[ -n $body ]] || fail 'drain-readiness check failed or unreachable'
     DRAIN_BODY=$body node -e '
         let j; try { j = JSON.parse(process.env.DRAIN_BODY); } catch { process.exit(1); }
-        const zero = ["inFlightAdmissions", "queued", "running", "terminalUncollected", "activeLeases", "unknownRuns"];
+        const zero = ["inFlightAdmissions", "queued", "running", "terminalUncollected", "activeLeases", "unknownRuns", "unadoptableRuns"];
         const ok = j && j.ok === true && j.sidecarIdle === true && j.bootReconciliationPending === false &&
             zero.every((k) => j[k] === 0);
         process.exit(ok ? 0 : 1);' || fail 'sidecar is not drained'
@@ -232,13 +232,13 @@ do_undo() {
     if [[ -n $body ]]; then
         DRAIN_BODY=$body node -e '
             let j; try { j = JSON.parse(process.env.DRAIN_BODY); } catch { process.exit(0); }
-            const k = ["inFlightAdmissions", "queued", "running", "terminalUncollected", "activeLeases", "unknownRuns"];
+            const k = ["inFlightAdmissions", "queued", "running", "terminalUncollected", "activeLeases", "unknownRuns", "unadoptableRuns"];
             console.error("cutover: drain before undo: " + k.map((x) => `${x}=${Number.isFinite(j?.[x]) ? j[x] : "?"}`).join(" "));' || true
     else
         printf 'cutover: drain before undo: unreadable\n' >&2
     fi
     ( dependency_check ) 2>/dev/null || printf 'cutover: warning: paperclip.service may depend on the sidecar; the restart could restart it\n' >&2
-    systemctl stop paperclip-cloud-worker >/dev/null 2>&1 || { printf 'cutover: warning: could not stop the cloud worker\n' >&2; rc=1; }
+    systemctl disable --now paperclip-cloud-worker >/dev/null 2>&1 || { printf 'cutover: warning: could not disable and stop the cloud worker\n' >&2; rc=1; }
     # With the flag already restored (a retry after a failed restart or check), only redo the runtime steps.
     if [[ $current == 0 ]]; then
         [[ -n ${scratch:-} ]] || make_scratch
@@ -285,6 +285,7 @@ case "$action" in
         unit=$(systemctl show -p FragmentPath --value paperclip-lease-sidecar 2>/dev/null) || unit=
         [[ -n $unit && -f $unit ]] || fail 'cannot find the sidecar unit file'
         systemd-analyze verify "$unit" >/dev/null 2>&1 || fail 'sidecar unit does not verify'
+        db_snap=
         make_scratch
         stamp="$(date -u +%Y%m%dT%H%M%S%NZ).${scratch##*.}"
         backup="$env_file.drill.$stamp"
@@ -292,13 +293,39 @@ case "$action" in
         chmod 0600 -- "$scratch/snapshot"
         cp -- "$scratch/snapshot" "$scratch/restored"
         diff -q -- "$env_file" "$scratch/restored" >/dev/null 2>&1 || fail 'drill restore diff failed'
-        # Sidecar state, run ledger and unit go into a root-only tarball beside the env backup.
+        # Sidecar state, consistent SQLite run ledger snapshot, and unit go into a root-only tarball beside the env backup.
         env_value PAPERCLIP_SIDECAR_STATE_FILE "$env_file"
         members=("$unit")
         [[ -f $value ]] || printf 'cutover: warning: the sidecar state file does not exist yet; the state backup holds only the unit file\n' >&2
-        for f in "$value" "$value".runs.sqlite*; do [[ -f $f ]] && members+=("$f"); done
+        [[ -f $value ]] && members+=("$value")
+        db_file="$value.runs.sqlite"
+        db_base=
+        if [[ -f $db_file ]]; then
+            db_base=$(basename -- "$db_file")
+            db_snap="$scratch/$db_base"
+            if command -v sqlite3 >/dev/null 2>&1; then
+                sq_snap=${db_snap//\'/\'\'}
+                sqlite3 "$db_file" ".timeout 10000" ".backup '$sq_snap'" >/dev/null 2>&1 || fail 'drill sqlite backup failed'
+            elif command -v python3 >/dev/null 2>&1; then
+                python3 - "$db_file" "$db_snap" <<'PY' >/dev/null 2>&1 || fail 'drill sqlite backup failed'
+import sqlite3, sys
+src = sqlite3.connect(sys.argv[1], timeout=10)
+dst = sqlite3.connect(sys.argv[2])
+try:
+    src.backup(dst)
+finally:
+    dst.close()
+    src.close()
+PY
+            else
+                fail 'drill requires sqlite3 or python3 to back up the run ledger'
+            fi
+            chmod 0600 -- "$db_snap"
+        fi
         unset value
-        tar -cf "$env_file.drillstate.$stamp.tar" --absolute-names -- "${members[@]}" 2>/dev/null || fail 'drill state backup failed'
+        tar_args=(--absolute-names)
+        [[ -n $db_base ]] && tar_args+=(-C "$scratch" "$db_base")
+        tar -cf "$env_file.drillstate.$stamp.tar" "${tar_args[@]}" -- "${members[@]}" 2>/dev/null || fail 'drill state backup failed'
         chmod 0600 -- "$env_file.drillstate.$stamp.tar"
         # Only publish backups from successful drills.
         mv -T -- "$scratch/snapshot" "$backup"
@@ -318,8 +345,8 @@ case "$action" in
         read_flag
         [[ $state != 0 ]] || fail 'already cut over'
         [[ ! -e $env_file.preflip && ! -L $env_file.preflip ]] || fail 'a pre-flip backup is already pinned: undo first'
-        systemctl is-enabled --quiet paperclip-cloud-worker 2>/dev/null || fail 'enable the cloud worker before flip'
-        systemctl is-active --quiet paperclip-cloud-worker 2>/dev/null || fail 'start the cloud worker before flip'
+        systemctl is-enabled --quiet paperclip-cloud-worker 2>/dev/null || fail 'enable and start the cloud worker before flip (systemctl enable --now paperclip-cloud-worker)'
+        systemctl is-active --quiet paperclip-cloud-worker 2>/dev/null || fail 'start the cloud worker before flip (systemctl enable --now paperclip-cloud-worker)'
         dependency_check
         drain_check
         make_scratch

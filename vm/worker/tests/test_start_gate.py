@@ -121,7 +121,7 @@ class StartGateTests(unittest.TestCase):
     def test_unit_runs_the_gate_before_reading_keys(self):
         unit = (WORKER / "systemd" / "paperclip-cloud-worker.service").read_text()
         self.assertIn("ExecCondition=+/opt/paperclip/worker/start-gate.sh", unit)
-        self.assertIn("TimeoutStartSec=20min", unit)
+        self.assertIn("TimeoutStartSec=30min", unit)
         self.assertLess(unit.index("ExecCondition="), unit.index("ExecStartPre="))
 
 

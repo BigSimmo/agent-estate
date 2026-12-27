@@ -502,3 +502,123 @@ for (const [name, comments, expected] of [
     assert.deepEqual(f.cloud, []);
   });
 }
+
+test("persisted accepted run_id in journal makes next wake poll -Status without resubmitting and releases on completion", { skip: process.platform === "win32", timeout: 45_000 }, async t => {
+  const f = await fixture(t);
+  writeFileSync(join(f.cwd, runner), `#!${process.execPath}
+const fs = require("node:fs");
+(async () => {
+  const args = process.argv.slice(2);
+  const kind = args.includes("-Health") ? "health" : args.includes("-Status") ? "status" : "submit";
+  const plan = args[args.indexOf("-PlanId") + 1];
+  const rfileIdx = args.indexOf("-ReceiptFile");
+  const rfile = rfileIdx >= 0 ? args[rfileIdx + 1] : null;
+  if (kind === "submit" && rfile) {
+    fs.writeFileSync(rfile, JSON.stringify({ ok: false, status: "running", run_id: ${JSON.stringify(cloudRun)} }));
+  }
+  const res = await fetch(process.env.PAPERCLIP_API_URL + "/fixture/" + kind, {
+    method: "POST", body: JSON.stringify({ plan, statusRunId: args[args.indexOf("-Status") + 1] || null })
+  });
+  const reply = await res.json();
+  process.stdout.write(reply.output || JSON.stringify(reply));
+  process.exitCode = reply.exitCode || 0;
+})().catch(() => { process.exitCode = 1; });
+`, { mode: 0o700 });
+  let accept, release;
+  const accepted = new Promise(resolve => { accept = resolve; });
+  const gate = new Promise(resolve => { release = resolve; });
+  f.send = async () => { accept(); await gate; return { ok: false, status: "running", run_id: cloudRun }; };
+  const first = f.start();
+  await accepted;
+  await new Promise(resolve => setTimeout(resolve, 400));
+  const [reservation] = readdirSync(f.journal);
+  const meta = JSON.parse(readFileSync(join(f.journal, reservation), "utf8"));
+  assert.equal(meta.runId, cloudRun);
+  first.child.kill("SIGKILL");
+  release();
+  await first.result;
+
+  // Next wake recovers via -Status <run_id>, never resubmits.
+  f.status = () => ({ exitCode: 1 });
+  const retryFail = await f.start().result;
+  assert.equal(retryFail.code, 1);
+  assert.equal(f.cloud.filter(({ kind }) => kind === "submit").length, 1);
+  assert.equal(readdirSync(f.journal).length, 1);
+
+  f.status = () => ({ ok: true, status: "completed", run_id: cloudRun, plan_id: meta.planId, reply: "Recovered result" });
+  const recovered = await f.start().result;
+  assert.equal(recovered.code, 0, recovered.stderr);
+  assert.equal(f.cloud.filter(({ kind }) => kind === "submit").length, 1);
+  assert.equal(f.cloud.filter(({ kind }) => kind === "status").at(-1).statusRunId, cloudRun);
+  assert.deepEqual(readdirSync(f.journal), []);
+  assert.match(f.comments[0].body, /Recovered result/);
+});
+
+test("bad recorded evidence refuses once with sanitized failure class and blocks the task", { skip: process.platform === "win32" }, async t => {
+  const f = await fixture(t);
+  const sshBin = join(f.cwd, "ssh");
+  const badEvidence = `issueVersion: ${f.issue.statusVersion}\npassword=super-secret-value-never-log`;
+  const frame = "PAPERCLIP_EVIDENCE_V1 " + Buffer.from(badEvidence).toString("base64");
+  writeFileSync(sshBin, `#!/bin/sh\nprintf '%s\\n' '${frame}'\n`, { mode: 0o700 });
+  f.env = { HERMES_CLOUD_SSH_HOST: "fixture.ts.net", HERMES_CLOUD_SSH_EXE: sshBin };
+  const result = await f.start().result;
+  assert.equal(result.code, 0, result.stderr);
+  assert.deepEqual(f.cloud, []);
+  assert.equal(f.writes.length, 1);
+  assert.equal(f.writes[0].body.status, "blocked");
+  assert.match(f.writes[0].body.comment, /failed output checks \(unsafe_pattern\)/);
+  assert.doesNotMatch(f.writes[0].body.comment, /super-secret-value-never-log/);
+});
+
+test("Linux --check reports dispatch-cloud.mjs as preferredTransport", { skip: process.platform === "win32" }, async t => {
+  const f = await fixture(t);
+  const out = await new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, [wrapper, "--check"], {
+      cwd: f.cwd,
+      env: { PATH: `${f.cwd}${delimiter}/usr/bin${delimiter}/bin`, PAPERCLIP_DISPATCH_CLOUD_SCRIPT: join(f.cwd, runner) },
+    });
+    let stdout = "";
+    child.stdout.on("data", c => { stdout += c; });
+    child.on("error", reject);
+    child.on("close", code => resolve({ code, stdout }));
+  });
+  assert.equal(out.code, 0);
+  assert.equal(JSON.parse(out.stdout).preferredTransport, "dispatch-cloud.mjs");
+});
+
+test("waiting_for_approval monitor delay is capped at 120 seconds", { skip: process.platform === "win32" }, async t => {
+  const f = await fixture(t);
+  const { reportCloudResult } = await import("../run-hermes-cloud.mjs");
+  const prevUrl = process.env.PAPERCLIP_API_URL;
+  const prevKey = process.env.PAPERCLIP_API_KEY;
+  const prevAgent = process.env.PAPERCLIP_AGENT_ID;
+  let capturedNextCheckAt = null;
+  const server = createServer((req, res) => {
+    let data = "";
+    req.on("data", c => { data += c; });
+    req.on("end", () => {
+      const body = JSON.parse(data || "{}");
+      capturedNextCheckAt = body?.executionPolicy?.monitor?.nextCheckAt ?? capturedNextCheckAt;
+      res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify(req.method === "GET" ? f.issue : {}));
+    });
+  });
+  await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+  t.after(() => new Promise(resolve => server.close(resolve)));
+  process.env.PAPERCLIP_API_URL = `http://127.0.0.1:${server.address().port}`;
+  process.env.PAPERCLIP_API_KEY = "synthetic-key";
+  process.env.PAPERCLIP_AGENT_ID = "synthetic-agent";
+  try {
+    const before = Date.now();
+    await reportCloudResult({ issue: f.issue, wakeReason: "issue_assigned" }, {
+      useApi: true, acceptedRunId: cloudRun, planId: "plan-1", res: { exitCode: 0 }, recentComments: [],
+      receipt: { ok: true, status: "waiting_for_approval", run_id: cloudRun, plan_id: "plan-1", approval: { request_id: "req-1", kind: "approval", tool: "srv/tool" } },
+    });
+    assert.ok(capturedNextCheckAt);
+    const delaySec = (Date.parse(capturedNextCheckAt) - before) / 1000;
+    assert.ok(delaySec >= 25 && delaySec <= 125, `expected <= 120s delay, got ${delaySec}s`);
+  } finally {
+    if (prevUrl === undefined) delete process.env.PAPERCLIP_API_URL; else process.env.PAPERCLIP_API_URL = prevUrl;
+    if (prevKey === undefined) delete process.env.PAPERCLIP_API_KEY; else process.env.PAPERCLIP_API_KEY = prevKey;
+    if (prevAgent === undefined) delete process.env.PAPERCLIP_AGENT_ID; else process.env.PAPERCLIP_AGENT_ID = prevAgent;
+  }
+});

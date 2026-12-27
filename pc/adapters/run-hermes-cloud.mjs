@@ -45,6 +45,13 @@ const MAX_RELAYED_APPROVALS = 3;
 
 const CLOUD_WAIT_SECONDS = 450;
 const CLOUD_WRAPPER_TIMEOUT_MS = 505_000;
+const MAX_WRAPPER_TIMEOUT_MS = 2 * 60 * 60 * 1000;
+export function cloudWrapperTimeoutMs(env = process.env) {
+  const raw = String(env?.PAPERCLIP_WRAPPER_TIMEOUT_MS ?? "").trim();
+  const parsed = Number(raw);
+  if (!raw || !Number.isFinite(parsed) || parsed <= 0) return CLOUD_WRAPPER_TIMEOUT_MS;
+  return Math.min(MAX_WRAPPER_TIMEOUT_MS, Math.floor(parsed));
+}
 // JOSA-306: after a slow preflight the full 450 s wait (plus the ssh margin) ran past the wrapper budget, so no status
 // check or report fitted before Paperclip's own timeout. The wait now gets only what the budget has left, keeping room
 // for one status check (the dispatcher's ssh call adds up to 20 s to the wait) and for the report.
@@ -486,7 +493,7 @@ export async function reportCloudResult(brief, {
   const silent = Boolean((wait?.blocked && quietWake) || (wait?.seen && !expired && !wait.blocked));
   if (untold && silent && brief.issue?.id) await postRunComment(brief.issue.id, `[hermes-cloud] ${UNTOLD}`).catch(() => {});
   if (wait?.blocked && quietWake) return { note, transport, reported: true, exitCode: 0, outcome: "unverified", parked: false };
-  const delay = waiting ? Math.max(30, Math.ceil(wait.remaining / 1000)) : cloudRewakeDelaySeconds();
+  const delay = waiting ? Math.max(30, Math.min(120, Math.ceil(wait.remaining / 1000))) : cloudRewakeDelaySeconds();
   const parked = parkable && !parkExpired
     ? await setIssueMonitor(brief.issue.id, wait?.seen ? null : comment, delay, {
       notes: CLOUD_MONITOR_NOTES,
@@ -732,6 +739,7 @@ export async function runHermesCloud() {
     process.exit(0);
   }
 
+  const wrapperTimeoutMs = cloudWrapperTimeoutMs(process.env);
   const dispatchAvailable = existsSync(DISPATCH_CLOUD_SCRIPT);
   const fallbackAvailable = existsSync(ASK_CLOUD_SCRIPT);
 
@@ -740,7 +748,9 @@ export async function runHermesCloud() {
     process.stdout.write(`${JSON.stringify({
       ok,
       wrapper: "run-hermes-cloud",
-      preferredTransport: dispatchAvailable ? "dispatch-cloud.ps1" : "ask-cloud.ps1",
+      preferredTransport: dispatchAvailable
+        ? (IS_WINDOWS ? "dispatch-cloud.ps1" : "dispatch-cloud.mjs")
+        : (IS_WINDOWS ? "ask-cloud.ps1" : "none"),
       dispatchCloudPresent: dispatchAvailable,
       fallbackScriptPath: ASK_CLOUD_SCRIPT,
     })}\n`);
@@ -751,9 +761,9 @@ export async function runHermesCloud() {
     const res = await execChecked({
       executable: POWERSHELL_EXE,
       args: cloudArgs("<task-file>", "PAPERCLIP-DRY-RUN", parsed.session || "paperclip"),
-      defaultTimeoutMs: CLOUD_WRAPPER_TIMEOUT_MS,
+      defaultTimeoutMs: wrapperTimeoutMs,
       dryRun: true,
-      dryRunMeta: { wrapper: "run-hermes-cloud", preferredTransport: "dispatch-cloud.ps1" },
+      dryRunMeta: { wrapper: "run-hermes-cloud", preferredTransport: IS_WINDOWS ? "dispatch-cloud.ps1" : "dispatch-cloud.mjs" },
     });
     process.exit(res.exitCode);
   }
@@ -874,10 +884,43 @@ export async function runHermesCloud() {
     }
     park();
   };
+  let journalPending = null;
+  let recentComments = null;
   try {
     if (brief.issue?.id) {
       journal = cloudDispatchJournal(brief.issue, reviewWake);
-      if (journal.occupied()) await parkOccupied();
+      if (journal.occupied()) {
+        const saved = journal.read();
+        if (saved?.runId) {
+          if (!reviewWake) {
+            recentComments = await readCloudHistory(brief.issue.id);
+            if (!recentComments) {
+              process.stderr.write('Prior Cloud work unknown; dispatch deferred.\n');
+              process.exit(1);
+            }
+            const seat = currentCloudSeat();
+            if (findPendingCloudDispatch(recentComments, author => author !== seat)) {
+              process.stderr.write("[run-hermes-cloud] Cloud dispatch parked; reconcile the prior Cloud seat's run before retrying.\n");
+              process.exit(1);
+            }
+            const alreadyReturned = recentComments.some(c => {
+              if (c?.deletedAt || c?.authorAgentId !== seat) return false;
+              const lines = String(c?.body ?? "").trimStart().split(/\r?\n/);
+              if (/^(?:\[HERMES_ROUTE |\[route\] )/.test(lines[0])) lines.shift();
+              return lines[0]?.startsWith(`[hermes-cloud] Cloud run ${saved.runId} returned `);
+            });
+            if (alreadyReturned) await parkOccupied();
+          }
+          journalPending = {
+            runId: saved.runId,
+            planId: saved.planId,
+            statusVersion: saved.issueVersion,
+            fromJournal: true,
+          };
+        } else {
+          await parkOccupied();
+        }
+      }
       guardRetry = dispatchGuardRetry(brief.issue, reviewWake);
       await stopAtGuardCap();
     }
@@ -906,8 +949,7 @@ export async function runHermesCloud() {
   };
 
   // Executor comments never pick the run for a reviewer.
-  let recentComments = [];
-  if (brief.issue?.id && !reviewWake) {
+  if (brief.issue?.id && !reviewWake && recentComments === null) {
     recentComments = await readCloudHistory(brief.issue.id);
     if (!recentComments) {
       process.stderr.write('Prior Cloud work unknown; dispatch deferred.\n');
@@ -918,9 +960,12 @@ export async function runHermesCloud() {
       process.stderr.write("[run-hermes-cloud] Cloud dispatch parked; reconcile the prior Cloud seat's run before retrying.\n");
       process.exit(1);
     }
-
   }
-  const pendingDispatch = pendingCloudDispatchFromComments(recentComments);
+  recentComments ??= [];
+  const commentPending = pendingCloudDispatchFromComments(recentComments);
+  const pendingDispatch = commentPending
+    ? (journalPending && commentPending.runId === journalPending.runId ? { ...commentPending, fromJournal: true } : commentPending)
+    : journalPending;
   const {
     PAPERCLIP_API_KEY: _runKey,
     HERMES_ROUTE_HOPS: _rHops,
@@ -936,8 +981,36 @@ export async function runHermesCloud() {
         content.toString().startsWith("issueVersion: " + brief.issue.statusVersion + "\n")) {
       const evidence = evidenceComment(content);
       if (!evidence) {
-        process.stderr.write("[run-hermes-cloud] Recorded evidence could not pass the output checks. No work dispatched.\n");
-        process.exit(1);
+        let failureClass = "check_failed";
+        if (!Buffer.isBuffer(content)) failureClass = "invalid_format";
+        else if (content.length > 2000) failureClass = "too_large";
+        else {
+          let decoded = null;
+          try { decoded = new TextDecoder("utf-8", { fatal: true }).decode(content).trim(); }
+          catch { failureClass = "invalid_utf8"; }
+          if (decoded !== null) {
+            if (!decoded) failureClass = "empty";
+            else if (/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F-\u009F\u202A-\u202E\u2066-\u2069]/u.test(decoded)) failureClass = "control_chars";
+            else if (unsafeEvidence(decoded)) failureClass = "unsafe_pattern";
+            else if (hasSensitiveContent(decoded).blocked) failureClass = "sensitive_content";
+            else failureClass = "comment_too_large";
+          }
+        }
+        process.stderr.write(`[run-hermes-cloud] Recorded evidence could not pass the output checks (${failureClass}). No work dispatched.\n`);
+        recordBridgeTelemetry({
+          adapter: "run-hermes-cloud",
+          model: "hermes-cloud",
+          transport: "evidence",
+          outcome: `blocked_bad_evidence_${failureClass}`,
+          exitCode: 2,
+          durationMs: Date.now() - startedAt,
+          issueIdentifier: brief.issue?.identifier || brief.issue?.id || null,
+          worker: "hermes-cloud",
+        });
+        await refuse(
+          `[hermes-cloud] Recorded evidence failed output checks (${failureClass}); no work was dispatched.`,
+          "Inspect and fix or remove the recorded Hermes Cloud evidence file for this issue before resuming.",
+        );
       }
       await reserve("evidence", brief.issue.id);
       const outcome = await reportHermesEvidence(brief.issue, evidence, readCloudHistory);
@@ -979,9 +1052,11 @@ export async function runHermesCloud() {
     process.exit(0);
   }
 
-  const planId = reviewWake ? `PAPERCLIP-REVIEW-${createHash("sha256")
-    .update(JSON.stringify([brief.issue.companyId, brief.issue.id, brief.issue.statusVersion, executionPlan]))
-    .digest("hex")}` : executionPlan;
+  const planId = reviewWake && !(pendingDispatch?.fromJournal && pendingDispatch.planId)
+    ? `PAPERCLIP-REVIEW-${createHash("sha256")
+      .update(JSON.stringify([brief.issue.companyId, brief.issue.id, brief.issue.statusVersion, executionPlan]))
+      .digest("hex")}`
+    : executionPlan;
   const handoff = brief.issue && !reviewWake
     ? "Return the result and evidence in this reply. The local adapter owns the Paperclip issue update. " +
       "Posting this reply and closing the task are the adapter's part, not part of the assignment you prove. A finished review or check counts as done whatever its verdict. " +
@@ -1007,7 +1082,7 @@ export async function runHermesCloud() {
       const preflight = await execChecked({
         executable: POWERSHELL_EXE,
         args: [...POWERSHELL_ARGS, DISPATCH_CLOUD_SCRIPT, "-Health", "-Json"],
-        env: cloudEnv, defaultTimeoutMs: attempt ? 45_000 : 25_000,
+        env: cloudEnv, defaultTimeoutMs: attempt ? 45_000 : 35_000,
         allowEnvTimeoutOverride: false, streamOutput: false,
       });
       useApi = preflight?.exitCode === 0 && parseReceipt(preflight.stdout)?.ok === true;
@@ -1066,15 +1141,32 @@ export async function runHermesCloud() {
       const taskFile = join(taskDir, "prompt.txt");
       const receiptFile = join(taskDir, "receipt.json");
       writeFileSync(taskFile, handoff, "utf8");
-      const budget = cloudWaitBudget(startedAt + CLOUD_WRAPPER_TIMEOUT_MS - Date.now());
-      res = await execChecked({
-        executable: POWERSHELL_EXE,
-        args: cloudArgs(taskFile, planId, brief.sessionSlug, receiptFile, cloudRouteOpts, budget.waitSeconds),
-        env: cloudEnv,
-        defaultTimeoutMs: budget.processTimeoutMs,
-        allowEnvTimeoutOverride: false,
-        streamOutput: false,
-      });
+      const budget = cloudWaitBudget(startedAt + wrapperTimeoutMs - Date.now());
+      let recordedRunId = null;
+      const syncReceiptToJournal = () => {
+        if (!journal || !existsSync(receiptFile)) return;
+        try {
+          const early = JSON.parse(readFileSync(receiptFile, "utf8"));
+          const earlyRunId = recheckableCloudRunId(early);
+          if (earlyRunId && earlyRunId !== recordedRunId && journal.recordAccepted(earlyRunId, planId)) {
+            recordedRunId = earlyRunId;
+          }
+        } catch { /* partial write; retried on next tick or after exit */ }
+      };
+      const receiptWatcher = journal ? setInterval(syncReceiptToJournal, 250) : null;
+      receiptWatcher?.unref?.();
+      try {
+        res = await execChecked({
+          executable: POWERSHELL_EXE,
+          args: cloudArgs(taskFile, planId, brief.sessionSlug, receiptFile, cloudRouteOpts, budget.waitSeconds),
+          env: cloudEnv,
+          defaultTimeoutMs: budget.processTimeoutMs,
+          allowEnvTimeoutOverride: false,
+          streamOutput: false,
+        });
+      } finally {
+        if (receiptWatcher) clearInterval(receiptWatcher);
+      }
       receipt = parseReceipt(res.stdout);
       if (!receipt && existsSync(receiptFile)) {
         try {
@@ -1083,6 +1175,10 @@ export async function runHermesCloud() {
           receipt = null;
         }
       }
+      if (journal && !successfulReceipt(receipt)) {
+        const acceptedEarly = recheckableCloudRunId(receipt);
+        if (acceptedEarly) journal.recordAccepted(acceptedEarly, planId);
+      }
     } finally {
       rmSync(taskDir, { recursive: true, force: true });
     }
@@ -1090,7 +1186,7 @@ export async function runHermesCloud() {
     // 13 Dec 2026: under 100% CPU the preflight and this fallback together ran past Paperclip's timeout and the
     // killed run locked its issue. Give the fallback only what is left of the wrapper budget (whole minutes for
     // ask-cloud, plus a short margin for the process kill), never more than the old 7 min / 445 s.
-    const fallbackMs = inboxFallbackBudget(startedAt + CLOUD_WRAPPER_TIMEOUT_MS - Date.now());
+    const fallbackMs = inboxFallbackBudget(startedAt + wrapperTimeoutMs - Date.now());
     if (fallbackMs) {
       const fallbackMin = Math.max(1, Math.min(7, Math.floor((fallbackMs - 25_000) / 60_000)));
       await reserve("inbox", planId);
@@ -1106,6 +1202,12 @@ export async function runHermesCloud() {
         streamOutput: false,
       });
     }
+  }
+
+  // If this wake recovered an accepted run_id from the durable journal and -Status could not confirm it,
+  // keep the reservation intact instead of overwriting the task or resubmitting.
+  if (pendingDispatch?.fromJournal && !receipt) {
+    await parkOccupied();
   }
 
   // JOSA-306: HTTP 409 with no run id means this plan key already admitted a run. Read that run (named by this seat's
@@ -1181,7 +1283,7 @@ export async function runHermesCloud() {
   if (pendingApproval(receipt)) await relayIfCovered();
   if (!dispatchPoll.recheckNextPoll && acceptedRunId && !verifiedCloudResult(res, receipt, useApi)) {
     // A wait failure can leave a live cloud run. Read only that run rather than send again.
-    const deadline = Math.min(Date.now() + (relayed ? 240_000 : 45_000), startedAt + CLOUD_WRAPPER_TIMEOUT_MS - REPORT_RESERVE_MS);
+    const deadline = Math.min(Date.now() + (relayed ? 240_000 : 45_000), startedAt + wrapperTimeoutMs - REPORT_RESERVE_MS);
     for (let attempt = 0; attempt < (relayed ? 60 : 3) && Date.now() < deadline; attempt += 1) {
       if (attempt > 0) await new Promise(resolve => setTimeout(resolve, Math.min(4000, Math.max(0, deadline - Date.now()))));
       const remaining = deadline - Date.now();
@@ -1205,7 +1307,8 @@ export async function runHermesCloud() {
   });
   const provedReceipt = verifiedCloudResult(res, receipt, useApi) &&
     (!useApi || matchesCloudDispatch(receipt, acceptedRunId, planId));
-  if (releaseReservation && reported) {
+  const canRelease = Boolean(releaseReservation || (pendingDispatch?.fromJournal && journal));
+  if (canRelease && reported) {
     let handedOff = false;
     if (!provedReceipt && acceptedRunId && !reviewWake && matchesCloudDispatch(receipt, acceptedRunId, planId)) {
       // Reporting may return success without writing if ownership changed.
@@ -1215,7 +1318,10 @@ export async function runHermesCloud() {
         observed.statusVersion === brief.issue.statusVersion;
     }
     if (provedReceipt || handedOff) {
-      try { releaseReservation(); } catch { park(); }
+      try {
+        if (releaseReservation) releaseReservation();
+        else journal.releaseAccepted(pendingDispatch.runId);
+      } catch { park(); }
     }
   }
   const receivedPending = useApi && matchesCloudDispatch(receipt, acceptedRunId, planId) &&

@@ -1,7 +1,7 @@
 // JOSA-306 follow-up: the plan-key run lookup and the wait budget of run-hermes-cloud.mjs.
 import test from "node:test";
 import assert from "node:assert/strict";
-import { admittedCloudRunFromComments, cloudWaitBudget } from "../run-hermes-cloud.mjs";
+import { admittedCloudRunFromComments, cloudWaitBudget, cloudWrapperTimeoutMs } from "../run-hermes-cloud.mjs";
 
 const RUN = "run_" + "a".repeat(32);
 const OTHER = "run_" + "b".repeat(32);
@@ -67,4 +67,14 @@ test("the dispatch wait leaves room for a status check and the report", () => {
   assert.ok(late.waitSeconds * 1000 + 20_000 < late.processTimeoutMs);
   assert.ok(late.processTimeoutMs <= 435_000 - 50_000);
   assert.deepEqual(cloudWaitBudget(10_000), { waitSeconds: 5, processTimeoutMs: 1000 });
+});
+
+test("cloudWrapperTimeoutMs honors PAPERCLIP_WRAPPER_TIMEOUT_MS with upper bound and safe fallback", () => {
+  assert.equal(cloudWrapperTimeoutMs({}), 505_000);
+  assert.equal(cloudWrapperTimeoutMs({ PAPERCLIP_WRAPPER_TIMEOUT_MS: "" }), 505_000);
+  assert.equal(cloudWrapperTimeoutMs({ PAPERCLIP_WRAPPER_TIMEOUT_MS: "invalid" }), 505_000);
+  assert.equal(cloudWrapperTimeoutMs({ PAPERCLIP_WRAPPER_TIMEOUT_MS: "-10" }), 505_000);
+  assert.equal(cloudWrapperTimeoutMs({ PAPERCLIP_WRAPPER_TIMEOUT_MS: "120000" }), 120_000);
+  assert.equal(cloudWrapperTimeoutMs({ PAPERCLIP_WRAPPER_TIMEOUT_MS: "1740000" }), 1_740_000);
+  assert.equal(cloudWrapperTimeoutMs({ PAPERCLIP_WRAPPER_TIMEOUT_MS: "99999999" }), 7_200_000);
 });

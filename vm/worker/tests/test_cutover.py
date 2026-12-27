@@ -25,7 +25,7 @@ ORIGINAL = (
 
 DRAINED = (
     '{"ok":true,"sidecarIdle":true,"bootReconciliationPending":false,"inFlightAdmissions":0,'
-    '"queued":0,"running":0,"terminalUncollected":0,"activeLeases":0,"unknownRuns":0}'
+    '"queued":0,"running":0,"terminalUncollected":0,"activeLeases":0,"unknownRuns":0,"unadoptableRuns":0}'
 )
 
 
@@ -53,7 +53,7 @@ class CutoverTests(unittest.TestCase):
             '        *) printf "%s\\n" "${SIDECAR_DEPS:-}";; esac; exit 0;; esac\n'
             'printf "%s\\n" "$*" >> "$RESTART_LOG"\n'
             'printf "%s\\n" fixture-restart-output >&2\n'
-            '[[ $1 == stop ]] && exit "${STOP_EXIT:-0}"\n'
+            '[[ $1 == stop || $1 == disable ]] && exit "${STOP_EXIT:-0}"\n'
             'exit "${RESTART_EXIT:-0}"\n'
         )
         stub.chmod(0o700)
@@ -80,11 +80,11 @@ class CutoverTests(unittest.TestCase):
         self.unit_file = self.opt / "paperclip-lease-sidecar.service"
         self.unit_file.write_text("[Service]\nExecStart=/bin/true\n")
         path_parts = [str(bin_dir), "/usr/bin", "/bin", "/usr/local/bin"]
-        node_bin = shutil.which("node")
-        if node_bin:
-            node_dir = str(Path(node_bin).parent)
-            if node_dir not in path_parts:
-                path_parts.append(node_dir)
+        for extra_bin in (shutil.which("node"), sys.executable):
+            if extra_bin:
+                extra_dir = str(Path(extra_bin).parent)
+                if extra_dir not in path_parts:
+                    path_parts.append(extra_dir)
         self.env = {
             "PATH": ":".join(path_parts),
             "RESTART_LOG": str(self.restart_log),
@@ -157,7 +157,7 @@ class CutoverTests(unittest.TestCase):
         self.assertIn(FLAG.decode() + "=1", undo.stdout)
         self.assertEqual(self.env_file.read_bytes(), ORIGINAL)
         self.assertEqual(self.restart_log.read_text(),
-                         "restart paperclip-lease-sidecar\nstop paperclip-cloud-worker\nrestart paperclip-lease-sidecar\n")
+                         "restart paperclip-lease-sidecar\ndisable --now paperclip-cloud-worker\nrestart paperclip-lease-sidecar\n")
 
     def test_flip_adds_unset_flag(self):
         unset = b"SETTING=value\nPAPERCLIP_SIDECAR_STATE_FILE=/nonexistent/fixture-state.json\n"
@@ -324,7 +324,7 @@ class CutoverTests(unittest.TestCase):
         self.assertIn("undoing", self.run_cutover("flip", "--drain-ok", success=False).stderr)
         self.assertEqual(self.env_file.read_bytes(), ORIGINAL)
         self.assertFalse(self.preflip().exists())
-        self.assertIn("stop paperclip-cloud-worker", self.restart_log.read_text())
+        self.assertIn("disable --now paperclip-cloud-worker", self.restart_log.read_text())
 
     def test_flip_needs_a_fresh_cloud_poll(self):
         self.drill()
@@ -379,9 +379,15 @@ class CutoverTests(unittest.TestCase):
         self.assertIn("backup=none", self.run_cutover("status").stdout)
 
     def test_drill_tars_state_and_keeps_two_backups(self):
+        import sqlite3
         state = self.opt / "state.json"
         state.write_text("{}")
-        (self.opt / "state.json.runs.sqlite").write_text("db")
+        db = self.opt / "state.json.runs.sqlite"
+        conn = sqlite3.connect(db)
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("CREATE TABLE runs (id TEXT PRIMARY KEY, status TEXT)")
+        conn.execute("INSERT INTO runs VALUES ('r1', 'done')")
+        conn.commit()
         self.env_file.write_bytes(ORIGINAL + f"\nPAPERCLIP_SIDECAR_STATE_FILE={state}\n".encode())
         for i in range(3):
             backup = self.drill()
@@ -390,13 +396,37 @@ class CutoverTests(unittest.TestCase):
             for tar in self.env_file.parent.glob("*.drillstate.*.tar"):
                 if backup.name.split(".drill.")[1] in tar.name:
                     os.utime(tar, (past, past))
+        conn.close()
         self.assertEqual(len(list(self.env_file.parent.glob("*.drill.*"))), 2)
         tars = list(self.env_file.parent.glob("*.drillstate.*.tar"))
         self.assertEqual(len(tars), 2)
         listing = subprocess.run(["tar", "-tf", str(tars[0])], capture_output=True, text=True).stdout
         self.assertIn("state.json.runs.sqlite", listing)
+        self.assertNotIn("runs.sqlite-wal", listing)
+        self.assertNotIn("runs.sqlite-shm", listing)
         self.assertIn("paperclip-lease-sidecar.service", listing)
         self.assertEqual(tars[0].stat().st_mode & 0o777, 0o600)
+        with tempfile.TemporaryDirectory() as extract_dir:
+            subprocess.run(["tar", "-xf", str(tars[0]), "-C", extract_dir, "state.json.runs.sqlite"], check=True)
+            snap = sqlite3.connect(Path(extract_dir) / "state.json.runs.sqlite")
+            try:
+                self.assertEqual(snap.execute("PRAGMA integrity_check").fetchone()[0], "ok")
+                self.assertEqual(snap.execute("SELECT id, status FROM runs").fetchall(), [("r1", "done")])
+            finally:
+                snap.close()
+
+    def test_flip_refuses_nonzero_or_missing_unadoptable_runs(self):
+        self.drill()
+        for bad in (
+            DRAINED.replace('"unadoptableRuns":0', '"unadoptableRuns":1'),
+            DRAINED.replace(',"unadoptableRuns":0', ''),
+        ):
+            with self.subTest(bad=bad):
+                self.env["DRAIN_JSON"] = bad
+                result = self.run_cutover("flip", "--drain-ok", success=False)
+                self.assertIn("not drained", result.stderr)
+        self.assertEqual(self.env_file.read_bytes(), ORIGINAL)
+        self.assertFalse(self.restart_log.exists())
 
     # Independent review (456803bc) fixes.
     def test_undo_changes_only_the_flag_and_keeps_later_edits(self):

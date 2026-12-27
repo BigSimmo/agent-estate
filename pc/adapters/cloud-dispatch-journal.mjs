@@ -1,7 +1,10 @@
 import { createHash } from "node:crypto";
-import { closeSync, fsyncSync, lstatSync, mkdirSync, openSync, unlinkSync, writeFileSync } from "node:fs";
+import { closeSync, fsyncSync, lstatSync, mkdirSync, openSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
+
+const VALID_RUN_ID_RE = /^run_[a-f0-9]{32}$/i;
+const VALID_PLAN_ID_RE = /^[A-Za-z0-9-]+$/;
 
 function syncDirectory(dir) {
   // Windows does not support opening directories for fsync via Node. File
@@ -19,12 +22,29 @@ export function cloudDispatchJournal(issue, reviewWake) {
   const key = createHash("sha256").update(JSON.stringify([issue.companyId, issue.id, role])).digest("hex");
   const dir = join(homedir(), ".paperclip", "cloud-dispatch-journal");
   const file = join(dir, `${key}.json`);
+  const readRecord = () => {
+    let st;
+    try { st = lstatSync(file); }
+    catch (error) { if (error.code === "ENOENT") return null; throw error; }
+    if (!st.isFile()) return null;
+    try {
+      const parsed = JSON.parse(readFileSync(file, "utf8"));
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+      const runId = typeof parsed.runId === "string" && VALID_RUN_ID_RE.test(parsed.runId) ? parsed.runId : null;
+      const planId = typeof parsed.planId === "string" && VALID_PLAN_ID_RE.test(parsed.planId) ? parsed.planId : null;
+      const issueVersion = Number.isSafeInteger(parsed.issueVersion) ? parsed.issueVersion : null;
+      return { ...parsed, runId, planId, issueVersion };
+    } catch {
+      return null;
+    }
+  };
   return {
     occupied() {
       // Even a partial file, directory, or broken symlink is a reservation.
       try { lstatSync(file); return true; }
       catch (error) { if (error.code === "ENOENT") return false; throw error; }
     },
+    read: readRecord,
     // How long the reservation has stood, from the file itself, so a partial record still has an age. Null when there is none.
     ageMs(now = Date.now()) {
       try { return now - lstatSync(file).mtimeMs; }
@@ -50,6 +70,50 @@ export function cloudDispatchJournal(issue, reviewWake) {
       // Only the process that created the reservation may release it. Neither
       // lease expiry nor another wake may infer that nothing was submitted.
       return () => { unlinkSync(file); syncDirectory(dir); };
+    },
+    // Persist the accepted Hermes Cloud run_id atomically so the next wake can poll -Status <run_id>
+    // without resubmitting. Never stores prompt text, credentials, or reply content.
+    recordAccepted(runId, planId = null) {
+      if (typeof runId !== "string" || !VALID_RUN_ID_RE.test(runId)) return false;
+      const cleanPlanId = typeof planId === "string" && VALID_PLAN_ID_RE.test(planId) ? planId : null;
+      const current = readRecord();
+      if (!current) return false;
+      if (current.runId === runId && current.planId === cleanPlanId) return true;
+      const next = {
+        role: current.role,
+        transport: current.transport,
+        planHash: current.planHash,
+        issueVersion: current.issueVersion,
+        reservedAt: current.reservedAt,
+        runId,
+        ...(cleanPlanId ? { planId: cleanPlanId } : {}),
+        acceptedAt: new Date().toISOString(),
+      };
+      const tmp = join(dir, `.${key}.${process.pid}.${Date.now()}.tmp`);
+      let fd;
+      try {
+        fd = openSync(tmp, "wx", 0o600);
+        writeFileSync(fd, JSON.stringify(next) + "\n");
+        fsyncSync(fd);
+        closeSync(fd);
+        fd = undefined;
+        renameSync(tmp, file);
+        syncDirectory(dir);
+        return true;
+      } catch {
+        if (fd !== undefined) { try { closeSync(fd); } catch { /* ignore */ } }
+        try { unlinkSync(tmp); } catch { /* ignore */ }
+        return false;
+      }
+    },
+    // Release a reservation only after verifying it matches the exact accepted run_id that was settled or handed off.
+    releaseAccepted(expectedRunId) {
+      if (typeof expectedRunId !== "string" || !VALID_RUN_ID_RE.test(expectedRunId)) return false;
+      const current = readRecord();
+      if (!current || current.runId !== expectedRunId) return false;
+      unlinkSync(file);
+      syncDirectory(dir);
+      return true;
     },
   };
 }
