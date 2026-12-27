@@ -31,6 +31,7 @@ Credentials and renewals are shown as counts only.
 | openclaw-cloud | - | not checked |
 | openclaw-local | - | not checked |
 | OpenCode | - | not checked |
+| summarizer | - | not checked |
 | TraeCode | - | not checked |
 | VS Code | - | not checked |
 

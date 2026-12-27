@@ -1,0 +1,8 @@
+{
+  "name": "summarizer",
+  "source": "pc/worker/paperclip-pc-worker.mjs (live PC seat added 2026-12-24 AWST via run-codex.mjs) and BigSimmo/ai-rules docs/AGENT-HANDBOOK.md (paused pending owner review)",
+  "status": "paused",
+  "recovery": "Paused pending Josh's explicit owner review; do not assign, add to own-agent allowlists, or resume without Josh.",
+  "place": "PC",
+  "monitoring": "paused"
+}
