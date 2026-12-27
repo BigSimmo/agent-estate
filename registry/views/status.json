@@ -1,9 +1,9 @@
 {
-  "generatedAt": "2026-12-26",
+  "generatedAt": "2026-12-27",
   "counts": {
     "total": 631,
     "expiring30": 9,
-    "expiring14": 4,
+    "expiring14": 5,
     "expired": 0,
     "retired": 1,
     "stale": 565
@@ -80,6 +80,15 @@
       "expiresOn": null,
       "checkedOn": "2026-12-25",
       "stale": false
+    },
+    {
+      "id": "automations:hermes-cloud-768a519272677868",
+      "kind": "automations",
+      "owner": "hermes-cloud",
+      "expectedVersion": null,
+      "expiresOn": null,
+      "checkedOn": null,
+      "stale": true
     },
     {
       "id": "automations:paperclip-morning-brief",
