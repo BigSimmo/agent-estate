@@ -34,6 +34,14 @@ test("guard: every hard pattern blocks, by name", () => {
   for (const [name, text] of Object.entries(cases)) assert.equal(checkSensitive(text), name, name);
   assert.equal(checkSensitive("sk-svcacct-" + "s".repeat(20)), "sk_token");
   assert.equal(checkSensitive("sk-proj-" + "p".repeat(16)), "sk_token");
+  assert.equal(checkSensitive("Medicare 2123456781"), "patient_identifier_medicare");
+  assert.equal(checkSensitive("Medicare card 2123-45678-1-2"), "patient_identifier_medicare");
+  assert.equal(checkSensitive("Medicare 21234567890"), "patient_identifier_medicare");
+  assert.equal(checkSensitive("Medicare 2026-12-27"), null);
+  assert.equal(checkSensitive("Medicare 2026-12-27 10:30"), null);
+  assert.equal(checkSensitive("Medicare 2026-12-27 12"), null);
+  assert.equal(checkSensitive("Medicare #123456"), null);
+  assert.equal(checkSensitive("Medicare 123456789"), null);
   assert.equal(checkSensitive("Refactor the sidecar and run the tests."), null);
 });
 

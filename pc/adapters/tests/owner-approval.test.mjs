@@ -158,10 +158,13 @@ test("typed permission counts even when Josh does not say yes or approve (harmon
     "should I approve?", "yes only read", "approve after the tests pass", "the permission model",
     "approval is required", "this discusses permission", "I need permission", "waiting for approval",
     "permission denied", "review the approval rules", "> I give explicit permission", "yes, skip this",
-    "yes, I refuse", "ok, Josh said approve", "approve reading, skip posting"]) {
+    "yes, I refuse", "ok, Josh said approve", "approve reading, skip posting",
+    "I give explicit permission to merge PR 12 tomorrow", "approve pending review",
+    "yes, defer this", "approve apart from tests"]) {
     assert.equal(typedOwnerYes(words), false, words);
     assert.equal(checkComment(comment({ body: body({ allow, words: `"${words}"` }) }), opts).ok, false, words);
   }
+  assert.equal(checkComment(comment({ body: body({ allow, words: '"I give explicit permission\uff1f"' }) }), opts).ok, false);
   assert.equal(checkComment(comment({ authorAgentId: "a1", body: body({ allow, words: '"I give explicit permission"' }) }), opts).ok, false);
   assert.equal(checkComment(comment({ authorUserId: "other", body: body({ allow, words: '"I give explicit permission"' }) }), opts).ok, false);
   assert.match(checkComment(comment({ body: body({ allow, words: '"I give explicit permission"', scope: "release the ESTOP" }) }), opts).reason, /ESTOP/);

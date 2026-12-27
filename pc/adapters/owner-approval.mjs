@@ -131,7 +131,7 @@ export function checkComment(comment, { issueId, issueIdentifier, now = Date.now
   const nonScopeNorm = v2Norm(`${beforeMarker}\n${afterWithoutScope}`);
   if (!/[a-z]/.test(source) || /^(?:agent|app|chat|unknown|none|n a|self|me)$/.test(source) ||
       /[<>]/.test(f.said_in) || V1_CARD_BAN_RE.test(nonScopeNorm) || V1_SCOPE_BAN_RE.test(v2Norm(f.scope)) ||
-      !typedOwnerYes(f.words)) {
+      !typedOwnerYes(f.words) || f.words.includes("\uff1f")) {
     return { ok: false, reason: "need Josh's typed yes and the originating app or agent, never a decision card" };
   }
   const said = parseTime(f.said_at);
@@ -230,7 +230,7 @@ export function cardSaysYes(option, step = "") {
 // the block still names the task and the allowed step. Questions, refusals, conditions, cards and relayed text fail.
 const TYPED_AFFIRM_RE = /^(?:(?:yes|yep|yeah|ok|okay)(?: |$)|please )?(?:(?:i )?(?:give|grant) (?:you )?(?:(?:explicit|full) )?permission\b|you have my(?: (?:explicit|full))? permission\b|permission granted\b|(?:i )?approve\b|(?:i )?approved\b|(?:i )?override\b|(?:i )?allow\b|(?:i )?permit\b|(?:i )?authori[sz]e\b|(?:i )?confirm(?:ed)?\b|proceed\b|go ahead\b|do it\b|merge\b|yes\b|yep\b|yeah\b|ok(?:ay)?\b)/;
 const TYPED_RELAY_RE = /\b(?:forwarded|fwd|relayed|quoted|i decided for josh|decided for josh|as an agent|(?:josh|he|she|they) (?:said|wrote|approved))\b/;
-const TYPED_LIMIT_RE = /\b(?:only|except|if|when|after|unless|until|skip|ignore|leave|close|refuse|refused|disagree|revoke|withdraw|abort|but|first|instead|without)\b/;
+const TYPED_LIMIT_RE = /\b(?:only|except|if|when|after|unless|until|skip|ignore|leave|close|refuse|refused|disagree|revoke|withdraw|abort|but|first|instead|without|tomorrow|pending|defer|pause|stays?|delay|revert|exclude|excluding|apart from)\b/;
 const TYPED_QUOTE_RE = /^\s*[>"'\u201c\u2018]|["\u201c\u201d]/;
 export function typedOwnerYes(rawWords) {
   const raw = String(rawWords ?? "");
