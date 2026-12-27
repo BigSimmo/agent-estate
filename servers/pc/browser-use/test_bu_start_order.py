@@ -16,6 +16,8 @@ class StartOrder(unittest.TestCase):
         wrapper.patched = wrapper.cloud_active = False
         wrapper.session_uncertain = wrapper.execution_uncertain = False
         wrapper.session_receipt = wrapper.late_receipt = None
+        wrapper.wlock = threading.RLock()
+        wrapper.receipt_wire_ids = set()
         calls = []
         # The started cell writes a ledger line under the home folder and spawns the timeout saver. Keep both synthetic.
         temp = tempfile.TemporaryDirectory()

@@ -293,6 +293,7 @@ class Wrapper:
         self.execution_uncertain = False
         self.session_receipt = None
         self.late_receipt = None  # receipt from a start reply that came after its request timed out or was cancelled
+        self.receipt_wire_ids = set()  # wire IDs of unresolved start and empty-collect calls
         self.patched = False
         self.state_lock = threading.Lock()  # one tools/call at a time through the interception path
         threading.Thread(target=self.pump_child, daemon=True).start()
@@ -409,8 +410,8 @@ class Wrapper:
                     request["wire_id"] = None
                     request["completed"] = True
                 q.put(msg)
-            elif self.start_unresolved():
-                # Only the start and its empty waits have run, so this is the owned ID. handle_call adopts it.
+            elif self.start_unresolved() and wire_id in self.receipt_wire_ids:
+                # Only the unresolved start and its empty waits may supply a late receipt.
                 try:
                     self.late_receipt = self.late_receipt or start_receipt(self.text_of(msg))
                 except (AttributeError, TypeError):
@@ -419,7 +420,7 @@ class Wrapper:
         # but a late child response must not become a second client response.
         return True
 
-    def call_child(self, method, params, rid=None, timeout=CALL_TIMEOUT, request=None):
+    def call_child(self, method, params, rid=None, timeout=CALL_TIMEOUT, request=None, track_receipt=False):
         wire_id = f"{self.wire_prefix}{next(self.seq)}"
         key = json.dumps(wire_id)
         q = queue.Queue()
@@ -428,6 +429,8 @@ class Wrapper:
                 if request is not None and request["cancelled"]:
                     return {"_cancelled_before_dispatch": True}
                 self.waiters[key] = (q, request)
+                if track_receipt:
+                    self.receipt_wire_ids.add(wire_id)
                 if request is not None:
                     request["wire_id"] = wire_id
                 self.send_child({"jsonrpc": "2.0", "id": wire_id, "method": method, "params": params})
@@ -482,12 +485,15 @@ class Wrapper:
 
     def adopt_late_receipt(self, receipt=None):
         """Record the ID of an unresolved start. It unlocks the one owned stop and nothing else."""
-        receipt = receipt or self.late_receipt
-        if receipt and self.start_unresolved():
-            self.session_receipt = receipt
-            self.cloud_active = True
-            self.execution_uncertain = True
-            self.session_uncertain = False
+        with self.wlock:
+            receipt = receipt or self.late_receipt
+            if receipt and self.start_unresolved():
+                self.session_receipt = receipt
+                self.cloud_active = True
+                self.execution_uncertain = True
+                self.session_uncertain = False
+                self.late_receipt = None
+                self.receipt_wire_ids.clear()
 
     def uncertain_session_message(self, resp=None):
         session_id = self.owned_session_id()
@@ -525,7 +531,8 @@ class Wrapper:
                 calls_stop = lifecycle == "stop_remote_daemon"
                 if self.start_unresolved() and not code.strip():
                     # The child keeps a slow start running and prints its receipt to a later empty cell.
-                    resp = self.call_child("tools/call", {**params, "arguments": {"code": ""}}, rid=rid, request=request)
+                    resp = self.call_child("tools/call", {**params, "arguments": {"code": ""}}, rid=rid, request=request,
+                                           track_receipt=True)
                     if resp is not None and resp.get("_cancelled_before_dispatch"):
                         return err_result(rid, "Request cancelled before dispatch; no operation was sent.")
                     self.adopt_late_receipt(start_receipt(self.text_of(resp)))
@@ -559,7 +566,7 @@ class Wrapper:
                 else:
                     # Reserve an execution's outcome too; only a definite reply clears it.
                     self.execution_uncertain = True
-                resp = self.call_child("tools/call", params, rid=rid, request=request)
+                resp = self.call_child("tools/call", params, rid=rid, request=request, track_receipt=calls_start)
                 if resp is not None and resp.get("_cancelled_before_dispatch"):
                     if calls_start or calls_stop:
                         self.session_uncertain = False  # no child operation was sent
@@ -573,13 +580,19 @@ class Wrapper:
                     receipt = None if self.is_error(resp) else start_receipt(txt)
                     if not receipt:
                         if self.is_error(resp) and txt.strip() == LOGIN_HINT:
-                            self.session_uncertain = False  # refused for want of a key, before any allocation
+                            with self.wlock:
+                                self.session_uncertain = False  # refused for want of a key, before any allocation
+                                self.late_receipt = None
+                                self.receipt_wire_ids.clear()
                             return err_result(rid, LOGIN_HINT)
                         return err_result(rid, self.uncertain_session_message(resp))
-                    self.session_receipt = receipt
-                    self.patched = True
-                    self.cloud_active = True
-                    self.session_uncertain = False
+                    with self.wlock:
+                        self.session_receipt = receipt
+                        self.patched = True
+                        self.cloud_active = True
+                        self.session_uncertain = False
+                        self.late_receipt = None
+                        self.receipt_wire_ids.clear()
                 elif calls_stop:
                     # The underlying stop RPC has no authoritative terminal-state receipt.
                     # A success is an acknowledgement only; block new allocation pending reconciliation.
