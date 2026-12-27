@@ -136,7 +136,8 @@ for (const phase of stalledPhases) {
         child.kill('SIGTERM');
       }
       res.writeHead(200).write('{');
-    }, (proc) => { child = proc; }, 300);
+    // Allow the initial registration to finish even on a busy runner.
+    }, (proc) => { child = proc; }, 1000);
     assert.equal(code, phase === 'signal-cancel' ? 143 : 4);
     assert.equal(registrations, 1);
     assert.equal(cancellations, 1);

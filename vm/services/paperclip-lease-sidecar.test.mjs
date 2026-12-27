@@ -218,7 +218,8 @@ test('CLI refuses startup without PAPERCLIP_SIDECAR_STATE_FILE', () => {
   const env = { PATH: process.env.PATH, PAPERCLIP_AUTOMATION_KEY: 'synthetic-fixture-only-automation',
     PAPERCLIP_WORKER_TOKEN: 'synthetic-fixture-only-worker', PAPERCLIP_SIDECAR_PORT: '0' };
   const cli = spawnSync(process.execPath, [fileURLToPath(new URL('./paperclip-lease-sidecar.mjs', import.meta.url))],
-    { env, encoding: 'utf8', timeout: 800 });
+    // Bound a hung child while allowing Node to start under concurrent CI load.
+    { env, encoding: 'utf8', timeout: 5000 });
   assert.equal(cli.status, 78, cli.stdout || cli.stderr);
   assert.match(cli.stderr, /\[paperclip-lease-sidecar\] FATAL: .*PAPERCLIP_SIDECAR_STATE_FILE/);
   assert.doesNotMatch(cli.stdout, /listening/);
