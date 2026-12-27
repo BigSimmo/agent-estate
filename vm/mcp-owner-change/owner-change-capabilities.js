@@ -293,14 +293,20 @@ async function boardFromApi(principal, args, api) {
 
 async function persistLiveChange(principal, args, api, result, before) {
   if (ownerChangeSettings.board) return;
+  const current = await api(principal, "GET", `/issues/${encodeURIComponent(args.taskId)}`);
+  if (!current || current.updatedAt !== args.issueVersion) {
+    refuse("issue-version-changed: The issue changed after the approval was asked.");
+  }
   const comment = auditComment(result, args);
   const patch = {
-    title: result.issue.title,
-    description: result.issue.description,
     comment,
     commentClientRequestId: args.requestId,
   };
+  if (typeof args.change?.title === "string") patch.title = args.change.title;
+  if (typeof args.change?.description === "string") patch.description = args.change.description;
   if (result.issue.status && result.issue.status !== before.status) patch.status = result.issue.status;
+  if (Number.isInteger(current.statusVersion)) patch.expectedStatusVersion = current.statusVersion;
+  else if (Number.isInteger(before.statusVersion)) patch.expectedStatusVersion = before.statusVersion;
   // Review approval is a stage decision. Paperclip requires the decision comment
   // in the same PATCH; a status-only write is the original MCP_REVIEW_REQUIRED path.
   if (before.reviewPending && patch.status) {
@@ -351,6 +357,7 @@ export const ownerChangeMcpCapabilities = [
       const liveIssue = board.issues.get(args.taskId) ?? board.issues.get([...board.issues.keys()][0]);
       const before = {
         status: liveIssue?.status,
+        statusVersion: liveIssue?.statusVersion,
         reviewPending: Boolean(liveIssue && reviewRequired(liveIssue) && (liveIssue.executionState?.status === "pending" || liveIssue.executionState?.currentStageType === "review")),
         stageId: liveIssue?.executionState?.currentStageId ?? null,
       };

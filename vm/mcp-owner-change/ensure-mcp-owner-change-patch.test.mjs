@@ -259,6 +259,7 @@ function liveIssue(overrides = {}) {
     title: "Independent review of agent-estate PR 519",
     description: "Live-shaped fixture. Not the live issue.",
     status: "blocked",
+    statusVersion: 3,
     updatedAt: "2026-12-27T09:22:18.701Z",
     executionState: {
       status: "pending",
@@ -300,6 +301,12 @@ function liveApi(state) {
         error.status = 409;
         throw error;
       }
+      if (Number.isInteger(body?.expectedStatusVersion) && Number.isInteger(state.issue.statusVersion)
+        && body.expectedStatusVersion !== state.issue.statusVersion) {
+        const error = new Error("issue-version-changed");
+        error.status = 409;
+        throw error;
+      }
       state.patches += 1;
       if (typeof body.title === "string") state.issue.title = body.title;
       if (typeof body.description === "string") state.issue.description = body.description;
@@ -317,6 +324,7 @@ function liveApi(state) {
         }
       }
       state.issue.updatedAt = `2026-12-27T15:00:0${state.patches}.000Z`;
+      if (Number.isInteger(state.issue.statusVersion)) state.issue.statusVersion += 1;
       state.wakes.push(...(body?.resume || body?.reopen ? ["wake"] : []));
       return structuredClone(state.issue);
     }
@@ -547,5 +555,62 @@ test("an owner-change audit comment is not treated as independent review evidenc
     /missing-review-evidence/,
   );
   assert.equal(state.issue.status, "blocked");
+  assert.equal(state.patches, 0);
+});
+
+test("a title-only live edit does not overwrite a concurrent description change", async (t) => {
+  const harness = await liveHarness(t, {
+    comments: [],
+    issue: {
+      status: "todo",
+      executionState: null,
+      title: "Ordinary live edit",
+      description: "Original description",
+    },
+  });
+  const { state, principal, api, createPublicMcpExecutor } = harness;
+  const change = { title: "Approved title" };
+  const input = {
+    companyId: "c",
+    taskId: state.issue.id,
+    requestId: "bbbbbbb5-bbbb-4bbb-8bbb-bbbbbbbbbbb5",
+    action: "edit",
+    change,
+    issueVersion: issueVersion(state.issue),
+    executor: "codex",
+    record: sign({
+      v: 1,
+      id: "live-title-edit",
+      kind: "typed",
+      words: "yes, change the title",
+      claude_msg_id: "msg-live-title-edit",
+      said_at: new Date().toISOString(),
+      issued_at: new Date().toISOString(),
+      expires_at: new Date(Date.now() + 60 * 60 * 1000).toISOString(),
+      scope: {
+        targets: [state.issue.identifier],
+        steps: [boundStep({ action: "edit", change, issueVersion: issueVersion(state.issue), executor: "codex" })],
+      },
+      risk: "low",
+      key_id: "test-k1",
+    }),
+  };
+  let reads = 0;
+  const racingApi = async (who, method, url, body) => {
+    const result = await api(who, method, url, body);
+    if (method === "GET" && url === `/issues/${state.issue.id}`) {
+      reads += 1;
+      if (reads === 1) {
+        state.issue.description = "Concurrent description";
+        state.issue.updatedAt = "2026-12-27T16:30:00.000Z";
+        state.issue.statusVersion += 1;
+      }
+    }
+    return result;
+  };
+  const execute = createPublicMcpExecutor(new Map(), principal, racingApi);
+  await assert.rejects(execute("paperclip_apply_verified_owner_change", input), /issue-version-changed/);
+  assert.equal(state.issue.description, "Concurrent description");
+  assert.equal(state.issue.title, "Ordinary live edit");
   assert.equal(state.patches, 0);
 });
