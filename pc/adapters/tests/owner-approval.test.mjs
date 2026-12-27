@@ -5,7 +5,7 @@ import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import {
-  JOSH_USER_ID, MARKER, approvalTarget, checkComment, findCoveringApproval, loadUsed, parseBlock, promptPair, recordUsed, typedOwnerYes,
+  JOSH_USER_ID, MARKER, approvalTarget, checkComment, findCoveringApproval, loadUsed, namesScopedTarget, parseBlock, promptPair, recordUsed, typedOwnerYes,
 } from "../owner-approval.mjs";
 import { approvalNotice, claimDecision, evidenceComment, notifyApprovalUsed } from '../hermes-cloud-evidence.mjs';
 import { noticeOutcome, pendingApproval, relayApproval, waitingNote } from "../run-hermes-cloud.mjs";
@@ -57,7 +57,7 @@ test("agent-key and other-user comments never count", () => {
 test("wrong issue, tool not allowed, expired, future, no timezone, ESTOP release all refuse", () => {
   assert.match(checkComment(comment({ body: body({ plan: "JOSA-1" }) }), opts).reason, /different issue/);
   assert.match(checkComment(comment({ issueId: "x" }), opts).reason, /another issue/);
-  assert.match(findCoveringApproval([comment({ body: body({ allow: "crosswalk/read" }) })], opts).reason, /does not cover/);
+  assert.match(findCoveringApproval([comment({ body: body({ allow: "crosswalk/read", words: '"yes, read JOSA-500"' }) })], opts).reason, /does not cover/);
   assert.match(checkComment(comment(), { ...opts, now: NOW + 3 * 3600e3 }).reason, /older than/);
   assert.match(checkComment(comment({ body: body({ said_at: "2026-12-13T11:30:00+08:00" }) }), opts).reason, /future/);
   assert.match(checkComment(comment({ body: body({ said_at: "2026-12-13T10:40:00" }) }), opts).reason, /timezone/);
@@ -113,7 +113,7 @@ test("command approval covers exact text across line endings, typed in any agent
   assert.equal(approvalTarget({ command: command.replace("\n", "\r\n") }), allow);
   assert.notEqual(approvalTarget({ command: command.replace("  ", " ") }), allow);
   for (const said_in of ["Codex, thread 1", "Claude app", "Hermes Local", "Dot", "OpenClaw", "Grok"]) {
-    const c = comment({ body: body({ allow, said_in }) });
+    const c = comment({ body: body({ allow, said_in, words: '"yes, run JOSA-500"' }) });
     assert.equal(findCoveringApproval([c], { ...opts, event }).ok, true);
     assert.equal(findCoveringApproval([c], { ...opts, event: { command: command + "x" } }).ok, false);
     assert.equal(findCoveringApproval([c], opts).ok, false);
@@ -144,23 +144,33 @@ test("missing, ambiguous, mismatched and owner-only requests fail closed", () =>
 });
 
 test("typed permission counts even when Josh does not say yes or approve", () => {
-  for (const words of ["I give explicit permission", "I give explicit permission to post", "I approve posting",
-    "go ahead and post", "please proceed", "I confirm", "you have my explicit permission", "permission granted"]) {
+  for (const words of ["I give explicit permission", "please proceed", "I confirm",
+    "you have my explicit permission", "permission granted"]) {
     assert.equal(typedOwnerYes(words), true, words);
-    assert.equal(checkComment(comment({ body: body({ allow, words: `"${words}"` }) }), opts).ok, true, words);
+    assert.equal(checkComment(comment({ body: body({ allow: "crosswalk/post", words: `"${words}"` }) }), opts).ok, false, words);
   }
+  for (const words of ["I give explicit permission to post", "I approve posting", "go ahead and post",
+    "you have my explicit permission to post", "permission granted to post", "yes, run JOSA-500"]) {
+    assert.equal(typedOwnerYes(words), true, words);
+    assert.equal(namesScopedTarget(words, { plan: "JOSA-500", allow: "crosswalk/post" }), true, words);
+    assert.equal(checkComment(comment({ body: body({ allow: "crosswalk/post", words: `"${words}"` }) }), opts).ok, true, words);
+  }
+  assert.equal(checkComment(comment({ body: body({ allow: "crosswalk/post", words: '"approve reading"' }) }), opts).ok, false);
+  assert.equal(checkComment(comment({ body: body({ allow: "crosswalk/post", words: '"I give explicit permission to merge PR 9"' }) }), opts).ok, false);
+  assert.equal(checkComment(comment({ body: body({ allow, words: '"yes post it"' }) }), opts).ok, false);
+  assert.equal(checkComment(comment({ body: body({ allow, words: '"yes, run JOSA-500"' }) }), opts).ok, true);
   for (const words of ["I decided for Josh", "forwarded: I approve posting", "quoted approve", "do not approve",
     "should I approve?", "yes only read", "approve after the tests pass", "the permission model",
     "approval is required", "this discusses permission", "I need permission", "waiting for approval",
     "permission denied", "review the approval rules", "> I give explicit permission", "yes, skip this",
     "yes, I refuse", "ok, Josh said approve", "approve reading, skip posting"]) {
     assert.equal(typedOwnerYes(words), false, words);
-    assert.equal(checkComment(comment({ body: body({ allow, words: `"${words}"` }) }), opts).ok, false, words);
+    assert.equal(checkComment(comment({ body: body({ allow: "crosswalk/post", words: `"${words}"` }) }), opts).ok, false, words);
   }
-  assert.equal(checkComment(comment({ authorAgentId: "a1", body: body({ allow, words: '"I give explicit permission"' }) }), opts).ok, false);
-  assert.equal(checkComment(comment({ authorUserId: "other", body: body({ allow, words: '"I give explicit permission"' }) }), opts).ok, false);
-  assert.match(checkComment(comment({ body: body({ allow, words: '"I give explicit permission"', scope: "release the ESTOP" }) }), opts).reason, /ESTOP/);
-  assert.match(checkComment(comment({ body: body({ allow, words: '"I give explicit permission to resume the agent"' }) }), opts).reason, /owner-only/);
+  assert.equal(checkComment(comment({ authorAgentId: "a1", body: body({ allow: "crosswalk/post", words: '"I give explicit permission to post"' }) }), opts).ok, false);
+  assert.equal(checkComment(comment({ authorUserId: "other", body: body({ allow: "crosswalk/post", words: '"I give explicit permission to post"' }) }), opts).ok, false);
+  assert.match(checkComment(comment({ body: body({ allow: "crosswalk/post", words: '"I give explicit permission to post"', scope: "release the ESTOP" }) }), opts).reason, /ESTOP/);
+  assert.match(checkComment(comment({ body: body({ allow: "crosswalk/post", words: '"I give explicit permission to resume the agent"' }) }), opts).reason, /owner-only/);
 });
 
 test("relay binds the run, generation and prompt, claims before sending, and never retries an uncertain result", async t => {
@@ -168,7 +178,7 @@ test("relay binds the run, generation and prompt, claims before sending, and nev
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const issue = { id: ISSUE, identifier: opts.issueIdentifier };
   const createdAt = new Date().toISOString();
-  const c = comment({ createdAt, body: body({ allow, said_at: createdAt, said_in: "Codex" }) });
+  const c = comment({ createdAt, body: body({ allow, said_at: createdAt, said_in: "Codex", words: '"yes, run JOSA-500"' }) });
   const sent = [];
   const answer = { ok: true, kind: "approval", run_id: receipt.run_id,
     response: { run_id: receipt.run_id, status: "resolved", prompt_id: "p1" } };

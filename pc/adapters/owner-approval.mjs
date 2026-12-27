@@ -118,7 +118,7 @@ export function checkComment(comment, { issueId, issueIdentifier, now = Date.now
   const source = v2Norm(f.said_in);
   if (!/[a-z]/.test(source) || /^(?:agent|app|chat|unknown|none|n a|self|me)$/.test(source) ||
       /[<>]/.test(f.said_in) || /\b(?:card|cards|tap|tapped|button|clicked|callback|poll|self approved)\b/.test(v2Norm(comment.body)) ||
-      !typedOwnerYes(f.words)) {
+      !typedOwnerYes(f.words) || !namesScopedTarget(f.words, f)) {
     return { ok: false, reason: "need Josh's typed yes and the originating app or agent, never a decision card" };
   }
   const said = parseTime(f.said_at);
@@ -217,6 +217,19 @@ export function typedOwnerYes(rawWords) {
   if (!words || CARD_NO_RE.test(words) || TYPED_RELAY_RE.test(words) || TYPED_LIMIT_RE.test(words)) return false;
   if (TYPED_RELAY_RE.test(raw.toLowerCase())) return false;
   return TYPED_AFFIRM_RE.test(words);
+}
+// The words must name the issue or the allowed tool together with the grant. A bare yes, or a grant
+// for a different step, is not consent for this prompt. Command hashes are not typed, so those words
+// must name the issue identifier.
+export function namesScopedTarget(rawWords, { plan, allow } = {}) {
+  const text = v2Norm(rawWords);
+  const issue = v2Norm(plan);
+  if (issue && new RegExp(`\\b${issue.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\b`).test(text)) return true;
+  const pair = String(allow || "").trim().toLowerCase();
+  if (!pair || pair.startsWith("cmd:")) return false;
+  if (text.includes(v2Norm(pair))) return true;
+  const tool = (pair.split("/")[1] || "").replace(/[^a-z0-9]+/g, " ").trim();
+  return Boolean(tool) && new RegExp(`\\b${tool}(?:s|ing)?\\b`).test(text);
 }
 const V2_HARD_LINES = new Set(["clinical-signoff", "wa-health-send", "patient-data", "secrets", "new-spend", "unrecoverable-delete"]);
 const V2_CARD_ID_RE = /^[\w.:-]{3,128}$/;
