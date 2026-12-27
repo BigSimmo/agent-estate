@@ -63,6 +63,18 @@ export function reviewPending(issue) {
   return issue?.status === "in_review";
 }
 
+// Review can still be required after the pending flag clears: a decided review
+// stage, an explicit reviewRequired mark, or in_review. Terminal edits must not
+// skip evidence just because reviewPending is false.
+export function reviewRequired(issue) {
+  if (reviewPending(issue)) return true;
+  if (issue?.reviewRequired === true) return true;
+  if (issue?.status === "in_review") return true;
+  const state = issue?.executionState;
+  if (state && typeof state === "object" && (state.currentStageType === "review" || state.reviewRequest)) return true;
+  return false;
+}
+
 export function askForOwnerChange(issue, request) {
   const step = boundStep(request);
   const lines = [
@@ -223,7 +235,9 @@ function requestedStatus(action, change) {
 function needsCloseWorkflow(issue, action, change) {
   const status = requestedStatus(action, change);
   if (!TERMINAL_STATUSES.has(status)) return false;
-  return action === "close-done" || reviewPending(issue);
+  // Independent of the requested action: any terminal status on an issue that
+  // still requires review uses the close workflow and evidence check.
+  return action === "close-done" || reviewRequired(issue);
 }
 
 // Check every proposed field before any assignment. A refusal must leave the

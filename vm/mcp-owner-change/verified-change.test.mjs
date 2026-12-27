@@ -391,6 +391,62 @@ test("an edit that sets done without review evidence is refused and leaves the i
   assert.equal(board.receipts.size, 0);
 });
 
+test("an edit that sets done while review is required but not pending still needs evidence", () => {
+  const board = createIsolatedBoard({
+    extraIssues: [{
+      id: "issue-review-required",
+      identifier: "JOSA-REVREQ",
+      title: "Review already marked required",
+      description: "reviewPending is false, but review is still required.",
+      status: "blocked",
+      updatedAt: "2026-12-27T14:10:00.000Z",
+      reviewRequired: true,
+      executionState: {
+        status: "completed",
+        currentStageType: "review",
+        lastDecisionId: "dec-already-recorded",
+        lastDecisionOutcome: null,
+        completedStageIds: [],
+        reviewRequest: null,
+      },
+      reviewEvidence: null,
+      comments: [],
+      history: [],
+      failedRuns: [],
+      pendingApprovals: [],
+    }],
+  });
+  const issue = board.issues.get("JOSA-REVREQ");
+  const before = structuredClone(issue);
+  const change = { status: "done" };
+  assert.equal(issue.executionState.status, "completed");
+  assert.throws(() => applyVerifiedOwnerChange(board, {
+    requestId: "edit-required-review",
+    issueId: issue.id,
+    action: "edit",
+    change,
+    issueVersion: issueVersion(issue),
+    executor: "codex",
+    record: typedRecord({
+      identifier: issue.identifier,
+      action: "edit",
+      change,
+      version: issueVersion(issue),
+      executor: "codex",
+      words: "yes, mark JOSA-REVREQ done",
+      id: "edit-required-review",
+    }),
+    publicKeys: keys,
+    now: NOW,
+  }), (err) => err.code === "missing-review-evidence");
+  const after = board.issues.get("JOSA-REVREQ");
+  assert.equal(after.status, before.status);
+  assert.equal(after.updatedAt, before.updatedAt);
+  assert.equal(board.mutations, 0);
+  assert.equal(board.audit.length, 0);
+  assert.equal(board.receipts.size, 0);
+});
+
 test("an edit that mixes a title change with in_progress is refused before any mutation", () => {
   const board = createIsolatedBoard();
   const issue = board.issues.get("JOSA-EDIT");
