@@ -9,7 +9,9 @@ for updates containing only `title`, `description`, or both. Use the issue's
 `updatedAt`, `statusVersion`, `title`, and `description` from the approved
 revision. The server compares those fields again after locking the issue row and
 returns HTTP 409 with `issue_content_version_changed` for a stale snapshot. The
-native access checks and review workflow still apply. Clients must verify the
+native access checks and review workflow still apply. A guarded request is
+refused if its normal path would reopen a closed workspace or change workflow
+state before the content check. Clients must verify the
 installed server build supports the precondition before sending it. The owner
 signer, authorized reviewer, and transactional receipt belong to the verified
 owner change integration.

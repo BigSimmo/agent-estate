@@ -1,5 +1,107 @@
+diff --git a/server/src/__tests__/issue-closed-workspace-routes.test.ts b/server/src/__tests__/issue-closed-workspace-routes.test.ts
+index ca781121..d47ba401 100644
+--- a/server/src/__tests__/issue-closed-workspace-routes.test.ts
++++ b/server/src/__tests__/issue-closed-workspace-routes.test.ts
+@@ -1,5 +1,6 @@
+ import express from "express";
+ import request from "supertest";
++import { agents, heartbeatRuns, issues } from "@paperclipai/db";
+ import { beforeEach, describe, expect, it, vi } from "vitest";
+ import { hoistModuleGraph } from "./helpers/hoist-module-graph.js";
+
+@@ -224,7 +225,7 @@ describe("closed isolated workspace issue routes", () => {
+     return { issueRoutes, errorHandler };
+   });
+
+-  function createApp(actor?: Record<string, unknown>) {
++  function createApp(actor?: Record<string, unknown>, db: unknown = { transaction: async (effect: (tx: unknown) => unknown) => effect({}) }) {
+     const { issueRoutes, errorHandler } = routeModules.value;
+     const app = express();
+     app.use(express.json());
+@@ -238,7 +239,7 @@ describe("closed isolated workspace issue routes", () => {
+       };
+       next();
+     });
+-    app.use("/api", issueRoutes({ transaction: async (effect: (tx: unknown) => unknown) => effect({}) } as any, {} as any));
++    app.use("/api", issueRoutes(db as any, {} as any));
+     app.use(errorHandler);
+     return app;
+   }
+@@ -258,6 +259,72 @@ describe("closed isolated workspace issue routes", () => {
+     });
+   });
+
++  const contentVersion = {
++    updatedAt: "2026-04-04T17:00:00.000Z",
++    statusVersion: 3,
++    title: "Closed worktree issue",
++    description: null,
++  };
++
++  it("refuses conditional content edits before reopening an agent workspace", async () => {
++    const runId = "55555555-5555-4555-8555-555555555555";
++    const companyId = "company-1";
++    const issue = { ...makeIssue(), ...contentVersion, updatedAt: new Date(contentVersion.updatedAt) };
++    mockIssueService.getById.mockResolvedValue(issue);
++    const rowsByTable = new Map<unknown, unknown[]>([
++      [agents, [{ id: agentId, companyId, permissions: {} }]],
++      [issues, [issue]],
++      [heartbeatRuns, [{ id: runId, companyId, agentId, contextSnapshot: { issueId } }]],
++    ]);
++    const db = {
++      select() {
++        return { from(table: unknown) {
++          const rows = rowsByTable.get(table);
++          if (!rows) throw new Error("Unexpected table read in closed workspace fixture");
++          return { where: () => Object.assign(Promise.resolve(rows), {
++            orderBy: async () => rows,
++            for: async () => rows,
++          }) };
++        } };
++      },
++      transaction: async (effect: (tx: unknown) => unknown) => effect(db),
++    };
++    await mockAccessService.decide.withImplementation(async ({ action }) => ({
++      allowed: ["issue:read", "project:read", "issue:mutate"].includes(action),
++      action,
++      reason: "fixture_task_owner",
++      explanation: "The fixture agent owns the task.",
++    }), async () => {
++      const actor = { type: "agent", agentId, companyId, runId, source: "agent_key" };
++      const res = await request(createApp(actor, db)).patch(`/api/issues/${issueId}`)
++        .send({ title: "Approved title", expectedIssueContent: contentVersion });
++      expect(res.status, JSON.stringify(res.body)).toBe(409);
++      expect(res.body.code).toBe("issue_content_workspace_closed");
++    });
++    expect(mockExecutionWorkspaceService.reopenClosedIsolatedExecutionWorkspaceForIssue).not.toHaveBeenCalled();
++    expect(mockIssueService.update).not.toHaveBeenCalled();
++  });
++
++  it("refuses conditional content edits before a derived workflow change", async () => {
++    mockIssueService.getById.mockResolvedValue({
++      ...makeIssue(), ...contentVersion, updatedAt: new Date(contentVersion.updatedAt),
++      status: "in_review", executionWorkspaceId: null, executionPolicy: null,
++      executionState: {
++        status: "pending", currentStageId: nextWorkspaceId, currentStageIndex: 0, currentStageType: "review",
++        currentParticipant: { type: "agent", agentId, userId: null },
++        returnAssignee: { type: "user", userId: "local-board", agentId: null },
++        completedStageIds: [], lastDecisionId: null, lastDecisionOutcome: null,
++      },
++    });
++    const res = await request(createApp()).patch(`/api/issues/${issueId}`)
++      .send({ title: "Approved title", expectedIssueContent: contentVersion });
++    expect(res.status, JSON.stringify(res.body)).toBe(409);
++    expect(res.body.code).toBe("issue_content_workflow_conflict");
++    expect(mockRunnerGoalService.act).not.toHaveBeenCalled();
++    expect(mockHeartbeatService.cancelRun).not.toHaveBeenCalled();
++    expect(mockIssueService.update).not.toHaveBeenCalled();
++  });
++
+   it("reopens the closed isolated workspace and accepts a new comment", async () => {
+     mockIssueService.addComment.mockResolvedValue({
+       id: "comment-1",
 diff --git a/server/src/routes/issues.ts b/server/src/routes/issues.ts
-index 9aed529..adc22b4 100644
+index 9aed5293..a8949551 100644
 --- a/server/src/routes/issues.ts
 +++ b/server/src/routes/issues.ts
 @@ -48,6 +48,7 @@ import {
@@ -44,7 +146,19 @@ index 9aed529..adc22b4 100644
          onBehalfOfUserId: _requestedOnBehalfOfUserId,
          ...updateFields
        } = req.body;
-@@ -16506,6 +16520,7 @@ export function issueRoutes(
+@@ -16013,6 +16027,11 @@ export function issueRoutes(
+         reviewRequest: reviewRequest === undefined ? undefined : reviewRequest,
+         monitorExplicitlyUpdated: monitorPresentInBody || monitorChanged,
+       });
++      if (expectedIssueContent !== undefined && (transition.decision || Object.keys(transition.patch).length > 0)) {
++        throw conflict("This issue needs a workflow change before its content can be updated conditionally.", {
++          code: "issue_content_workflow_conflict",
++        });
++      }
+       const decisionId = transition.decision ? randomUUID() : null;
+       if (decisionId) {
+         const nextExecutionState = transition.patch.executionState;
+@@ -16506,6 +16525,7 @@ export function issueRoutes(
            updateFields.status === "done" ||
            deferredNativeStageApproval);
        const needsLockedIssueHook =
@@ -52,7 +166,7 @@ index 9aed529..adc22b4 100644
          needsAgentResultSchemaLockGuard ||
          validatedDescriptionOnlyFenceBlocks.length > 0;
        const issueUpdateData = {
-@@ -16518,6 +16533,11 @@ export function issueRoutes(
+@@ -16518,6 +16538,11 @@ export function issueRoutes(
                  lockedIssue: typeof issueRows.$inferSelect,
                  lockedPatch: Partial<typeof issueRows.$inferInsert>,
                ) => {
@@ -64,9 +178,21 @@ index 9aed529..adc22b4 100644
                  if (validatedDescriptionOnlyFenceBlocks.length > 0) {
                    lockedPatch.schemaBlocks = dedupeSchemaBlocks([
                      ...(Array.isArray(lockedIssue.schemaBlocks)
+@@ -16672,6 +16697,11 @@ export function issueRoutes(
+       let reopenedWorkspace: Pick<ExecutionWorkspace, "id"> | null = null;
+       let reopenedGeneration: number | null = null;
+       if (closedExecutionWorkspace && (commentBody || isAgentWorkUpdate)) {
++        if (expectedIssueContent !== undefined) {
++          throw conflict("This issue's workspace is closed. Conditional content updates cannot reopen it.", {
++            code: "issue_content_workspace_closed",
++          });
++        }
+         const reopenOutcome =
+           await reopenClosedIssueExecutionWorkspaceOrRespond(
+             req,
 diff --git a/server/src/services/issue-content-version.ts b/server/src/services/issue-content-version.ts
 new file mode 100644
-index 0000000..476c7db
+index 00000000..476c7db3
 --- /dev/null
 +++ b/server/src/services/issue-content-version.ts
 @@ -0,0 +1,16 @@
