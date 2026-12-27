@@ -11,5 +11,7 @@
   ],
   "renewOn": "2027-01-02",
   "replacementPath": "identify",
-  "testCall": "whoAmI"
+  "testCall": "whoAmI",
+  "place": "Cloud",
+  "monitoring": "live"
 }

@@ -317,6 +317,12 @@ class ActTests(unittest.TestCase):
             "data:text/html,hi",
             "about:blank",
             "ftp://example.com/file",
+            "https://login.microsoftonline.com\\@example.com/",
+            "https://login%2emicrosoftonline%2ecom/",
+            "https://login\u3002microsoftonline\u3002com/",
+            "https://\uff4c\uff4f\uff47\uff49\uff4e.microsoftonline.com/",
+            "https://[invalid/",
+            "https://example.com:99999/",
         ]
         for bad in bad_urls:
             for argv in (["act", "b-act", "goto", bad], ["act", "b-act", "goto", "--url", bad]):

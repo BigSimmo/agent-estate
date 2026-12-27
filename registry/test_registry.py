@@ -48,6 +48,53 @@ class RegistryTests(unittest.TestCase):
         self.assertTrue(all("signInMethod" in item and "expiresOn" in item for item in dashboard["connections"]))
         self.assertTrue(all(item["testCadence"] == "daily" for item in dashboard["browser-routes"]))
         self.assertNotIn("wa-health", {item["id"] for item in dashboard["mailboxes"]})
+        for kind in build.SYSTEM_MAP_KINDS:
+            for item in dashboard[kind]:
+                self.assertIn(item.get("place"), build.PLACES, f"{kind}/{item['id']} missing/invalid place")
+                self.assertIn(item.get("monitoring"), build.MONITORING_MODES, f"{kind}/{item['id']} missing/invalid monitoring")
+
+    def test_place_and_monitoring_validation(self):
+        base = {"name": "Synthetic", "source": "test"}
+        with tempfile.TemporaryDirectory() as tmp:
+            cat = Path(tmp)
+            good = {**base, "place": "PC", "monitoring": "on-demand"}
+            (cat / "synthetic-agent.json").write_text(json.dumps(good), encoding="utf-8")
+            loaded = build.load_category("agents", cat)[0]
+            emitted = build.dashboard_item("agents", loaded)
+            self.assertEqual(emitted["place"], "PC")
+            self.assertEqual(emitted["monitoring"], "on-demand")
+            for bad_place in ("Unplaced", "pc", "", 5, None):
+                (cat / "synthetic-agent.json").write_text(json.dumps({**good, "place": bad_place}), encoding="utf-8")
+                with self.assertRaises(ValueError):
+                    build.load_category("agents", cat)
+            for bad_mon in ("unknown", "LIVE", "", 5, None):
+                (cat / "synthetic-agent.json").write_text(json.dumps({**good, "monitoring": bad_mon}), encoding="utf-8")
+                with self.assertRaises(ValueError):
+                    build.load_category("agents", cat)
+
+    def test_system_map_registry_hygiene(self):
+        registry = build.load_registry()
+        for kind in build.SYSTEM_MAP_KINDS:
+            for item in registry[kind]:
+                self.assertIn(item.get("place"), build.PLACES, f"{kind}/{item['id']}")
+                self.assertIn(item.get("monitoring"), build.MONITORING_MODES, f"{kind}/{item['id']}")
+        agents = {item["id"]: item for item in registry["agents"]}
+        conns = {item["id"]: item for item in registry["connections"]}
+        routes = {item["id"]: item for item in registry["browser-routes"]}
+        self.assertEqual((agents["gemini-cli"]["place"], agents["gemini-cli"]["monitoring"]), ("PC", "on-demand"))
+        self.assertEqual((agents["joshmail"]["place"], agents["joshmail"]["monitoring"]), ("PC", "live"))
+        self.assertEqual(agents["grokbot"]["monitoring"], "paused")
+        self.assertEqual(conns["hermes"]["place"], "PC")
+        self.assertEqual(conns["external-agents"]["place"], "PC")
+        self.assertEqual(conns["search-everywhere"]["place"], "PC")
+        self.assertEqual(routes["tool-door"]["place"], "Cloud")
+        self.assertNotIn("colab-mcp", conns)
+        self.assertTrue((build.REGISTRY / "retired-connections" / "colab-mcp.json").is_file())
+        self.assertNotIn("hermes-cloud", conns)
+        for paid_id in ("composio", "parallel-search"):
+            self.assertEqual(conns[paid_id]["monitoring"], "paid-unprobed")
+        self.assertEqual(routes["cloud-browser"]["monitoring"], "paid-unprobed")
+        self.assertEqual(conns["onepassword"]["monitoring"], "sensitive")
 
     def test_fingerprints_are_independent_of_checkout_line_endings(self):
         with tempfile.TemporaryDirectory() as tmp:
