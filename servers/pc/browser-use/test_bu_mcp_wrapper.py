@@ -3,6 +3,7 @@ import os
 import itertools
 import queue
 import threading
+import time
 import unittest
 from unittest import mock
 
@@ -536,6 +537,125 @@ class BrowserLifecycleTests(unittest.TestCase):
         self.assertTrue(self.w.route_child_response({"id": second_wire, **reply('BU-START-RECEIPT {"id":"real-second"}')}))
         self.w.handle_call({"id": 32, "params": {"name": "browser_exec", "arguments": {"code": "start_remote_daemon()"}}})
         self.assertEqual(self.w.owned_session_id(), "real-second")
+
+    def test_long_unresolved_empty_collects_keep_receipt_wire_ids_bounded(self):
+        real = wrapper.Wrapper.call_child
+        sent = []
+        complete_empty = False
+        reply_text = ""
+
+        def fake_send(msg):
+            sent.append(msg)
+            if complete_empty:
+                self.w.route_child_response({"id": msg["id"], **reply(reply_text)})
+
+        self.w.send_child = fake_send
+        self.w.call_child = lambda *a, **k: real(self.w, *a, **{**k, "timeout": 1 if complete_empty else 0})
+
+        # Start call times out and stays tracked.
+        self.w.handle_call({"id": 40, "params": {"name": "browser_exec", "arguments": {"code": "start_remote_daemon()"}}})
+        start_wire = sent[0]["id"]
+        self.assertEqual(self.w.receipt_wire_ids, {start_wire})
+        self.assertTrue(self.w.start_unresolved())
+
+        # Many completed empty checks with no receipt must not grow retained wire-ID state.
+        complete_empty = True
+        empty_wires = []
+        for i in range(250):
+            self.w.handle_call({"id": 100 + i, "params": {"name": "browser_exec", "arguments": {"code": ""}}})
+            empty_wires.append(sent[-1]["id"])
+            self.assertEqual(self.w.receipt_wire_ids, {start_wire})
+        self.assertTrue(self.w.start_unresolved())
+
+        # Replaying a receipt on completed empty wire IDs is ignored.
+        for stale_wire in (empty_wires[0], empty_wires[-1]):
+            self.assertTrue(self.w.route_child_response({"id": stale_wire, **reply('BU-START-RECEIPT {"id":"stale-empty"}')}))
+        self.assertIsNone(self.w.late_receipt)
+
+        # A timed-out empty collect stays tracked until its late reply arrives, then retires.
+        complete_empty = False
+        self.w.handle_call({"id": 400, "params": {"name": "browser_exec", "arguments": {"code": ""}}})
+        timed_out_empty_wire = sent[-1]["id"]
+        self.assertEqual(self.w.receipt_wire_ids, {start_wire, timed_out_empty_wire})
+        self.assertTrue(self.w.route_child_response({"id": timed_out_empty_wire, **reply("")}))
+        self.assertEqual(self.w.receipt_wire_ids, {start_wire})
+        self.assertTrue(self.w.route_child_response({"id": timed_out_empty_wire, **reply('BU-START-RECEIPT {"id":"dup-empty"}')}))
+        self.assertIsNone(self.w.late_receipt)
+
+        # Legitimate late receipt on the timed-out start call still succeeds and clears state.
+        self.assertTrue(self.w.route_child_response({"id": start_wire, **reply('BU-START-RECEIPT {"id":"real-after-250"}')}))
+        self.w.handle_call({"id": 401, "params": {"name": "browser_exec", "arguments": {"code": "start_remote_daemon()"}}})
+        self.assertEqual(self.w.owned_session_id(), "real-after-250")
+        self.assertTrue(self.w.cloud_active)
+        self.assertTrue(self.w.execution_uncertain)
+        self.assertFalse(self.w.session_uncertain)
+        self.assertIsNone(self.w.late_receipt)
+        self.assertEqual(self.w.receipt_wire_ids, set())
+
+    def test_cancelled_empty_collect_retains_wire_id_for_late_receipt_and_in_time_receipt_adopts(self):
+        real = wrapper.Wrapper.call_child
+        sent = []
+        mode = "timeout"
+
+        def fake_send(msg):
+            sent.append(msg)
+            if mode == "empty":
+                self.w.route_child_response({"id": msg["id"], **reply("")})
+            elif mode == "receipt":
+                self.w.route_child_response({"id": msg["id"], **reply('BU-START-RECEIPT {"id":"in-time-empty"}')})
+
+        self.w.send_child = fake_send
+        self.w.call_child = lambda *a, **k: real(self.w, *a, **{**k, "timeout": 1 if mode in ("empty", "receipt", "cancel") else 0})
+
+        self.w.handle_call({"id": 50, "params": {"name": "browser_exec", "arguments": {"code": "start_remote_daemon()"}}})
+        start_wire = sent[0]["id"]
+
+        # Cancel an in-flight empty collect on another thread; its wire ID must remain tracked.
+        mode = "cancel"
+        req = self.w.reserve_client_request(51)
+        t = threading.Thread(target=self.w.handle_call, args=({"id": 51, "params": {"name": "browser_exec", "arguments": {"code": ""}}}, req))
+        t.start()
+        deadline = time.monotonic() + 2
+        while len(sent) < 2 and time.monotonic() < deadline:
+            time.sleep(0.005)
+        self.assertEqual(len(sent), 2)
+        cancelled_empty_wire = sent[1]["id"]
+        self.w.handle_cancel({"method": "notifications/cancelled", "params": {"requestId": 51}})
+        t.join(timeout=2)
+        self.assertFalse(t.is_alive())
+        self.assertEqual(self.w.receipt_wire_ids, {start_wire, cancelled_empty_wire})
+
+        # A subsequent completed empty collect retires only its own wire ID.
+        mode = "empty"
+        self.w.handle_call({"id": 52, "params": {"name": "browser_exec", "arguments": {"code": ""}}})
+        self.assertEqual(self.w.receipt_wire_ids, {start_wire, cancelled_empty_wire})
+
+        # Late receipt on the cancelled empty collect still succeeds.
+        self.assertTrue(self.w.route_child_response({"id": cancelled_empty_wire, **reply('BU-START-RECEIPT {"id":"real-cancelled-empty"}')}))
+        self.w.handle_call({"id": 53, "params": {"name": "browser_exec", "arguments": {"code": "start_remote_daemon()"}}})
+        self.assertEqual(self.w.owned_session_id(), "real-cancelled-empty")
+        self.assertTrue(self.w.cloud_active)
+        self.assertTrue(self.w.execution_uncertain)
+        self.assertFalse(self.w.session_uncertain)
+        self.assertEqual(self.w.receipt_wire_ids, set())
+        self.assertIsNone(self.w.late_receipt)
+
+        # Also verify an in-time receipt returned directly on an empty collect still adopts and clears state.
+        self.w.session_receipt = None
+        self.w.cloud_active = False
+        self.w.execution_uncertain = False
+        self.w.session_uncertain = False
+        mode = "timeout"
+        self.w.handle_call({"id": 54, "params": {"name": "browser_exec", "arguments": {"code": "start_remote_daemon()"}}})
+        self.assertEqual(len(self.w.receipt_wire_ids), 1)
+        mode = "receipt"
+        self.w.handle_call({"id": 55, "params": {"name": "browser_exec", "arguments": {"code": ""}}})
+        self.assertEqual(self.w.owned_session_id(), "in-time-empty")
+        self.assertTrue(self.w.cloud_active)
+        self.assertTrue(self.w.execution_uncertain)
+        self.assertFalse(self.w.session_uncertain)
+        self.assertEqual(self.w.receipt_wire_ids, set())
+        self.assertIsNone(self.w.late_receipt)
 
     def test_stop_with_a_name_says_no_arguments(self):
         self.active()

@@ -405,6 +405,7 @@ class Wrapper:
         with self.wlock:
             pending = self.waiters.pop(json.dumps(wire_id), None)
             if pending is not None:
+                self.receipt_wire_ids.discard(wire_id)
                 q, request = pending
                 if request is not None:
                     request["wire_id"] = None
@@ -416,6 +417,8 @@ class Wrapper:
                     self.late_receipt = self.late_receipt or start_receipt(self.text_of(msg))
                 except (AttributeError, TypeError):
                     pass  # A malformed late reply must not stop the reader thread.
+                else:
+                    self.receipt_wire_ids.discard(wire_id)
         # Always consume our internal response IDs. A timeout/cancel removed the waiter,
         # but a late child response must not become a second client response.
         return True
