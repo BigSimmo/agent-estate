@@ -1,0 +1,8 @@
+#!/bin/sh
+export DBUS_SESSION_BUS_ADDRESS=disabled:
+DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+if [ ! -x "$DIR/.op.real" ]; then
+  echo "op-wrapper: missing executable $DIR/.op.real" >&2
+  exit 127
+fi
+exec "$DIR/.op.real" "$@"

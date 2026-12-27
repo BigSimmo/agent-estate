@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Opens a login on each route to the PC and closes it. Sends no command, uses no model.
 Prints one line after two misses in a row and one on recovery. Silent otherwise (JOSA-1894)."""
-import json, os, subprocess, tempfile, time
+import fcntl, json, os, signal, subprocess, tempfile, time
 
 DIR = os.environ.get("PC_ROUTE_DIR", "/opt/data/cf-route")
 ROUTES = {
@@ -12,20 +12,65 @@ OTHER = {"cloudflare": "tailscale", "tailscale": "cloudflare"}
 LABEL = {"cloudflare": "Cloudflare", "tailscale": "Tailscale"}
 
 
-def probe(config, host, timeout=75):
+def _kill_group(proc):
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError, OSError):
+        pass
+    try:
+        proc.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        pass
+
+
+def _write_atomic(target, text):
+    tmp = f"{target}.{os.getpid()}.tmp"
+    try:
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+        with os.fdopen(fd, "w") as f:
+            f.write(text)
+        os.replace(tmp, target)
+    except OSError:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def probe(config, host, timeout=35):
     with tempfile.TemporaryDirectory(dir=DIR + "/run") as d:
         opts = ["ssh", "-F", config, "-o", f"ControlPath={d}/s"]
+        proc = subprocess.Popen(
+            opts + ["-o", "ControlMaster=yes", "-o", "ControlPersist=10", "-o", "ConnectTimeout=20", "-fN", host],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
         try:
-            r = subprocess.run(opts + ["-o", "ControlMaster=yes", "-o", "ControlPersist=10", "-o", "ConnectTimeout=20", "-fN", host],
-                               stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=timeout)
-            return r.returncode == 0 and os.path.exists(d + "/s")
+            return proc.wait(timeout=timeout) == 0 and os.path.exists(d + "/s")
         except subprocess.TimeoutExpired:
+            _kill_group(proc)
             return False
         finally:
+            if proc.poll() is None:
+                _kill_group(proc)
             if os.path.exists(d + "/s"):
+                exit_proc = None
                 try:
-                    subprocess.run(opts + ["-O", "exit", host], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
+                    exit_proc = subprocess.Popen(
+                        opts + ["-O", "exit", host],
+                        stdin=subprocess.DEVNULL,
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        start_new_session=True,
+                    )
+                    exit_proc.wait(timeout=5)
                 except subprocess.TimeoutExpired:
+                    if exit_proc is not None:
+                        _kill_group(exit_proc)
+                except OSError:
                     pass
 
 
@@ -63,24 +108,29 @@ def update(state, results, now):
 
 
 def main():
-    if not allowed():
-        return
-    path = DIR + "/health.json"
+    os.makedirs(DIR, exist_ok=True)
+    lock_fd = os.open(DIR + "/health.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
     try:
-        with open(path) as f:
-            state = json.load(f)
-    except (OSError, ValueError):
-        state = {}
-    results = {n: probe(*r) for n, r in ROUTES.items()}
-    new, lines = update(state, results, int(time.time()))
-    with open(path + ".tmp", "w") as f:
-        json.dump(new, f)
-    os.replace(path + ".tmp", path)
-    with open(DIR + "/down.tmp", "w") as f:
-        f.write("".join(n + "\n" for n, v in new.items() if v["down"]))
-    os.replace(DIR + "/down.tmp", DIR + "/down")
-    if lines:
-        print("\n".join(lines))
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return
+        if not allowed():
+            return
+        path = DIR + "/health.json"
+        try:
+            with open(path) as f:
+                state = json.load(f)
+        except (OSError, ValueError):
+            state = {}
+        results = {n: probe(*r) for n, r in ROUTES.items()}
+        new, lines = update(state, results, int(time.time()))
+        _write_atomic(path, json.dumps(new))
+        _write_atomic(DIR + "/down", "".join(n + "\n" for n, v in new.items() if v["down"]))
+        if lines:
+            print("\n".join(lines))
+    finally:
+        os.close(lock_fd)
 
 
 if __name__ == "__main__":

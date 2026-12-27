@@ -22,5 +22,15 @@ class T(unittest.TestCase):
         o = self.play((0, 1), (0, 1), (0, 0), (0, 0))[1]
         self.assertEqual([len(x) for x in o], [0, 1, 0, 1]); self.assertIn("Neither", o[3][0])
 
+    def test_probe_default_timeout_and_atomic_write(self):
+        import inspect, tempfile
+        self.assertEqual(inspect.signature(health.probe).parameters["timeout"].default, 35)
+        with tempfile.TemporaryDirectory() as tmp:
+            target = os.path.join(tmp, "health.json")
+            health._write_atomic(target, '{"ok":true}')
+            with open(target) as f:
+                self.assertEqual(f.read(), '{"ok":true}')
+            self.assertEqual(os.listdir(tmp), ["health.json"])
+
 if __name__ == "__main__":
     unittest.main()

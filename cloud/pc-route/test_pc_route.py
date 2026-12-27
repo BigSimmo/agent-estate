@@ -26,19 +26,35 @@ D=os.environ['FAKE']; n=len(open(D+'/gate').read()) if os.path.exists(D+'/gate')
 open(D+'/gate','a').write('x'); sys.exit(3 if n>=int(os.environ.get('STOP_AFTER','999')) else 0)
 '''
 class T(unittest.TestCase):
-    def go(self,order='cloudflare\ntailscale\n',cmd='do-thing',down=None,limit=None,**env):
-        d=tempfile.mkdtemp(dir=os.environ.get('TMPDIR','/tmp'))
+    def go(self,order='cloudflare\ntailscale\n',cmd='do-thing',down=None,limit=None,dead_exit=False,**env):
+        tmp=tempfile.TemporaryDirectory(dir=os.environ.get('TMPDIR','/tmp'))
+        self.addCleanup(tmp.cleanup)
+        d=tmp.name
         for p in('bin','pc-ssh','r/run','scripts','cache'): os.makedirs(d+'/'+p)
-        open(d+'/bin/ssh','w').write(SSH); os.chmod(d+'/bin/ssh',0o755); open(d+'/scripts/preflight_safety.py','w').write(GATE)
-        if down is not None: open(d+'/r/down','w').write(down)
-        if order is not None: open(d+'/r/order','w').write(order)
+        ssh_src = SSH.replace(
+            "if sock and os.path.exists(sock[0]): os.unlink(sock[0])",
+            "pass" if dead_exit else "if sock and os.path.exists(sock[0]): os.unlink(sock[0])",
+        )
+        with open(d+'/bin/ssh','w') as f: f.write(ssh_src)
+        os.chmod(d+'/bin/ssh',0o755)
+        with open(d+'/scripts/preflight_safety.py','w') as f: f.write(GATE)
+        if down is not None:
+            with open(d+'/r/down','w') as f: f.write(down)
+        if order is not None:
+            with open(d+'/r/order','w') as f: f.write(order)
         M={'cf-route':'r','pc-ssh':'pc-ssh','scripts':'scripts','cache':'cache'}
-        s=re.sub(r'/opt/data/(cf-route|pc-ssh|scripts|cache)\b',lambda m:d+'/'+M[m[1]],open(SRC).read()).replace('backoff=(2 5 15)','backoff=(0 0 0)')
+        with open(SRC) as f: raw_src=f.read()
+        s=re.sub(r'/opt/data/(cf-route|pc-ssh|scripts|cache)\b',lambda m:d+'/'+M[m[1]],raw_src).replace('backoff=(2 5 15)','backoff=(0 0 0)')
         assert '/opt/data' not in s.replace(d,''),'real path left in the test copy'
-        open(d+'/pc','w').write(s)
+        with open(d+'/pc','w') as f: f.write(s)
         r=subprocess.run((['timeout',limit] if limit else [])+['bash',d+'/pc',cmd],capture_output=True,text=True,timeout=60,env={**os.environ,'PATH':d+'/bin:'+os.environ['PATH'],'FAKE':d,**env})
-        log=open(d+'/log').read().split('\n')[:-1] if os.path.exists(d+'/log') else []
+        if os.path.exists(d+'/log'):
+            with open(d+'/log') as f: log=f.read().split('\n')[:-1]
+        else:
+            log=[]
         self.assertEqual(os.listdir(d+'/r/run'),[],'link left behind')
+        self.assertFalse(os.path.exists(d+'/pc-ssh/mux-timeouts.count'),'legacy mux count written')
+        self.assertFalse(os.path.exists(d+'/cache/pc-mux-archive'),'legacy mux archive created')
         return r,log
     def sends(self,l): return [x for x in l if x.startswith('send')]
     def test_cloudflare_first(self):
@@ -74,4 +90,11 @@ class T(unittest.TestCase):
         for n in range(0,5):
             r,l=self.go(STOP_AFTER=str(n)); self.assertEqual((r.returncode,self.sends(l)),(3,[]),n)
         r,l=self.go(STOP_AFTER='4',DOWN='cloudflare'); self.assertEqual((r.returncode,self.sends(l)),(3,[]))
+    def test_dead_socket_cleaned_when_exit_fails(self):
+        r,l=self.go(dead_exit=True); self.assertEqual((r.returncode,l),(0,['open cloudflare','send cloudflare','close cloudflare']))
+    def test_shortened_open_timeout_and_no_evict_pc_mux(self):
+        with open(SRC) as f: src=f.read()
+        self.assertNotIn('evict_pc_mux',src)
+        self.assertIn('${PC_ROUTE_OPEN_TIMEOUT:-20}',src)
+        self.assertIn('ConnectTimeout=10',src)
 if __name__=='__main__': unittest.main(warnings="ignore")
