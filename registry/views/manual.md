@@ -177,7 +177,7 @@ Credentials and renewals are shown as counts only.
 | Daily Morning Brief | - | not checked |
 | Weekly PC control test | - | not checked |
 | credit and save check | - | not checked |
-| Crosswalk — Hermes Cloud — joshagentshq | - | not checked |
+| Crosswalk — Hermes Cloud — joshagentshq | hermes-cloud | not checked |
 | Monthly memory hygiene | - | not checked |
 | Josh decisions inbox | - | not checked |
 | Rollback reconciler | - | not checked |
