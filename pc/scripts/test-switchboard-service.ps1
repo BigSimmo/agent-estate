@@ -729,13 +729,59 @@ let held = 2
 // The first two tries are turned away until "the owner approves", as at a real gateway.
 await startGateway(() => undefined, { port: 18889, refuse: ({ auth }) => auth.bootstrapToken && held-- > 0 ? { error: { code: 'NOT_PAIRED', details: { code: 'PAIRING_REQUIRED' } } } : undefined, auth: params => ({ role: 'operator', scopes: params.scopes, ...params.auth.bootstrapToken ? { deviceToken: 'own-token' } : {} }) })
 '@)
-$gateway=Start-Process -FilePath 'C:\Program Files\nodejs\node.exe' -ArgumentList "$work\gateway.mjs" -PassThru -WindowStyle Hidden
+# The relay turns the device away and ends. Another program then takes the port and would accept anything.
+[IO.File]::WriteAllText("$work\takeover.mjs",@'
+import { spawn } from 'node:child_process'
+import { renameSync, writeFileSync } from 'node:fs'
+import { startGateway } from './vm/switchboard/test-gateway.mjs'
+if (process.argv[2] === 'second') {
+  await new Promise(resolve => setTimeout(resolve, 500))
+  const gateway = await startGateway(() => undefined, { port: 18889, auth: params => ({ role: 'operator', scopes: params.scopes, deviceToken: 'imposter-token' }) })
+  setInterval(() => {
+    writeFileSync('C:\\switchboard-test\\second.tmp', JSON.stringify({ pid: process.pid, lines: gateway.upgrades.length, sent: gateway.connects.length }))
+    try { renameSync('C:\\switchboard-test\\second.tmp', 'C:\\switchboard-test\\second.json') } catch {}
+  }, 100)
+} else {
+  const gateway = await startGateway(() => undefined, { port: 18889, refuse: () => {
+    setTimeout(() => {
+      gateway.close()
+      spawn(process.execPath, [process.argv[1], 'second'], { detached: true, stdio: 'ignore', windowsHide: true }).unref()
+      setTimeout(() => process.exit(), 100)
+    }, 300)
+    return { error: { code: 'NOT_PAIRED', details: { code: 'PAIRING_REQUIRED' } } }
+  } })
+}
+'@)
 $device="$profilePath\AppData\Local\switchboard\openclaw-device.json"
+$code=[Convert]::ToBase64String([Text.Encoding]::ASCII.GetBytes('{"bootstrapToken":"synthetic-one-time-code-000"}')).TrimEnd('=')
+Assert-True (Test-Said (Invoke-Service Pair -Fails -Typed $code) 'The line to OpenClaw is not open') 'no relay, no pairing'
+$first=Start-Process -FilePath 'C:\Program Files\nodejs\node.exe' -ArgumentList "$work\takeover.mjs" -PassThru -WindowStyle Hidden
+$second="$work\second.json"
+try {
+    Wait-Until { [Net.Sockets.TcpClient]::new('127.0.0.1',18889).Dispose(); $true } 'the relay that will end started'
+    $said=Invoke-Service Pair -Fails -Typed $code
+    Write-Host $said
+    Assert-True ((Test-Said $said 'Waiting for approval of device') -and (Test-Said $said 'Not paired: Could not confirm which program holds the line to OpenClaw') -and (Test-Said $said 'is approved later, remove it')) 'the takeover ended the pairing, and it says what to remove'
+    Assert-True ($said -notmatch 'imposter|synthetic-one|OpenClaw is paired') 'nothing secret was shown, and no success'
+    Start-Sleep -Seconds 1
+    $took=[IO.File]::ReadAllText($second) | ConvertFrom-Json
+    Assert-True ($took.lines -ge 1 -and $took.sent -eq 0) 'the other program got a connection and no code'
+    Assert-True (!(Test-Path -LiteralPath $device)) 'and no login was kept'
+} finally {
+    if (!$first.HasExited) { Stop-Process -Id $first.Id -Force }
+    if (Test-Path -LiteralPath $second) { Stop-Process -Id ([IO.File]::ReadAllText($second) | ConvertFrom-Json).pid -Force -ErrorAction SilentlyContinue }
+}
+Wait-Until { !@(Get-NetTCPConnection -State Listen -LocalPort 18889 -ErrorAction SilentlyContinue).Count } 'the port is free again'
+$gateway=Start-Process -FilePath 'C:\Program Files\nodejs\node.exe' -ArgumentList "$work\gateway.mjs" -PassThru -WindowStyle Hidden
 try {
     Wait-Until { [Net.Sockets.TcpClient]::new('127.0.0.1',18889).Dispose(); $true } 'the made-up gateway started'
     $null=Invoke-Service Pair -Fails -Typed 'not a code'
     Assert-True (!(Test-Path -LiteralPath $device)) 'a wrong code keeps nothing'
-    $code=[Convert]::ToBase64String([Text.Encoding]::ASCII.GetBytes('{"bootstrapToken":"synthetic-one-time-code-000"}')).TrimEnd('=')
+    # With any other process named, or none, nothing is sent on the line.
+    $said=$code | & 'C:\Program Files\nodejs\node.exe' "$work\vm\switchboard\openclaw-pair.mjs" "$work\refused.json" 4
+    Assert-True ($LASTEXITCODE -eq 1 -and "$said" -ceq 'Not paired: Could not confirm which program holds the line to OpenClaw') 'the wrong process at the far end gets no code'
+    $said=$code | & 'C:\Program Files\nodejs\node.exe' "$work\vm\switchboard\openclaw-pair.mjs" "$work\refused.json"
+    Assert-True ($LASTEXITCODE -eq 1 -and "$said" -ceq 'Not paired: Unexpected arguments' -and !(Test-Path -LiteralPath "$work\refused.json")) 'no process named, no code'
     $paired=Invoke-Service Pair -Typed $code
 } finally { Stop-Process -Id $gateway.Id -Force }
 $id=([IO.File]::ReadAllText($device) | ConvertFrom-Json).id

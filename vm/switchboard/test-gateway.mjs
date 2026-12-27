@@ -54,6 +54,7 @@ export async function startGateway(answer, { auth = params => ({ role: params.ro
   await new Promise(resolve => server.listen(port, '127.0.0.1', resolve));
   return {
     url: `ws://127.0.0.1:${server.address().port}`, connects, upgrades,
+    peers: () => [...sockets].map(socket => socket.remotePort),
     close() { for (const socket of sockets) socket.destroy(); server.close(); },
   };
 }

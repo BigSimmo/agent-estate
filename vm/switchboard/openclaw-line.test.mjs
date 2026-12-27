@@ -7,7 +7,7 @@ import { join } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { connectGateway, readDevice } from './openclaw-line.mjs';
-import { pair, reason } from './openclaw-pair.mjs';
+import { heldBy, pair, reason } from './openclaw-pair.mjs';
 import { startGateway } from './test-gateway.mjs';
 
 const key = () => generateKeyPairSync('ed25519').privateKey;
@@ -58,20 +58,21 @@ test('a one-time code pairs a new device once, and only its own token is kept', 
   });
   t.after(() => gateway.close());
   const file = join(root, 'switchboard', 'openclaw-device.json');
+  const options = { url: gateway.url, connect: connectGateway };
   const bootstrapToken = 'synthetic-one-time-code-000';
   const code = Buffer.from(JSON.stringify({ url: 'ws://elsewhere.invalid', bootstrapToken })).toString('base64url');
-  await assert.rejects(pair('nonsense', file, gateway), /^Error: Invalid code$/);
+  await assert.rejects(pair('nonsense', file, options), /^Error: Invalid code$/);
   scopes = ['operator.read'];
-  await assert.rejects(pair(code, file, gateway), /Not paired/);
+  await assert.rejects(pair(code, file, options), /Not paired/);
   assert.equal(existsSync(file), false, 'a failed pairing keeps nothing');
   scopes = ['operator.read', 'operator.write'];
   gateway.connects.length = 0;
-  const id = await pair(code, file, gateway);
+  const id = await pair(code, file, options);
   assert.deepEqual(gateway.connects.map(({ auth }) => auth), [{ bootstrapToken }, { token: 'own-token' }]);
   assert.ok(gateway.connects.every(({ device }) => device.id === id));
   assert.equal(readFileSync(file, 'utf8').includes(bootstrapToken), false);
   assert.equal(readDevice(file).token, 'own-token');
-  await assert.rejects(pair(code, file, gateway), /Already paired/);
+  await assert.rejects(pair(code, file, options), /Already paired/);
   writeFileSync(file, JSON.stringify({ url: 'ws://elsewhere.invalid:1', token: 'x' }));
   assert.throws(() => readDevice(file), /Invalid device/);
 });
@@ -90,7 +91,7 @@ test('a device that must be approved first keeps its key and asks again with the
   const bootstrapToken = 'synthetic-one-time-code-000';
   const code = Buffer.from(JSON.stringify({ bootstrapToken })).toString('base64url');
   const told = [];
-  const options = { url: gateway.url, tell: text => told.push(text), everyMs: 5, waitMs: 5_000 };
+  const options = { url: gateway.url, connect: connectGateway, tell: text => told.push(text), everyMs: 5, waitMs: 5_000 };
   const id = await pair(code, file, options);
   assert.deepEqual(gateway.connects.map(({ auth }) => auth), [{ bootstrapToken }, { bootstrapToken }, { bootstrapToken }, { token: 'own-token' }]);
   assert.ok(gateway.connects.every(({ device }) => device.id === id));
@@ -197,8 +198,123 @@ test('a late approval after the deadline is closed and refused, and missing scop
   }
 
   const cli = fileURLToPath(new URL('./openclaw-pair.mjs', import.meta.url));
-  for (const input of ['not-valid-secret-code-12345', 'a'.repeat(9000)]) {
-    const run = spawnSync(process.execPath, [cli, file], { input, encoding: 'utf8', timeout: 5_000 });
-    assert.deepEqual([run.status, run.stdout, run.stderr], [1, 'Not paired: Invalid code\n', '']);
+  for (const [input, args, why] of [
+    ['not-valid-secret-code-12345', ['70'], 'Invalid code'], ['a'.repeat(9000), ['70'], 'Invalid code'],
+    [code, [], 'Unexpected arguments'], [code, ['0'], 'Unexpected arguments'], [code, ['relay'], 'Unexpected arguments'],
+  ]) {
+    const run = spawnSync(process.execPath, [cli, file, ...args], { input, encoding: 'utf8', timeout: 5_000 });
+    assert.deepEqual([run.status, run.stdout, run.stderr], [1, `Not paired: ${why}\n`, '']);
+  }
+});
+
+test('the code is sent only on a line whose far end is the checked process', () => {
+  const relay = '127.0.0.1:18889';
+  const lines = (server, more = '') => `
+Active Connections
+
+  Proto  Local Address          Foreign Address        State           PID
+  TCP    ${relay}        0.0.0.0:0              LISTENING       70
+  TCP    ${relay}        127.0.0.1:50001        ESTABLISHED     ${server}
+  TCP    127.0.0.1:50001        ${relay}        ESTABLISHED     9
+  TCP    127.0.0.1:50002        ${relay}        ESTABLISHED     8
+${more}`.replaceAll('\n', '\r\n');
+  const mine = { self: 9, relay };
+  assert.equal(heldBy(lines(70), 70, mine), true);
+  assert.equal(heldBy(lines(71), 70, mine), false, 'another program took the line, even with the old one still listening');
+  assert.equal(heldBy(lines(70, `  TCP    127.0.0.1:50003        ${relay}        ESTABLISHED     9`), 70, mine), false, 'a line with no known far end');
+  assert.equal(heldBy(lines(0), 0, mine), false, 'a closed line belongs to no process');
+  for (const pid of [undefined, NaN]) assert.equal(heldBy(lines(70), pid, mine), false);
+  assert.equal(heldBy('', 70, mine), false);
+});
+
+// What netstat would say on the PC. Each made-up gateway counts as a process of its own.
+const netstat = held => () => held.flatMap(({ pid, gateway }) => gateway.peers().flatMap(port => [
+  `  TCP    ${new URL(gateway.url).host}    127.0.0.1:${port}    ESTABLISHED    ${pid}`,
+  `  TCP    127.0.0.1:${port}    ${new URL(gateway.url).host}    ESTABLISHED    ${process.pid}`,
+])).join('\r\n');
+
+test('a program that takes the relay\'s port during the wait gets nothing, and pairing stops', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'openclaw-taken-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const file = join(root, 'device.json');
+  const code = Buffer.from(JSON.stringify({ bootstrapToken: 'synthetic-one-time-code-000' })).toString('base64url');
+  const accept = { auth: params => ({ role: 'operator', scopes: params.scopes, deviceToken: 'imposter-token' }) };
+  const relay = await startGateway(() => undefined, { refuse: () => ({ error: { code: 'NOT_PAIRED', details: { code: 'PAIRING_REQUIRED' } } }) });
+  t.after(() => relay.close());
+  const held = [{ pid: 70, gateway: relay }];
+  const told = [];
+  let taken;
+  const pairing = pair(code, file, {
+    url: relay.url, relayPid: 70, lines: netstat(held), everyMs: 50, waitMs: 5_000,
+    tell(text) {
+      told.push(text);
+      if (taken) return;
+      relay.close();
+      taken = startGateway(() => undefined, { ...accept, port: Number(new URL(relay.url).port) }).then(gateway => {
+        held.push({ pid: 71, gateway });
+        t.after(() => gateway.close());
+        return gateway;
+      });
+    },
+  });
+  await assert.rejects(pairing, error => reason(error) === 'Could not confirm which program holds the line to OpenClaw');
+  const imposter = await taken;
+  assert.equal(relay.connects.length, 1);
+  assert.deepEqual([imposter.upgrades.length, imposter.connects.length], [1, 0], 'one connection, and nothing sent on it');
+  assert.equal(existsSync(file), false);
+  const [, id] = /^Waiting for approval of device ([0-9a-f]{64})$/.exec(told[0]);
+  assert.deepEqual(told.slice(1), [`If device ${id} is approved later, remove it`]);
+});
+
+test('the relay is checked for both logins, and a check that can\'t be made sends nothing', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'openclaw-check-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const code = Buffer.from(JSON.stringify({ bootstrapToken: 'synthetic-one-time-code-000' })).toString('base64url');
+  const gateway = await startGateway(() => undefined, {
+    auth: params => ({ role: 'operator', scopes: params.scopes, ...params.auth.bootstrapToken ? { deviceToken: 'own-token' } : {} }),
+  });
+  t.after(() => gateway.close());
+  const good = netstat([{ pid: 70, gateway }]);
+  const file = join(root, 'device.json');
+  const unconfirmed = /^Error: Could not confirm which program holds the line to OpenClaw$/;
+  for (const options of [
+    {}, { lines: good }, { relayPid: 71, lines: good }, { relayPid: 70, lines: () => '' }, { relayPid: 70, lines() { throw new Error(code); } },
+  ]) await assert.rejects(pair(code, file, { url: gateway.url, ...options }), unconfirmed);
+  assert.equal(gateway.connects.length, 0);
+  let checks = 0;
+  const changed = () => { checks += 1; return checks === 1 ? good() : netstat([{ pid: 71, gateway }])(); };
+  await assert.rejects(pair(code, file, { url: gateway.url, relayPid: 70, lines: changed }), unconfirmed);
+  assert.deepEqual([checks, gateway.connects.length, existsSync(file)], [2, 1, false], 'the new login is not sent either');
+  const id = await pair(code, file, { url: gateway.url, relayPid: 70, lines: good });
+  assert.equal(gateway.connects.at(-1).device.id, id);
+  assert.equal(readDevice(file).token, 'own-token');
+});
+
+test('the login that proves the new token has a time limit, and any failure after the wait began says what to remove', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'openclaw-prove-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const code = Buffer.from(JSON.stringify({ bootstrapToken: 'synthetic-one-time-code-000' })).toString('base64url');
+  const good = { hello: { type: 'hello-ok', auth: { role: 'operator', deviceToken: 'tok', scopes: ['operator.read', 'operator.write'] } }, async stop() {} };
+  const wait = Object.assign(new Error('Gateway refused'), { details: { code: 'PAIRING_REQUIRED' } });
+  for (const [steps, message, hinted] of [
+    [[wait, good, new Error('Gateway timeout')], 'Gateway timeout', true],
+    [[wait, { hello: { auth: {} }, async stop() {} }], 'Not paired', true],
+    [[wait, Object.assign(new Error('secret text'), { details: { code: 'PAIRING_REJECTED' } })], 'secret text', true],
+    [[good, new Error('Gateway timeout')], 'Gateway timeout', false],
+  ]) {
+    const told = [];
+    const connect = async (device, { connectTimeoutMs, deadline }) => {
+      assert.ok(connectTimeoutMs > 0 && connectTimeoutMs <= 15_000);
+      if (device.token) assert.ok(deadline > Date.now() && deadline <= Date.now() + 120_000);
+      const step = steps.shift();
+      if (step instanceof Error) throw step;
+      return step;
+    };
+    const file = join(root, 'device.json');
+    await assert.rejects(pair(code, file, { connect, tell: text => told.push(text), everyMs: 1 }), { message });
+    assert.equal(steps.length, 0);
+    assert.equal(existsSync(file), false);
+    assert.equal(told.filter(text => /^If device [0-9a-f]{64} is approved later, remove it$/.test(text)).length, hinted ? 1 : 0);
+    assert.doesNotMatch(told.join('\n'), /secret|tok/);
   }
 });
