@@ -68,7 +68,7 @@ Cloud cron jobs for Hermes and OpenClaw are not recorded: the register says they
 
 ## Capture inbox
 
-Not recorded. No capture inbox is described in the files read. Josh's owner-to-do list stays in Todoist and the retired Crosswalk inbox is gone (`ai-rules/docs/STANDING-DECISIONS.md`, handbook section 1).
+The Todoist inbox is the capture inbox, sorted daily. Todoist holds Josh's work and personal life only, never projects or code; the retired Crosswalk inbox is gone (`ai-rules/core-facts.md`, checked 27 Dec 2026).
 
 ## Where the register lives
 
