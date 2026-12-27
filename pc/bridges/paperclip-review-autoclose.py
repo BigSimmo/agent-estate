@@ -132,7 +132,7 @@ def proof_line_ok(line: str) -> bool:
         return bool(exits)
     if len(dates) != 1:
         return False
-    date = dates[0].rstrip(".,;:'\"")
+    date = dates[0].rstrip(".,;:'\"`")  # a whole proof line may be wrapped in backticks
     if not PROOF_DATE_RE.fullmatch(date):
         return False
     try:
