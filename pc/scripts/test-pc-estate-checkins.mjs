@@ -1,0 +1,279 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import {
+  AGENT_RE, FORBIDDEN_IDS, MAX_CHECKIN_IDS, NOTE_MAX, SHORT_RE, VALID_KINDS, VALID_LANES, VALID_STATUSES,
+  buildCheckin, evaluateStdioWorker, gatherEstateCheckins, main, parseDriveDoctor,
+  parseEstateHealLog, parseMcpAuthWatch, parsePaperclipWatchState, parsePcHealthLastRun,
+  sanitizeNote, sendCheckins,
+} from './pc-estate-checkins.mjs';
+
+const NOW = Date.parse('2026-12-27T14:50:00Z');
+const RECENT_ISO = '2026-12-27T14:40:00Z';
+const RECENT_AWST = '2026-12-27T22:40:00+08:00';
+const RECENT_LOCAL = '2026-12-27T22:40:00';
+
+const HEALTHY_HUB = {
+  ok: true,
+  httpRoutes: ['/cloudflare', '/context7', '/supermemory', '/openclaw-tray', '/edge-hub'],
+  stdioWorkers: {
+    '/hermes': { running: true, requests: 10, consecutiveTimeouts: 0 },
+    '/local-chats': { running: false, requests: 5, consecutiveTimeouts: 0 }, // idle on-demand
+    '/browser-use': { running: true, requests: 3, consecutiveTimeouts: 0 },
+    '/agentvault': { running: true, requests: 7, consecutiveTimeouts: 0 },
+  },
+  estateHeal: { loaded: true, connectors: 31 },
+};
+
+const HEALTHY_HEAL_LOG = [
+  `--- estate-heal start ${RECENT_AWST} pid=1`,
+  '  codex-hub            OK',
+  '  agent-browser-state  OK',
+  '--- estate-heal end rc=0 wall_s=12.0',
+].join('\n');
+
+const HEALTHY_AUTH_WATCH = [
+  '  - antigravity (CredMan login): OAUTH (valid, 48h left, refresh=True)',
+  '  - sentry: OAUTH (valid, 113.2h left, refresh=True, HTTP 200)',
+].join('\n');
+
+const HEALTHY_PAPERCLIP_STATE = JSON.stringify({
+  level: 'OK',
+  stop: false,
+  checkedAt: RECENT_ISO,
+  kinds: ['secret-like-task-title-JOSA-9999'],
+  key: 'RED|sensitive task title should never leak',
+});
+
+const HEALTHY_DRIVE_DOCTOR = JSON.stringify({
+  ok: true,
+  account: 'owner@example.com',
+  errors: [],
+  warnings: [],
+  checks: {
+    drivefs: { process_running: true, root_path: 'G:\\My Drive\\PrivateFolder', root_reachable: true },
+    folders: [{ name: 'ConfidentialFolderName', drive_id: 'abc123' }],
+  },
+});
+
+function makeStubDeps(over = {}) {
+  const files = {
+    'last-run.txt': `${RECENT_LOCAL} exit 0 ok`,
+    'estate-heal-periodic.log': HEALTHY_HEAL_LOG,
+    'paperclip-cloud-watch-state.json': HEALTHY_PAPERCLIP_STATE,
+    'mcp-auth-watch-latest.txt': HEALTHY_AUTH_WATCH,
+    'tray_supervisor.pid': '12345',
+    ...(over.files ?? {}),
+  };
+  const paths = {
+    pcHealthLastRun: 'last-run.txt',
+    estateHealLog: 'estate-heal-periodic.log',
+    paperclipWatchState: 'paperclip-cloud-watch-state.json',
+    mcpAuthWatch: 'mcp-auth-watch-latest.txt',
+    traySupervisorPid: 'tray_supervisor.pid',
+    traySupervisorDisabled: 'tray_supervisor.disabled',
+    browserUseWrapper: 'bu_mcp_wrapper.py',
+    driveStorePy: 'drive_store.py',
+  };
+  const responses = {
+    'http://127.0.0.1:8746/health': { ok: true, status: 200, json: HEALTHY_HUB },
+    'http://127.0.0.1:8742/health': { ok: true, status: 200, json: { ok: true } },
+    'http://127.0.0.1:8748/health': { ok: true, status: 200, json: { ok: true } },
+    'http://127.0.0.1:8743/health': { ok: true, status: 200, json: { ok: true } },
+    'http://127.0.0.1:8744/health': { ok: true, status: 200, json: { ok: true } },
+    'http://127.0.0.1:8749/health': { ok: true, status: 200, json: { ok: true, windows_oauth_ready: true, wsl2_sidecar_alive: true, active_leases: 1, estop_active: false } },
+    'http://127.0.0.1:8752/health': { ok: true, status: 200, json: { ok: true } },
+    'http://127.0.0.1:8765/health': { ok: false, status: 401 },
+    'http://127.0.0.1:8746/search': { ok: false, status: 405 },
+    'https://edge.joshsimpson.me/health': { ok: true, status: 200 },
+    'https://mcp.deepwiki.com/mcp': { ok: false, status: 405 },
+    'https://mcp.context7.com/mcp': { ok: false, status: 405 },
+    'https://api.supermemory.ai/v3/settings': { ok: false, status: 401 },
+    'https://backboard.railway.app/graphql/v2': { ok: false, status: 403 },
+    'https://api.figma.com/v1/me': { ok: false, status: 401 },
+    'https://api.todoist.com/api/v1/user': { ok: false, status: 401 },
+    'https://api.cloudflare.com/client/v4/user/tokens/verify': { ok: false, status: 400 },
+    ...(over.responses ?? {}),
+  };
+
+  return {
+    nowMs: NOW,
+    platform: 'win32',
+    paths,
+    env: {},
+    exists: (p) => {
+      if (over.exists) return over.exists(p);
+      return p === paths.browserUseWrapper || p === paths.driveStorePy;
+    },
+    read: (p) => {
+      if (!(p in files)) throw new Error('ENOENT');
+      return files[p];
+    },
+    stat: () => ({ mtimeMs: NOW - 600_000 }),
+    pidAlive: over.pidAlive ?? ((pid) => pid === 12345),
+    exec: over.exec ?? (async (file, args) => {
+      if (file === 'op') return { ok: true, code: 0, timedOut: false, stdout: '2.30.0', stderr: '' };
+      if (args.includes('doctor')) return { ok: true, code: 0, timedOut: false, stdout: HEALTHY_DRIVE_DOCTOR, stderr: '' };
+      return { ok: false, code: 1, timedOut: false, stdout: '', stderr: '' };
+    }),
+    fetchImpl: over.fetchImpl ?? (async (url) => {
+      const r = responses[url];
+      if (!r) throw Object.assign(new Error('unmocked'), { name: 'TypeError' });
+      if (r.throw) throw Object.assign(new Error('boom'), { name: r.throw });
+      return {
+        ok: r.ok,
+        status: r.status,
+        body: { cancel: async () => {} },
+        text: async () => JSON.stringify(r.json ?? {}),
+      };
+    }),
+    ...over.extra,
+  };
+}
+
+test('schema validity, zero Category D IDs, idle local-chats honestly skipped, distinct IDs < 100', async () => {
+  const { checkins, skipped } = await gatherEstateCheckins(makeStubDeps());
+  assert.ok(checkins.length >= 20 && checkins.length < MAX_CHECKIN_IDS);
+  assert.equal(new Set(checkins.map((c) => c.agent)).size, checkins.length);
+
+  for (const c of checkins) {
+    assert.match(c.agent, AGENT_RE);
+    assert.ok(!FORBIDDEN_IDS.has(c.agent), `Category D id leaked: ${c.agent}`);
+    assert.ok(VALID_KINDS.has(c.kind));
+    assert.ok(VALID_STATUSES.has(c.status));
+    assert.ok(VALID_LANES.has(c.lane));
+    assert.match(c.host, SHORT_RE);
+    assert.match(c.version, SHORT_RE);
+    assert.ok(Number.isInteger(c.interval_min) && c.interval_min >= 1 && c.interval_min <= 1440);
+    if (c.note) assert.ok(c.note.length <= NOTE_MAX);
+  }
+
+  // local-chats is running:false -> MUST NOT be sent as fake "ok" or alarm as "fail"!
+  assert.equal(checkins.find((c) => c.agent === 'local-chats'), undefined);
+  assert.ok(skipped.some((s) => s.id === 'local-chats'));
+
+  // Zero private folder names / emails / task titles in any note
+  const allText = JSON.stringify(checkins);
+  assert.ok(!/ConfidentialFolderName|PrivateFolder|owner@example\.com|JOSA-9999|sensitive task/i.test(allText));
+
+  // Unauth SaaS reachability notes explicitly disclose unauth check
+  for (const id of ['supermemory', 'railway', 'figma', 'todoist', 'cloudflare']) {
+    const item = checkins.find((c) => c.agent === id);
+    assert.ok(item, `missing ${id}`);
+    assert.match(item.note, /unauth check/i);
+  }
+});
+
+test('honesty on failures: zotero down, colab estop/unready, agentvault >5s timeout, paperclip RED', async () => {
+  const deps = makeStubDeps({
+    files: {
+      'paperclip-cloud-watch-state.json': JSON.stringify({ level: 'RED', stop: false, checkedAt: RECENT_ISO }),
+    },
+    responses: {
+      'http://127.0.0.1:8744/health': { throw: 'TimeoutError' },
+      'http://127.0.0.1:8749/health': { ok: true, status: 200, json: { ok: true, windows_oauth_ready: false, wsl2_sidecar_alive: true, active_leases: 0, estop_active: true } },
+    },
+    exec: async (file, args) => {
+      if (file === 'op') return { ok: false, code: 1, timedOut: true, stdout: '', stderr: '' };
+      if (args.includes('doctor')) return { ok: false, code: 1, timedOut: true, stdout: '', stderr: '' };
+      return { ok: false, code: 1, timedOut: false, stdout: '', stderr: '' };
+    },
+  });
+  const { checkins } = await gatherEstateCheckins(deps);
+  const byId = new Map(checkins.map((c) => [c.agent, c]));
+  assert.equal(byId.get('zotero').status, 'fail');
+  assert.equal(byId.get('colab-headless').status, 'warn');
+  assert.equal(byId.get('colab-headless-mcp').status, 'warn');
+  assert.equal(byId.get('paperclip-cloud').status, 'fail');
+  assert.equal(byId.get('agentvault').status, 'warn');
+  assert.match(byId.get('agentvault').note, /timed out/i);
+  assert.equal(byId.get('google-drive').status, 'warn');
+  assert.match(byId.get('google-drive').note, /timed out/i);
+});
+
+test('joshmail strict metadata-only guard strips WA Health/mail keywords', () => {
+  assert.equal(sanitizeNote('WA Health inbox subject patient UMRN 123', 'joshmail'), 'process metadata only');
+  assert.equal(sanitizeNote('gateway supervisor alive (metadata only)', 'joshmail'), 'gateway supervisor alive (metadata only)');
+  assert.equal(sanitizeNote('Bearer super-secret-token-value ok', 'windows-pc'), '[redacted] ok');
+  assert.throws(() => buildCheckin({ agent: 'onepassword', kind: 'connection', host: 'cloud', status: 'ok' }));
+});
+
+test('helper parsers handle stale/malformed inputs safely', () => {
+  assert.equal(parseEstateHealLog(''), null);
+  assert.equal(parsePcHealthLastRun('garbage'), null);
+  assert.deepEqual(parseMcpAuthWatch(''), { antigravity: null, sentry: null });
+  assert.equal(parsePaperclipWatchState('', NOW).status, 'warn');
+  assert.equal(parsePaperclipWatchState(JSON.stringify({ level: 'OK', checkedAt: '2026-12-27T10:00:00Z' }), NOW).status, 'warn');
+  assert.equal(parsePaperclipWatchState(JSON.stringify({ stop: true, checkedAt: RECENT_ISO }), NOW).status, 'fail');
+  assert.equal(evaluateStdioWorker({ running: false, consecutiveTimeouts: 0 }, 'w'), null);
+  assert.equal(evaluateStdioWorker({ running: false, consecutiveTimeouts: 2 }, 'w').status, 'warn');
+  assert.equal(evaluateStdioWorker({ running: false, consecutiveTimeouts: 3 }, 'w').status, 'fail');
+  assert.equal(parseDriveDoctor({ ok: false, timedOut: false, code: 1, stdout: 'not json' }).status, 'warn');
+});
+
+test('dry-run sends nothing; --send posts with bearer and never prints token', async () => {
+  const secret = 'synthetic-secret-token-xyz';
+  let fetches = 0;
+  const out = [];
+  const errs = [];
+  const deps = makeStubDeps({
+    fetchImpl: async (url, init) => {
+      if (init?.method === 'POST') fetches += 1;
+      return { ok: true, status: 200, body: { cancel: async () => {} }, text: async () => JSON.stringify(HEALTHY_HUB) };
+    },
+  });
+  const dryCode = await main(['--dry-run'], {
+    env: { EDGE_HUB_TOKEN: secret },
+    deps,
+    fetchImpl: deps.fetchImpl,
+    out: (s) => out.push(s),
+    err: (s) => errs.push(s),
+  });
+  assert.equal(dryCode, 0);
+  assert.equal(fetches, 0);
+  assert.ok(![...out, ...errs].join('\n').includes(secret));
+
+  const seenAuth = [];
+  const sendCode = await main(['--send'], {
+    env: { EDGE_HUB_TOKEN: secret },
+    deps,
+    fetchImpl: async (url, init) => {
+      if (init?.method === 'POST') {
+        seenAuth.push(init.headers.authorization);
+        return { ok: true, status: 200, body: { cancel: async () => {} } };
+      }
+      return { ok: true, status: 200, body: { cancel: async () => {} }, text: async () => JSON.stringify(HEALTHY_HUB) };
+    },
+    out: () => {},
+    err: (s) => errs.push(s),
+  });
+  assert.equal(sendCode, 0);
+  assert.ok(seenAuth.length >= 20);
+  assert.ok(seenAuth.every((a) => a === `Bearer ${secret}`));
+  assert.ok(!errs.join('\n').includes(secret));
+
+  const noTok = await sendCheckins('https://edge.joshsimpson.me/api/checkin', [{ agent: 'zotero' }], '');
+  assert.equal(noTok.error, 'token not set');
+  const badUrl = await sendCheckins('http://example.com/api/checkin', [{ agent: 'zotero' }], 't');
+  assert.equal(badUrl.error, 'url must be https');
+});
+
+test('sendCheckins retries transient timeout once without stalling batch', async () => {
+  const attempts = new Map();
+  const res = await sendCheckins(
+    'https://edge.joshsimpson.me/api/checkin',
+    [{ agent: 'zotero' }, { agent: 'pc-monitor' }],
+    't',
+    async (_url, init) => {
+      const id = JSON.parse(init.body).agent;
+      const n = (attempts.get(id) ?? 0) + 1;
+      attempts.set(id, n);
+      if (id === 'zotero' && n === 1) throw Object.assign(new Error('timeout'), { name: 'TimeoutError' });
+      return { ok: true, status: 200, body: { cancel: async () => {} } };
+    },
+    { backoffMs: 0, retries: 1 },
+  );
+  assert.equal(res.sent, 2);
+  assert.equal(res.failed, 0);
+  assert.equal(attempts.get('zotero'), 2);
+  assert.equal(attempts.get('pc-monitor'), 1);
+});
