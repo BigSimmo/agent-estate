@@ -265,6 +265,35 @@ test('T3, T10, T12, T21: announce v1, back off on refusal, reconnect and ignore 
   assert.ok(sockets[1].closed)
 })
 
+test('a live child is reported started even if the spawn event is late or missing', t => {
+  const child = Object.assign(new PassThrough(), {
+    stdin: new PassThrough(), stdout: new PassThrough(), pid: 42, exitCode: null, signalCode: null,
+    kill() { this.exitCode = 1; return true },
+  })
+  const host = bench(t, { start: () => child })
+  const frame = question()
+  assert.equal(host.receive(frame), true)
+  assert.deepEqual(host.reports, [{ id: frame.id, status: 'started' }])
+  assert.equal(child.stdin.read().toString(), frame.text)
+  child.stdout.write(JSON.stringify({ tools: [], text: 'bench answer' }))
+  child.emit('close', 0)
+  assert.deepEqual(host.reports.at(-1), { id: frame.id, status: 'answered', text: 'bench answer' })
+})
+
+test('an empty model answer is never kept as a success', t => {
+  const child = Object.assign(new PassThrough(), { stdin: new PassThrough(), stdout: new PassThrough() })
+  const host = bench(t, { start: () => child })
+  const frame = question()
+  host.receive(frame)
+  child.emit('spawn')
+  child.stdout.write(JSON.stringify({ tools: [], text: '   ' }))
+  child.emit('close', 0)
+  assert.deepEqual(host.reports, [
+    { id: frame.id, status: 'started' },
+    { id: frame.id, status: 'unresolved', reason: 'refused by filter' },
+  ])
+})
+
 test('a run that started and then failed is not reported as never started', t => {
   for (const [code, spawned, reason] of [[1, true, 'host unavailable'], [78, true, 'host unavailable'], [1, false, 'did not start']]) {
     const records = []

@@ -199,7 +199,8 @@ class GrokAnswerTest(unittest.TestCase):
         self.assertTrue(fake.build_options["is_xai_responses"])
         self.assertNotIn("session_id", fake.build_options)
         # A plan's login is always asked where the plan counts, whichever address this Hermes names.
-        for address in ("https://api.x.ai/v1", "https://cli-chat-proxy.grok.com/v1"):
+        for address in ("https://api.x.ai/v1", "https://cli-chat-proxy.grok.com/v1",
+                        "https://api.x.ai/v1/", "https://cli-chat-proxy.grok.com/v1/"):
             _, _, fake = self.invoke(runtime={"base_url": address})
             self.assertEqual(fake.client_calls[0]["base_url"], "https://cli-chat-proxy.grok.com/v1")
         self.assertEqual(fake.requests, [{"model": "grok-4.6", "store": False, "stream": True}])

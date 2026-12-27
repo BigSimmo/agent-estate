@@ -31,6 +31,13 @@ GROK_HEADERS = {
 }
 # An older Hermes still names this address for the same login.
 GROK_LOGIN_ADDRESSES = {GROK_ENDPOINT, "https://api.x.ai/v1"}
+
+
+def grok_login_address(value):
+    """Compare login addresses without a trailing slash. Hermes has named both forms."""
+    return value.rstrip("/") if isinstance(value, str) else value
+
+
 GROK_PAYLOAD_FIELDS = {"model", "store", "instructions", "input", "reasoning", "include"}
 PAYLOAD_FIELDS = {
     "model", "store", "instructions", "input", "reasoning", "text", "stream",
@@ -111,7 +118,9 @@ def is_grok_signed_out(error):
 
 
 def answer_grok(prompt, transport, create_client, runtime):
-    require(runtime.get("provider") == "xai-oauth" and runtime.get("base_url") in GROK_LOGIN_ADDRESSES)
+    require(runtime.get("provider") == "xai-oauth" and grok_login_address(runtime.get("base_url")) in {
+        grok_login_address(address) for address in GROK_LOGIN_ADDRESSES
+    })
     credential = runtime.get("api_key")
     require(isinstance(credential, str) and credential.strip())
     payload = transport.build_kwargs(
