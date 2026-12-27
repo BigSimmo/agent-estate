@@ -1,11 +1,13 @@
 import assert from 'node:assert/strict';
+import { join } from 'node:path';
 import test from 'node:test';
 import {
-  AGENT_RE, FORBIDDEN_IDS, MAX_CHECKIN_IDS, NOTE_MAX, SHORT_RE, VALID_KINDS, VALID_LANES, VALID_STATUSES,
+  AGENT_RE, FORBIDDEN_IDS, MAX_CHECKIN_IDS, NOTE_MAX, PAPERCLIP_WATCHDOG_URL, SHORT_RE, VALID_KINDS, VALID_LANES, VALID_STATUSES,
   buildCheckin, evaluateStdioWorker, gatherEstateCheckins, main, parseDriveDoctor,
-  parseEstateHealLog, parseMcpAuthWatch, parsePaperclipWatchState, parsePcHealthLastRun,
+  parseEstateHealLog, parseMcpAuthWatch, parsePaperclipWatchdog, parsePaperclipWatchState, parsePcHealthLastRun,
   sanitizeNote, sendCheckins,
 } from './pc-estate-checkins.mjs';
+import { runAll } from './pc-health-metrics-runner.mjs';
 
 const NOW = Date.parse('2026-12-27T14:50:00Z');
 const RECENT_ISO = '2026-12-27T14:40:00Z';
@@ -87,6 +89,7 @@ function makeStubDeps(over = {}) {
     'https://edge.joshsimpson.me/health': { ok: true, status: 200 },
     'https://mcp.deepwiki.com/mcp': { ok: false, status: 405 },
     'https://mcp.context7.com/mcp': { ok: false, status: 405 },
+    [PAPERCLIP_WATCHDOG_URL]: { ok: true, status: 200, json: { host: 'paperclip-cloud', status: 'ok', problems: [], warnings: [], generatedAt: RECENT_ISO } },
     ...(over.responses ?? {}),
   };
 
@@ -162,14 +165,12 @@ test('schema validity, zero Category D IDs, idle local-chats honestly skipped, d
   assert.equal(checkins.find((c) => c.agent === 'context7')?.status, 'ok');
 });
 
-test('honesty on failures: zotero down, colab estop/unready, agentvault >5s timeout, paperclip RED', async () => {
+test('honesty on failures: zotero down, colab estop/unready, agentvault >5s timeout, paperclip watchdog problems vs warn', async () => {
   const deps = makeStubDeps({
-    files: {
-      'paperclip-cloud-watch-state.json': JSON.stringify({ level: 'RED', stop: false, checkedAt: RECENT_ISO }),
-    },
     responses: {
       'http://127.0.0.1:8744/health': { throw: 'TimeoutError' },
       'http://127.0.0.1:8749/health': { ok: true, status: 200, json: { ok: true, windows_oauth_ready: false, wsl2_sidecar_alive: true, active_leases: 0, estop_active: true } },
+      [PAPERCLIP_WATCHDOG_URL]: { ok: true, status: 200, json: { host: 'paperclip-cloud', status: 'fail', problems: ['sensitive detail'], warnings: [], generatedAt: RECENT_ISO } },
     },
     exec: async (file, args) => {
       if (file === 'op') return { ok: false, code: 1, timedOut: true, stdout: '', stderr: '' };
@@ -183,10 +184,18 @@ test('honesty on failures: zotero down, colab estop/unready, agentvault >5s time
   assert.equal(byId.get('colab-headless').status, 'warn');
   assert.equal(byId.get('colab-headless-mcp').status, 'warn');
   assert.equal(byId.get('paperclip-cloud').status, 'fail');
+  assert.ok(!/sensitive detail/i.test(byId.get('paperclip-cloud').note));
   assert.equal(byId.get('agentvault').status, 'warn');
   assert.match(byId.get('agentvault').note, /timed out/i);
   assert.equal(byId.get('google-drive').status, 'warn');
   assert.match(byId.get('google-drive').note, /timed out/i);
+
+  // Task/run alerts warning on _watchdog must stay warn (NOT fail / server outage)
+  assert.equal(parsePaperclipWatchdog({ ok: true, data: { status: 'warn', problems: [], warnings: ['1 worker key expires'], generatedAt: RECENT_ISO } }, NOW).status, 'warn');
+  assert.equal(parsePaperclipWatchdog({ ok: true, data: { status: 'ok', problems: [], warnings: [], generatedAt: RECENT_ISO } }, NOW).status, 'ok');
+  assert.equal(parsePaperclipWatchdog({ ok: false, status: 500, data: null }, NOW), null);
+  // Fallback state JSON with task-level RED MUST NOT emit fail (only ESTOP does)
+  assert.equal(parsePaperclipWatchState(JSON.stringify({ level: 'RED', stop: false, checkedAt: RECENT_ISO }), NOW).status, 'warn');
 });
 
 test('joshmail strict metadata-only guard strips WA Health/mail keywords', () => {
@@ -294,4 +303,46 @@ test('sendCheckins enforces overallBudgetMs and reports partial results cleanly'
   assert.equal(res.results[0].ok, true);
   assert.equal(res.results[1].error, 'budget_exceeded');
   assert.equal(res.results[2].error, 'budget_exceeded');
+});
+
+test('zero-PowerShell runner runs both scripts in-process, writes both logs, and never leaks token', async () => {
+  const secret = 'runner-synthetic-secret-999';
+  const written = {};
+  const logged = [];
+  const baseDir = join('tmp', 'fake');
+  const code = await runAll(['--send'], {
+    baseDir,
+    tokenReader: async () => secret,
+    writeFile: (p, data) => { written[p] = data; },
+    out: (s) => logged.push(s),
+    err: (s) => logged.push(s),
+    runMetrics: async (args, io) => {
+      assert.deepEqual(args, ['--send']);
+      assert.equal(io.env.EDGE_HUB_TOKEN, secret);
+      io.err(`pc-health-metrics: send stored (status 200) ${secret}`);
+      return 0;
+    },
+    runEstate: async (args, io) => {
+      assert.deepEqual(args, ['--send']);
+      assert.equal(await io.tokenReader(), secret);
+      io.err('pc-estate-checkins: sent=24/24 failed=0 skipped=0');
+      return 0;
+    },
+  });
+  assert.equal(code, 0);
+  assert.match(written[join(baseDir, 'last-run.txt')], /exit 0 pc-health-metrics: send stored \(status 200\)/);
+  assert.match(written[join(baseDir, 'last-estate-run.txt')], /exit 0 pc-estate-checkins: sent=24\/24/);
+  assert.ok(!Object.values(written).join('\n').includes(secret));
+  assert.ok(!logged.join('\n').includes(secret));
+
+  const missingTok = await runAll(['--send'], {
+    baseDir,
+    tokenReader: async () => '',
+    writeFile: (p, data) => { written[p] = data; },
+    out: () => {},
+    err: () => {},
+    runMetrics: async () => { throw new Error('must not run'); },
+    runEstate: async () => { throw new Error('must not run'); },
+  });
+  assert.equal(missingTok, 4);
 });

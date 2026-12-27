@@ -50,11 +50,13 @@ const JOSHMAIL_FORBIDDEN_RE = /\b(wa[\s_-]*health|healthwa|outlook|subject|patie
 const SECRET_SCRUB_RE = /(Bearer\s+\S+|sk-[A-Za-z0-9_-]{8,}|ghp_[A-Za-z0-9]{10,}|cfut_[A-Za-z0-9_-]{10,}|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,})/gi;
 
 const PROBE_TIMEOUT_MS = 4000;
+const WATCHDOG_TIMEOUT_MS = 5000;
 const AGENTVAULT_TIMEOUT_MS = 5000;
 const DRIVE_DOCTOR_TIMEOUT_MS = 12000;
 const SEND_TIMEOUT_MS = 20000;
 const SEND_CONCURRENCY = 8;
 const SEND_OVERALL_BUDGET_MS = 75000;
+export const PAPERCLIP_WATCHDOG_URL = 'https://paperclip-cloud.tail24aece.ts.net/_watchdog';
 
 const DEFAULT_PYTHON_PATHS = [
   'C:\\Users\\joshs\\AppData\\Local\\Programs\\Python\\Python312\\python.exe',
@@ -251,22 +253,42 @@ export function parseMcpAuthWatch(text) {
   };
 }
 
-/** Parses Paperclip_Cloud_Watch state JSON strictly to status + age (zero task titles/IDs/errors). */
+/**
+ * Parses direct Paperclip Cloud `/_watchdog` JSON strictly to status + counts (zero raw warning/problem text).
+ * Unlike paperclip-cloud-watch-state.json (which escalates task/run failures to RED), `/_watchdog` reflects actual VM health.
+ */
+export function parsePaperclipWatchdog(res, nowMs) {
+  if (!res || !res.ok || !res.data || typeof res.data !== 'object') return null;
+  const d = res.data;
+  const problems = Array.isArray(d.problems) ? d.problems.length : 0;
+  const warnings = Array.isArray(d.warnings) ? d.warnings.length : 0;
+  const genMs = d.generatedAt ? Date.parse(d.generatedAt) : NaN;
+  const ageMin = Number.isFinite(genMs) ? Math.max(0, Math.round((nowMs - genMs) / 60000)) : null;
+  const st = String(d.status ?? '').toLowerCase();
+  if (problems > 0) return { status: 'fail', note: `watchdog fail (${problems} problem(s))` };
+  if (ageMin !== null && ageMin > 30) return { status: 'warn', note: `watchdog stale (${ageMin}m old)` };
+  if (st === 'fail') return { status: 'fail', note: 'watchdog status fail' };
+  if (st === 'warn' || warnings > 0) return { status: 'warn', note: `watchdog warn (${warnings} warning(s))` };
+  if (st === 'ok') return { status: 'ok', note: ageMin !== null ? `watchdog ok (${ageMin}m ago)` : 'watchdog ok' };
+  return { status: 'warn', note: 'watchdog status unknown' };
+}
+
+/**
+ * Fallback parser for Paperclip_Cloud_Watch state JSON when `/_watchdog` is unreachable.
+ * Strictly NEVER maps task/run-level RED alerts (failed agent runs, blocked tasks) to server down.
+ */
 export function parsePaperclipWatchState(text, nowMs) {
-  if (!text) return { status: 'warn', note: 'watch state missing' };
+  if (!text) return { status: 'warn', note: 'watchdog unreachable; watch state missing' };
   let obj;
-  try { obj = JSON.parse(text.replace(/^\uFEFF/, '')); } catch { return { status: 'warn', note: 'watch state unreadable' }; }
+  try { obj = JSON.parse(text.replace(/^\uFEFF/, '')); } catch { return { status: 'warn', note: 'watchdog unreachable; watch state unreadable' }; }
   if (obj?.stop === true) return { status: 'fail', note: 'watchdog reports ESTOP active' };
   const checkedMs = obj?.checkedAt ? Date.parse(obj.checkedAt) : NaN;
   const ageMin = Number.isFinite(checkedMs) ? Math.max(0, Math.round((nowMs - checkedMs) / 60000)) : null;
   const level = String(obj?.level ?? '').toUpperCase();
   if (ageMin === null || ageMin > 30) {
-    return { status: 'warn', note: `watch state stale (${ageMin ?? '?'}m old)` };
+    return { status: 'warn', note: `watchdog unreachable; watch state stale (${ageMin ?? '?'}m old)` };
   }
-  if (level === 'OK') return { status: 'ok', note: `watchdog OK (${ageMin}m ago)` };
-  if (level === 'AMBER') return { status: 'warn', note: `watchdog AMBER (${ageMin}m ago)` };
-  if (level === 'RED') return { status: 'fail', note: `watchdog RED (${ageMin}m ago)` };
-  return { status: 'warn', note: `watchdog unknown level (${ageMin}m ago)` };
+  return { status: 'warn', note: `watchdog unreachable; watch state ${level || 'UNKNOWN'} (${ageMin}m ago)` };
 }
 
 /** Evaluates a :8746 stdioWorker entry honestly. Returns null when idle (`running:false`, no timeouts). */
@@ -359,6 +381,7 @@ export async function gatherEstateCheckins(deps = {}) {
     edgeHealthRes,
     deepwikiRes,
     context7Res,
+    paperclipWatchdogRes,
     driveDoctorRes,
     agentvaultExecRes,
   ] = await Promise.all([
@@ -374,6 +397,7 @@ export async function gatherEstateCheckins(deps = {}) {
     fetchStatus('https://edge.joshsimpson.me/health', fetchImpl, PROBE_TIMEOUT_MS),
     fetchStatus('https://mcp.deepwiki.com/mcp', fetchImpl, PROBE_TIMEOUT_MS),
     fetchStatus('https://mcp.context7.com/mcp', fetchImpl, PROBE_TIMEOUT_MS),
+    fetchJson(PAPERCLIP_WATCHDOG_URL, fetchImpl, WATCHDOG_TIMEOUT_MS),
     exists(paths.driveStorePy)
       ? exec(defaultPython(exists, platform), ['-B', paths.driveStorePy, 'doctor', '--no-api'], DRIVE_DOCTOR_TIMEOUT_MS)
       : Promise.resolve(null),
@@ -578,9 +602,10 @@ export async function gatherEstateCheckins(deps = {}) {
     });
   }
 
-  // --- host: paperclip-vm (read-only forwarding from Paperclip_Cloud_Watch) ---
+  // --- host: paperclip-vm (direct read-only `/_watchdog`, fallback watch state without task-alert false fail) ---
   // 17. paperclip-cloud
-  const pcWatch = parsePaperclipWatchState(readTextSafe(paths.paperclipWatchState, read), nowMs);
+  const pcWatch = parsePaperclipWatchdog(paperclipWatchdogRes, nowMs)
+    ?? parsePaperclipWatchState(readTextSafe(paths.paperclipWatchState, read), nowMs);
   add({ agent: 'paperclip-cloud', kind: 'service', host: 'paperclip-vm', ...pcWatch });
 
   // --- host: cloud (strictly zero-spend read-only probes) ---
