@@ -5,9 +5,9 @@ Why: browser-use 1.0.9's MCP server drives the user's local Chrome (or its own C
 start_remote_daemon() runs. A forgotten start therefore hung (>4 min) trying to attach Josh's Chrome.
 This wrapper sits between the MCP client (Antigravity IDE, agy, Gemini CLI, ...) and the real server:
 
-* Every browser_exec that needs a browser runs on the Browser Use Cloud browser on `josh-shared`.
-  If none is running yet in this server, the wrapper starts one first (auto-start, 15 min default,
-  BU_DEFAULT_TIMEOUT overrides) and then runs the call. Local Chrome / Chromium is never used.
+* Every browser_exec that needs a browser runs on an explicitly started, metered Browser Use
+  Cloud session. No execution or expired-session retry allocates a browser. Local Chrome / Chromium
+  is never used; use the separate connected PC browser extension for local work.
 * start_remote_daemon() defaults to josh-shared, 15 minutes and opt-in recording.
 * Every wrapper-managed start requires the same sensitive-site-block policy as bu-session.
 * use_my_chrome() is refused. browser_screenshot with no cloud browser fails fast with a clear message.
@@ -17,7 +17,7 @@ This wrapper sits between the MCP client (Antigravity IDE, agy, Gemini CLI, ...)
   instead of hanging the agent.
 No secrets are read, printed or logged here; the key stays with browser-use (auth.json).
 """
-import json, time, os, sys, threading, queue, subprocess, itertools
+import ast, json, time, os, sys, threading, queue, subprocess, itertools, uuid
 from bu_session import DEFAULT_NETWORK_POLICY_ID
 
 
@@ -45,16 +45,13 @@ def _resolve_venv_python(tool_py):
     return tool_py, None
 
 
-REAL = os.environ.get("BU_REAL_MCP") or r"C:\Users\joshs\.local\bin\browser-use.exe"
 BU_TOOL_PY = os.environ.get("BU_TOOL_PYTHON") or r"C:\Users\joshs\AppData\Roaming\uv\tools\browser-use\Scripts\python.exe"
 BU_BASE_PY, BU_VENV_DIR = _resolve_venv_python(BU_TOOL_PY)
 CLOUD_ONLY = os.path.join(os.path.dirname(os.path.abspath(__file__)), "bu_mcp_cloudonly.py")
 # Cloud-only child: the stock server is patched so it can never attach local Chrome or start its own Chromium.
-# BU_ALLOW_STOCK_MCP=1 falls back to the plain browser-use.exe (wrapper checks still apply).
-if os.environ.get("BU_ALLOW_STOCK_MCP") != "1" and os.path.exists(BU_BASE_PY) and os.path.exists(CLOUD_ONLY):
-    CHILD_CMD = [BU_BASE_PY, "-s", CLOUD_ONLY]
-else:
-    CHILD_CMD = [REAL, "--cli-mcp"]
+# Fail closed if the cloud-only entrypoint is unavailable. Never fall back to the stock
+# MCP: it can attach the owner browser or start local Chromium.
+CHILD_CMD = [BU_BASE_PY, "-s", CLOUD_ONLY] if os.path.isfile(BU_BASE_PY) and os.path.isfile(CLOUD_ONLY) else None
 HERE = os.path.dirname(os.path.abspath(__file__))
 BU_SESSION = os.path.join(HERE, "bu_session.py")
 import bu_agent_profiles as _bap
@@ -98,6 +95,10 @@ if "_bu_wrap_orig_srd" not in globals():
         except Exception:
             pass
     def start_remote_daemon(name="remote", profileName=None, **kw):
+        global _bu_wrap_allow_start
+        if not globals().get("_bu_wrap_allow_start", False):
+            raise RuntimeError("CLOUD_SESSION_REQUIRED: start must be a separate explicit allocation request.")
+        _bu_wrap_allow_start = False
         if {AGENT_ID!r} is not None:
             if kw.get("profileId") or (profileName is not None and profileName != "{PROFILE}"):
                 raise RuntimeError("Refusing: this agent may only use its own profile {PROFILE}; explicit profileName/profileId is not allowed when an agent id is set.")
@@ -115,13 +116,11 @@ if "_bu_wrap_orig_srd" not in globals():
         kw["metadata"] = _meta
         _b = _bu_wrap_orig_srd(name, profileName, **kw)
         _bu_wrap_after_start(_b)
+        if isinstance(_b, dict) and _b.get("id"):
+            print("BU-START-RECEIPT", _bu_json.dumps({{"id": _b["id"], "timeoutAt": _b.get("timeoutAt")}}))
         return _b
     def use_my_chrome(*a, **k):
         raise RuntimeError("use_my_chrome() is disabled here: agents use the Browser Use Cloud browser with their own profile (local Chrome/Chromium is never driven).")
-'''
-AUTO_START_CELL = PATCH_CELL + f'''
-_bu_auto = start_remote_daemon()
-print("[bu-wrapper] started cloud browser on {PROFILE}:", (_bu_auto or {{}}).get("id"), "timeoutAt", (_bu_auto or {{}}).get("timeoutAt"))
 '''
 
 out_lock = threading.Lock()
@@ -151,8 +150,76 @@ def err_result(rid, text):
     write_client({"jsonrpc": "2.0", "id": rid, "result": {"content": [{"type": "text", "text": text}], "isError": True}})
 
 
+CLOUD_ROUTE_NOTICE = (
+    "Cloud Browser Use (metered, never local). No implicit provisioning or recreation. "
+    "Start a separate explicitly authorised and budgeted cloud session before execution; "
+    "for local PC browser work use the connected ChatGPT browser extension instead. "
+)
+
+
+def describe_cloud_route(message):
+    result = message.get("result")
+    tools = result.get("tools", []) if isinstance(result, dict) else []
+    if isinstance(tools, list):
+        for item in tools:
+            if not isinstance(item, dict):
+                continue
+            if item.get("name") in ("browser_exec", "browser_screenshot"):
+                item["description"] = CLOUD_ROUTE_NOTICE + (
+                    "Run Python with browser helpers in the current cloud session. Use separate standalone lifecycle calls; do not replay on timeout."
+                    if item["name"] == "browser_exec" else "Capture the current active cloud session page.")
+
+
+def lifecycle_call(code):
+    """Only a standalone explicit lifecycle call counts, not a substring/comment."""
+    try:
+        tree = ast.parse(code)
+    except SyntaxError:
+        return None
+    names = {"start_remote_daemon", "stop_remote_daemon"}
+    calls = [node for node in ast.walk(tree)
+             if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+             and node.func.id in names]
+    if not calls:
+        return None
+    if len(tree.body) != 1 or len(calls) != 1:
+        return "invalid"
+    statement = tree.body[0]
+    direct = isinstance(statement, ast.Expr) and statement.value is calls[0]
+    assigned = (isinstance(statement, ast.Assign) and len(statement.targets) == 1
+                and isinstance(statement.targets[0], ast.Name) and statement.value is calls[0])
+    if not (direct or assigned):
+        return "invalid"
+    if calls[0].func.id == "stop_remote_daemon" and (calls[0].args or calls[0].keywords):
+        return "invalid"  # Stop only the session owned by this wrapper, never an arbitrary target.
+    try:
+        for arg in calls[0].args:
+            ast.literal_eval(arg)
+        for kwarg in calls[0].keywords:
+            if kwarg.arg is None:
+                return "invalid"
+            ast.literal_eval(kwarg.value)
+    except (ValueError, TypeError):
+        return "invalid"
+    return calls[0].func.id
+
+
+def start_receipt(text):
+    for line in text.splitlines():
+        if line.startswith("BU-START-RECEIPT "):
+            try:
+                receipt = json.loads(line[len("BU-START-RECEIPT "):])
+                if isinstance(receipt, dict) and isinstance(receipt.get("id"), str) and receipt["id"]:
+                    return receipt
+            except ValueError:
+                pass
+    return None
+
+
 class Wrapper:
     def __init__(self):
+        if CHILD_CMD is None:
+            raise RuntimeError("Cloud-only Browser Use entrypoint unavailable; refusing stock MCP/local browser fallback.")
         env = dict(os.environ)
         env.setdefault("BROWSER_USE_NO_UPDATE_CHECK", "1")
         env.setdefault("BH_OPEN_LIVE_URL", "0")
@@ -175,18 +242,26 @@ class Wrapper:
         self.child = subprocess.Popen(CHILD_CMD, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                       stderr=sys.stderr, env=env, text=True, encoding="utf-8", errors="replace", bufsize=1,
                                       **popen_kw)
-        self.waiters = {}  # id(json) -> queue for responses the wrapper wants to see
-        self.wlock = threading.Lock()
+        self.waiters = {}  # internal id(json) -> (queue, client request registration)
+        self.wlock = threading.RLock()
+        self.send_lock = threading.Lock()
+        self.client_requests = {}  # client id(json) -> per-request registration (including queued)
+        self.passthrough_ids = set()  # initialize/tools/list/etc retain their original IDs
         self.seq = itertools.count(1)
+        self.wire_prefix = f"bu-wrap-{uuid.uuid4().hex}-"
         self.cloud_active = False
+        self.session_uncertain = False
+        self.execution_uncertain = False
+        self.session_receipt = None
         self.patched = False
         self.state_lock = threading.Lock()  # one tools/call at a time through the interception path
         threading.Thread(target=self.pump_child, daemon=True).start()
 
     def send_child(self, msg):
         trace("to-child", msg)
-        self.child.stdin.write(json.dumps(msg, ensure_ascii=False) + "\n")
-        self.child.stdin.flush()
+        with self.send_lock:
+            self.child.stdin.write(json.dumps(msg, ensure_ascii=False) + "\n")
+            self.child.stdin.flush()
 
     def pump_child(self):
         for line in self.child.stdout:
@@ -198,28 +273,123 @@ class Wrapper:
             except ValueError:
                 continue
             trace("from-child", msg)
-            key = json.dumps(msg.get("id")) if "id" in msg and ("result" in msg or "error" in msg) else None
-            q = None
-            if key is not None:
-                with self.wlock:
-                    q = self.waiters.pop(key, None)
-            if q is not None:
-                q.put(msg)
-                continue
-            write_client(msg)
+            describe_cloud_route(msg)
+            if not self.route_child_response(msg):
+                write_client(msg)
         os._exit(0)
 
-    def call_child(self, method, params, rid=None, timeout=CALL_TIMEOUT):
-        rid = rid if rid is not None else f"bu-wrap-{next(self.seq)}"
-        q = queue.Queue()
+    def reserve_client_request(self, client_id):
+        key = json.dumps(client_id)
         with self.wlock:
-            self.waiters[json.dumps(rid)] = q
-        self.send_child({"jsonrpc": "2.0", "id": rid, "method": method, "params": params})
+            if key in self.client_requests or key in self.passthrough_ids:
+                return None
+            request = {"key": key, "wire_id": None, "cancelled": False, "completed": False}
+            self.client_requests[key] = request
+            return request
+
+    def run_registered_call(self, msg, request):
+        with self.wlock:
+            if self.client_requests.get(request["key"]) is not request or request.get("worker_started"):
+                return  # stale/duplicate worker must not emit a response to a reused client ID
+            request["worker_started"] = True
         try:
-            return q.get(timeout=timeout)
-        except queue.Empty:
+            self.handle_call(msg, request=request)
+        finally:
             with self.wlock:
-                self.waiters.pop(json.dumps(rid), None)
+                if self.client_requests.get(request["key"]) is request:
+                    self.client_requests.pop(request["key"])
+
+    def handle_cancel(self, message):
+        params = message.get("params") or {}
+        if "requestId" not in params:
+            return
+        key = json.dumps(params["requestId"])
+        with self.wlock:
+            request = self.client_requests.get(key)
+            if request is None:
+                if key in self.passthrough_ids:
+                    self.send_child(message)
+                # An unknown/finished client ID must not be forwarded as a new target.
+                return
+            if request["completed"] or request["cancelled"]:
+                return
+            request["cancelled"] = True
+            wire_id = request["wire_id"]
+            if wire_id is None:
+                # Queued or not yet dispatched: run_registered_call/call_child
+                # will see the cancellation before any child operation.
+                return
+            pending = self.waiters.pop(json.dumps(wire_id), None)
+            request["wire_id"] = None
+            if pending is not None:
+                q, _ = pending
+                # The mapped child request was sent under this same lock, so
+                # the cancellation cannot overtake it.
+                try:
+                    self.send_child({**message, "params": {**params, "requestId": wire_id}})
+                except OSError:
+                    pass  # An unconfirmed cancellation is also uncertain.
+                q.put(None)
+            # Any late response for wire_id is consumed by route_child_response.
+
+    def forward_passthrough(self, message):
+        if "id" not in message or "method" not in message:
+            self.send_child(message)
+            return
+        key = json.dumps(message["id"])
+        with self.wlock:
+            if key in self.client_requests or key in self.passthrough_ids:
+                return err_result(message["id"], "Duplicate active client request ID.")
+            self.passthrough_ids.add(key)
+            try:
+                self.send_child(message)
+            except OSError:
+                self.passthrough_ids.discard(key)
+                raise
+
+    def route_child_response(self, msg):
+        """Route internal requests, including late responses, without client-ID replay."""
+        wire_id = msg.get("id")
+        if not ("id" in msg and ("result" in msg or "error" in msg)):
+            return False
+        if not (isinstance(wire_id, str) and wire_id.startswith(self.wire_prefix)):
+            with self.wlock:
+                self.passthrough_ids.discard(json.dumps(wire_id))
+            return False
+        with self.wlock:
+            pending = self.waiters.pop(json.dumps(wire_id), None)
+            if pending is not None:
+                q, request = pending
+                if request is not None:
+                    request["wire_id"] = None
+                    request["completed"] = True
+                q.put(msg)
+        # Always consume our internal response IDs. A timeout/cancel removed the waiter,
+        # but a late child response must not become a second client response.
+        return True
+
+    def call_child(self, method, params, rid=None, timeout=CALL_TIMEOUT, request=None):
+        wire_id = f"{self.wire_prefix}{next(self.seq)}"
+        key = json.dumps(wire_id)
+        q = queue.Queue()
+        try:
+            with self.wlock:
+                if request is not None and request["cancelled"]:
+                    return {"_cancelled_before_dispatch": True}
+                self.waiters[key] = (q, request)
+                if request is not None:
+                    request["wire_id"] = wire_id
+                self.send_child({"jsonrpc": "2.0", "id": wire_id, "method": method, "params": params})
+            response = q.get(timeout=timeout)
+            if response is None:
+                return None  # In-flight cancellation: outcome remains uncertain.
+            return {**response, "id": rid} if rid is not None else response
+        except (queue.Empty, OSError):
+            with self.wlock:
+                self.waiters.pop(key, None)
+                if request is not None:
+                    request["wire_id"] = None
+                    request["completed"] = True
             return None
 
     @staticmethod
@@ -237,72 +407,98 @@ class Wrapper:
         params["arguments"] = {"code": code}
         return self.call_child("tools/call", params, timeout=timeout)
 
-    def auto_start(self, base=None):
-        r = self.exec_internal(AUTO_START_CELL, START_TIMEOUT, base)
-        if self.is_error(r):
-            if r is None:
-                return False, "no reply from browser-use within %ds" % START_TIMEOUT
-            return False, self.text_of(r) or str((r.get("error") or {}).get("message") or r.get("error"))
-        self.patched = True
-        self.cloud_active = True
-        return True, self.text_of(r)
+    def owned_session_id(self):
+        return (self.session_receipt or {}).get("id")
 
-    def handle_call(self, msg):
+    def uncertain_session_message(self):
+        session_id = self.owned_session_id()
+        reference = f" Owned session ID: {session_id}." if session_id else " Allocation ID unknown."
+        return ("CLOUD_SESSION_UNCERTAIN: reconcile the previous operation with provider evidence "
+                "before further execution or allocation." + reference)
+
+    def handle_call(self, msg, request=None):
         rid = msg.get("id")
         params = msg.get("params") or {}
         name = params.get("name")
         args = params.get("arguments") or {}
         with self.state_lock:
+            if request is not None:
+                with self.wlock:
+                    if request["cancelled"]:
+                        return err_result(rid, "Request cancelled before dispatch; no operation was sent.")
             if name == "browser_exec":
                 code = str(args.get("code") or "")
                 if "use_my_chrome(" in code:
-                    return err_result(rid, "Refused: use_my_chrome() is disabled. Agents use the Browser Use Cloud browser with their own profile (local Chrome/Chromium is never driven).")
-                calls_start = "start_remote_daemon(" in code
-                calls_stop = "stop_remote_daemon(" in code
-                note = None
-                if not code.strip() and not self.cloud_active:
-                    return write_client({"jsonrpc": "2.0", "id": rid, "result": {"content": [{"type": "text", "text": "No cloud browser is running in this server, so there is no output to collect."}], "isError": False}})
-                if calls_stop and not calls_start and not self.cloud_active:
-                    return write_client({"jsonrpc": "2.0", "id": rid, "result": {"content": [{"type": "text", "text": "No cloud browser is running in this server, so there was nothing to stop."}], "isError": False}})
-                if code.strip() and not self.cloud_active and not calls_start:
-                    ok, info = self.auto_start(params)
-                    if not ok:
-                        return err_result(rid, "Cloud browser auto-start failed, so nothing ran (local Chrome is disabled here). "
-                                               "Call browser_login if not signed in, then retry. Detail: " + info[:600])
-                    note = info.strip()
-                elif calls_start and not self.patched:
-                    # A cold cloud-only server needs the policy and first start in one cell.
-                    params = {**params, "arguments": {**args, "code": PATCH_CELL + "\n" + code}}
-                resp = self.call_child("tools/call", params, rid=rid)
+                    return err_result(rid, "Refused: this is a cloud-only MCP; local Chrome is never driven.")
+                lifecycle = lifecycle_call(code)
+                if lifecycle == "invalid":
+                    return err_result(rid, "Lifecycle calls must be separate explicit start_remote_daemon() or stop_remote_daemon() requests.")
+                calls_start = lifecycle == "start_remote_daemon"
+                calls_stop = lifecycle == "stop_remote_daemon"
+                if self.session_uncertain:
+                    return err_result(rid, self.uncertain_session_message())
+                if self.execution_uncertain and not calls_stop:
+                    return err_result(rid, self.uncertain_session_message())
+                if calls_start:
+                    if self.cloud_active or self.session_receipt is not None:
+                        return err_result(rid, "CLOUD_SESSION_ACTIVE: reuse or reconcile the existing owned session; no additional allocation.")
+                    # Reserve the allocation before dispatch; rejected/late replies cannot cause a retry.
+                    self.session_uncertain = True
+                    patch = "" if self.patched else PATCH_CELL + "\n"
+                    params = {**params, "arguments": {**args, "code": patch + "_bu_wrap_allow_start = True\n" + code}}
+                elif not self.cloud_active:
+                    if not code.strip() or calls_stop:
+                        return write_client({"jsonrpc": "2.0", "id": rid, "result": {"content": [{"type": "text", "text": "No cloud browser is running in this server."}], "isError": False}})
+                    return err_result(rid, "CLOUD_SESSION_REQUIRED: metered Cloud Browser Use requires a separate explicitly authorised and budgeted start. Local PC browser work uses the connected browser extension.")
+                elif not self.owned_session_id():
+                    self.session_uncertain = True
+                    return err_result(rid, self.uncertain_session_message())
+                elif calls_stop:
+                    # Stop is the sole permitted operation following an unknown execution.
+                    # It addresses only this wrapper's current owned session. Reserve its
+                    # outcome before dispatch; do not repeat a sent stop.
+                    self.session_uncertain = True
+                resp = self.call_child("tools/call", params, rid=rid, request=request)
+                if resp is not None and resp.get("_cancelled_before_dispatch"):
+                    if calls_start or calls_stop:
+                        self.session_uncertain = False  # no child operation was sent
+                    return err_result(rid, "Request cancelled before dispatch; no operation was sent.")
                 if resp is None:
-                    return err_result(rid, "browser_exec got no reply in %ds. The cloud browser keeps running; call browser_exec again to collect output, or stop_remote_daemon()." % CALL_TIMEOUT)
+                    if not calls_start and not calls_stop:
+                        self.execution_uncertain = True
+                    return err_result(rid, self.uncertain_session_message())
                 txt = self.text_of(resp)
-                if "Cloud-only: no Browser Use Cloud browser" in txt and not calls_start and code.strip():
-                    # our cloud_active flag was stale (browser ended, or a parallel call raced): start one and retry once
-                    self.cloud_active = False
-                    ok, info = self.auto_start(params)
-                    if not ok:
-                        return err_result(rid, "Cloud browser auto-start failed, so nothing ran (local Chrome is disabled here). Detail: " + info[:600])
-                    note = info.strip()
-                    resp = self.call_child("tools/call", params, rid=rid)
-                    if resp is None:
-                        return err_result(rid, "browser_exec got no reply in %ds. The cloud browser keeps running; call browser_exec again to collect output, or stop_remote_daemon()." % CALL_TIMEOUT)
-                    txt = self.text_of(resp)
-                if calls_start and not self.is_error(resp):
+                if calls_start:
+                    receipt = None if self.is_error(resp) else start_receipt(txt)
+                    if not receipt:
+                        return err_result(rid, self.uncertain_session_message())
+                    self.session_receipt = receipt
                     self.patched = True
                     self.cloud_active = True
-                if calls_stop or "has ended" in txt:
-                    self.cloud_active = False
-                if note and isinstance(resp.get("result"), dict):
-                    resp["result"].setdefault("content", []).insert(0, {"type": "text", "text": note + "\n"})
+                    self.session_uncertain = False
+                elif calls_stop:
+                    # The underlying stop RPC has no authoritative terminal-state receipt.
+                    # A success is an acknowledgement only; block new allocation pending reconciliation.
+                    if self.is_error(resp):
+                        return err_result(rid, "Stop failed or was not confirmed. " + self.uncertain_session_message())
+                    return err_result(rid, "Stop acknowledged, provider termination unverified. " + self.uncertain_session_message())
+                elif self.is_error(resp):
+                    # A failed execution can have side effects or represent an ended
+                    # session. Text in the response is not authenticated terminal evidence.
+                    self.execution_uncertain = True
+                    return err_result(rid, "Browser execution failed; no automatic allocation or replay. " + self.uncertain_session_message())
                 return write_client(resp)
-            if name == "browser_screenshot" and not self.cloud_active:
-                return err_result(rid, "No cloud browser is running in this server yet. Run browser_exec first (it auto-starts your cloud browser); local Chrome is never used.")
-            resp = self.call_child("tools/call", params, rid=rid)
+            if name == "browser_screenshot" and (not self.cloud_active or not self.owned_session_id()
+                                                   or self.session_uncertain or self.execution_uncertain):
+                return err_result(rid, "CLOUD_SESSION_REQUIRED: screenshot needs a known active cloud session; local Chrome is never used.")
+            resp = self.call_child("tools/call", params, rid=rid, request=request)
+            if resp is not None and resp.get("_cancelled_before_dispatch"):
+                return err_result(rid, "Request cancelled before dispatch; no operation was sent.")
+            if name == "browser_screenshot" and self.is_error(resp):
+                self.execution_uncertain = True
+                return err_result(rid, self.uncertain_session_message())
             if resp is None:
                 return err_result(rid, "%s got no reply in %ds." % (name, CALL_TIMEOUT))
-            if "has ended" in self.text_of(resp):
-                self.cloud_active = False
             return write_client(resp)
 
     def run(self):
@@ -315,9 +511,15 @@ class Wrapper:
             except ValueError:
                 continue
             if msg.get("method") == "tools/call" and "id" in msg:
-                threading.Thread(target=self.handle_call, args=(msg,), daemon=True).start()
+                request = self.reserve_client_request(msg["id"])
+                if request is None:
+                    err_result(msg["id"], "Duplicate active client request ID.")
+                else:
+                    threading.Thread(target=self.run_registered_call, args=(msg, request), daemon=True).start()
+            elif msg.get("method") == "notifications/cancelled":
+                self.handle_cancel(msg)
             else:
-                self.send_child(msg)
+                self.forward_passthrough(msg)
         try:
             self.child.stdin.close()
         except OSError:

@@ -1,0 +1,306 @@
+"""Offline tests for the cloud-only MCP lifecycle. No provider calls or child processes."""
+import os
+import itertools
+import queue
+import threading
+import unittest
+from unittest import mock
+
+os.environ.setdefault("BU_TEST_NO_SIDE_EFFECTS", "1")
+import bu_mcp_wrapper as wrapper
+
+
+def call(code="", name="browser_exec"):
+    return {"id": 1, "params": {"name": name, "arguments": {"code": code}}}
+
+
+def reply(text="", error=False):
+    return {"result": {"content": [{"type": "text", "text": text}], "isError": error}}
+
+
+class BrowserLifecycleTests(unittest.TestCase):
+    def setUp(self):
+        self.w = wrapper.Wrapper.__new__(wrapper.Wrapper)
+        self.w.cloud_active = False
+        self.w.session_uncertain = False
+        self.w.execution_uncertain = False
+        self.w.session_receipt = None
+        self.w.patched = False
+        self.w.state_lock = threading.Lock()
+        self.w.wlock = threading.RLock()
+        self.w.client_requests = {}
+        self.w.passthrough_ids = set()
+        self.w.waiters = {}
+        self.w.wire_prefix = 'test-internal-'
+        self.w.seq = itertools.count(1)
+        self.w.call_child = mock.Mock()
+        self.log = mock.patch.object(wrapper, "write_client").start()
+        self.addCleanup(mock.patch.stopall)
+
+    def response(self):
+        return self.log.call_args[0][0]["result"]
+
+    def test_cloudonly_child_missing_fails_closed(self):
+        with mock.patch.object(wrapper, 'CHILD_CMD', None), mock.patch.object(wrapper.subprocess, 'Popen') as launch:
+            with self.assertRaisesRegex(RuntimeError, 'refusing stock MCP'):
+                wrapper.Wrapper()
+            launch.assert_not_called()
+
+    def test_late_internal_response_is_consumed_not_forwarded(self):
+        self.w.wire_prefix = 'test-internal-'
+        self.w.seq = itertools.count(1)
+        self.w.waiters = {}
+        self.w.wlock = threading.RLock()
+        self.w.send_child = mock.Mock()
+        result = wrapper.Wrapper.call_child(self.w, 'tools/call', {}, rid=123, timeout=0)
+        self.assertIsNone(result)
+        wire_id = self.w.send_child.call_args[0][0]['id']
+        self.assertNotEqual(wire_id, 123)
+        self.assertTrue(self.w.route_child_response({'id':wire_id, 'result':{}}))
+        self.assertFalse(self.w.route_child_response({'method':'notifications/progress','params':{}}))
+        self.assertFalse(self.w.route_child_response({'id':123, 'result':{}}))
+
+    def test_internal_response_is_remapped_to_client_id(self):
+        self.w.wire_prefix = 'test-internal-'
+        self.w.seq = itertools.count(1)
+        self.w.waiters = {}
+        self.w.wlock = threading.RLock()
+        def fake_send(message):
+            self.assertTrue(self.w.route_child_response({'id':message['id'],'result':{'ok':True}}))
+        self.w.send_child = fake_send
+        response = wrapper.Wrapper.call_child(self.w, 'tools/call', {}, rid=123, timeout=1)
+        self.assertEqual(response['id'], 123)
+        self.assertTrue(response['result']['ok'])
+
+    def test_active_cancellation_is_remapped_and_quarantines(self):
+        self.w.cloud_active = True
+        self.w.session_receipt = {"id": "owned-synthetic"}
+        self.w.call_child = wrapper.Wrapper.call_child.__get__(self.w)
+        sent = []
+        dispatch = threading.Event()
+        def fake_send(message):
+            sent.append(message)
+            if message.get("method") == "tools/call":
+                dispatch.set()
+        self.w.send_child = fake_send
+        msg = {"id": 37, "params": {"name": "browser_exec", "arguments": {"code": "new_tab('about:blank')"}}}
+        req = self.w.reserve_client_request(37)
+        worker = threading.Thread(target=self.w.run_registered_call, args=(msg, req))
+        worker.start()
+        try:
+            self.assertTrue(dispatch.wait(1))
+            wire = sent[0]["id"]
+            self.assertNotEqual(wire, 37)
+            cancel = {"method":"notifications/cancelled","params":{"requestId":37,"reason":"test"}}
+            self.w.handle_cancel(cancel)
+            worker.join(1)
+            self.assertFalse(worker.is_alive())
+            self.assertEqual(sent[1]["params"], {"requestId":wire,"reason":"test"})
+            self.assertTrue(self.w.execution_uncertain)
+            self.assertNotIn(req["key"],self.w.client_requests)
+            self.assertTrue(self.w.route_child_response({"id":wire,"result":{"late":True}}))
+            self.assertTrue(self.response()["isError"])
+        finally:
+            if worker.is_alive():
+                self.w.handle_cancel({"method":"notifications/cancelled","params":{"requestId":37}})
+                worker.join(1)
+
+    def test_cancelled_queued_request_never_dispatches_or_touches_reused_id(self):
+        self.w.send_child = mock.Mock()
+        req = self.w.reserve_client_request(37)
+        self.w.handle_cancel({"method":"notifications/cancelled","params":{"requestId":37}})
+        self.assertTrue(req["cancelled"])
+        self.w.run_registered_call({"id":37,"params":{"name":"browser_exec","arguments":{"code":"start_remote_daemon()"}}},req)
+        self.w.call_child.assert_not_called()
+        self.w.send_child.assert_not_called()
+        next_req = self.w.reserve_client_request(37)
+        self.assertIsNotNone(next_req)
+        self.assertIsNot(req,next_req)
+        self.assertFalse(next_req["cancelled"])
+        # A delayed stale worker cannot respond to or remove the new request.
+        self.log.reset_mock()
+        self.w.run_registered_call({"id":37,"params":{"name":"browser_exec","arguments":{"code":"start_remote_daemon()"}}},req)
+        self.assertIs(self.w.client_requests[next_req["key"]],next_req)
+        self.w.call_child.assert_not_called()
+        self.log.assert_not_called()
+
+    def test_late_response_cannot_satisfy_new_request_with_reused_client_id(self):
+        sent = []
+        event = threading.Event()
+        def fake_send(msg):
+            sent.append(msg)
+            event.set()
+        self.w.send_child = fake_send
+        self.w.call_child = wrapper.Wrapper.call_child.__get__(self.w)
+        old = self.w.reserve_client_request(37)
+        self.assertIsNone(self.w.call_child("tools/call", {}, rid=37, timeout=0, request=old))
+        # Model old worker completion before client legitimately reuses its ID.
+        self.w.client_requests.pop(old["key"])
+        new = self.w.reserve_client_request(37)
+        event.clear()
+        received = []
+        thread = threading.Thread(target=lambda:received.append(self.w.call_child("tools/call",{},rid=37,timeout=1,request=new)))
+        thread.start()
+        self.assertTrue(event.wait(1))
+        self.assertNotEqual(sent[0]["id"],sent[1]["id"])
+        self.assertTrue(self.w.route_child_response({"id":sent[0]["id"],"result":{"old":True}}))
+        self.assertTrue(self.w.route_child_response({"id":sent[1]["id"],"result":{"new":True}}))
+        thread.join(2)
+        self.assertFalse(thread.is_alive())
+        self.assertEqual(received,[{"id":37,"result":{"new":True}}])
+
+    def test_cancellation_at_pre_dispatch_boundary_never_sends_child_call(self):
+        self.w.send_child = mock.Mock()
+        self.w.call_child = wrapper.Wrapper.call_child.__get__(self.w)
+        req = self.w.reserve_client_request(37)
+        self.w.handle_cancel({"method":"notifications/cancelled","params":{"requestId":37}})
+        response = self.w.call_child("tools/call",{},rid=37,timeout=0,request=req)
+        self.assertTrue(response["_cancelled_before_dispatch"])
+        self.w.send_child.assert_not_called()
+
+    def test_passthrough_and_unrelated_notifications_preserved(self):
+        self.w.send_child = mock.Mock()
+        for n, method in enumerate(("initialize","tools/list"), start=11):
+            msg = {"id":n, "method":method,"params":{}}
+            self.w.forward_passthrough(msg)
+            self.w.send_child.assert_called_with(msg)
+            cancel = {"method":"notifications/cancelled","params":{"requestId":n}}
+            self.w.handle_cancel(cancel)
+            self.w.send_child.assert_called_with(cancel)
+            self.assertFalse(self.w.route_child_response({"id":n,"result":{}}))
+        notification = {"method":"notifications/progress","params":{"progress":1}}
+        self.w.forward_passthrough(notification)
+        self.w.send_child.assert_called_with(notification)
+        self.w.send_child.reset_mock()
+        self.w.handle_cancel({"method":"notifications/cancelled","params":{"requestId":999}})
+        self.w.send_child.assert_not_called()
+
+    def test_cold_call_never_allocates(self):
+        self.w.handle_call(call("new_tab('about:blank')"))
+        self.w.call_child.assert_not_called()
+        self.assertTrue(self.response()["isError"])
+        self.assertIn("CLOUD_SESSION_REQUIRED", self.response()["content"][0]["text"])
+
+    def test_comment_does_not_authorize_start(self):
+        self.w.handle_call(call("# start_remote_daemon()\nnew_tab('about:blank')"))
+        self.w.call_child.assert_not_called()
+
+    def test_mixed_start_is_rejected(self):
+        self.w.handle_call(call("start_remote_daemon()\nnew_tab('about:blank')"))
+        self.w.call_child.assert_not_called()
+        self.assertTrue(self.response()["isError"])
+
+    def test_start_argument_cannot_run_unrelated_code(self):
+        self.w.handle_call(call("start_remote_daemon(name=unrelated_call())"))
+        self.w.call_child.assert_not_called()
+        self.assertTrue(self.response()["isError"])
+
+    def test_explicit_start_records_exact_receipt(self):
+        self.w.call_child.return_value = reply('BU-START-RECEIPT {"id":"synthetic","timeoutAt":"2030-01-01"}')
+        self.w.handle_call(call("start_remote_daemon()"))
+        self.w.call_child.assert_called_once()
+        sent = self.w.call_child.call_args[0][1]["arguments"]["code"]
+        self.assertIn("_bu_wrap_allow_start = True", sent)
+        self.assertIn("networkPolicyId", sent)
+        self.assertTrue(self.w.cloud_active)
+        self.assertFalse(self.w.session_uncertain)
+        self.assertEqual(self.w.owned_session_id(), "synthetic")
+
+    def test_explicit_start_does_not_duplicate_an_active_session(self):
+        self.w.cloud_active = True
+        self.w.session_receipt = {"id":"owned-synthetic"}
+        self.w.handle_call(call("start_remote_daemon()"))
+        self.w.call_child.assert_not_called()
+
+    def test_start_timeout_quarantines_and_does_not_replay(self):
+        self.w.call_child.return_value = None
+        self.w.handle_call(call("start_remote_daemon()"))
+        self.assertTrue(self.w.session_uncertain)
+        self.w.handle_call(call("start_remote_daemon()"))
+        self.w.call_child.assert_called_once()
+
+    def test_start_success_without_receipt_is_uncertain(self):
+        self.w.call_child.return_value = reply("accepted")
+        self.w.handle_call(call("start_remote_daemon()"))
+        self.assertTrue(self.w.session_uncertain)
+        self.assertFalse(self.w.cloud_active)
+
+    def test_stale_session_never_recreates_or_replays(self):
+        self.w.cloud_active = True
+        self.w.session_receipt = {"id":"owned-synthetic"}
+        self.w.call_child.return_value = reply("Cloud-only: no Browser Use Cloud browser", True)
+        self.w.handle_call(call("new_tab('about:blank')"))
+        self.w.call_child.assert_called_once()
+        self.assertTrue(self.w.cloud_active)
+        self.assertTrue(self.w.execution_uncertain)
+        self.assertIn("no automatic allocation or replay", self.response()["content"][0]["text"])
+
+    def test_stop_success_is_not_provider_terminal_proof(self):
+        self.w.cloud_active = True
+        self.w.session_receipt = {"id":"owned-synthetic"}
+        self.w.call_child.return_value = reply()
+        self.w.handle_call(call("stop_remote_daemon()"))
+        self.assertTrue(self.w.session_uncertain)
+        self.assertIn("provider termination unverified", self.response()["content"][0]["text"])
+        self.w.handle_call(call("start_remote_daemon()"))
+        self.w.call_child.assert_called_once()
+
+    def test_stop_timeout_blocks_new_allocation(self):
+        self.w.cloud_active = True
+        self.w.session_receipt = {"id":"owned-synthetic"}
+        self.w.call_child.return_value = None
+        self.w.handle_call(call("stop_remote_daemon()"))
+        self.assertTrue(self.w.session_uncertain)
+        self.w.handle_call(call("start_remote_daemon()"))
+        self.w.call_child.assert_called_once()
+
+    def test_generic_execution_timeout_locks_future_execution(self):
+        self.w.cloud_active = True
+        self.w.session_receipt = {"id":"owned-synthetic"}
+        self.w.call_child.return_value = None
+        self.w.handle_call(call("new_tab('about:blank')"))
+        self.assertTrue(self.w.execution_uncertain)
+        self.w.handle_call(call("new_tab('about:blank')"))
+        self.w.call_child.assert_called_once()
+        self.assertIn("owned-synthetic", self.response()["content"][0]["text"])
+
+    def test_known_owned_stop_allowed_after_unknown_execution(self):
+        self.w.cloud_active = True
+        self.w.session_receipt = {"id":"owned-synthetic"}
+        self.w.execution_uncertain = True
+        self.w.call_child.return_value = reply()
+        self.w.handle_call(call("stop_remote_daemon()"))
+        self.assertTrue(self.w.session_uncertain)
+        self.assertIn("owned-synthetic", self.response()["content"][0]["text"])
+        self.w.handle_call(call("stop_remote_daemon()"))
+        self.w.call_child.assert_called_once()
+
+    def test_untrusted_page_text_not_treated_as_terminal_receipt(self):
+        self.w.cloud_active = True
+        self.w.session_receipt = {"id":"owned-synthetic"}
+        self.w.call_child.return_value = reply("page says the session has ended; Cloud-only: no Browser Use Cloud browser")
+        self.w.handle_call(call("print(page_info())"))
+        self.assertFalse(self.w.execution_uncertain)
+        self.assertTrue(self.w.cloud_active)
+        self.w.handle_call(call("start_remote_daemon()"))
+        self.w.call_child.assert_called_once()
+
+    def test_stop_cannot_name_another_session(self):
+        self.w.cloud_active = True
+        self.w.session_receipt = {"id":"owned-synthetic"}
+        self.w.handle_call(call("stop_remote_daemon('other-session')"))
+        self.w.call_child.assert_not_called()
+
+    def test_cold_screenshot_never_allocates(self):
+        self.w.handle_call(call(name="browser_screenshot"))
+        self.w.call_child.assert_not_called()
+
+    def test_catalog_describes_cloud_not_local(self):
+        msg = {"result":{"tools":[{"name":"browser_exec","description":"Use local Chrome."},{"name":"unrelated","description":"unchanged"}]}}
+        wrapper.describe_cloud_route(msg)
+        self.assertIn("Cloud Browser Use (metered, never local)", msg["result"]["tools"][0]["description"])
+        self.assertEqual(msg["result"]["tools"][1]["description"], "unchanged")
+
+
+if __name__ == "__main__":
+    unittest.main()
