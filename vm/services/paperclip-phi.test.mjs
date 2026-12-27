@@ -230,26 +230,32 @@ test('checkSecrets allows placeholders, secret-store references, non-secret toke
 // shared CI runner cannot flake it while catastrophic regex backtracking (quadratic or worse)
 // still fails. `build(scale)` returns the payload for the given size multiplier.
 function bestOfMs(fn, runs = 5) {
-  let best = Infinity;
+  // Compare CPU time so scheduler delays do not distort the ratio. Keep the wall clock ceiling.
+  const usage = process.cpuUsage;
+  let cpu = Infinity;
+  let wall = Infinity;
   for (let i = 0; i < runs; i += 1) {
+    const before = usage();
     const t0 = performance.now();
     fn();
-    best = Math.min(best, performance.now() - t0);
+    wall = Math.min(wall, performance.now() - t0);
+    const { user, system } = usage(before);
+    cpu = Math.min(cpu, (user + system) / 1000);
   }
-  return best;
+  return { cpu, wall };
 }
 
 function assertLinearTime(label, run, small, large, { factor = 4, maxRatio = 12, ceilingMs = 2000 } = {}) {
   run(small); // warm up JIT and regex compilation
   run(large);
-  const tSmall = Math.max(bestOfMs(() => run(small)), 1); // floor at 1 ms: below that is timer noise
-  const tLarge = bestOfMs(() => run(large));
+  const tSmall = Math.max(bestOfMs(() => run(small)).cpu, 1); // floor at 1 ms: below that is timer noise
+  const { cpu: tLarge, wall } = bestOfMs(() => run(large));
   const ratio = tLarge / tSmall;
   assert.ok(
     ratio < maxRatio,
     `${label}: ${factor}x input took ${ratio.toFixed(1)}x longer (${tSmall.toFixed(1)} ms -> ${tLarge.toFixed(1)} ms); expected < ${maxRatio}x`,
   );
-  assert.ok(tLarge < ceilingMs, `${label}: took ${tLarge.toFixed(0)} ms (ceiling ${ceilingMs} ms)`);
+  assert.ok(wall < ceilingMs, `${label}: took ${wall.toFixed(0)} ms (ceiling ${ceilingMs} ms)`);
 }
 
 test('checkSecrets secret_assignment is linear-time and ignores plain-word values (JOSA-1053)', () => {
