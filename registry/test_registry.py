@@ -84,6 +84,7 @@ class RegistryTests(unittest.TestCase):
         self.assertEqual((agents["gemini-cli"]["place"], agents["gemini-cli"]["monitoring"]), ("PC", "on-demand"))
         self.assertEqual((agents["joshmail"]["place"], agents["joshmail"]["monitoring"]), ("PC", "live"))
         self.assertEqual(agents["grokbot"]["monitoring"], "paused")
+        self.assertEqual((agents["summarizer"]["place"], agents["summarizer"]["monitoring"], agents["summarizer"]["status"]), ("PC", "paused", "paused"))
         self.assertEqual(conns["hermes"]["place"], "PC")
         self.assertEqual(conns["external-agents"]["place"], "PC")
         self.assertEqual(conns["search-everywhere"]["place"], "PC")

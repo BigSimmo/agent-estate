@@ -1,12 +1,12 @@
 {
   "generatedAt": "2026-12-27",
   "counts": {
-    "total": 629,
+    "total": 630,
     "expiring30": 9,
     "expiring14": 5,
     "expired": 0,
     "retired": 1,
-    "stale": 563,
+    "stale": 564,
     "renewOverdue": 60,
     "renewDue14": 130,
     "renewDue30": 189
