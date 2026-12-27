@@ -897,12 +897,19 @@ const QUEUED_HOLD_MAX_EXTRA_READS = 10;
 const QUEUED_HOLD_DONE_WINDOW_MS = DAY_MS;
 const QUEUED_HOLD_RECEIPT = /^Released a queued-run hold \(sweeper\): cancelled never-started queued run [\w-]+(?:, [\w-]+)* after a board note that the task was taken over in-thread\. The assignee was cleared; status is unchanged\.$/;
 const STALE_LOCK_RECEIPT = /^Released a stale execution lock \(sweeper\): [^\n]+ with no live run or worker lease on this issue\. Assignee and status are unchanged\.$/;
-// A later board note is harmless only if it opens as a plain status note and nothing in it could direct the
-// work: no question, mention, agent name or instruction word. Anything else holds the release.
-const BOARD_STATUS_NOTE = /^\s*(?:\[PROOF\]|(?:progress|status|update|evidence|fyi)\s*[:\u2013-]|(?:I am|I['\u2019]m) still (?:on|working on) )/i;
-const BOARD_DIRECTION = /[?@]|n['\u2019]t\b|\b(?:please|kindly|can|cannot|could|should|must|will|need(?:s|ed)?|let|you|your|not|no|agents?|codex|claude|hermes|antigravity|openclaw|grok\w*|dot|duet|back|again|over|next|instead|someone|anyone|(?:re)?assign\w*|(?:re)?open\w* (?:it|this|the task)|resum\w*|continu\w*|retry\w*|(?:re)?start\w*|(?:re)?run\w*|take\w*|pick\w*|pass(?:ed|ing)? (?:it|this|to|on|over)|if|would|may|might|want\w*|ready|giv\w*|gave|return\w*|transfer\w*|delegat\w*|send\w*|sent|ask\w*|tell\w*|until|after|unless|block\w*|revert\w*|proceed\w*|go ahead|finish (?:it|this)|hand\w*|free\w*|releas\w*|cancel\w*|stop\w*|paus\w*|wait\w*|hold\w*|undo\w*|abandon\w*|drop\w*|leav\w*|keep\w*|queue\w*)\b/i;
-const isHarmlessBoardNote = (body) => QUEUED_HOLD_RECEIPT.test(body) || STALE_LOCK_RECEIPT.test(body) ||
-  (BOARD_STATUS_NOTE.test(body) && !BOARD_DIRECTION.test(body));
+// A status prefix alone cannot authorize a release. Accept only complete,
+// declarative progress reports. Any extra instruction keeps the hold.
+const COUNT_WORD = String.raw`(?:\d+|one|two|three|four|five|six|seven|eight|nine|ten)`;
+const FILE_PROGRESS = new RegExp(String.raw`^${COUNT_WORD} of ${COUNT_WORD} files? (?:is|are) (?:finished|complete|done)\.?$`, 'i');
+const CHECK_PROGRESS = /^(?:PR #?\d+ (?:opened|merged), )?checks (?:are green|passed)\.?$/i;
+function isHarmlessBoardNote(body) {
+  if (QUEUED_HOLD_RECEIPT.test(body) || STALE_LOCK_RECEIPT.test(body)) return true;
+  const note = body.trim();
+  if (/^I(?: am|['\u2019]m) still (?:on|working on) this in-thread\.?$/i.test(note)) return true;
+  if (/^\[PROOF\] command="node --test" exit_code=0$/.test(note)) return true;
+  const status = /^(?:progress|status|update|evidence|fyi) *[:\u2013-] *(.+)$/i.exec(note);
+  return Boolean(status && (FILE_PROGRESS.test(status[1]) || CHECK_PROGRESS.test(status[1])));
+}
 
 export function queuedHoldReleaseEnabled(options = {}, env = process.env) {
   const raw = options.queuedHoldRelease ?? env.PAPERCLIP_QUEUED_HOLD_RELEASE ?? 'on';
