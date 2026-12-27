@@ -769,10 +769,14 @@ export function isDefiniteNotSent(res, out, expectedToken) {
 
 /** Bounded, secret/PHI-screened gateway error detail for Paperclip reconciliation comments. */
 export function redactGatewayError(errorDetail) {
-  const raw = String(errorDetail ?? "").replace(/\s+/g, " ").trim().slice(0, 600);
-  if (!raw) return "";
-  const scan = hasSensitiveContent(raw);
-  return scan.blocked ? `[redacted by safety guard (${scan.reason})]` : raw;
+  const full = String(errorDetail ?? "");
+  if (!full.trim()) return "";
+  const rawScan = hasSensitiveContent(full);
+  if (rawScan.blocked) return `[redacted by safety guard (${rawScan.reason})]`;
+  const normalized = full.replace(/\s+/g, " ").trim();
+  const normScan = hasSensitiveContent(normalized);
+  if (normScan.blocked) return `[redacted by safety guard (${normScan.reason})]`;
+  return normalized.slice(0, 600);
 }
 
 /** Replace prompt, session, wait, and token by exact flag position without scanning forwardedArgs. */

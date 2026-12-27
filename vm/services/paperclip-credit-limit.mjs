@@ -106,6 +106,7 @@ export async function runOnce({ env = process.env, fetcher = fetch, nowMs = Date
     const pageLimit = 200;
     const maxPages = 5;
     const seenIds = new Set();
+    const seenCursors = new Set();
     let cursor = null;
     for (let page = 0; page < maxPages; page++) {
       const qs = new URLSearchParams({ agentId, limit: String(pageLimit) });
@@ -128,8 +129,8 @@ export async function runOnce({ env = process.env, fetcher = fetch, nowMs = Date
         if (r?.id != null && !seenIds.has(r.id)) { seenIds.add(r.id); added++; }
       }
       const nextCursor = typeof payload?.nextCursor === 'string' && payload.nextCursor ? payload.nextCursor : null;
-      // Stop cleanly if the server ignored offset/cursor (repeated page or no IDs/cursor); never fail closed on history length.
-      if (nextCursor && nextCursor !== cursor) { cursor = nextCursor; continue; }
+      // Stop cleanly if the server ignored offset/cursor (repeated cursor/page or no IDs); never fail closed on history length.
+      if (nextCursor && !seenCursors.has(nextCursor)) { seenCursors.add(nextCursor); cursor = nextCursor; continue; }
       if (added === 0) break;
     }
     return false;

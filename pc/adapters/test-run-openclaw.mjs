@@ -356,6 +356,16 @@ test("isDefiniteNotSent, redactGatewayError, and buildFollowUpArgs behave safely
 
   assert.equal(redactGatewayError("insufficient_balance: add credits"), "insufficient_balance: add credits");
   assert.match(redactGatewayError("bad key sk-1234567890abcdefghijklmnop"), /^\[redacted by safety guard \(/);
+  // Secret and PHI crossing the 600-char truncation boundary must be scanned before slicing.
+  assert.match(
+    redactGatewayError(`err: ${"a".repeat(580)} Patient: Jane Citizen, UMRN 1234567`),
+    /^\[redacted by safety guard \(/,
+  );
+  assert.match(
+    redactGatewayError(`err: ${"a".repeat(580)} sk-ant-1234567890abcdefghijklmnop`),
+    /^\[redacted by safety guard \(/,
+  );
+  assert.equal(redactGatewayError("a".repeat(700)).length, 600);
   assert.equal(redactGatewayError("   "), "");
 
   // Index-based replacement must not touch forwardedArgs even when values collide with prompt/token/session.
