@@ -92,8 +92,10 @@ export function sanitizeNote(raw, agent = '') {
   return s.slice(0, NOTE_MAX);
 }
 
+export const DEFAULT_INTERVAL_MIN = 720; // 12h (stale only after 24h PC downtime — prevents 2 AM sleep alert storms while task runs every 15m)
+
 export function buildCheckin({
-  agent, kind, host, status, interval_min = 30, lane = 'system', note = '', version = SCRIPT_VERSION,
+  agent, kind, host, status, interval_min = DEFAULT_INTERVAL_MIN, lane = 'system', note = '', version = SCRIPT_VERSION,
 }) {
   const cleanAgent = String(agent ?? '').trim().toLowerCase();
   if (!AGENT_RE.test(cleanAgent)) throw new Error(`invalid agent id: ${cleanAgent}`);
@@ -356,11 +358,6 @@ export async function gatherEstateCheckins(deps = {}) {
     edgeHealthRes,
     deepwikiRes,
     context7Res,
-    supermemoryRes,
-    railwayRes,
-    figmaRes,
-    todoistRes,
-    cloudflareRes,
     driveDoctorRes,
     agentvaultExecRes,
   ] = await Promise.all([
@@ -376,11 +373,6 @@ export async function gatherEstateCheckins(deps = {}) {
     fetchStatus('https://edge.joshsimpson.me/health', fetchImpl, PROBE_TIMEOUT_MS),
     fetchStatus('https://mcp.deepwiki.com/mcp', fetchImpl, PROBE_TIMEOUT_MS),
     fetchStatus('https://mcp.context7.com/mcp', fetchImpl, PROBE_TIMEOUT_MS),
-    fetchStatus('https://api.supermemory.ai/v3/settings', fetchImpl, PROBE_TIMEOUT_MS),
-    fetchStatus('https://backboard.railway.app/graphql/v2', fetchImpl, PROBE_TIMEOUT_MS),
-    fetchStatus('https://api.figma.com/v1/me', fetchImpl, PROBE_TIMEOUT_MS),
-    fetchStatus('https://api.todoist.com/api/v1/user', fetchImpl, PROBE_TIMEOUT_MS),
-    fetchStatus('https://api.cloudflare.com/client/v4/user/tokens/verify', fetchImpl, PROBE_TIMEOUT_MS),
     exists(paths.driveStorePy)
       ? exec(defaultPython(exists, platform), ['-B', paths.driveStorePy, 'doctor', '--no-api'], DRIVE_DOCTOR_TIMEOUT_MS)
       : Promise.resolve(null),
@@ -626,43 +618,16 @@ export async function gatherEstateCheckins(deps = {}) {
     add({ agent: 'context7', kind: 'connection', host: 'cloud', status: 'fail', note: `route missing + http ${context7Res.error ?? context7Res.status}` });
   }
 
-  // 22–26. Zero-spend unauthenticated HTTP reachability checks for SaaS APIs.
-  // Note explicitly states unauth reachability — never claims token/OAuth validity unless verified.
-  const reachChecks = [
-    ['supermemory', supermemoryRes, httpRoutes.includes('/supermemory')],
-    ['railway', railwayRes, null],
-    ['figma', figmaRes, null],
-    ['todoist', todoistRes, null],
-    ['cloudflare', cloudflareRes, httpRoutes.includes('/cloudflare')],
-  ];
-  for (const [id, res, routeOk] of reachChecks) {
-    if (!res.ok) {
-      add({ agent: id, kind: 'connection', host: 'cloud', status: 'fail', note: `unreachable (${res.error ?? 'error'})` });
-    } else if (res.status >= 500) {
-      add({ agent: id, kind: 'connection', host: 'cloud', status: 'fail', note: `upstream http ${res.status}` });
-    } else if (res.status === 429) {
-      add({ agent: id, kind: 'connection', host: 'cloud', status: 'warn', note: 'rate limited (http 429)' });
-    } else if ([200, 400, 401, 403, 405].includes(res.status)) {
-      // Honesty: 400/401/403 only proves upstream API is reachable (auth not tested without secret spend).
-      const routeSuffix = routeOk === null ? '' : ` route=${routeOk}`;
-      const status = routeOk === false ? 'warn' : 'ok';
-      add({
-        agent: id, kind: 'connection', host: 'cloud', status,
-        note: `api reachable (${res.status}; unauth check)${routeSuffix}`,
-      });
-    } else {
-      add({ agent: id, kind: 'connection', host: 'cloud', status: 'warn', note: `unexpected http ${res.status}` });
-    }
-  }
-
-  // 27. tool-door (browser-route order 1 — edge health 200)
+  // 22. tool-door (browser-route order 1 — edge health 200)
+  // NOTE: Authenticated SaaS APIs (supermemory, railway, figma, todoist, cloudflare) are intentionally
+  // NOT probed via unauthenticated HTTP 400/401/403 checks to avoid false greens ("Working" when auth is broken).
   if (edgeHealthRes.ok && edgeHealthRes.status === 200) {
     add({ agent: 'tool-door', kind: 'connection', host: 'cloud', status: 'ok', note: 'edge health 200; rung 1 route ready' });
   } else {
     add({ agent: 'tool-door', kind: 'connection', host: 'cloud', status: 'warn', note: `edge health ${edgeHealthRes.error ?? edgeHealthRes.status}` });
   }
 
-  // 28. browser-use (wrapper status + hub worker ONLY — NEVER starts a billed session!)
+  // 23. browser-use (wrapper status + hub worker ONLY — NEVER starts a billed session!)
   const buWrapperPresent = exists(paths.browserUseWrapper);
   const buEval = evaluateStdioWorker(stdio['/browser-use'], 'wrapper');
   if (!buWrapperPresent) {
@@ -673,16 +638,16 @@ export async function gatherEstateCheckins(deps = {}) {
     skip('browser-use', 'wrapper present; stdio worker idle (no billed start)');
   }
 
-  // 29. agentvault (bounded 5s check — warns cleanly if op.exe hangs; never touches Personal vault)
+  // 24. agentvault (runs on Josh's PC; bounded 5s check — warns cleanly if op.exe hangs; never touches Personal vault)
   const avEval = evaluateStdioWorker(stdio['/agentvault'], 'hub /agentvault');
   if (agentvaultExecRes?.timedOut) {
-    add({ agent: 'agentvault', kind: 'connection', host: 'cloud', status: 'warn', note: 'op.exe timed out (>5s); vault hung' });
+    add({ agent: 'agentvault', kind: 'connection', host: 'windows-pc', status: 'warn', note: 'op.exe timed out (>5s); vault hung' });
   } else if (avEval && avEval.status !== 'ok') {
-    add({ agent: 'agentvault', kind: 'connection', host: 'cloud', ...avEval });
+    add({ agent: 'agentvault', kind: 'connection', host: 'windows-pc', ...avEval });
   } else if (agentvaultExecRes?.ok && avEval?.status === 'ok') {
-    add({ agent: 'agentvault', kind: 'connection', host: 'cloud', status: 'ok', note: 'op cli version ok + hub worker running' });
+    add({ agent: 'agentvault', kind: 'connection', host: 'windows-pc', status: 'ok', note: 'op cli version ok + hub worker running' });
   } else if (avEval?.status === 'ok') {
-    add({ agent: 'agentvault', kind: 'connection', host: 'cloud', status: 'warn', note: 'hub worker running; op cli check failed' });
+    add({ agent: 'agentvault', kind: 'connection', host: 'windows-pc', status: 'warn', note: 'hub worker running; op cli check failed' });
   } else {
     skip('agentvault', 'op cli not ready and worker idle');
   }

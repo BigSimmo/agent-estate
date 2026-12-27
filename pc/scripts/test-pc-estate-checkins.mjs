@@ -87,11 +87,6 @@ function makeStubDeps(over = {}) {
     'https://edge.joshsimpson.me/health': { ok: true, status: 200 },
     'https://mcp.deepwiki.com/mcp': { ok: false, status: 405 },
     'https://mcp.context7.com/mcp': { ok: false, status: 405 },
-    'https://api.supermemory.ai/v3/settings': { ok: false, status: 401 },
-    'https://backboard.railway.app/graphql/v2': { ok: false, status: 403 },
-    'https://api.figma.com/v1/me': { ok: false, status: 401 },
-    'https://api.todoist.com/api/v1/user': { ok: false, status: 401 },
-    'https://api.cloudflare.com/client/v4/user/tokens/verify': { ok: false, status: 400 },
     ...(over.responses ?? {}),
   };
 
@@ -143,9 +138,12 @@ test('schema validity, zero Category D IDs, idle local-chats honestly skipped, d
     assert.ok(VALID_LANES.has(c.lane));
     assert.match(c.host, SHORT_RE);
     assert.match(c.version, SHORT_RE);
-    assert.ok(Number.isInteger(c.interval_min) && c.interval_min >= 1 && c.interval_min <= 1440);
+    assert.equal(c.interval_min, 720, `${c.agent} must use 720m interval to prevent sleep alert storms`);
     if (c.note) assert.ok(c.note.length <= NOTE_MAX);
   }
+
+  // agentvault runs on Josh's PC, not cloud
+  assert.equal(checkins.find((c) => c.agent === 'agentvault')?.host, 'windows-pc');
 
   // local-chats is running:false -> MUST NOT be sent as fake "ok" or alarm as "fail"!
   assert.equal(checkins.find((c) => c.agent === 'local-chats'), undefined);
@@ -155,12 +153,13 @@ test('schema validity, zero Category D IDs, idle local-chats honestly skipped, d
   const allText = JSON.stringify(checkins);
   assert.ok(!/ConfidentialFolderName|PrivateFolder|owner@example\.com|JOSA-9999|sensitive task/i.test(allText));
 
-  // Unauth SaaS reachability notes explicitly disclose unauth check
+  // Authenticated SaaS APIs MUST NOT emit false green "ok" from unauthenticated 400/401/403 checks
   for (const id of ['supermemory', 'railway', 'figma', 'todoist', 'cloudflare']) {
-    const item = checkins.find((c) => c.agent === id);
-    assert.ok(item, `missing ${id}`);
-    assert.match(item.note, /unauth check/i);
+    assert.equal(checkins.find((c) => c.agent === id), undefined, `unexpected unauth SaaS check-in: ${id}`);
   }
+  // Public unauth MCP endpoints remain checked
+  assert.equal(checkins.find((c) => c.agent === 'deepwiki')?.status, 'ok');
+  assert.equal(checkins.find((c) => c.agent === 'context7')?.status, 'ok');
 });
 
 test('honesty on failures: zotero down, colab estop/unready, agentvault >5s timeout, paperclip RED', async () => {
