@@ -1,12 +1,23 @@
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { mkdtempSync, realpathSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
-import { pathToFileURL } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
-const source = process.env.PAPERCLIP_NATIVE_SOURCE;
-assert.ok(source, 'Set PAPERCLIP_NATIVE_SOURCE to the patched Paperclip source checkout');
-const helper = path.join(source, 'server/src/services/issue-content-version.ts');
-const { matchesIssueContentVersion } = await import(pathToFileURL(helper).href);
+const tempRoot = realpathSync(tmpdir());
+const fixture = mkdtempSync(path.join(tempRoot, 'paperclip-issue-content-'));
+assert.equal(path.dirname(realpathSync(fixture)), tempRoot);
+const helper = 'server/src/services/issue-content-version.ts';
+const patchFile = fileURLToPath(new URL('./issue-content-version.patch', import.meta.url));
+let matchesIssueContentVersion;
+try {
+  execFileSync('git', ['apply', `--include=${helper}`, patchFile], { cwd: fixture });
+  ({ matchesIssueContentVersion } = await import(pathToFileURL(path.join(fixture, helper)).href));
+} finally {
+  rmSync(fixture, { recursive: true, force: true });
+}
 
 const expected = {
   updatedAt: '2026-12-27T18:00:00.000Z',

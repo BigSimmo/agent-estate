@@ -22,9 +22,9 @@ git apply --check "$PATCH_FILE"
 git apply "$PATCH_FILE"
 ```
 
-Set `PAPERCLIP_NATIVE_SOURCE` to the patched source checkout, then run
-`node --test vm/mcp-owner-change/native/issue-content-version.test.mjs` from the
-estate checkout with Node.js 24 or later. These tests cover the snapshot comparison.
+Run `node --test vm/mcp-owner-change/native/issue-content-version.test.mjs` from
+the estate checkout with Git and Node.js 24 or later. The test extracts the
+snapshot comparison from the overlay into a disposable directory.
 Before deployment, exercise the native route against a test database to verify
 authorized edits, permission denials, and a concurrent edit returning 409 without
 changing the issue. Verify full workflow behavior before enabling the caller.
