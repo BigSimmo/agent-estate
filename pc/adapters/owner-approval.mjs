@@ -204,15 +204,16 @@ const OWNER_ONLY_FUSED = ["estop", "emergencystop", "killswitch", "stopallagents
 const CARD_YES_RE = /^(yes|yep|yeah|y|ok|okay|approve|approved|go|go ahead|do it|proceed|confirm|confirmed|sure|please do)\b/;
 const CARD_NO_RE = /\b(no|not|dont|don t|never|stop|wait|hold|cancel|decline|reject|later|maybe|undo)\b/;
 // Typed permission from Josh's own chat. The wording need not be exactly "yes" or "approve"; the block still
-// names the task and the allowed step. Questions, refusals, conditions, cards and relayed/agent-written text fail.
-const TYPED_YES_RE = /\b(?:yes|yep|yeah|ok|okay|approve|approved|approval|permission|permit|allow|allowed|authorize|authorise|override|proceed|confirm|confirmed|go ahead|do it|please do|i confirm)\b/;
+// names the task and the allowed step. The words must be an affirmative grant, not a mention of permission.
+// Questions, refusals, conditions, cards and relayed/agent-written text fail.
+const TYPED_AFFIRM_RE = /^(?:(?:yes|yep|yeah|ok|okay)(?: |$))?(?:please )?(?:i )?(?:(?:give|grant) (?:you )?(?:(?:explicit|full) )?permission\b|approve\b|approved\b|override\b|allow\b|permit\b|authori[sz]e\b|confirm(?:ed)?\b|proceed\b|go ahead\b|do it\b|merge\b|yes\b|yep\b|yeah\b|ok(?:ay)?\b)/;
 const TYPED_RELAY_RE = /\b(?:forwarded|fwd|relayed|quoted|i decided for josh|decided for josh|as an agent)\b/;
 const TYPED_LIMIT_RE = /\b(?:only|except|if|when|after|unless|until)\b/;
 export function typedOwnerYes(rawWords) {
   if (String(rawWords ?? "").includes("?")) return false;
   const words = v2Norm(rawWords);
   if (!words || CARD_NO_RE.test(words) || TYPED_RELAY_RE.test(words) || TYPED_LIMIT_RE.test(words)) return false;
-  return TYPED_YES_RE.test(words);
+  return TYPED_AFFIRM_RE.test(words);
 }
 const V2_HARD_LINES = new Set(["clinical-signoff", "wa-health-send", "patient-data", "secrets", "new-spend", "unrecoverable-delete"]);
 const V2_CARD_ID_RE = /^[\w.:-]{3,128}$/;

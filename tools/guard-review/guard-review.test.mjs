@@ -892,10 +892,10 @@ test('owner override: the quoted words must name this PR and be newer than the l
   const self = { ...SELF, ...at(5) };
   const words = said;
   const two = [verdict('CHANGES', OLD, 1), verdict('CHANGES', THIRD, 2)];
-  for (const text of ['Yes, override and merge PR 7', 'Yes, override review and merge 7', 'override the agent review on PR #7 please',
+  for (const text of ['Yes, override and merge PR 7', 'override the agent review on PR #7 please',
     'Yes, override and merge PRs 9 and 7', 'Override PR 9, and PR 7.', 'ok override the review for PR 7 and merge it',
     'I give explicit permission to merge PR 7', 'approve PR 7', 'I approve merging PR 7', 'yes, merge PR 7',
-    'go ahead with PR 7', 'go ahead with 7', 'I give you full permission for PR 7']) {
+    'go ahead with PR 7', 'I give you full permission for PR 7']) {
     assert.equal(go2({ comments: [...two, self, words(text, 3)] }).state, 'success', text);
     assert.equal(run({ comments: [self, words(text, 3)] }).state, 'success', text);
   }
@@ -904,7 +904,10 @@ test('owner override: the quoted words must name this PR and be newer than the l
     'what happens if I override PR 7', 'yes, but override PR 7 only after the tests pass', 'override PR 7 when it is green', 'override PR 9, leave PR 7',
     'the override on PR 7 worries me', 'override PR 7 tomorrow', 'no, override PR 7', 'do not approve PR 7',
     'forwarded: I approve merging PR 7', '> I give explicit permission to merge PR 7', 'quoted: approve PR 7',
-    'I decided for Josh: approve PR 7']) {
+    'I decided for Josh: approve PR 7', 'Yes, override review and merge 7', 'go ahead with 7',
+    'I approve merging PR 9 on 7 Dec', 'approve PR 9, task JOSA-7', 'I give permission to merge 2 copies of PR 9 for item 7',
+    'the permission model for PR 7', 'approval is required for PR 7', 'this discusses permission for PR 7',
+    'I need permission for PR 7', 'waiting for approval on PR 7']) {
     assert.equal(go2({ comments: [...two, self, words(text, 3)] }).state, 'failure', text);
     assert.equal(run({ comments: [self, words(text, 3)] }).state, 'failure', text);
   }
