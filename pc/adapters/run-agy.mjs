@@ -148,8 +148,6 @@ if (!isPaperclipMode) {
   }
   if (reviewWake) {
     prompt = `${reviewerPreamble(brief.issue)}\n\n${prompt}`;
-  } else if (brief.issue?.id) {
-    prompt = `${prompt}\n\nIf you are reporting a task disposition in your final reply, start with a standalone line: Status: in_progress, Status: blocked, Status: in_review, or Status: done. Use one of those lines with the status you intend. Use Status: done only when the entire assignment is verified and the reply contains the required assignment proof. Follow the task's instructions for recording any blocker or review on Paperclip.`;
   }
 
   const guard = hasSensitiveContent(prompt);
@@ -336,13 +334,7 @@ if (!isPaperclipMode) {
       brief.issue,
       summary,
       disposition,
-      {
-        wakeReason: brief.wakeReason,
-        needsStatedDone: true,
-        ...(disposition === "blocked"
-          ? { unblockAction: "Inspect the recorded blocker in the Antigravity run output before resuming." }
-          : {}),
-      },
+      { wakeReason: brief.wakeReason, needsStatedDone: true },
     );
   }
 

@@ -214,11 +214,7 @@ if (!isPaperclipMode) {
     process.exit(recorded ? 0 : 1);
   }
   if (useBrowser) prompt = `${agentsBrowserPreamble(browser.deviceId)}\n\n${prompt}`;
-  if (reviewWake) {
-    prompt = `${reviewerPreamble(brief.issue)}\n\n${prompt}`;
-  } else if (brief.issue?.id) {
-    prompt = `${prompt}\n\nIf you are reporting a task disposition in your final reply, start with a standalone line: Status: in_progress, Status: blocked, Status: in_review, or Status: done. Use one of those lines with the status you intend. Use Status: done only when the entire assignment is verified and the reply contains the required assignment proof. Follow the task's instructions for recording any blocker or review on Paperclip.`;
-  }
+  if (reviewWake) prompt = `${reviewerPreamble(brief.issue)}\n\n${prompt}`;
   const lightRun = reviewWake || ["ask", "planning"].includes(String(brief.issue?.workMode || ""));
   if (lightRun && !process.env.PAPERCLIP_CLAUDE_MODEL?.trim()) {
     claudeModel = LIGHT_CLAUDE_MODEL;
@@ -395,13 +391,7 @@ if (!isPaperclipMode) {
       brief.issue,
       summary,
       disposition,
-      {
-        wakeReason: brief.wakeReason,
-        needsStatedDone: true,
-        ...(disposition === "blocked"
-          ? { unblockAction: "Inspect the recorded blocker in the Claude run output before resuming." }
-          : {}),
-      },
+      { wakeReason: brief.wakeReason, needsStatedDone: true },
     );
   }
 
