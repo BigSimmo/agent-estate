@@ -99,15 +99,25 @@ foreach ($pkg in @($manifest.wingetPackages)) {
   $id = [string]$pkg.id
   $installed = $false
   $ver = @()
-  if ($pkg.PSObject.Properties['version'] -and $pkg.version) { $ver = @('--version', [string]$pkg.version) }
+  $pinnedVer = ''
+  if ($pkg.PSObject.Properties['version'] -and $pkg.version) {
+    $pinnedVer = [string]$pkg.version
+    $ver = @('--version', $pinnedVer)
+  }
   if ($hasWinget -and $wingetSnapshot) {
     $escapedId = [regex]::Escape($id)
-    $installed = ($wingetSnapshot -match "(?im)\s$escapedId\s")
+    if ($pinnedVer) {
+      $escapedVer = [regex]::Escape($pinnedVer)
+      $installed = ($wingetSnapshot -match "(?im)\s$escapedId\s+$escapedVer(?:\s|$)")
+    } else {
+      $installed = ($wingetSnapshot -match "(?im)\s$escapedId\s")
+    }
   }
   if ($installed) {
     $steps.Add([ordered]@{ stage = 'winget'; item = $id; action = 'skip-already-installed'; status = 'ok' })
   } elseif (-not $Apply) {
-    $steps.Add([ordered]@{ stage = 'winget'; item = $id; action = ("dry-run: winget install --id $id --exact $ver").TrimEnd(); status = 'planned' })
+    $verSuffix = if ($ver.Count -gt 0) { ' ' + ($ver -join ' ') } else { '' }
+    $steps.Add([ordered]@{ stage = 'winget'; item = $id; action = "dry-run: winget install --id $id --exact$verSuffix"; status = 'planned' })
   } elseif (-not $hasWinget) {
     $steps.Add([ordered]@{ stage = 'winget'; item = $id; action = 'winget-missing'; status = 'blocked' })
   } else {

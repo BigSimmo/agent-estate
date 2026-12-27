@@ -121,6 +121,23 @@ try {
   $stubStep = @(($stubRaw | ConvertFrom-Json).steps | Where-Object { $_.stage -eq 'winget' })[0]
   if ($stubStep.status -ne 'ok' -or $stubStep.action -ne 'already-installed') { throw "Already-installed exit code test failed: $stubRaw" }
 
+  # Pinned version: a different installed version must NOT skip, while the exact pinned version skips.
+  $pinManifest = Join-Path $tmp 'pin-manifest.json'
+  @{
+    schema = 'new-pc-kit/v1'
+    signIns = @()
+    wingetPackages = @(@{ id = 'Synthetic.Pinned'; version = '1.2.3'; purpose = 'test' })
+    repositories = @()
+    configDirectories = @()
+    scheduledTaskGroups = @()
+  } | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $pinManifest -Encoding UTF8
+  $wrongVerRaw = powershell -NoProfile -ExecutionPolicy Bypass -Command "function winget { `$global:LASTEXITCODE = 0; 'Name Id Version Available Source', 'Pinned Synthetic.Pinned 1.2.0 1.2.3 winget' }; & '$script' -ManifestPath '$pinManifest' -Json" | Out-String
+  $wrongVerStep = @(($wrongVerRaw | ConvertFrom-Json).steps | Where-Object { $_.stage -eq 'winget' })[0]
+  if ($wrongVerStep.status -ne 'planned' -or $wrongVerStep.action -notlike '*--version 1.2.3') { throw "Wrong installed version falsely skipped: $wrongVerRaw" }
+  $exactVerRaw = powershell -NoProfile -ExecutionPolicy Bypass -Command "function winget { `$global:LASTEXITCODE = 0; 'Name Id Version Source', 'Pinned Synthetic.Pinned 1.2.3 winget' }; & '$script' -ManifestPath '$pinManifest' -Json" | Out-String
+  $exactVerStep = @(($exactVerRaw | ConvertFrom-Json).steps | Where-Object { $_.stage -eq 'winget' })[0]
+  if ($exactVerStep.status -ne 'ok' -or $exactVerStep.action -ne 'skip-already-installed') { throw "Exact pinned version was not skipped: $exactVerRaw" }
+
   # Verify Resolve-GitExecutable fallback when git is missing from PATH (ProgramFiles\Git\cmd\git.exe).
   $pfCheck = Join-Path $fakePf 'Git\cmd\git.exe'
   New-Item -ItemType File -Force -Path $pfCheck | Out-Null

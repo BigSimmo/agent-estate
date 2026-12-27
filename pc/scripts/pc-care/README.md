@@ -7,7 +7,7 @@
 | `devdrive-restart-check.ps1` | Proves the D: virtual disk comes back after a real restart (`-Stage Before`, restart, `-Stage After`) | One small state file |
 | `drive-copy-restore.mjs` | Test restore of the newest weekly code copy in Drive | Temp folder only, removed after |
 
-Tests (made-up data): `node --test pc/scripts/pc-care/test-*.mjs`. The restart-check tests need PowerShell and skip without it.
+Tests (made-up data): `node --test pc/scripts/pc-care/test-*.mjs`. The PowerShell tests skip without PowerShell.
 Scheduled jobs that run as SYSTEM are hidden from a normal window, so the kit list can show them as missing.
 
 Use `node drive-copy-restore.mjs <root> --expected <inventory.json>` with an independent JSON array of expected bundle filenames from the backup plan, e.g. `["one.bundle","two.bundle"]`. Do not derive it from the folder being checked. A weekly set must be dated within the past eight UTC calendar days, contain all expected files and pass verification for every bundle. Files outside the Git bundle set are counted separately and remain untested.
