@@ -22,7 +22,12 @@ def ledger(tmp_path, monkeypatch):
     return SimpleNamespace(id='demo',timeout=0,poll=.01)
 
 
-def test_private_cards_and_wait(ledger):
+def test_private_cards_and_wait(ledger, monkeypatch):
+    # Only Windows offers the viewer. Keep the host OS unchanged for pathlib and pytest.
+    windows = Mock(wraps=bu.os)
+    windows.name = 'nt'
+    windows.environ = bu.os.environ
+    monkeypatch.setattr(bu, 'os', windows)
     viewer.record('demo','one','human')
     with contextlib.redirect_stdout(io.StringIO()):
         for mode in ('phone','desktop'):
