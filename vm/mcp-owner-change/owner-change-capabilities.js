@@ -149,9 +149,93 @@ async function writeReceipt(principal, args, api, result) {
   });
 }
 
-async function alreadyApplied(principal, args, api) {
-  const comments = rows(await api(principal, "GET", `/issues/${encodeURIComponent(args.taskId)}/comments?limit=50`));
-  return comments.some((comment) => typeof comment?.body === "string" && comment.body.includes(`request=${args.requestId}`));
+function auditMatches(body, args) {
+  return typeof body === "string"
+    && body.includes(`request=${args.requestId}`)
+    && body.includes(`executed_by=${args.executor}`)
+    && body.includes(`record=${args.record?.id ?? ""}`)
+    && body.includes(`action=${args.action}`);
+}
+
+function resultFromPersistedIssue(args, issue) {
+  return {
+    ok: true,
+    requestId: args.requestId,
+    issue: {
+      id: issue.id,
+      identifier: issue.identifier,
+      status: issue.status,
+      title: issue.title,
+      description: issue.description,
+      updatedAt: issue.updatedAt,
+      executionState: issue.executionState ?? null,
+      failedRuns: issue.failedRuns ?? [],
+    },
+    audit: {
+      approvedBy: "josh",
+      executedBy: args.executor,
+      agentIdentity: args.executor,
+      recordId: args.record?.id ?? null,
+      issue: issue.identifier,
+      action: args.action,
+      change: args.change,
+      after: {
+        status: issue.status,
+        title: issue.title,
+        description: issue.description,
+        version: issue.updatedAt,
+      },
+      outcome: "applied",
+      reviewEvidence: issue.reviewEvidence ?? null,
+      failedRunsPreserved: true,
+      wokeFailedRun: false,
+    },
+  };
+}
+
+function withPersistedIssue(result, issue) {
+  if (!issue?.updatedAt) return result;
+  return {
+    ...result,
+    issue: {
+      ...result.issue,
+      id: issue.id ?? result.issue.id,
+      identifier: issue.identifier ?? result.issue.identifier,
+      status: issue.status ?? result.issue.status,
+      title: issue.title ?? result.issue.title,
+      description: issue.description ?? result.issue.description,
+      updatedAt: issue.updatedAt,
+      executionState: issue.executionState ?? result.issue.executionState,
+      failedRuns: issue.failedRuns ?? result.issue.failedRuns,
+    },
+    audit: {
+      ...result.audit,
+      after: {
+        status: issue.status ?? result.audit.after.status,
+        title: issue.title ?? result.audit.after.title,
+        description: issue.description ?? result.audit.after.description,
+        version: issue.updatedAt,
+      },
+    },
+  };
+}
+
+async function recoverCommittedChange(principal, args, api) {
+  let comments = [];
+  try {
+    comments = rows(await api(principal, "GET", `/issues/${encodeURIComponent(args.taskId)}/comments?limit=50`));
+  } catch {
+    return null;
+  }
+  if (!comments.some((comment) => auditMatches(comment?.body, args))) return null;
+  const issue = await loadLiveIssue(principal, args, api);
+  const result = resultFromPersistedIssue(args, issue);
+  try {
+    await writeReceipt(principal, args, api, result);
+  } catch {
+    // The committed audit comment is enough to recover; a later retry can store the receipt.
+  }
+  return result;
 }
 
 async function loadLiveIssue(principal, args, api) {
@@ -213,7 +297,7 @@ async function boardFromApi(principal, args, api) {
     now: Date.now(),
     estopActive: estopActive(),
     issues: new Map([[issue.id, issue], [issue.identifier, issue]]),
-    receipts: ownerChangeSettings.receipts ?? new Map(),
+    receipts: new Map(),
     audit: [],
     wakes: [],
     mutations: 0,
@@ -238,8 +322,13 @@ async function persistLiveChange(principal, args, api, result, before) {
       patch.expectedExecutionStageId = before.stageId;
     }
   }
-  await api(principal, "PATCH", `/issues/${encodeURIComponent(args.taskId)}`, patch);
-  await writeReceipt(principal, args, api, result);
+  const patched = await api(principal, "PATCH", `/issues/${encodeURIComponent(args.taskId)}`, patch);
+  const persisted = patched?.updatedAt
+    ? patched
+    : await api(principal, "GET", `/issues/${encodeURIComponent(args.taskId)}`);
+  const stored = withPersistedIssue(result, persisted);
+  await writeReceipt(principal, args, api, stored);
+  return stored;
 }
 
 export const ownerChangeMcpCapabilities = [
@@ -267,6 +356,8 @@ export const ownerChangeMcpCapabilities = [
       if (!ownerChangeSettings.board) {
         const stored = await readReceipt(principal, args, api);
         if (stored) return stored;
+        const recovered = await recoverCommittedChange(principal, args, api);
+        if (recovered) return recovered;
       }
       const keys = loadOwnerPublicKeys({ path: ownerChangeSettings.keysPath });
       const board = await boardFromApi(principal, args, api);
@@ -287,14 +378,12 @@ export const ownerChangeMcpCapabilities = [
           record: args.record,
           publicKeys: keys,
         });
-        await persistLiveChange(principal, args, api, result, before);
-        return result;
+        const persisted = await persistLiveChange(principal, args, api, result, before);
+        return persisted ?? result;
       } catch (error) {
-        if (!ownerChangeSettings.board && error instanceof ChangeError && error.code === "issue-version-changed") {
-          if (await alreadyApplied(principal, args, api)) {
-            const stored = await readReceipt(principal, args, api);
-            if (stored) return stored;
-          }
+        if (!ownerChangeSettings.board) {
+          const recovered = await recoverCommittedChange(principal, args, api);
+          if (recovered) return recovered;
         }
         if (error instanceof ChangeError) refuse(`${error.code}: ${error.message}`);
         throw error;

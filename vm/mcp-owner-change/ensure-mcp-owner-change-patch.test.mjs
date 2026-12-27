@@ -289,6 +289,12 @@ function liveApi(state) {
     }
     if (method === "GET" && url === `${issuePath}/runs`) return { runs: structuredClone(state.runs) };
     if (method === "PATCH" && url === issuePath) {
+      if (state.failPatch) {
+        state.failPatch = false;
+        const error = new Error("PATCH failed");
+        error.status = 500;
+        throw error;
+      }
       if (state.issue.executionState?.status === "pending" && body?.status && !body?.comment) {
         const error = new Error("MCP_REVIEW_REQUIRED");
         error.status = 409;
@@ -315,6 +321,12 @@ function liveApi(state) {
       return structuredClone(state.issue);
     }
     if (method === "PUT" && url.startsWith(`${issuePath}/documents/`)) {
+      if (state.failReceipt) {
+        state.failReceipt = false;
+        const error = new Error("receipt store failed");
+        error.status = 500;
+        throw error;
+      }
       const key = decodeURIComponent(url.slice(`${issuePath}/documents/`.length));
       state.documents.set(key, body.body);
       return { key, body: body.body };
@@ -336,6 +348,8 @@ async function liveHarness(t, { comments, issue } = {}) {
     calls: [],
     patches: 0,
     wakes: [],
+    failPatch: false,
+    failReceipt: false,
   };
   Object.assign(caps.ownerChangeSettings, {
     board: null,
@@ -403,6 +417,9 @@ test("live path persists the review decision, audit comment and receipt", async 
   assert.equal(state.documents.has("voc-77777777-7777-4777-8777-777777777777"), true);
   assert.equal(state.wakes.length, 0);
   assert.equal(state.runs[0].id, "ad5db3a7-6b85-41f6-a99f-595f05745bee");
+  const stored = JSON.parse(state.documents.get("voc-77777777-7777-4777-8777-777777777777"));
+  assert.equal(stored.result.issue.updatedAt, state.issue.updatedAt);
+  assert.equal(stored.result.audit.after.version, state.issue.updatedAt);
 });
 
 test("durable receipt survives a restart and does not apply the change twice", async (t) => {
@@ -428,4 +445,43 @@ test("live close is refused when review evidence cannot be found", async (t) => 
   assert.equal(state.issue.status, "blocked");
   assert.equal(state.patches, 0);
   assert.equal(state.documents.size, 0);
+});
+
+test("a failed live PATCH is not cached as a successful receipt", async (t) => {
+  const { state, execute } = await liveHarness(t);
+  const input = closeInput(state, "aaaaaaa1-aaaa-4aaa-8aaa-aaaaaaaaaaa1");
+  state.failPatch = true;
+  await assert.rejects(execute("paperclip_apply_verified_owner_change", input), /PATCH failed/);
+  assert.equal(state.issue.status, "blocked");
+  assert.equal(state.patches, 0);
+  state.issue.title = "Changed after the failed write";
+  state.issue.updatedAt = "2026-12-27T16:00:00.000Z";
+  await assert.rejects(execute("paperclip_apply_verified_owner_change", input), /issue-version-changed/);
+  assert.equal(state.issue.title, "Changed after the failed write");
+  assert.equal(state.issue.status, "blocked");
+  assert.equal(state.patches, 0);
+});
+
+test("a committed PATCH is recovered when receipt storage fails", async (t) => {
+  const { caps, state, execute, principal, api, createPublicMcpExecutor } = await liveHarness(t);
+  const input = closeInput(state, "aaaaaaa2-aaaa-4aaa-8aaa-aaaaaaaaaaa2");
+  state.failReceipt = true;
+  const first = await execute("paperclip_apply_verified_owner_change", input);
+  assert.equal(first.ok, true);
+  assert.equal(state.issue.status, "done");
+  assert.equal(state.patches, 1);
+  caps.ownerChangeSettings.receipts = new Map();
+  const restarted = createPublicMcpExecutor(new Map(), principal, api);
+  const replay = await restarted("paperclip_apply_verified_owner_change", input);
+  assert.equal(replay.issue.status, "done");
+  assert.equal(replay.issue.updatedAt, state.issue.updatedAt);
+  assert.equal(state.patches, 1);
+});
+
+test("the live result uses the version Paperclip stored", async (t) => {
+  const { state, execute } = await liveHarness(t);
+  const result = await execute("paperclip_apply_verified_owner_change", closeInput(state, "aaaaaaa3-aaaa-4aaa-8aaa-aaaaaaaaaaa3"));
+  assert.equal(result.issue.updatedAt, "2026-12-27T15:00:01.000Z");
+  assert.equal(result.audit.after.version, "2026-12-27T15:00:01.000Z");
+  assert.equal(result.issue.executionState.lastDecisionOutcome, "approved");
 });
