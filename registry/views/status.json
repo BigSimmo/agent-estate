@@ -6,7 +6,10 @@
     "expiring14": 5,
     "expired": 0,
     "retired": 1,
-    "stale": 565
+    "stale": 565,
+    "renewOverdue": 60,
+    "renewDue14": 132,
+    "renewDue30": 191
   },
   "items": [
     {

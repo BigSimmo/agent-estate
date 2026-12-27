@@ -458,7 +458,8 @@ def manual_view(registry):
 def status_view(registry, as_of):
     # Compact status for the Hub dashboard. Credentials are counted, never listed.
     counts = {"total": 0, "expiring30": 0, "expiring14": 0, "expired": 0,
-              "retired": len(list((REGISTRY / "retired-agents").glob("*.json"))), "stale": 0}
+              "retired": len(list((REGISTRY / "retired-agents").glob("*.json"))), "stale": 0,
+              "renewOverdue": 0, "renewDue14": 0, "renewDue30": 0}
     items = []
     for kind, records in inventory(registry).items():
         for item in records:
@@ -471,6 +472,13 @@ def status_view(registry, as_of):
                 counts["expired"] += remaining < 0
                 counts["expiring14"] += 0 <= remaining <= 14
                 counts["expiring30"] += 0 <= remaining <= 30
+            if kind in ("connections", "credentials"):
+                renew_on = item.get("renewOn")
+                if renew_on is not None:
+                    renew_days = (date.fromisoformat(renew_on) - as_of).days
+                    counts["renewOverdue"] += renew_days < 0
+                    counts["renewDue14"] += 0 <= renew_days <= 14
+                    counts["renewDue30"] += 0 <= renew_days <= 30
             if kind != "credentials" and any(item.get(key) for key in ("owner", "expectedVersion", "expiresOn")):
                 items.append({
                     "id": f"{kind}:{item['id']}", "kind": kind, "owner": item.get("owner"),
