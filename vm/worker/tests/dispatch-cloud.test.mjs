@@ -86,6 +86,12 @@ test("signing: fails closed on a missing, revoked, expired or wrong-sender key",
     assert.throws(() => loadSigningKey("paperclip", { keyFile: ring(dir, { expires_at: "2026-12-01T00:00:00Z" }), nowMs }), (e) => e.reason === "sender_key_not_found");
     assert.throws(() => loadSigningKey("paperclip", { keyFile: ring(dir, { expires_at: "not-a-date" }), nowMs }), (e) => e.reason === "sender_key_not_found");
     assert.throws(() => loadSigningKey("paperclip", { keyFile: ring(dir, { expires_at: "2026-02-31T00:00:00Z" }), nowMs }), (e) => e.reason === "sender_key_not_found");
+    assert.throws(() => loadSigningKey("paperclip", { keyFile: ring(dir, { expires_at: "2027-01-10 12:00" }), nowMs }), (e) => e.reason === "sender_key_not_found");
+    assert.throws(() => loadSigningKey("paperclip", { keyFile: ring(dir, { expires_at: "Dec 27, 2027" }), nowMs }), (e) => e.reason === "sender_key_not_found");
+    assert.throws(() => loadSigningKey("paperclip", { keyFile: ring(dir, { expires_at: "2027-01-10T25:00:00Z" }), nowMs }), (e) => e.reason === "sender_key_not_found");
+    assert.throws(() => loadSigningKey("paperclip", { keyFile: ring(dir, { expires_at: "2027-01-10T12:00:00+25:00" }), nowMs }), (e) => e.reason === "sender_key_not_found");
+    assert.equal(loadSigningKey("paperclip", { keyFile: ring(dir, { expires_at: "2027-01-10" }), nowMs }).keyId, "paperclip-cloud-test");
+    assert.equal(loadSigningKey("paperclip", { keyFile: ring(dir, { expires_at: "2027-01-10 12:00+08:00" }), nowMs }).keyId, "paperclip-cloud-test");
     assert.equal(loadSigningKey("paperclip", { keyFile: ring(dir, { expires_at: "2027-01-10T00:00:00Z" }), nowMs }).keyId, "paperclip-cloud-test");
     assert.equal(loadSigningKey("paperclip", { keyFile: ring(dir, { expires_at: Math.floor(nowMs / 1000) + 60 }), nowMs }).keyId, "paperclip-cloud-test");
     assert.throws(() => loadSigningKey("paperclip", { keyFile: ring(dir, { secret_hex: "abcd" }) }), (e) => e.reason === "invalid_key_format");
@@ -309,6 +315,7 @@ test("health url derives from HERMES_CLOUD_SSH_HOST and sshRun caps stderr at 64
   assert.equal(defaultHealthUrl({}), DEFAULT_HEALTH_URL);
   assert.equal(defaultHealthUrl({ HERMES_CLOUD_SSH_HOST: "hermes-cloud" }), DEFAULT_HEALTH_URL);
   assert.equal(defaultHealthUrl({ HERMES_CLOUD_SSH_HOST: "alt-hermes.example.ts.net" }), "https://alt-hermes.example.ts.net/health");
+  assert.equal(defaultHealthUrl({ HERMES_CLOUD_SSH_HOST: "svc@alt-hermes.example.ts.net" }), "https://alt-hermes.example.ts.net/health");
   assert.equal(defaultHealthUrl({ HERMES_CLOUD_SSH_HOST: "https://alt-hermes.example.ts.net/" }), "https://alt-hermes.example.ts.net/health");
   const spawnFn = () => {
     const child = new EventEmitter();

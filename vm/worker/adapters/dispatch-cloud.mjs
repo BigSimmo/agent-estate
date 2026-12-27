@@ -31,9 +31,12 @@ const { checkAndAdvanceRoute, checkFreezeMarker, normalizeAgentId } = await impo
 
 export const DEFAULT_HEALTH_URL = "https://hermes-cloud-pc-persistent.tail24aece.ts.net/health";
 export function defaultHealthUrl(env = process.env) {
-  const host = String(env.HERMES_CLOUD_SSH_HOST || "").trim().replace(/\/+$/, "");
+  let host = String(env.HERMES_CLOUD_SSH_HOST || "").trim().replace(/\/+$/, "");
   if (!host || host === "hermes-cloud") return DEFAULT_HEALTH_URL;
   if (/^https?:\/\//i.test(host)) return host.endsWith("/health") ? host : `${host}/health`;
+  const at = host.lastIndexOf("@");
+  if (at >= 0) host = host.slice(at + 1).trim();
+  if (!host || host === "hermes-cloud") return DEFAULT_HEALTH_URL;
   return `https://${host}/health`;
 }
 export const REMOTE_COMMAND = "/opt/data/bin/api-run";
@@ -149,15 +152,20 @@ function parseExpiryEpochSec(value) {
   const s = value.trim();
   if (!s) return NaN;
   if (/^\d+(?:\.\d+)?$/.test(s)) return Number(s);
-  const iso = /^(\d{4})-(\d{2})-(\d{2})(?:[T ](\d{2}):(\d{2})(?::(\d{2})(?:\.\d+)?)?(Z|[+-]\d{2}:?\d{2})?)?$/.exec(s);
-  if (iso) {
-    const [, y, mo, d, h = "00", mi = "00", sec = "00", tz] = iso;
-    const year = Number(y), month = Number(mo), day = Number(d);
-    const probe = new Date(Date.UTC(year, month - 1, day, Number(h), Number(mi), Number(sec)));
-    if (probe.getUTCFullYear() !== year || probe.getUTCMonth() !== month - 1 || probe.getUTCDate() !== day) return NaN;
-    if (tz === undefined && s.includes("T")) return NaN;
-  }
-  const ms = Date.parse(s.replace(" ", "T").replace(/([+-]\d{2})(\d{2})$/, "$1:$2"));
+  const iso = /^(\d{4})-(\d{2})-(\d{2})(?:[T ](\d{2}):(\d{2})(?::(\d{2})(?:\.\d+)?)?(Z|([+-])(\d{2}):?(\d{2}))?)?$/.exec(s);
+  if (!iso) return NaN;
+  const [, y, mo, d, h, mi, sec = "00", tz, , tzh, tzm] = iso;
+  if (h !== undefined && tz === undefined) return NaN;
+  const year = Number(y), month = Number(mo), day = Number(d);
+  const hour = Number(h ?? "00"), minute = Number(mi ?? "00"), second = Number(sec);
+  if (month < 1 || month > 12 || day < 1 || day > 31 || hour > 23 || minute > 59 || second > 59) return NaN;
+  if (tz !== undefined && tz !== "Z" && (Number(tzh) > 23 || Number(tzm) > 59)) return NaN;
+  const probe = new Date(Date.UTC(year, month - 1, day, hour, minute, second));
+  if (probe.getUTCFullYear() !== year || probe.getUTCMonth() !== month - 1 || probe.getUTCDate() !== day) return NaN;
+  const normalized = tz !== undefined
+    ? s.replace(" ", "T").replace(/([+-]\d{2})(\d{2})$/, "$1:$2")
+    : `${y}-${mo}-${d}T00:00:00Z`;
+  const ms = Date.parse(normalized);
   return Number.isFinite(ms) ? ms / 1000 : NaN;
 }
 

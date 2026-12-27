@@ -1570,16 +1570,20 @@ export function createGuardProxyServer(userOptions = {}) {
 
       // 4. REST POST/PATCH/PUT PHI & Secret check (Option A dedicated `paperclip` tier)
       if (['POST', 'PATCH', 'PUT'].includes(method) && parsedBody !== null) {
+        const mcpTool = /^\/mcp(?:\/|$)/i.test(normalisePath(pathname)) && parsedBody.method === 'tools/call'
+          ? String(parsedBody.params?.name || '').trim() || undefined
+          : undefined;
+        const refusalMeta = mcpTool ? { method, pathname, caller, req, tool: mcpTool } : { method, pathname, caller, req };
         const policy = applyItem8RoutePolicy(parsedBody, toItem8CallerAuth(caller), item8OptionsFor(caller));
         if (!policy.allowed) {
           if (policy.outcome === 'blocked_secret') {
-            return sendRefusal(res, 422, { error: 'secret_blocked', reasons: policy.reasons }, { method, pathname, caller, req });
+            return sendRefusal(res, 422, { error: 'secret_blocked', reasons: policy.reasons }, refusalMeta);
           }
           return sendRefusal(
             res,
             422,
             { error: 'phi_blocked', outcome: policy.outcome, reasons: policy.reasons || [] },
-            { method, pathname, caller, req },
+            refusalMeta,
           );
         }
         if (policy.masked) {
