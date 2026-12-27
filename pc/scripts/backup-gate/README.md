@@ -74,6 +74,10 @@ powershell -File pc\scripts\backup-gate\install-monthly-drill.ps1 -Undo         
 
 **Config** is a JSON file on the PC, never in this repo, because it names vault items. Copy `monthly-drill.example.json` to `%USERPROFILE%\.estate-drill\monthly-drill.json`. Set `offPc` to `false` for a backup that only exists on the PC; it is copied into the receipt.
 
+**BrowserNode recovery from R2.** Keep the local source until a separate, approved encrypted copy exists. Confirm the independent passphrase is recoverable, and check the remote object and its published checksum. For an isolated restore use a private config with only `sources.browsernode` set to `{"type":"r2","bucket":"example-bucket","prefix":"browsernode/","offPc":true}`, read-only R2 credentials and a separate `DRILL_BROWSERNODE_PASSPHRASE` reference. This runner never creates a remote backup. Verify the receipt names BrowserNode and shows a current backup, R2 source, checksum match, restored files and complete cleanup. The offPc field alone is a configuration assertion.
+
+**Failure alerts.** Pass `-AlertOnFailure` to the installer or wrapper to route one generic AMBER note via notify-josh on a nonzero drill exit. This may relay externally under normal alert policy. The original exit code survives notification failure. Existing scheduled tasks remain unchanged. This does not detect a task that never launches or is terminated by the scheduler. Check for missing receipts separately.
+
 **Receipt:** `{checkedAt, ok, passed, failed, skipped, cleanupComplete, kinds:[{kind, ok, files, offPc, source, backup, sha256, msElapsed, reason?}]}`. `sha256` is `match`, or `none` when no checksum is published. `files` is 1 for a Hermes or OpenClaw backup in the W5 format, which holds one archive. Exit codes: 0 ok, 1 a kind failed or clean-up is incomplete, 2 bad arguments or config, 3 post failed, 127 script or node missing.
 
 **Posting to the hub is off by default.** `-Post` (and optionally `-HubUrl`) on the installer or wrapper turns it on; it needs `keys.EDGE_HUB_TOKEN` in the config and sends counts only.

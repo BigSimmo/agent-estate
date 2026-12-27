@@ -65,16 +65,18 @@ test('a child that leaves files in the temp folder: they are kept, reported, and
   assert.ok(fs.existsSync(path.join(r.leftIn, 'tmp', 'clone', '.git')));
 });
 
-test('r2 kinds: fetch and restore are separate vault calls, and a failed fetch is not restored', async (t) => {
-  const { c } = setup(t); c.sources = { hermes: { type: 'r2', bucket: 'b', prefix: 'p/', offPc: true } };
+for (const [kind, key] of [['hermes', 'DRILL_OCENC_PRIVATE_KEY'], ['browsernode', 'DRILL_BROWSERNODE_PASSPHRASE']])
+test(kind + ' r2 kinds: fetch and restore are separate vault calls, and a failed fetch is not restored', async (t) => {
+  const { c } = setup(t); c.sources = { [kind]: { type: 'r2', bucket: 'b', prefix: 'p/', offPc: true } };
   const envs = [];
   const r = await runMonthly(c, { deps: { vault: async (_v, a) => {
     envs.push(Object.keys(a.env).sort());
     const m = /'--child-fetch-r2' '(\w+)' 'b' 'p\/' '([^']+)' '([^']+)'/.exec(a.command);
-    if (m) { fs.writeFileSync(path.join(m[2], NAMES.hermes), 'x'); fs.writeFileSync(m[3], JSON.stringify({ name: NAMES.hermes, sha256: 'match' })); } else write(outOf(a.command), { ok: true, files: 1 });
+    if (m) { assert.equal(m[1], kind); fs.writeFileSync(path.join(m[2], NAMES[kind]), 'x'); fs.writeFileSync(m[3], JSON.stringify({ name: NAMES[kind], sha256: 'match' })); } else write(outOf(a.command), { ok: true, files: 1 });
     return 0; } } });
   assert.deepEqual([r.ok, r.kinds[0].source, r.kinds[0].sha256], [true, 'r2', 'match']);
-  assert.deepEqual(envs, [['AWS_ACCESS_KEY_ID', 'AWS_SECRET_ACCESS_KEY', 'R2_ENDPOINT_URL'], ['DRILL_OCENC_PRIVATE_KEY']]);
+  assert.deepEqual(envs, [['AWS_ACCESS_KEY_ID', 'AWS_SECRET_ACCESS_KEY', 'R2_ENDPOINT_URL'], [key]]);
+  assert.equal(r.kinds[0].offPc, true);
   let n = 0;
   const bad = await runMonthly(c, { deps: { now: new Date(Date.now() + 5000), vault: async () => { n++; return 1; } } });
   assert.deepEqual([bad.ok, bad.kinds[0].reason, n], [false, 'fetch failed', 1]);
@@ -85,4 +87,25 @@ test('bad arguments and an unusable config exit 2', () => {
   assert.equal(run().status, 2);
   assert.equal(run('--config', 'missing.json', '--out', 'x.json').status, 2);
   assert.equal(run('--config', 'a', '--out', 'b', '--post', 'http://example.com').status, 2);
+});
+
+test('monthly failure alert is opt-in, generic and preserves task exit status', (t) => {
+  const shell = process.platform === 'win32' ? 'powershell.exe' : 'pwsh';
+  if (spawnSync(shell, ['-NoProfile', '-Command', 'exit 0']).error?.code === 'ENOENT') return t.skip('requires PowerShell');
+  const root = mk(t), dir = path.join(root, 'pc', 'scripts', 'backup-gate');
+  fs.mkdirSync(dir, { recursive: true });
+  const wrapper = path.join(dir, 'monthly-drill-wrapper.ps1');
+  fs.copyFileSync(path.join(HERE, 'monthly-drill-wrapper.ps1'), wrapper);
+  const note = path.join(root, 'note.txt');
+  fs.writeFileSync(path.join(dir, '..', 'notify-josh.ps1'), 'param([string]$Note)\n[IO.File]::AppendAllText($env:TEST_NOTE,$Note)\nexit 1');
+  for (const [code, enabled] of [[127, true], [0, true], [1, false], [1, true], [2, true], [3, true]]) {
+    if (code !== 127) fs.writeFileSync(path.join(dir, 'drill-via-agentvault.mjs'), 'process.exit(' + code + ')');
+    const result = spawnSync(shell, ['-NoProfile', '-File', wrapper, '-RepoPath', root, '-ConfigPath', 'private', '-ReceiptDir', root,
+      ...(enabled ? ['-AlertOnFailure'] : [])], { env: { ...process.env, TEST_NOTE: note }, encoding: 'utf8' });
+    assert.equal(result.status, code, result.stderr);
+    if (code && enabled) {
+      assert.equal(fs.readFileSync(note, 'utf8'), 'AMBER Monthly real restore drill failed (exit ' + code + '). Check the task and local receipt.');
+      fs.unlinkSync(note);
+    } else assert.equal(fs.existsSync(note), false);
+  }
 });
