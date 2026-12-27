@@ -9,5 +9,7 @@
     "hermes_local"
   ],
   "renewOn": "2026-12-28",
-  "replacementPath": "issuer"
+  "replacementPath": "issuer",
+  "place": "Cloud",
+  "monitoring": "paid-unprobed"
 }

@@ -10,5 +10,7 @@
   "renewOn": "2027-01-12",
   "replacementPath": "consent",
   "testCall": "get_granted_scopes",
-  "checkedOn": "2026-12-22"
+  "checkedOn": "2026-12-22",
+  "place": "Cloud",
+  "monitoring": "on-demand"
 }
