@@ -1010,7 +1010,7 @@ export class PaperclipPcWorker {
     return { status: "frozen", reason: freeze.reason, cloudEstop: relay };
   }
 
-  async pollOnce({ runnerOverride = null, deferClaim = false, running = () => true, lane = null } = {}) {
+  async pollOnce({ runnerOverride = null, deferClaim = false, canClaim = () => true, running = () => true, lane = null } = {}) {
     const freeze = checkFreezeMarker({ freezeDir: this.freezeDir });
     if (freeze.frozen) return this.frozenResult(freeze);
     this._estopRelayed = false;
@@ -1028,6 +1028,8 @@ export class PaperclipPcWorker {
       return { status: "waiting_for_pc", standby };
     }
     if (!running()) return { status: "stopped" };
+    // The standby check can await slow OS work. Re-read capacity before sending a claim.
+    if (!canClaim()) return { status: "waiting_for_capacity" };
 
     const laneParam = lane === "cloud" || lane === "pc" ? `&lane=${lane}` : "";
     const pollUrl = `${this.sidecarUrl}/worker-leases/poll?wait=${this.pollWaitSec}s&workerId=${encodeURIComponent(this.workerId)}${laneParam}`;
@@ -1479,7 +1481,11 @@ export class PaperclipPcWorker {
 // One shared sample across polling loops. Never spawn a process for telemetry.
 const PRESSURE_SAMPLE_MS = 5000;
 const PRESSURE_STALE_MS = 60000;
-const PRESSURE_SAMPLE_FAILURE_MS = 15_000;
+const PRESSURE_HOT_CPU = 0.90;
+const PRESSURE_COOL_CPU = 0.75;
+const PRESSURE_HOT_FREE_GIB = 2;
+const PRESSURE_COOL_FREE_GIB = 4;
+const PRESSURE_COOL_SAMPLES = 3;
 
 function sampleWorkerLoad() {
   let total = 0, idle = 0;
@@ -1492,12 +1498,13 @@ function sampleWorkerLoad() {
 }
 
 export function createPressureCheck(read = sampleWorkerLoad, clock = () => performance.now(), log = () => {}) {
-  let last, at, failedAt, hot = 0, cool = 0, limited = false;
-  const isLimited = (now) => failedAt === undefined ? limited : now - failedAt < PRESSURE_SAMPLE_FAILURE_MS;
+  // Unknown load is not spare capacity. Recovery requires distinct, fresh CPU deltas.
+  let last, at, cool = 0, limited = true, failureLogged = false;
+  const isLimited = (now) => limited || at === undefined || now < at || now - at > PRESSURE_STALE_MS;
   const check = () => {
     const now = clock();
     const gap = at === undefined ? 0 : now - at;
-    if (at !== undefined && gap < PRESSURE_SAMPLE_MS) return isLimited(now);
+    if (at !== undefined && gap >= 0 && gap < PRESSURE_SAMPLE_MS) return isLimited(now);
     at = now;
     let next, reason;
     try { next = read(); } catch { reason = "read failed"; }
@@ -1511,28 +1518,35 @@ export function createPressureCheck(read = sampleWorkerLoad, clock = () => perfo
     last = next;
     const elapsed = next?.total - old?.total;
     const idle = next?.idle - old?.idle;
-    if (!reason && gap > PRESSURE_STALE_MS) reason = "stale sample";
+    if (!reason && (gap < 0 || gap > PRESSURE_STALE_MS)) reason = "stale sample";
     if (!reason && old && next.cores !== old.cores) reason = "core count changed";
     if (!reason && old && !(Number.isFinite(elapsed) && elapsed > 0 && idle >= 0 && idle <= elapsed)) {
       reason = "invalid CPU delta";
     }
     if (reason) {
-      hot = cool = 0;
-      if (failedAt === undefined) {
-        failedAt = now;
-        log(`[pc-worker] Pressure sampling ${reason}; deferring extra claims for up to ${PRESSURE_SAMPLE_FAILURE_MS / 1000}s`);
+      cool = 0;
+      limited = true;
+      if (!failureLogged) {
+        failureLogged = true;
+        log(`[pc-worker] Pressure sampling ${reason}; deferring all new PC claims until fresh recovery`);
       }
-      return isLimited(now);
+      return true;
     }
-    if (!old) return isLimited(now); // A baseline alone cannot establish valid load.
-    if (failedAt !== undefined && !isLimited(now)) limited = false;
-    failedAt = undefined;
+    failureLogged = false;
+    if (!old) {
+      cool = 0;
+      limited = true;
+      return true; // A baseline alone cannot establish valid load.
+    }
     const busy = 1 - idle / elapsed;
     const gib = next.free / 2 ** 30;
-    hot = busy >= 0.95 || gib < 1 ? hot + 1 : 0;
-    cool = busy < 0.85 && gib >= 1.5 ? cool + 1 : 0;
-    if (hot >= 3) limited = true;
-    if (cool >= 2) limited = false;
+    if (busy >= PRESSURE_HOT_CPU || gib < PRESSURE_HOT_FREE_GIB) {
+      cool = 0;
+      limited = true;
+    } else {
+      cool = busy < PRESSURE_COOL_CPU && gib >= PRESSURE_COOL_FREE_GIB ? cool + 1 : 0;
+      if (cool >= PRESSURE_COOL_SAMPLES) limited = false;
+    }
     return limited;
   };
   // Claim decisions read the shared state without sampling from individual slots.
@@ -1541,7 +1555,30 @@ export function createPressureCheck(read = sampleWorkerLoad, clock = () => perfo
 }
 
 // Sample on its own cadence. Poll loops wait out the whole lease, so they cannot
-// be the only place a sample is taken. Extra slots re-read the limit before each claim.
+// be the only place a sample is taken. Every PC slot re-reads the shared limit before a claim.
+export function localWorkerSlots(raw = process.env.PAPERCLIP_PC_WORKER_SLOTS) {
+  const n = Number(raw);
+  return Number.isInteger(n) && n >= 1 ? Math.min(8, n) : 1;
+}
+
+// A manually invoked one-shot worker cannot bypass the same cold-start gate.
+export async function pollOnceWithPressure(worker, {
+  underPressure,
+  sleep = realSleep,
+  sampleIntervalMs = PRESSURE_SAMPLE_MS,
+} = {}) {
+  for (let sample = 0; sample <= PRESSURE_COOL_SAMPLES; sample++) {
+    // Preserve the existing freeze check and relay before any heavy claim.
+    const control = await worker.pollOnce({ deferClaim: true });
+    if (control.status !== "waiting_for_capacity") return control;
+    if (!underPressure()) {
+      return worker.pollOnce({ canClaim: () => !underPressure.limited() });
+    }
+    if (sample < PRESSURE_COOL_SAMPLES) await sleep(sampleIntervalMs);
+  }
+  return { status: "waiting_for_capacity" };
+}
+
 export async function runPollSlots(worker, {
   slots,
   // JOSA-996 (interim until the JOSA-925 cloud-worker cutover): extra loops that claim only cloud-to-cloud
@@ -1588,7 +1625,7 @@ export async function runPollSlots(worker, {
     }
   };
   const loop = (slot) => backoffLoop(`slot ${slot}`, () =>
-    worker.pollOnce({ deferClaim: slot > 0 && limited(), running, lane: cloudSlots > 0 ? "pc" : null }), slot * staggerMs);
+    worker.pollOnce({ deferClaim: limited(), canClaim: () => !limited(), running, lane: cloudSlots > 0 ? "pc" : null }), slot * staggerMs);
   const cloudLoop = (slot) => backoffLoop(`cloud slot ${slot}`, () => worker.pollOnce({ lane: "cloud", running }));
   await Promise.all([
     sample(),
@@ -1607,7 +1644,7 @@ function defaultLogFn(fileLogger = createFileLogger()) {
 
 async function main() {
   const args = new Set(process.argv.slice(2));
-  if (!args.has("--dry-run") && !args.has("--once")) {
+  if (!args.has("--dry-run")) {
     const lock = acquireSingleInstanceLock();
     if (!lock.acquired) {
       defaultLogFn()(`[pc-worker] Another worker instance holds ${lock.lockPath} (pid ${lock.holder?.pid ?? "unknown"}); exiting`);
@@ -1627,16 +1664,15 @@ async function main() {
     return;
   }
 
+  const underPressure = createPressureCheck(undefined, undefined, (message) => worker.logFn(message));
   if (args.has("--once")) {
-    const result = await worker.pollOnce();
+    const result = await pollOnceWithPressure(worker, { underPressure });
     process.stdout.write(`${JSON.stringify(result)}\n`);
     return;
   }
 
-  // Continuous poll loops. 12 Dec 2026: several slots, so one long run (up to 30 min) no longer
-  // holds every other PC agent's task in the queue. PAPERCLIP_PC_WORKER_SLOTS=1 restores the old serial worker.
-  const slots = Math.max(1, Math.min(8, Number(process.env.PAPERCLIP_PC_WORKER_SLOTS) || 4));
-  const underPressure = createPressureCheck(undefined, undefined, (message) => worker.logFn(message));
+  // Admit one heavy local job by default. A reviewed explicit configuration may raise the cap.
+  const slots = localWorkerSlots();
   // PAPERCLIP_PC_WORKER_CLOUD_SLOTS=0 is the one-step undo for the cloud lane.
   const rawCloud = Number(process.env.PAPERCLIP_PC_WORKER_CLOUD_SLOTS ?? 1);
   const cloudSlots = Number.isFinite(rawCloud) ? Math.max(0, Math.min(4, Math.trunc(rawCloud))) : 1;
