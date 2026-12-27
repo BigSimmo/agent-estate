@@ -1,3 +1,4 @@
+import { spawn } from "node:child_process";
 import { appendFileSync, existsSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
@@ -314,8 +315,13 @@ export function createBrowserMcpEngine(options = {}) {
       };
     }
 
+    if (standalone === "") return { content: [{ type: "text", text: "" }], isError: false }; // nothing pending
+
     const vars = parseBvgAssignments(code);
     const step = vars.BVG_STEP;
+    if (step === options.hangStep) return new Promise(() => {}); // no reply, ever
+    if (step === options.wrongStep) return formatBvgResponse({ step: "other", ok: true });
+    if (step === options.failStep) return error("Traceback (most recent call last):");
 
     if (step === "open_login") {
       const loginUrl = vars.BVG_LOGIN_URL;
@@ -561,6 +567,15 @@ if (isCliEntrypoint()) {
   });
   if (process.env.FAKE_BROWSER_STDOUT_BANNER) {
     process.stdout.write(`${process.env.FAKE_BROWSER_STDOUT_BANNER}\n`);
+  }
+  if (process.env.FAKE_BROWSER_PIPE_HOLDER) {
+    // A leftover process, outside this one's group, that keeps the gate's pipes open.
+    const holder = spawn(process.execPath, ["-e", "setTimeout(() => {}, 15000)"], {
+      detached: true,
+      stdio: ["ignore", "inherit", "inherit"]
+    });
+    writeFileSync(process.env.FAKE_BROWSER_PIPE_HOLDER, String(holder.pid));
+    holder.unref();
   }
   const crashOnCall = process.env.FAKE_BROWSER_CRASH_ON_CALL === "1";
 
