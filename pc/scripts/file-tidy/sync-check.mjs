@@ -48,7 +48,7 @@ export async function checkPair(pair) {
     if (pc.length === 0 || cloud.length === 0) return { name: pair.name, status: 'empty-input', counts: {}, gaps: 0, remoteOnly: 0, total: 0 };
     const out = compare(pc, cloud, { bidirectional: true });
     const remoteOnly = out.counts['remote-only'] ?? 0;
-    return { name: pair.name, status: out.gaps === 0 && remoteOnly === 0 ? 'in-sync' : 'differences', counts: out.counts, gaps: out.gaps, remoteOnly, total: out.total };
+    return { name: pair.name, status: out.gaps === 0 ? 'in-sync' : 'differences', counts: out.counts, gaps: out.gaps, remoteOnly, total: out.total };
   } catch (e) {
     return { name: pair.name, status: 'error', error: String(e?.code ?? e?.name ?? 'unknown'), counts: {}, gaps: 0, remoteOnly: 0, total: 0 };
   }

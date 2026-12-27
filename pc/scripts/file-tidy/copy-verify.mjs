@@ -32,7 +32,7 @@ export function compare(local, remote, { bidirectional = false } = {}) {
   if (bidirectional) for (const [k, rs] of rmap) if (!lmap.has(k)) for (const r of rs) rows.push({ path: r.path, size: r.size, mtimeMs: null, status: 'remote-only' });
   const counts = {};
   for (const r of rows) counts[r.status] = (counts[r.status] ?? 0) + 1;
-  const gaps = rows.filter(r => r.status !== 'verified' && r.status !== 'remote-only').length;
+  const gaps = rows.filter(r => r.status !== 'verified').length;
   return { counts, gaps, total: rows.length, rows };
 }
 
