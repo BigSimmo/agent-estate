@@ -822,7 +822,8 @@ export function createLeaseSidecarServer(userOptions = {}) {
         throw e;
       }
       if (r && r.statusCode < 300) return confirm();
-      if (!r || r.statusCode >= 500 && r.statusCode !== 502 && r.statusCode !== 503) { w.alertAmbiguous = true; persistQueueWaits(); }
+      // A gateway error can follow a successful upstream create, so reconcile before retrying any 5xx.
+      if (!r || r.statusCode >= 500) { w.alertAmbiguous = true; persistQueueWaits(); }
       throw new Error(`HTTP ${r?.statusCode}`);
     })()
       .catch((e) => process.stderr.write(`[lease-sidecar] queue alert not confirmed, will retry on the next attempt (${e?.message || 'request failed'})\n`))
