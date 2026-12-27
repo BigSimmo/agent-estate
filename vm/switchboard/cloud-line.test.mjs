@@ -9,7 +9,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { hermesArgs, ask } from './cloud-hermes.mjs';
 import { CLOUD_AGENTS, cloudStop, createCloudRecipes, startCloudLine } from './cloud-line.mjs';
-import { cookieStore, gatewayOrigin, openGateway, readCloudDevice, readSecret } from './cloud-openclaw.mjs';
+import { cookieStore, gatewayOrigin, openGateway, pairReason, readCloudDevice, readSecret } from './cloud-openclaw.mjs';
 import { REMOTE_COMMAND } from './hermes-cloud-ssh.mjs';
 import { pair } from './openclaw-pair.mjs';
 import { startGateway } from './test-gateway.mjs';
@@ -315,13 +315,115 @@ test('the installed files are enough to start, and a missing or shared key stops
 });
 
 test('an exhausted pairing budget stops the cloud handshake after page sign-in', async () => {
+  const waitAbort = signal => new Promise(resolve => {
+    if (signal.aborted) return resolve();
+    const keep = setTimeout(() => {}, 5_000);
+    signal.addEventListener('abort', () => { clearTimeout(keep); resolve(); }, { once: true });
+  });
   let visits = 0;
-  const open = openGateway({ origin: 'https://example.test', token: 'fake', get: async () => {
+  const open = openGateway({ origin: 'https://example.test', token: 'fake', get: async (_, { signal }) => {
     visits++;
-    await delay(15);
+    await waitAbort(signal);
     return new Response(null, { headers: { 'set-cookie': 'test=yes' } });
   } });
-  await assert.rejects(open({ bootstrapToken: 'fake' }, { deadline: Date.now() + 10 }), /Gateway timeout/);
-  assert.ok(visits > 0);
-  await assert.rejects(open({ bootstrapToken: 'fake' }, { deadline: Date.now() - 1 }), /Gateway timeout/);
+  await assert.rejects(open({ bootstrapToken: 'fake' }, { deadline: Date.now() + 10 }), /^Error: Gateway timeout$/);
+  assert.equal(visits, 1, 'an already-timed-out sign-in does not start the second page step');
+  await assert.rejects(open({ bootstrapToken: 'fake' }, { deadline: Date.now() - 1 }), /^Error: Gateway timeout$/);
+  assert.equal(visits, 1);
+
+  // A signal-aware fetch abort also becomes Gateway timeout, and a network error never quotes the token URL.
+  const aborting = openGateway({ origin: 'https://example.test', token: 'page-secret-999', get: async (_, { signal }) => {
+    await waitAbort(signal);
+    throw signal.reason;
+  } });
+  await assert.rejects(aborting({ bootstrapToken: 'fake' }, { deadline: Date.now() + 10 }), /^Error: Gateway timeout$/);
+  const broken = openGateway({ origin: 'https://example.test', token: 'page-secret-999', get: async url => { throw new TypeError(`fetch failed for ${url}`); } });
+  await assert.rejects(broken({ bootstrapToken: 'fake' }), /^Error: Gateway unavailable$/);
+});
+
+test('cloud pairing only prints fixed reason codes or texts, and recovers if the page cookie expires mid-wait', { skip }, async t => {
+  assert.equal(pairReason({ details: { code: 'AUTH_BOOTSTRAP_TOKEN_INVALID' } }), 'AUTH_BOOTSTRAP_TOKEN_INVALID');
+  assert.equal(pairReason(new Error('Gateway page refused')), 'Gateway page refused');
+  assert.equal(pairReason({ details: { code: 'LOOKS_LIKE_A_CODE_BUT_ISNT' } }), 'unexpected error');
+  assert.equal(pairReason({ details: { code: 'synthetic-one-time-code-000' }, message: 'Unexpected token in "https://example.test/?token=secret"' }), 'unexpected error');
+
+  const dir = folder(t);
+  let phase = 0;
+  const gateway = await startGateway(() => ({ payload: {} }), {
+    refuse: () => phase === 1 ? { error: { code: 'NOT_PAIRED', details: { code: 'PAIRING_REQUIRED' } } } : undefined,
+    auth: ({ role, scopes, auth }) => ({ role, scopes, ...(auth.bootstrapToken && { deviceToken: 'device-token' }) }),
+  });
+  t.after(() => gateway.close());
+  const origin = gateway.url.replace(/^ws/, 'http');
+  let signIns = 0;
+  const get = async (_, options) => {
+    if ((options.method ?? 'GET') === 'GET') signIns += 1;
+    return new Response(null, { status: 302, headers: { 'set-cookie': `page=s${signIns}` } });
+  };
+  const open = openGateway({ origin, token: 'page-secret', get });
+  const file = join(dir, 'openclaw-device.json');
+  const bootstrapToken = 'synthetic-one-time-code-000';
+  const code = Buffer.from(JSON.stringify({ bootstrapToken })).toString('base64url');
+  const connect = async (device, options) => {
+    phase += 1;
+    // Simulate the hosting page cookie expiring after the first PAIRING_REQUIRED wait.
+    if (phase === 2) return open({ ...device, url: 'ws://127.0.0.1:1' }, options);
+    return open(device, options);
+  };
+  const id = await pair(code, file, { url: gateway.url, connect, everyMs: 5, waitMs: 5_000 });
+  assert.equal(signIns, 2, 'a dropped connection while waiting fetches a fresh page cookie');
+  assert.equal(gateway.upgrades.at(-1).cookie, 'page=s2');
+  assert.equal(readCloudDevice(file, origin).token, 'device-token');
+  assert.ok(gateway.connects.every(({ device }) => device.id === id));
+
+  // Refreshing a stale cookie from disk also respects the pairing deadline.
+  const waitAbort = signal => new Promise(resolve => {
+    if (signal.aborted) return resolve();
+    const keep = setTimeout(() => {}, 5_000);
+    signal.addEventListener('abort', () => { clearTimeout(keep); resolve(); }, { once: true });
+  });
+  const rejector = await startGateway(() => ({ payload: {} }));
+  rejector.close();
+  let refreshCalls = 0;
+  const staleStore = { read: () => 'stale=1', save() {} };
+  const refreshOpen = openGateway({ origin, token: 'page-secret', store: staleStore, get: async (_, { signal }) => {
+    refreshCalls += 1;
+    await waitAbort(signal);
+    throw signal.reason;
+  } });
+  const { privateKey } = generateKeyPairSync('ed25519');
+  await assert.rejects(refreshOpen({ url: rejector.url, privateKey, token: 'device' }, { deadline: Date.now() + 500 }), /^Error: Gateway timeout$/);
+  assert.equal(refreshCalls, 1);
+
+  // CLI pair failure never leaks a reflected token or malformed gateway text to stderr.
+  const cliDir = folder(t);
+  const badGateway = await startGateway(() => ({ payload: {} }), {
+    refuse: () => ({ error: { code: 'NOT_PAIRED', details: { code: bootstrapToken } } }),
+  });
+  t.after(() => badGateway.close());
+  writeFileSync(join(cliDir, 'page.token'), 'page-secret-value\n', { mode: 0o600 });
+  writeFileSync(join(cliDir, 'fake-net.mjs'), `
+    globalThis.fetch = async () => new Response(null, { status: 302, headers: { 'set-cookie': 'a=1' } })
+    const Real = WebSocket
+    globalThis.WebSocket = class extends Real { constructor(url, options) { super(url === 'wss://claw.example.net' ? '${badGateway.url}' : 'ws://0.0.0.0:1', options) } }`);
+  writeFileSync(join(cliDir, 'bad-json-net.mjs'), `
+    globalThis.fetch = async () => new Response(null, { status: 302, headers: { 'set-cookie': 'a=1' } })
+    globalThis.WebSocket = class extends EventTarget {
+      constructor() { super(); queueMicrotask(() => this.dispatchEvent(Object.assign(new Event('message'), { data: 'SECRET_MALFORMED_FRAME_PAYLOAD' }))); }
+      close() {}
+    }`);
+  const cli = fileURLToPath(new URL('./cloud-openclaw.mjs', import.meta.url));
+  const env = { PATH: process.env.PATH, SWITCHBOARD_STATE: cliDir, OPENCLAW_UPSTREAM_HOST: 'claw.example.net', OPENCLAW_CLOUD_TOKEN_FILE: join(cliDir, 'page.token') };
+  const runCli = (args, input) => new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, [...args, cli, 'pair'], { env, stdio: ['pipe', 'pipe', 'pipe'] });
+    const out = [], err = [];
+    child.stdout.on('data', chunk => out.push(chunk));
+    child.stderr.on('data', chunk => err.push(chunk));
+    child.once('error', reject);
+    child.once('close', status => resolve([status, Buffer.concat(out).toString('utf8'), Buffer.concat(err).toString('utf8')]));
+    child.stdin.end(input);
+  });
+  assert.deepEqual(await runCli(['--import', pathToFileURL(join(cliDir, 'fake-net.mjs')).href], code), [1, '', 'Not paired: Gateway refused\n']);
+  assert.deepEqual(await runCli([], 'raw-secret-input-not-json'), [1, '', 'Not paired: Invalid code\n']);
+  assert.deepEqual(await runCli(['--import', pathToFileURL(join(cliDir, 'bad-json-net.mjs')).href], code), [1, '', 'Not paired: unexpected error\n']);
 });

@@ -37,25 +37,33 @@ export async function pair(code, file, { url = RELAY, connect = connectGateway, 
   const end = Date.now() + waitMs;
   let first;
   let waiting = false;
+  let tried = false;
+  const expire = () => {
+    if (tried) tell(`If device ${id} is approved later, remove it`);
+    throw new Error('Not approved in time');
+  };
   while (!first) {
     const connectTimeoutMs = Math.min(15_000, end - Date.now());
-    if (connectTimeoutMs <= 0) {
-      tell(`If device ${id} is approved later, remove it`);
-      throw new Error('Not approved in time');
-    }
+    if (!(connectTimeoutMs > 0)) expire();
+    tried = true;
     try { first = await connect({ url, privateKey, bootstrapToken }, { connectTimeoutMs, deadline: end }); } catch (error) {
       // Only a wait for approval is worth another try, or a line that dropped during one. Any other refusal is final.
       const held = error?.details?.code === 'PAIRING_REQUIRED';
       const dropped = waiting && !error?.code && !error?.details && DROPPED.includes(error?.message);
-      if (!held && !dropped) throw error;
+      const timedOut = !error?.code && !error?.details && error?.message === 'Gateway timeout' && !(Date.now() < end);
+      if (!held && !dropped && !timedOut) throw error;
+      const left = end - Date.now();
+      if (!(left > 0)) expire();
       if (!waiting) tell(`Waiting for approval of device ${id}`);
       waiting = true;
-      await sleep(Math.min(everyMs, Math.max(0, end - Date.now())));
+      await sleep(Math.min(everyMs, left));
     }
   }
-  const { deviceToken: token, scopes } = first.hello.auth;
+  const expired = !(Date.now() < end);
   await first.stop();
-  if (typeof token !== 'string' || !token || SCOPES.some(scope => !scopes.includes(scope))) throw new Error('Not paired');
+  if (expired) expire();
+  const { deviceToken: token, scopes } = first.hello?.auth ?? {};
+  if (typeof token !== 'string' || !token || !Array.isArray(scopes) || SCOPES.some(scope => !scopes.includes(scope))) throw new Error('Not paired');
   // Prove the new login works by itself before it is kept.
   await (await connect({ url, privateKey, token })).stop();
   mkdirSync(dirname(file), { recursive: true });
@@ -66,8 +74,14 @@ export async function pair(code, file, { url = RELAY, connect = connectGateway, 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   try {
     if (process.argv.length !== 3) throw new Error('Unexpected arguments');
-    let code = '';
-    for await (const chunk of process.stdin) code += chunk;
+    const chunks = [];
+    let bytes = 0;
+    for await (const chunk of process.stdin) {
+      bytes += chunk.length;
+      if (bytes > 8192) throw new Error('Invalid code');
+      chunks.push(chunk);
+    }
+    const code = Buffer.concat(chunks).toString('utf8');
     process.stdout.write(`${await pair(code, process.argv[2], { tell: text => process.stdout.write(`${text}\n`) })}\n`);
   } catch (error) {
     process.stdout.write(`Not paired: ${reason(error)}\n`);

@@ -1,9 +1,11 @@
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import { generateKeyPairSync } from 'node:crypto';
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
+import { fileURLToPath } from 'node:url';
 import { connectGateway, readDevice } from './openclaw-line.mjs';
 import { pair, reason } from './openclaw-pair.mjs';
 import { startGateway } from './test-gateway.mjs';
@@ -126,12 +128,69 @@ test('a device that must be approved first keeps its key and asks again with the
 test('no try starts after the time is up, however late the program wakes', async t => {
   t.mock.timers.enable({ apis: ['Date'], now: 1_000_000 });
   let tries = 0;
+  const told = [];
   const connect = async () => {
     tries += 1;
     t.mock.timers.setTime(1_000_000 + 5_000);
     throw Object.assign(new Error('Gateway refused'), { details: { code: 'PAIRING_REQUIRED' } });
   };
   const code = Buffer.from(JSON.stringify({ bootstrapToken: 'synthetic-one-time-code-000' })).toString('base64url');
-  await assert.rejects(pair(code, join(tmpdir(), 'never-written.json'), { connect, everyMs: 1, waitMs: 1_000 }), /Not approved in time/);
+  await assert.rejects(pair(code, join(tmpdir(), 'never-written.json'), { connect, tell: text => told.push(text), everyMs: 1, waitMs: 1_000 }), /Not approved in time/);
   assert.equal(tries, 1);
+  assert.equal(told.length, 1);
+  assert.match(told[0], /^If device [0-9a-f]{64} is approved later, remove it$/);
+});
+
+test('a late approval after the deadline is closed and refused, and missing scopes fail cleanly', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'openclaw-late-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  t.mock.timers.enable({ apis: ['Date'], now: 2_000_000 });
+  const file = join(root, 'device.json');
+  const code = Buffer.from(JSON.stringify({ bootstrapToken: 'synthetic-one-time-code-000' })).toString('base64url');
+  let stopped = 0;
+  let tries = 0;
+  const told = [];
+  const lateConnect = async () => {
+    tries += 1;
+    t.mock.timers.setTime(2_000_000 + 2_000);
+    return {
+      hello: { type: 'hello-ok', auth: { role: 'operator', deviceToken: 'late-token', scopes: ['operator.read', 'operator.write'] } },
+      async stop() { stopped += 1; },
+    };
+  };
+  await assert.rejects(pair(code, file, { connect: lateConnect, tell: text => told.push(text), waitMs: 1_000 }), /Not approved in time/);
+  assert.deepEqual([tries, stopped, existsSync(file)], [1, 1, false]);
+  assert.equal(told.length, 1);
+  assert.match(told[0], /^If device [0-9a-f]{64} is approved later, remove it$/);
+
+  t.mock.timers.setTime(2_000_000);
+  stopped = 0;
+  const noScopes = async () => ({
+    hello: { type: 'hello-ok', auth: { role: 'operator', deviceToken: 'tok' } },
+    async stop() { stopped += 1; },
+  });
+  await assert.rejects(pair(code, file, { connect: noScopes, waitMs: 1_000 }), /^Error: Not paired$/);
+  assert.deepEqual([stopped, existsSync(file)], [1, false]);
+
+  // A first-attempt timeout before the overall deadline fails as Gateway timeout; one at the deadline is Not approved in time.
+  let earlyTries = 0;
+  await assert.rejects(pair(code, file, {
+    connect: async () => { earlyTries += 1; throw new Error('Gateway timeout'); },
+    waitMs: 60_000,
+  }), /^Error: Gateway timeout$/);
+  assert.equal(earlyTries, 1);
+  const expiredTold = [];
+  await assert.rejects(pair(code, file, {
+    connect: async () => { t.mock.timers.setTime(2_000_000 + 1_000); throw new Error('Gateway timeout'); },
+    tell: text => expiredTold.push(text),
+    waitMs: 1_000,
+  }), /^Error: Not approved in time$/);
+  assert.equal(expiredTold.length, 1);
+  assert.match(expiredTold[0], /^If device [0-9a-f]{64} is approved later, remove it$/);
+
+  const cli = fileURLToPath(new URL('./openclaw-pair.mjs', import.meta.url));
+  for (const input of ['not-valid-secret-code-12345', 'a'.repeat(9000)]) {
+    const run = spawnSync(process.execPath, [cli, file], { input, encoding: 'utf8', timeout: 5_000 });
+    assert.deepEqual([run.status, run.stdout, run.stderr], [1, 'Not paired: Invalid code\n', '']);
+  }
 });

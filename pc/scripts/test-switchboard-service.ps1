@@ -737,10 +737,9 @@ try {
     Assert-True (!(Test-Path -LiteralPath $device)) 'a wrong code keeps nothing'
     $code=[Convert]::ToBase64String([Text.Encoding]::ASCII.GetBytes('{"bootstrapToken":"synthetic-one-time-code-000"}')).TrimEnd('=')
     $paired=Invoke-Service Pair -Typed $code
-    Assert-True ($paired -match 'Waiting for approval of device [0-9a-f]{64}') 'it waited for the approval with the same device'
 } finally { Stop-Process -Id $gateway.Id -Force }
 $id=([IO.File]::ReadAllText($device) | ConvertFrom-Json).id
-Assert-True ($id -cmatch '\A[0-9a-f]{64}\z' -and $paired -match $id -and $paired -notmatch 'own-token|synthetic-one') 'paired, and only its name was shown'
+Assert-True ($id -cmatch '\A[0-9a-f]{64}\z' -and $paired -match "Waiting for approval of device $id" -and $paired -match "OpenClaw is paired for this account\. Device: $id" -and $paired -notmatch 'own-token|synthetic-one') 'waited and paired with the same device, and only its name was shown'
 $acl=Get-Acl -LiteralPath $device
 $who=@($acl.GetAccessRules($true,$true,[Security.Principal.SecurityIdentifier]) | ForEach-Object { $_.IdentityReference.Value } | Sort-Object -Unique)
 Assert-True ($acl.GetOwner([Security.Principal.SecurityIdentifier]).Value -eq 'S-1-5-32-544' -and !@($who | Where-Object { $_ -notin 'S-1-5-18','S-1-5-32-544',$account }).Count) "only this account and Windows' administrators can open its login"
