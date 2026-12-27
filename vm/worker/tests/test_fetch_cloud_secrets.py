@@ -145,6 +145,33 @@ class FetchCloudSecretsTests(unittest.TestCase):
                 self.assertEqual(len(self.alerts), 1)
                 self.assertIn("alpha.key", self.alerts[0])
 
+    def test_reuses_fresh_cached_secret_when_notify_env_missing_or_unreadable(self):
+        self.map_file.write_text("alpha.key op://vault/item/field\n")
+        cases = [
+            ("missing", str(self.root / "missing-notify.env")),
+            ("directory", str(self.root)),
+        ]
+        if os.geteuid() != 0:
+            unreadable = self.root / "unreadable-notify.env"
+            unreadable.write_text("PAPERCLIP_NOTIFY_TELEGRAM_TOKEN=made-up-token\nPAPERCLIP_NOTIFY_TELEGRAM_CHAT=42\n")
+            unreadable.chmod(0o000)
+            self.addCleanup(lambda: unreadable.chmod(0o600))
+            cases.append(("unreadable", str(unreadable)))
+        for label, notify_path in cases:
+            with self.subTest(label=label):
+                self.alerts.clear()
+                cached, before_mtime = self.write_cached(age_sec=120)
+                res = self.run_fetch(
+                    OP_EXIT="1",
+                    OP_STDERR="HTTP 429 Too Many Requests: rate limit",
+                    CLOUD_SECRETS_NOTIFY_ENV=notify_path,
+                )
+                self.assertEqual(res.returncode, 0, res.stderr)
+                self.assertEqual(cached.read_text(), "cached-secret")
+                self.assertAlmostEqual(cached.stat().st_mtime, before_mtime, delta=0.01)
+                self.assertIn("WARNING: reusing cached alpha.key", res.stderr)
+                self.assertEqual(len(self.alerts), 0)
+
     def test_refuses_stale_bad_mode_or_symlink_cache_even_on_429(self):
         self.map_file.write_text("alpha.key op://vault/item/field\n")
         cached, _ = self.write_cached(age_sec=7200)

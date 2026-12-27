@@ -1161,3 +1161,92 @@ test("missing worker token exits 78 before boot() creates runsDir or logs Booted
     assert.equal(existsSync(missingRuns), false);
   } finally { sb.done(); }
 });
+
+test("buildSanitizedChildEnv and remote_run preserve operational env vars while stripping secrets", async () => {
+  const sb = sandbox();
+  try {
+    const out = join(sb.root, "ops-env.json");
+    const opsEnv = {
+      PATH: process.env.PATH,
+      HOME: "/var/lib/paperclip-worker",
+      TMPDIR: "/tmp",
+      LANG: "C.UTF-8",
+      LC_ALL: "C.UTF-8",
+      TZ: "Australia/Perth",
+      USER: "paperclip-worker",
+      LOGNAME: "paperclip-worker",
+      NODE_OPTIONS: "--max-old-space-size=512",
+      PYTHONPATH: "/opt/paperclip/py",
+      PYTHONUTF8: "1",
+      SSL_CERT_FILE: "/etc/ssl/certs/ca-certificates.crt",
+      REQUESTS_CA_BUNDLE: "/etc/ssl/certs/ca-certificates.crt",
+      HTTP_PROXY: "http://proxy.internal:8080",
+      HTTPS_PROXY: "http://proxy.internal:8080",
+      NO_PROXY: "127.0.0.1,localhost",
+      GH_HOST: "github.com",
+      GIT_AUTHOR_NAME: "paperclip-worker",
+      XDG_CONFIG_HOME: "/var/lib/paperclip-worker/.config",
+      CLOUDFLARE_ACCOUNT_ID: "cf-acct-example",
+      COMPOSIO_BASE_URL: "https://backend.composio.dev",
+      HERMES_CLOUD_SSH_HOST: "hermes-cloud.example.ts.net",
+      HERMES_CLOUD_SSH_USER: "hermes",
+      OPENCLAW_UPSTREAM_HOST: "openclaw.example.ts.net",
+      PAPERCLIP_DISABLE_LOCAL_CODING_ROUTE: "1",
+      PAPERCLIP_BRIDGE_TELEMETRY_LOG: "/var/log/paperclip-worker/bridge-telemetry.jsonl",
+      PAPERCLIP_OPENCLAW_KEEP_GOING: "2",
+    };
+    const keys = [
+      ...Object.keys(opsEnv),
+      "PAPERCLIP_WAKE_COMMENT_ID",
+      "PAPERCLIP_APPROVAL_STEP",
+      "PAPERCLIP_WORKER_TOKEN",
+      "PAPERCLIP_WORKER_TOKEN_FILE",
+      "EDGE_HUB_CHECKIN_KEY",
+      "EDGE_HUB_CHECKIN_KEY_FILE",
+      "OP_SERVICE_ACCOUNT_TOKEN",
+    ];
+    writeAdapter(sb.adapters, "run-hermes-cloud.mjs", `
+      import { writeFileSync } from "node:fs";
+      const keys = ${JSON.stringify(keys)};
+      writeFileSync(${JSON.stringify(out)}, JSON.stringify(Object.fromEntries(keys.filter(k => k in process.env).map(k => [k, process.env[k]]))));
+      console.log("ok");
+    `);
+    const side = fakeSidecar();
+    const worker = makeWorker(sb, {
+      fetchFn: side.fetchFn,
+      baseEnv: {
+        ...opsEnv,
+        PAPERCLIP_WORKER_TOKEN: SECRET_TOKEN,
+        PAPERCLIP_WORKER_TOKEN_FILE: "/run/paperclip-secrets/cloud-worker.key",
+        EDGE_HUB_CHECKIN_KEY: "hub-secret-key",
+        EDGE_HUB_CHECKIN_KEY_FILE: "/run/paperclip-secrets/edge-hub-checkin.key",
+        OP_SERVICE_ACCOUNT_TOKEN: "op-secret-token",
+      },
+    });
+    const r = await worker.executeLease(remoteLease({
+      runEnv: {
+        PAPERCLIP_RUN_ID: "run-ops",
+        PAPERCLIP_API_KEY: "tok-ops",
+        PAPERCLIP_TASK_ID: "task-ops",
+        PAPERCLIP_WAKE_COMMENT_ID: "comment-42",
+        PAPERCLIP_APPROVAL_STEP: "step-1",
+      },
+    }));
+    assert.equal(r.status, "completed");
+    const env = JSON.parse(readFileSync(out, "utf8"));
+    for (const [k, v] of Object.entries(opsEnv)) {
+      assert.equal(env[k], v, `${k} must be preserved`);
+    }
+    assert.equal(env.PAPERCLIP_WAKE_COMMENT_ID, "comment-42");
+    assert.equal(env.PAPERCLIP_APPROVAL_STEP, "step-1");
+    for (const secretKey of [
+      "PAPERCLIP_WORKER_TOKEN",
+      "PAPERCLIP_WORKER_TOKEN_FILE",
+      "EDGE_HUB_CHECKIN_KEY",
+      "EDGE_HUB_CHECKIN_KEY_FILE",
+      "OP_SERVICE_ACCOUNT_TOKEN",
+    ]) {
+      assert.equal(secretKey in env, false, `${secretKey} must stay stripped`);
+    }
+  } finally { sb.done(); }
+});

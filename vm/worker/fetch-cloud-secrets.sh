@@ -26,12 +26,15 @@ install -d -m 0750 -o root -g "$GROUP" "$DEST"
 OP_SERVICE_ACCOUNT_TOKEN="$(cat "$OP_TOKEN_FILE")"
 export OP_SERVICE_ACCOUNT_TOKEN
 
-setting() { sed -n "s/^[[:space:]]*$1=//p" "$NOTIFY_ENV" 2>/dev/null | tail -1 | tr -d "\"'\r"; }
+setting() {
+  [ -f "$NOTIFY_ENV" ] && [ -r "$NOTIFY_ENV" ] || return 0
+  sed -n "s/^[[:space:]]*$1=//p" "$NOTIFY_ENV" 2>/dev/null | tail -1 | tr -d "\"'\r" || true
+}
 
 alert_cache_reuse() {
   local summary="$1" token chat text
-  token="$(setting PAPERCLIP_NOTIFY_TELEGRAM_TOKEN)"
-  chat="$(setting PAPERCLIP_NOTIFY_TELEGRAM_CHAT)"
+  token="$(setting PAPERCLIP_NOTIFY_TELEGRAM_TOKEN || true)"
+  chat="$(setting PAPERCLIP_NOTIFY_TELEGRAM_CHAT || true)"
   [ -n "$token" ] && [ -n "$chat" ] || return 0
   text="⚠️ Cloud worker secret fetch reused cached tmpfs secret(s) after a transient 1Password error: $summary (max age ${MAX_CACHE_AGE_SEC}s)."
   printf 'url = "%s/bot%s/sendMessage"\n' "$NOTIFY_API" "$token" |
