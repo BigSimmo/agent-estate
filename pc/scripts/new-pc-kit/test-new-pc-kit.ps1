@@ -31,7 +31,7 @@ try {
   @{
     schema = 'new-pc-kit/v1'
     signIns = @('1Password Desktop')
-    wingetPackages = @(@{ id = 'NonExistent.SyntheticPkg'; purpose = 'test' })
+    wingetPackages = @(@{ id = 'NonExistent.SyntheticPkg'; version = '1.2.3'; purpose = 'test' })
     repositories = @(@{ name = 'syn-repo'; remote = 'https://example.invalid/repo.git'; branch = 'main'; target = (Join-Path $tmp 'syn-repo') })
     configDirectories = @(@{ name = 'syn-cfg'; target = (Join-Path $tmp 'syn-cfg'); source = 'bundle' })
     scheduledTaskGroups = @(@{ group = 'syn'; tasks = @('NonExistent_Synthetic_Task'); source = 'xml' })
@@ -39,6 +39,7 @@ try {
 
   $out1 = powershell -NoProfile -ExecutionPolicy Bypass -File $script -ManifestPath $synManifest -SkipSystemProbe -Json | Out-String | ConvertFrom-Json
   if ($out1.mode -ne 'dry-run') { throw "Expected dry-run mode, got $($out1.mode)" }
+  if (-not ($out1.steps | Where-Object { $_.action -like '*NonExistent.SyntheticPkg --exact --version 1.2.3' })) { throw 'Pinned version missing from the dry-run step' }
   if ($out1.pendingOwner -ne 1) { throw "Expected 1 pendingOwner, got $($out1.pendingOwner)" }
   if ($out1.failed -ne 0) { throw "Expected 0 failed, got $($out1.failed)" }
   if (Test-Path -LiteralPath (Join-Path $tmp 'syn-repo')) { throw 'Dry-run created syn-repo!' }
@@ -119,6 +120,37 @@ try {
   $stubRaw = powershell -NoProfile -ExecutionPolicy Bypass -Command "function winget { if (`$args[0] -eq 'list') { `$global:LASTEXITCODE = 0; 'Name Id' } else { `$global:LASTEXITCODE = 0x8A15002B } }; & '$script' -ManifestPath '$stubManifest' -Apply -AllowExistingPc -Json" | Out-String
   $stubStep = @(($stubRaw | ConvertFrom-Json).steps | Where-Object { $_.stage -eq 'winget' })[0]
   if ($stubStep.status -ne 'ok' -or $stubStep.action -ne 'already-installed') { throw "Already-installed exit code test failed: $stubRaw" }
+
+  # Pinned version: a different installed version must NOT skip, while the exact pinned version skips.
+  $pinManifest = Join-Path $tmp 'pin-manifest.json'
+  @{
+    schema = 'new-pc-kit/v1'
+    signIns = @()
+    wingetPackages = @(@{ id = 'Synthetic.Pinned'; version = '1.2.3'; purpose = 'test' })
+    repositories = @()
+    configDirectories = @()
+    scheduledTaskGroups = @()
+  } | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $pinManifest -Encoding UTF8
+  $wrongVerRaw = powershell -NoProfile -ExecutionPolicy Bypass -Command "function winget { `$global:LASTEXITCODE = 0; 'Name Id Version Available Source', 'Pinned Synthetic.Pinned 1.2.0 1.2.3 winget' }; & '$script' -ManifestPath '$pinManifest' -Json" | Out-String
+  $wrongVerStep = @(($wrongVerRaw | ConvertFrom-Json).steps | Where-Object { $_.stage -eq 'winget' })[0]
+  if ($wrongVerStep.status -ne 'planned' -or $wrongVerStep.action -notlike '*--version 1.2.3') { throw "Wrong installed version falsely skipped: $wrongVerRaw" }
+  $exactVerRaw = powershell -NoProfile -ExecutionPolicy Bypass -Command "function winget { `$global:LASTEXITCODE = 0; 'Name Id Version Source', 'Pinned Synthetic.Pinned 1.2.3 winget' }; & '$script' -ManifestPath '$pinManifest' -Json" | Out-String
+  $exactVerStep = @(($exactVerRaw | ConvertFrom-Json).steps | Where-Object { $_.stage -eq 'winget' })[0]
+  if ($exactVerStep.status -ne 'ok' -or $exactVerStep.action -ne 'skip-already-installed') { throw "Exact pinned version was not skipped: $exactVerRaw" }
+
+  # Pinned version with a "nothing newer" exit code: a newer installed version fails (even when the pin is listed as Available
+  # or is only part of the installed version), the pinned one passes.
+  foreach ($case in @(
+    @{ row = 'Pinned Synthetic.Pinned 1.3.0 winget'; status = 'failed' },
+    @{ row = 'Pinned Synthetic.Pinned 1.3.0 1.2.3 winget'; status = 'failed' },
+    @{ row = 'Pinned Synthetic.Pinned 1.2.3.1 winget'; status = 'failed' },
+    @{ row = 'Pinned Synthetic.Pinned 1.2.3 winget'; status = 'ok' }
+  )) {
+    $newerRaw = powershell -NoProfile -ExecutionPolicy Bypass -Command "function winget { if (`$args[0] -eq 'install') { `$global:LASTEXITCODE = 0x8A15002B } else { `$global:LASTEXITCODE = 0; 'Name Id Version Available Source'; if (`$args -contains '--id') { '$($case.row)' } } }; & '$script' -ManifestPath '$pinManifest' -Apply -AllowExistingPc -Json" | Out-String
+    $newerStep = @(($newerRaw | ConvertFrom-Json).steps | Where-Object { $_.stage -eq 'winget' })[0]
+    if ($newerStep.status -ne $case.status) { throw "Pinned re-check wrong for [$($case.row)]: $newerRaw" }
+    if ($case.status -eq 'failed' -and $newerStep.action -notlike 'another version is installed; uninstall it first*') { throw "Pinned re-check message wrong: $newerRaw" }
+  }
 
   # Verify Resolve-GitExecutable fallback when git is missing from PATH (ProgramFiles\Git\cmd\git.exe).
   $pfCheck = Join-Path $fakePf 'Git\cmd\git.exe'
