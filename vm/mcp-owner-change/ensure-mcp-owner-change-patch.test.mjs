@@ -322,7 +322,7 @@ function liveApi(state) {
     }
     if (method === "PUT" && url.startsWith(`${issuePath}/documents/`)) {
       if (state.failReceipt) {
-        state.failReceipt = false;
+        if (!state.keepReceiptDown) state.failReceipt = false;
         const error = new Error("receipt store failed");
         error.status = 500;
         throw error;
@@ -350,6 +350,7 @@ async function liveHarness(t, { comments, issue } = {}) {
     wakes: [],
     failPatch: false,
     failReceipt: false,
+    keepReceiptDown: false,
   };
   Object.assign(caps.ownerChangeSettings, {
     board: null,
@@ -410,7 +411,8 @@ test("live path persists the review decision, audit comment and receipt", async 
   const patch = state.calls.find((call) => call.method === "PATCH");
   assert.equal(patch.body.status, "done");
   assert.match(patch.body.comment, /approved_by=josh executed_by=codex/);
-  assert.match(patch.body.comment, /REVIEW: APPROVE d6fcf633b209c11503efea2d3c3081c612410e54/);
+  assert.match(patch.body.comment, /Accepted completed review evidence for head d6fcf633b209c11503efea2d3c3081c612410e54/);
+  assert.doesNotMatch(patch.body.comment, /REVIEW: APPROVE/);
   assert.equal(patch.body.expectedExecutionStageId, "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb");
   assert.equal(state.issue.executionState.lastDecisionOutcome, "approved");
   assert.equal(state.comments.some((comment) => comment.body.includes("executed_by=codex")), true);
@@ -484,4 +486,66 @@ test("the live result uses the version Paperclip stored", async (t) => {
   assert.equal(result.issue.updatedAt, "2026-12-27T15:00:01.000Z");
   assert.equal(result.audit.after.version, "2026-12-27T15:00:01.000Z");
   assert.equal(result.issue.executionState.lastDecisionOutcome, "approved");
+});
+
+test("recovery refuses a retry whose change or version differs from the committed audit", async (t) => {
+  const { state, execute, principal, api, createPublicMcpExecutor } = await liveHarness(t);
+  const input = closeInput(state, "bbbbbbb1-bbbb-4bbb-8bbb-bbbbbbbbbbb1");
+  state.failReceipt = true;
+  state.keepReceiptDown = true;
+  await execute("paperclip_apply_verified_owner_change", input);
+  assert.equal(state.issue.status, "done");
+  const restarted = createPublicMcpExecutor(new Map(), principal, api);
+  await assert.rejects(
+    restarted("paperclip_apply_verified_owner_change", {
+      ...input,
+      change: { status: "done", acceptCompletedReview: true, title: "Different title" },
+    }),
+    /idempotency-conflict/,
+  );
+  assert.equal(state.documents.size, 0);
+  assert.equal(state.patches, 1);
+});
+
+test("recovery returns the committed snapshot after a later issue change", async (t) => {
+  const { state, execute, principal, api, createPublicMcpExecutor } = await liveHarness(t);
+  const input = closeInput(state, "bbbbbbb2-bbbb-4bbb-8bbb-bbbbbbbbbbb2");
+  state.failReceipt = true;
+  state.keepReceiptDown = true;
+  const first = await execute("paperclip_apply_verified_owner_change", input);
+  assert.equal(first.issue.status, "done");
+  state.issue.status = "todo";
+  state.issue.title = "Reopened after the close";
+  state.issue.updatedAt = "2026-12-27T17:00:00.000Z";
+  const restarted = createPublicMcpExecutor(new Map(), principal, api);
+  const replay = await restarted("paperclip_apply_verified_owner_change", input);
+  assert.equal(replay.issue.status, "done");
+  assert.notEqual(replay.issue.title, "Reopened after the close");
+  assert.notEqual(replay.issue.updatedAt, "2026-12-27T17:00:00.000Z");
+  assert.equal(state.patches, 1);
+});
+
+test("an agent connection with no supported channel cannot submit an owner approval", async (t) => {
+  const { state, createPublicMcpExecutor, api } = await liveHarness(t);
+  const unnamed = createPublicMcpExecutor(new Map(), { actor: { type: "agent" }, grant: { id: "conn-unnamed" } }, api);
+  await assert.rejects(
+    unnamed("paperclip_apply_verified_owner_change", closeInput(state, "bbbbbbb3-bbbb-4bbb-8bbb-bbbbbbbbbbb3")),
+    /not authorised/,
+  );
+  assert.equal(state.patches, 0);
+});
+
+test("an owner-change audit comment is not treated as independent review evidence", async (t) => {
+  const { state, execute } = await liveHarness(t, {
+    comments: [{
+      id: "c-audit",
+      body: "[verified-owner-change] approved_by=josh executed_by=codex\nAccepted completed review evidence REVIEW: APPROVE d6fcf633b209c11503efea2d3c3081c612410e54",
+    }],
+  });
+  await assert.rejects(
+    execute("paperclip_apply_verified_owner_change", closeInput(state, "bbbbbbb4-bbbb-4bbb-8bbb-bbbbbbbbbbb4")),
+    /missing-review-evidence/,
+  );
+  assert.equal(state.issue.status, "blocked");
+  assert.equal(state.patches, 0);
 });

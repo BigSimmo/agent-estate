@@ -84,7 +84,7 @@ export function admitOwnerChangeCaller(principal, executor) {
   if (!SUPPORTED_EXECUTORS.includes(executor)) return false;
   if (principal?.actor?.type !== "agent") return true;
   const channel = callerChannel(principal);
-  return channel == null || channel === executor;
+  return channel != null && channel === executor;
 }
 
 function evidenceFromText(text, source) {
@@ -105,6 +105,7 @@ export function reviewEvidenceFromLive({ issue, comments, documents }) {
     return issue.reviewEvidence;
   }
   for (const comment of comments) {
+    if (typeof comment?.body === "string" && comment.body.includes("[verified-owner-change]")) continue;
     const found = evidenceFromText(comment?.body, `comment:${comment?.id ?? "unknown"}`);
     if (found) return found;
   }
@@ -115,12 +116,26 @@ export function reviewEvidenceFromLive({ issue, comments, documents }) {
   return null;
 }
 
-function auditComment(result, requestIdValue) {
+function auditComment(result, args) {
   const audit = result.audit;
   return [
-    `[verified-owner-change] approved_by=${audit.approvedBy} executed_by=${audit.executedBy} record=${audit.recordId} action=${audit.action} outcome=${audit.outcome} request=${requestIdValue}`,
-    audit.reviewEvidence?.head ? `Accepted completed review evidence REVIEW: APPROVE ${audit.reviewEvidence.head}` : null,
+    `[verified-owner-change] approved_by=${audit.approvedBy} executed_by=${audit.executedBy} record=${audit.recordId} action=${audit.action} outcome=${audit.outcome} request=${args.requestId}`,
+    `binding=${stable(receiptArgs(args))}`,
+    `snapshot=${JSON.stringify(result)}`,
+    audit.reviewEvidence?.head ? `Accepted completed review evidence for head ${audit.reviewEvidence.head}` : null,
   ].filter(Boolean).join("\n");
+}
+
+function parseAuditComment(body) {
+  if (typeof body !== "string" || !body.includes("[verified-owner-change]")) return null;
+  const bindingLine = /^binding=(.*)$/m.exec(body);
+  const snapshotLine = /^snapshot=(.*)$/m.exec(body);
+  if (!bindingLine || !snapshotLine) return null;
+  try {
+    return { binding: JSON.parse(bindingLine[1]), snapshot: JSON.parse(snapshotLine[1]) };
+  } catch {
+    return null;
+  }
 }
 
 async function readReceipt(principal, args, api) {
@@ -147,50 +162,6 @@ async function writeReceipt(principal, args, api, result) {
     baseRevisionId: null,
     body: JSON.stringify({ args: receiptArgs(args), result }),
   });
-}
-
-function auditMatches(body, args) {
-  return typeof body === "string"
-    && body.includes(`request=${args.requestId}`)
-    && body.includes(`executed_by=${args.executor}`)
-    && body.includes(`record=${args.record?.id ?? ""}`)
-    && body.includes(`action=${args.action}`);
-}
-
-function resultFromPersistedIssue(args, issue) {
-  return {
-    ok: true,
-    requestId: args.requestId,
-    issue: {
-      id: issue.id,
-      identifier: issue.identifier,
-      status: issue.status,
-      title: issue.title,
-      description: issue.description,
-      updatedAt: issue.updatedAt,
-      executionState: issue.executionState ?? null,
-      failedRuns: issue.failedRuns ?? [],
-    },
-    audit: {
-      approvedBy: "josh",
-      executedBy: args.executor,
-      agentIdentity: args.executor,
-      recordId: args.record?.id ?? null,
-      issue: issue.identifier,
-      action: args.action,
-      change: args.change,
-      after: {
-        status: issue.status,
-        title: issue.title,
-        description: issue.description,
-        version: issue.updatedAt,
-      },
-      outcome: "applied",
-      reviewEvidence: issue.reviewEvidence ?? null,
-      failedRunsPreserved: true,
-      wokeFailedRun: false,
-    },
-  };
 }
 
 function withPersistedIssue(result, issue) {
@@ -227,13 +198,29 @@ async function recoverCommittedChange(principal, args, api) {
   } catch {
     return null;
   }
-  if (!comments.some((comment) => auditMatches(comment?.body, args))) return null;
-  const issue = await loadLiveIssue(principal, args, api);
-  const result = resultFromPersistedIssue(args, issue);
+  const parsed = comments.map((comment) => parseAuditComment(comment?.body)).find((entry) => entry?.snapshot?.requestId === args.requestId);
+  if (!parsed?.snapshot) return null;
+  if (stable(parsed.binding) !== stable(receiptArgs(args))) {
+    refuse("idempotency-conflict: This request id was already used with different arguments.");
+  }
+  let result = parsed.snapshot;
+  try {
+    const current = await api(principal, "GET", `/issues/${encodeURIComponent(args.taskId)}`);
+    if (
+      current
+      && current.title === result.issue?.title
+      && current.status === result.issue?.status
+      && current.description === result.issue?.description
+    ) {
+      result = withPersistedIssue(result, current);
+    }
+  } catch {
+    // Keep the committed snapshot if the issue cannot be read back.
+  }
   try {
     await writeReceipt(principal, args, api, result);
   } catch {
-    // The committed audit comment is enough to recover; a later retry can store the receipt.
+    // The committed audit snapshot is enough to recover; a later retry can store the receipt.
   }
   return result;
 }
@@ -306,7 +293,7 @@ async function boardFromApi(principal, args, api) {
 
 async function persistLiveChange(principal, args, api, result, before) {
   if (ownerChangeSettings.board) return;
-  const comment = auditComment(result, args.requestId);
+  const comment = auditComment(result, args);
   const patch = {
     title: result.issue.title,
     description: result.issue.description,
@@ -346,7 +333,7 @@ export const ownerChangeMcpCapabilities = [
       record: z.record(z.unknown()),
     }).strict(),
     write: true,
-    admitted: (principal) => principal?.actor?.type !== "agent" || callerChannel(principal) == null || SUPPORTED_EXECUTORS.includes(callerChannel(principal)),
+    admitted: (principal) => principal?.actor?.type !== "agent" || Boolean(callerChannel(principal)),
     run: async (principal, args, api) => {
       if (!admitOwnerChangeCaller(principal, args.executor)) {
         refuse("This executor is not authorised to apply an owner approval.");
