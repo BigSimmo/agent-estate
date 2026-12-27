@@ -4,7 +4,7 @@ From the repository root run `node --test vm/switchboard/*.test.mjs`, `python -B
 
 ## 9-agent PC host roster (fail-closed wake policy)
 
-`vm/switchboard/agents.mjs` defines the canonical 9-agent IDs (`antigravity`, `claude-cli`, `codex`, `dot`, `grok-bot`, `hermes-cloud`, `hermes-local`, `openclaw-cloud`, `openclaw-local`) matching `BigSimmo/mcp-servers` `servers/switchboard/trust.mjs` and `BigSimmo/edge-platform` `src/switchboardStops.ts`. Reader role indices `0..9` preserve `0=pc`, `1=hermes-local`, and `2=openclaw-cloud`.
+`vm/switchboard/agents.mjs` defines the canonical 9-agent IDs (`antigravity`, `claude-cli`, `codex`, `dot`, `grok-bot`, `hermes-cloud`, `hermes-local`, `openclaw-cloud`, `openclaw-local`). `BigSimmo/mcp-servers` `servers/switchboard/trust.mjs` and `BigSimmo/edge-platform` `src/switchboardStops.ts` carry 10 principals: those 9 `AGENT_IDS` plus `paperclip`, a server-only task-board role with no PC wake slot or `READER_ROLES` entry. Reader role indices `0..9` preserve `0=pc`, `1=hermes-local`, and `2=openclaw-cloud`.
 
 Only agents with a verified, isolated, tool-free, stateless wake recipe are allowed to launch from `createRecipes()`:
 
@@ -30,7 +30,7 @@ The one-shot trial client is inert by default. Each authenticated reader supplie
 
 ## Server line for the cloud agents
 
-Josh, 26 Dec 2026: Hermes Cloud and OpenClaw Cloud must answer without the PC. `cloud-line.mjs` is a second answering line on the always-on server, with its own exchange key. It answers for `hermes-cloud`, `openclaw-cloud` and `openclaw-local` only, one at a time for each real agent. The PC stays their backup. The patient filter, answer rules, 90-second limit and load limits are the PC's own code (`host.mjs`, `createPressure`).
+Josh, 26 Dec 2026: Hermes Cloud and OpenClaw Cloud must answer without the PC. `cloud-line.mjs` is a second answering line on the always-on server, with its own exchange key. It answers for `hermes-cloud`, `openclaw-cloud`, `openclaw-local` and `paperclip` only (`CLOUD_AGENTS`), one at a time for each real agent or board. The PC stays the backup for the cloud agents. The patient filter, answer rules, 90-second limit and load limits are the PC's own code (`host.mjs`, `createPressure`).
 
 - **Hermes Cloud:** `cloud-hermes.mjs` sends the same reviewed Python over the SSH login that the Paperclip worker already uses.
 - **OpenClaw:** `cloud-openclaw.mjs` signs in to the hosting page with the worker's existing token, then uses its own paired device, which may read and send only. A run whose end is unknown is recorded on disk, and nothing new starts until the gateway says it has ended.

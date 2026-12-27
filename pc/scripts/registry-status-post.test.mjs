@@ -59,6 +59,44 @@ describe('payload', () => {
   test('summariseItems counts fail before warn', () => {
     assert.deepEqual(summariseItems(sampleView().items, '2026-12-20'), { ok: 1, warn: 2, fail: 1 });
   });
+
+  test('passes through valid optional renewOn counts including 0', () => {
+    const view = sampleView({
+      counts: { ...sampleView().counts, renewOverdue: 0, renewDue14: 14, renewDue30: 30 },
+    });
+    const body = buildPayload(view, { repoCommit: 'a'.repeat(40) });
+    assert.equal(assertHubContract(body), true);
+    assert.deepEqual(body.counts, view.counts);
+  });
+
+  test('omits absent or undefined optional renewOn counts', () => {
+    const absent = buildPayload(sampleView(), { repoCommit: 'a'.repeat(40) });
+    assert.equal(assertHubContract(absent), true);
+    for (const k of ['renewOverdue', 'renewDue14', 'renewDue30']) {
+      assert.equal(Object.hasOwn(absent.counts, k), false, `absent ${k}`);
+    }
+
+    const withUndefined = sampleView({
+      counts: { ...sampleView().counts, renewOverdue: undefined, renewDue14: undefined, renewDue30: undefined },
+    });
+    const body = buildPayload(withUndefined, { repoCommit: 'a'.repeat(40) });
+    assert.equal(assertHubContract(withUndefined), true);
+    assert.equal(assertHubContract(body), true);
+    for (const k of ['renewOverdue', 'renewDue14', 'renewDue30']) {
+      assert.equal(Object.hasOwn(body.counts, k), false, `undefined ${k}`);
+    }
+  });
+
+  test('rejects invalid optional renewOn counts in both buildPayload and assertHubContract', () => {
+    const badValues = [-1, 1.5, '3', null, Number.NaN];
+    for (const k of ['renewOverdue', 'renewDue14', 'renewDue30']) {
+      for (const bad of badValues) {
+        const view = sampleView({ counts: { ...sampleView().counts, [k]: bad } });
+        assert.throws(() => buildPayload(view, { repoCommit: 'a'.repeat(40) }), new RegExp(`invalid_counts_${k}`), `buildPayload ${k}=${String(bad)}`);
+        assert.throws(() => assertHubContract(view), new RegExp(`invalid_counts_${k}`), `assertHubContract ${k}=${String(bad)}`);
+      }
+    }
+  });
 });
 
 describe('token lookup', () => {
