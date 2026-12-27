@@ -27,8 +27,9 @@ function recover(f) {
   assert.deepEqual([f.tick(20), f.tick(20), f.tick(20)], [true, true, false]);
 }
 
-test("default one slot, explicit whole-number cap only", () => {
-  for (const raw of ["", "bad", "0", "-1", "1.5"]) assert.equal(localWorkerSlots(raw), 1);
+test("default four slots, range 1 to 8", () => {
+  for (const raw of ["", "bad", "0"]) assert.equal(localWorkerSlots(raw), 4);
+  for (const raw of ["1", "-1", "1.5"]) assert.equal(localWorkerSlots(raw), 1);
   assert.equal(localWorkerSlots("3"), 3);
   assert.equal(localWorkerSlots("30"), 8);
 });
@@ -56,8 +57,40 @@ test("shared reads, immediate memory pressure and recovery after sleep", () => {
   f.advance(60_001);
   assert.equal(f.check.limited(),true); // not even a fresh sampler call required
   assert.equal(f.tick(15),true);
+  assert.match(f.messages.at(-1), /stale sample/);
+  recover(f);
+});
+test("clock going backwards closes the gate until fresh recovery", () => {
+  const f = fixture();
+  recover(f);
+  f.advance(-1000);
+  assert.equal(f.check.limited(),true);
+  assert.equal(f.tick(20,4,-1000),true);
   assert.match(f.messages[0], /stale sample/);
   recover(f);
+});
+test("pressure hold logs once on close, about every 10 minutes while closed, once on open", () => {
+  const f = fixture();
+  recover(f);
+  assert.equal(f.messages.length,0); // an idle start is not a pressure hold
+  for (let i=0;i<120;i++) f.tick(95);
+  assert.equal(f.messages.length,1);
+  assert.match(f.messages[0], /under pressure \(CPU 95% busy\)/);
+  f.tick(20,1.5);
+  assert.equal(f.messages.length,2);
+  assert.match(f.messages[1], /under pressure \(memory 1\.5 GiB free\)/);
+  recover(f);
+  for (let i=0;i<10;i++) f.tick(20);
+  assert.equal(f.messages.length,3);
+  assert.match(f.messages[2], /pressure cleared/);
+});
+test("a hold that never reached the hot limit and a lasting read failure are logged too", () => {
+  const f = fixture();
+  f.tick(80,3);
+  assert.match(f.messages[0], /CPU 80% busy, memory 3\.0 GiB free/);
+  for (let i=0;i<121;i++) f.tick(0,-1);
+  assert.equal(f.messages.length,3);
+  assert.match(f.messages[2], /read failed/);
 });
 test("read failure never reopens admission on elapsed wall time", () => {
   const f = fixture();
@@ -79,7 +112,7 @@ test("core change or bad CPU delta reset recovery", () => {
   for(let i=0;i<2;i++) assert.equal(f.tick(25,4,5000,8),true);
   assert.equal(f.tick(25,4,5000,8),false);
   assert.equal(f.tick(-1,4,5000,8),true);
-  assert.match(f.messages[1], /invalid CPU delta/);
+  assert.match(f.messages.at(-1), /invalid CPU delta/);
   for(let i=0;i<2;i++) assert.equal(f.tick(25,4,5000,8),true);
   assert.equal(f.tick(25,4,5000,8),false);
 });
@@ -113,6 +146,35 @@ test("one-shot path waits for fresh recovery and never bypasses freeze", async (
   frozen=true;
   assert.equal((await pollOnceWithPressure(worker,{underPressure:setup(),sleep})).status,"frozen");
   assert.equal(calls,1);
+});
+test("one-shot path survives early timers and still ends on a busy machine", async () => {
+  // Each case is how much earlier than asked each wait returns.
+  const run = async (early, busy = 5) => {
+    let now = 0, total = 0, idle = 0, sleeps = 0;
+    const underPressure = createPressureCheck(() => ({ cores:4,total,idle,free:8*2**30 }), () => now);
+    const worker = { async pollOnce({ deferClaim = false }) { return { status: deferClaim ? "waiting_for_capacity" : "idle" }; } };
+    const sleep = async (ms) => { now += early(ms, sleeps++); total += 100; idle += 100 - busy; };
+    return { status:(await pollOnceWithPressure(worker,{underPressure,sleep})).status, now, sleeps };
+  };
+  assert.equal((await run(ms=>ms-0.1)).status,"idle"); // a 5000 ms timer returns at 4999.9 ms
+  assert.equal((await run((ms,i)=>i===1?4999.9:ms)).status,"idle"); // the spare attempt covers one lost sample
+  const hot = await run(ms=>ms,99);
+  assert.equal(hot.status,"waiting_for_capacity");
+  assert.equal(hot.sleeps,4);
+  assert.ok(hot.now<25_000);
+});
+test("a slot gives up its claim when pressure starts during the standby check", async () => {
+  let hot = false, running = true, claims = 0;
+  const underPressure = Object.assign(() => hot, { limited: () => hot });
+  const worker = { logFn() {}, async pollOnce({ deferClaim = false, canClaim = () => true }) {
+    assert.equal(deferClaim,false);
+    hot = true; // the wait before the claim outlasted the spare capacity
+    running = false;
+    if (canClaim()) claims++;
+    return { status:"idle" };
+  } };
+  await runPollSlots(worker,{slots:1,underPressure,running:()=>running,sleep:()=>new Promise(resolve=>setImmediate(resolve))});
+  assert.equal(claims,0);
 });
 test("all deferred slots skip claims and emergency stop still takes priority", async t => {
   const dir = mkdtempSync(join(tmpdir(),"worker-pressure-"));
