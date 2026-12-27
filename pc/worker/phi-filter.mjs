@@ -170,21 +170,10 @@ export function detectNameSignals(rawText) {
  * Check a string or structured JSON payload against Option A `paperclip` tier.
  * Refuses ONLY when BOTH a UMRN/MRN signal and a name-like signal appear
  * anywhere in the payload (including across different fields like { title, body }).
+ * Detection also protects external logs and cross-field context. Only the route
+ * policy below knows whether the caller qualifies for the own-agent switches.
  */
 export function checkPaperclipPhiTier(payload, { canonicalCheck = checkObjectPatientData } = {}) {
-  // Josh #12 (23 Dec 2026): Paperclip has no run-blocking privacy filter when paperclip_privacy_filter is off (default).
-  // External/public route guards (outbound_secret_filter) stay strictly on.
-  if (!isFilterEnabled("paperclip_privacy_filter")) {
-    return {
-      allowed: true,
-      tier: "paperclip",
-      reason: "disabled",
-      umrnHits: [],
-      nameHits: [],
-      canonicalBlocked: false,
-      canonicalReasons: [],
-    };
-  }
   const entries = collectStrings(payload);
   const umrnHits = [];
   const nameHits = [];

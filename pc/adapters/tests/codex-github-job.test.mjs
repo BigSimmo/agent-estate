@@ -400,6 +400,36 @@ test("a hook rewritten in the checkout is refused, not run", { skip }, (t) => {
   assert.equal(w.head("alpha", "codex/test-1"), "");
 });
 
+test("Paperclip switches never disable the GitHub publishing guard", { skip }, async (t) => {
+  const w = world(t);
+  const switches = join(w.base, "switches.json");
+  writeFileSync(switches, JSON.stringify({
+    paperclip_secret_filter: false, paperclip_privacy_filter: false, outbound_secret_filter: false,
+  }));
+  const previous = process.env.JOSH_FILTER_SWITCHES_PATH;
+  process.env.JOSH_FILTER_SWITCHES_PATH = switches;
+  t.after(() => {
+    if (previous === undefined) delete process.env.JOSH_FILTER_SWITCHES_PATH;
+    else process.env.JOSH_FILTER_SWITCHES_PATH = previous;
+  });
+  const { hasSensitiveContent } = await import("../paperclip-run-helper.mjs");
+  const made = w.make(), dir = made.cwd;
+  const job = createGithubJob(configOf(made), { ...clear, sensitive: hasSensitiveContent });
+  const commit = (message) => job.commit({ repo: "alpha", message, files: ["a.txt"] });
+  const original = sh(dir, "rev-parse", "HEAD");
+  for (const body of ["ghp_" + "A1b2".repeat(9), "Avery Example A1234567"]) {
+    writeFileSync(join(dir, "a.txt"), "one\n" + body + "\n");
+    assert.throws(() => commit("tidy"), /staged change is blocked/);
+    assert.throws(() => commit(body), /Text blocked/);
+    assert.throws(() => job.open_pull_request({ repo: "alpha", title: "tidy", body }), /Text blocked/);
+    assert.throws(() => job.update_pull_request({ repo: "alpha", number: 7, title: body }), /Text blocked/);
+    assert.throws(() => job.comment({ repo: "alpha", number: 7, body }), /Text blocked/);
+  }
+  assert.equal(sh(dir, "rev-parse", "HEAD"), original);
+  assert.equal(sh(dir, "diff", "--cached", "--name-only"), "");
+  assert.deepEqual(w.ghCalls(), []);
+});
+
 test("staged content that trips the secret and patient filter is never committed", { skip }, (t) => {
   const w = world(t);
   const made = w.make(), dir = made.cwd;
