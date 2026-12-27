@@ -560,7 +560,8 @@ export class PaperclipCloudWorker {
     let statusCode = null;
     let receipt;
     const bodyTooLarge = withheldForSize && Buffer.byteLength(body) > MAX_COMPLETION_BYTES;
-    const retryUntil = Date.now() + this.completionRetryForMs;
+    // Heartbeats have stopped. A retry must fit inside the last confirmed lease.
+    const retryUntil = Math.min(expiresAt, Date.now() + this.completionRetryForMs);
     for (let retry = !bodyTooLarge; retry;) {
       retry = false;
       statusCode = null;
@@ -576,14 +577,17 @@ export class PaperclipCloudWorker {
         statusCode = res.status;
         if (statusCode === 200) receipt = await res.json();
         // Sent again only on this one answer: the sidecar has settled nothing, Paperclip is just slow to say who owns the task.
-        else if (statusCode === 503) retry = (await res.json())?.error === "ownership_unconfirmed";
-        else await res.body?.cancel();
+        else if (statusCode === 503) {
+          const pending = await res.json();
+          retry = pending?.error === "ownership_unconfirmed" && pending.leaseId === leaseId;
+        } else await res.body?.cancel();
       } catch {
         // The sidecar may have committed before the response was lost. Do not replay or release.
       }
       if (retry) {
         // Ask again almost at once after a long wait: the sidecar keeps an answer for only 1 s while nobody is waiting.
         const pause = Math.max(Math.min(100, this.completionRetryMs), this.completionRetryMs - (Date.now() - askedAt));
+        if (this.stopping || Date.now() + pause >= retryUntil || this.estopActive().active) break;
         await new Promise((resolve) => setTimeout(resolve, pause));
         // The heartbeat's stop check has ended by now, so look at the stop again before every resend.
         retry = !this.stopping && !this.estopActive().active && Date.now() < retryUntil;
