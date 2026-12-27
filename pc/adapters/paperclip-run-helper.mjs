@@ -744,6 +744,8 @@ export function umrnNearName(text) {
 /**
  * labelCheck is accepted for callers that still pass it (ai-rules cloud-dispatch-labels.mjs); no guarded
  * label remains that needs exclusion-aware matching, so it is unused.
+ * Shared by GitHub publishing, evidence and handoff callers. No authenticated
+ * route is available here, so Paperclip-only switches must not skip this scan.
  */
 export function hasSensitiveContent(text, { labelCheck = null } = {}) {
   const input = String(text ?? "");

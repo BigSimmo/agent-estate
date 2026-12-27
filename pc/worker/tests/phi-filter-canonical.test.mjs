@@ -307,3 +307,36 @@ test("Item 8: every Paperclip agent in the registry is on both own-agent allowli
   }
   assert.deepEqual(OWN_AGENT_ALLOWLIST, vm.OWN_AGENT_ALLOWLIST);
 });
+
+test("Josh #12: only a verified own-agent route may bypass patient masking", async () => {
+  const { formatExternalLog } = await import("../paperclip-pc-worker.mjs");
+  const prevPath = process.env.JOSH_FILTER_SWITCHES_PATH;
+  const offDir = fs.mkdtempSync(path.join(os.tmpdir(), "suite-switch-off-"));
+  const offFile = path.join(offDir, "filter-switches.json");
+  fs.writeFileSync(offFile, JSON.stringify({ paperclip_privacy_filter: false, paperclip_secret_filter: false }));
+  process.env.JOSH_FILTER_SWITCHES_PATH = offFile;
+  try {
+    const patient = "Patient: Avery Example | UMRN: A1234567";
+    assert.equal(checkPaperclipPhiTier(patient).allowed, false);
+    assert.equal(redactForStoreSend("Avery Example A1234567"), STORE_SEND_REDACTION_STUB);
+    assert.equal(formatExternalLog("Avery Example A1234567"), STORE_SEND_REDACTION_STUB);
+    const nowMs = Date.now();
+    const own = { verified: true, verificationMethod: "bearer_token", agentId: "hermes-cloud", expiresAt: nowMs + 60_000 };
+    assert.equal(applyItem8RoutePolicy(patient, own, { nowMs }).outcome, "pass_filter_off");
+    for (const caller of [null, { ...own, verified: false }, { ...own, expiresAt: nowMs - 1 }]) {
+      const paired = applyItem8RoutePolicy("UMRN A1234567", caller, { nowMs, context: "Patient: Avery Example" });
+      assert.equal(paired.allowed, false);
+      assert.equal(paired.hidden, true);
+      assert.equal(paired.value, null);
+    }
+
+    // External/unverified caller must STILL be blocked by outbound_secret_filter (hard line).
+    const ext = applyItem8RoutePolicy("api_key = sk-proj-AbCdEfGhIjKlMnOpQrStUvWx012345", null, { nowMs: Date.now() });
+    assert.equal(ext.allowed, false);
+    assert.equal(ext.hidden, true);
+    assert.equal(ext.outcome, "blocked_secret");
+  } finally {
+    process.env.JOSH_FILTER_SWITCHES_PATH = prevPath;
+    fs.rmSync(offDir, { recursive: true, force: true });
+  }
+});
