@@ -1,3 +1,5 @@
+import fs, { statSync } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import test from "node:test";
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
@@ -112,7 +114,7 @@ test("lock: concurrent creators, exactly one wins", async () => {
     Promise.resolve().then(() => acquireSingleInstanceLock({ lockPath, pid: 1000 + i, isPidAliveFn: () => true }))));
   const winners = results.filter((r) => r.acquired);
   assert.equal(winners.length, 1);
-  assert.deepEqual(readdirSync(dir), ["w.lock"]);
+  assert.deepEqual(readdirSync(dir).sort(), ["w.lock", "w.lock.gate.sqlite"]);
   winners[0].release();
 });
 
@@ -144,7 +146,7 @@ test("lock: stale takeover never removes a fresh lock", () => {
   });
   assert.equal(res.acquired, false);
   assert.equal(JSON.parse(readFileSync(lockPath, "utf8")).pid, 222);
-  assert.deepEqual(readdirSync(dir), ["w.lock"]);
+  assert.deepEqual(readdirSync(dir).sort(), ["w.lock", "w.lock.gate.sqlite"]);
 });
 
 test("lock: live pid but mtime 10 min old is stale (pid reuse)", () => {
@@ -263,4 +265,89 @@ test("first loser wins: a freeze stays frozen when the expiry timer fires later,
   } });
   assert.equal(out.status, "frozen");
   assert.notEqual(out.cloudEstop, undefined, "freezeRelay was awaited");
+});
+
+test("stale takeover excludes two other contenders until publication, then permits a new owner", async () => {
+  const { DatabaseSync } = await import("node:sqlite");
+  const dir = mkdtempSync(path.join(os.tmpdir(), "pc-takeover-"));
+  const lockPath = path.join(dir, "w.lock");
+  writeFileSync(lockPath, JSON.stringify({ pid: 100 }));
+  const gate = new DatabaseSync(lockPath + ".gate.sqlite");
+  gate.exec("BEGIN IMMEDIATE");
+  try {
+    for (const pid of [200, 300]) {
+      const result = acquireSingleInstanceLock({ lockPath, pid, isPidAliveFn: () => false });
+      assert.equal(result.acquired, false);
+      assert.equal(JSON.parse(readFileSync(lockPath, "utf8")).pid, 100);
+    }
+  } finally { gate.close(); }
+  const owner = acquireSingleInstanceLock({ lockPath, pid: 400, isPidAliveFn: () => false });
+  assert.equal(owner.acquired, true);
+  owner.release();
+});
+
+test("another process exiting without cleanup releases the acquisition gate", async () => {
+  const { spawn } = await import("node:child_process");
+  const { once } = await import("node:events");
+  const dir = mkdtempSync(path.join(os.tmpdir(), "pc-gate-crash-"));
+  const lockPath = path.join(dir, "w.lock");
+  const child = spawn(process.execPath, ["-e", `
+    const gate = new (require("node:sqlite").DatabaseSync)(process.argv[1]);
+    gate.exec("BEGIN IMMEDIATE");
+    process.send("ready");
+    setTimeout(() => process.exit(1), 10000);
+  `, lockPath + ".gate.sqlite"], { stdio: ["ignore", "ignore", "ignore", "ipc"] });
+  const exited = once(child, "exit");
+  try {
+    await Promise.race([once(child, "message"), exited.then(() => { throw new Error("child exited before lock"); })]);
+    for (const pid of [200, 300]) {
+      assert.equal(acquireSingleInstanceLock({ lockPath, pid }).acquired, false);
+    }
+  } finally { child.kill(); await exited; }
+  const owner = acquireSingleInstanceLock({ lockPath });
+  assert.equal(owner.acquired, true);
+  owner.release();
+});
+
+test("old ownership cannot remove or refresh a replacement with the same PID and timestamp", (t) => {
+  t.mock.timers.enable({ apis: ["setInterval"] });
+  const dir = mkdtempSync(path.join(os.tmpdir(), "pc-ownership-"));
+  const lockPath = path.join(dir, "w.lock");
+  const args = { lockPath, pid: 456, now: () => 12345 };
+  const first = acquireSingleInstanceLock(args);
+  const other = acquireSingleInstanceLock(args);
+  assert.ok(first.acquired && other.acquired);
+  other.release();
+  writeFileSync(lockPath, JSON.stringify({pid:456, startedAtMs:12345, owner:"replacement"}));
+  const past = new Date(100000);
+  utimesSync(lockPath, past, past);
+  t.mock.timers.tick(61000);
+  assert.equal(statSync(lockPath).mtimeMs, past.getTime());
+  first.release();
+  assert.equal(JSON.parse(readFileSync(lockPath, "utf8")).owner, "replacement");
+});
+
+test("release holds the gate while comparing ownership and unlinking", (t) => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "pc-release-"));
+  const lockPath = path.join(dir, "w.lock");
+  const first = acquireSingleInstanceLock({lockPath, pid:100});
+  let competing;
+  const original = fs.readFileSync;
+  try {
+    fs.readFileSync = (...args) => {
+      const bytes = original(...args);
+      if (args[0] === lockPath && !competing) {
+        competing = true;
+        competing = acquireSingleInstanceLock({lockPath, pid:200, isPidAliveFn: () => false});
+      }
+      return bytes;
+    };
+    syncBuiltinESMExports();
+    first.release();
+  } finally {
+    fs.readFileSync = original;
+    syncBuiltinESMExports();
+  }
+  assert.equal(competing.acquired, false);
+  assert.equal(existsSync(lockPath), false);
 });

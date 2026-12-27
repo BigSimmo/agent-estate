@@ -2,6 +2,8 @@
 import { execFile, spawn } from "node:child_process";
 import { appendFileSync, existsSync, linkSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, unlinkSync, utimesSync, watch, writeFileSync } from "node:fs";
 import os from "node:os";
+import { randomUUID } from "node:crypto";
+import { DatabaseSync } from "node:sqlite";
 import { performance } from "node:perf_hooks";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -295,13 +297,36 @@ export function acquireSingleInstanceLock({
   now = () => Date.now(),
 } = {}) {
   mkdirSync(path.dirname(lockPath), { recursive: true });
-  const content = JSON.stringify({ pid, startedAt: new Date(now()).toISOString(), startedAtMs: now() });
+  return withLockGate(lockPath, () => acquireUnderGate(lockPath, pid, isPidAliveFn, now))
+    ?? { acquired: false, holder: null, lockPath };
+}
+
+function withLockGate(lockPath, action) {
+  // Hold a process-scoped file lock through revalidation, rename and publication.
+  // Never unlink this gate. A crash releases its OS lock without an expiry race.
+  const gate = new DatabaseSync(lockPath + ".gate.sqlite");
+  try {
+    try {
+      gate.exec("BEGIN IMMEDIATE");
+    } catch (err) {
+      if (err.errcode === 5) return null; // SQLITE_BUSY
+      throw err;
+    }
+    return action();
+  } finally {
+    gate.close();
+  }
+}
+
+function acquireUnderGate(lockPath, pid, isPidAliveFn, now) {
+  const content = JSON.stringify({ pid, owner: randomUUID(), startedAt: new Date(now()).toISOString(), startedAtMs: now() });
   let touchTimer;
   const release = () => {
     clearInterval(touchTimer);
     try {
-      const { holder } = readLockFile(lockPath);
-      if (holder?.pid === pid) unlinkSync(lockPath);
+      withLockGate(lockPath, () => {
+        if (readLockFile(lockPath).raw === content) unlinkSync(lockPath);
+      });
     } catch {
       // Already gone or taken over.
     }
@@ -323,7 +348,13 @@ export function acquireSingleInstanceLock({
     if (tryCreate()) {
       // Heartbeat the lock so a reused pid cannot keep a dead worker's lock alive.
       touchTimer = setInterval(() => {
-        try { const t = new Date(); utimesSync(lockPath, t, t); } catch { /* lock gone */ }
+        try {
+          withLockGate(lockPath, () => {
+            if (readLockFile(lockPath).raw !== content) return clearInterval(touchTimer);
+            const t = new Date();
+            utimesSync(lockPath, t, t);
+          });
+        } catch { /* lock gone */ }
       }, LOCK_TOUCH_INTERVAL_MS);
       touchTimer.unref?.();
       return { acquired: true, release, lockPath };
