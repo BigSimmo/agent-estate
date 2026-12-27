@@ -13,5 +13,7 @@
   ],
   "renewOn": "2026-12-26",
   "replacementPath": "consent",
-  "testCall": "colab_status"
+  "testCall": "colab_status",
+  "place": "PC",
+  "monitoring": "live"
 }

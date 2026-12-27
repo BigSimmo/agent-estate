@@ -1,4 +1,6 @@
 {
- "name": "Claude Code cloud threads",
- "source": "Claude project 'AI System' coordinator and threads (claude/ branches, Claude-Session commit trailer), 2026-12-20 AWST"
+  "name": "Claude Code cloud threads",
+  "source": "Claude project 'AI System' coordinator and threads (claude/ branches, Claude-Session commit trailer), 2026-12-20 AWST",
+  "place": "Cloud",
+  "monitoring": "on-demand"
 }

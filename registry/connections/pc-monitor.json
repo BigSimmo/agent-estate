@@ -14,5 +14,7 @@
   "renewOn": "2026-12-25",
   "replacementPath": "issuer",
   "version": "1.0.0",
-  "testCall": "pc_health"
+  "testCall": "pc_health",
+  "place": "PC",
+  "monitoring": "live"
 }

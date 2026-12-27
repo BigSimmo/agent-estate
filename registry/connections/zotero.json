@@ -9,5 +9,7 @@
   ],
   "renewOn": "2027-01-06",
   "replacementPath": "issuer",
-  "testCall": "zotero_stats"
+  "testCall": "zotero_stats",
+  "place": "PC",
+  "monitoring": "live"
 }

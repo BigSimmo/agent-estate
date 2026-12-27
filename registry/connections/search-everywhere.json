@@ -13,5 +13,7 @@
   ],
   "renewOn": "2026-12-28",
   "replacementPath": "identify",
-  "version": "1.0.0"
+  "version": "1.0.0",
+  "place": "PC",
+  "monitoring": "live"
 }

@@ -9,5 +9,7 @@
   ],
   "renewOn": "2026-12-30",
   "replacementPath": "issuer",
-  "testCall": "whoami"
+  "testCall": "whoami",
+  "place": "Cloud",
+  "monitoring": "live"
 }
