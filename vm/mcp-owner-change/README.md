@@ -47,26 +47,28 @@ node --test vm/mcp-owner-change/ensure-mcp-owner-change-patch.test.mjs
 
 The suites use an isolated board and a stand-in of the installed connector. They do not call live Paperclip.
 
-## Rollout (later, after review)
+## Rollout prerequisites
 
-Do this only after the required reviews, and only in a maintenance window. Do not apply it from this pull request.
+Keep this release off the VM until the exact installed Paperclip build has a tested server-side contract for the following.
 
-1. Copy this folder to the VM patch directory. Keep a backup of the current Paperclip MCP connector files.
-2. As root, run `node ensure-mcp-owner-change-patch.mjs`, then again with `--check`. Confirm `OWNER_APPROVAL_PUBKEYS_PATH` already points at the existing public-key file. Create no new key.
-3. Restart Paperclip in the maintenance window.
-4. On a throwaway fixture issue, call `paperclip_apply_verified_owner_change` for one approved edit and one approved close. Confirm the audit receipt.
-5. Only then, and only with a fresh typed approval bound to the live issue version, apply the close to live JOSA-2090. Read back status, the review decision, the audit receipt, and the preserved failed run.
+- Compare the full approved issue revision in the same transaction as the write. Current upstream Paperclip reserves expectedStatusVersion for status-only backlog-to-todo promotions. Verify the installed version separately.
+- Verify the reviewer, review target and exact stage using authoritative evidence. An issue comment or document may link to the evidence.
+- Bind the signed executor to the authenticated Paperclip principal. Store an idempotency result in server-owned state that commits with the issue change.
+
+Use the existing VM operator and an approved maintenance window after independent review of the corrected revision. Stage the exact repository tree, including pc/adapters/owner-approval.mjs, so the installer can load the verifier. The apply command records the original connector and routes and the full set of installed files under PAPERCLIP_PATCH_BACKUP_DIR. Apply and undo are serialized per runtime. Apply stops if any added path already exists or if staging cannot preserve the existing ownership and permissions. Verify the existing public-key configuration, apply the exact reviewed package, run --check and restart in the approved window.
+
+Verify one approved edit and close on an isolated fixture with a real signed approval and a read-back receipt. JOSA-2090 then requires fresh typed approval bound to its current issue version and a native execution review decision. Preserve the failed run.
 
 ## One-step rollback
 
-Run `node ensure-mcp-owner-change-patch.mjs --undo`, then restart Paperclip. The installer keeps a copy of the original `capabilities.js`. Existing signed records stay unused. Live JOSA-2090 stays as it was if the live close has not been applied. If a throwaway fixture issue was changed, restore that issue from its recorded `before` audit fields.
+Run node ensure-mcp-owner-change-patch.mjs --undo then restart Paperclip in the maintenance window. Undo uses the complete install record, restores both entry points and removes only the three files the install added. It validates the staged originals and then loads the restored app, so a failure in the installed connector does not block rollback. If the record is missing or a managed file changed after install, reconcile the original release backup before editing anything. A successful undo archives its install record. Restore any fixture issue from its recorded before values.
 
 ## Operator instructions
 
 - Ask in the originating chat. Show the exact ask text from `askForOwnerChange`.
 - Accept only Josh's typed yes from his verified owner identity.
 - After the patch is installed in a later maintenance window, the authorised executor submits the signed record with `paperclip_apply_verified_owner_change`, using the same issue, action, change, version and executor that were shown. Agent connections can call this one operation.
-- If the connector still returns `MCP_REVIEW_REQUIRED`, the patch is not installed. Do not retry by rewriting the issue another way.
+- If the connector still returns MCP_REVIEW_REQUIRED, the native review stage did not clear. Do not retry by rewriting the issue another way.
 - Never set a Paperclip task to `in_progress` from this path.
 - Never wake or rerun the failed JOSA-2090 execution.
 - Leave live JOSA-2090 unchanged until the gates above have passed.

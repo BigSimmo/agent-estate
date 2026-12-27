@@ -91,7 +91,7 @@ function fixture(t, original = ORIGINAL) {
     OWNER_APPROVAL_PUBKEYS_PATH: keyFile,
   };
   const run = (...args) => spawnSync(process.execPath, [script, ...args], { env, encoding: "utf8" });
-  return { root, dir, routes, run, target: path.join(dir, "capabilities.js"), keyFile };
+  return { root, dir, env, routes, run, target: path.join(dir, "capabilities.js"), keyFile };
 }
 
 function sign(record) {
@@ -112,6 +112,100 @@ test("apply, check, repeat and undo restore the stand-in connector", (t) => {
   assert.equal(fs.readFileSync(f.target, "utf8"), ORIGINAL);
   assert.equal(fs.readFileSync(f.routes, "utf8"), ROUTES);
   assert.equal(fs.existsSync(path.join(f.dir, "owner-change-capabilities.js")), false);
+});
+
+test("apply refuses to publish a stage with different ownership", (t) => {
+  const f = fixture(t);
+  const preload = path.join(f.root, "stage-ownership.mjs");
+  fs.writeFileSync(preload, `import fs from "node:fs";
+const lstat = fs.lstatSync;
+fs.lstatSync = (file, options) => {
+  const stat = lstat(file, options);
+  if (stat && String(file).includes(".mcp-owner-change-stage-")) stat.uid += 1;
+  return stat;
+};`);
+  const apply = spawnSync(process.execPath, ["--import", pathToFileURL(preload).href, script], {
+    env: f.env,
+    encoding: "utf8",
+  });
+  assert.equal(apply.status, 1, apply.stderr);
+  assert.match(apply.stderr, /staged package ownership or permissions differ/);
+  assert.equal(fs.readFileSync(f.target, "utf8"), ORIGINAL);
+  assert.equal(fs.readFileSync(f.routes, "utf8"), ROUTES);
+  assert.equal(fs.existsSync(path.join(f.dir, "owner-change-capabilities.js")), false);
+});
+
+test("undo restores the original app when the installed connector fails to load", (t) => {
+  const f = fixture(t);
+  const apply = f.run();
+  assert.equal(apply.status, 0, apply.stderr);
+  fs.appendFileSync(path.join(f.root, "node_modules/@paperclipai/server/dist/app.js"), `
+import { publicMcpCapabilities } from "./services/public-mcp/capabilities.js";
+if (publicMcpCapabilities.some(({ name }) => name === "paperclip_apply_verified_owner_change")) {
+  throw new Error("simulated failure of the installed connector");
+}
+`);
+  const check = f.run("--check");
+  assert.equal(check.status, 1, check.stderr);
+  assert.match(check.stderr, /simulated failure of the installed connector/);
+  const undo = f.run("--undo");
+  assert.equal(undo.status, 0, undo.stderr);
+  assert.equal(fs.readFileSync(f.target, "utf8"), ORIGINAL);
+  assert.equal(fs.readFileSync(f.routes, "utf8"), ROUTES);
+});
+
+test("a pre-existing verifier is preserved by apply and undo", (t) => {
+  const f = fixture(t);
+  const verifier = path.join(f.dir, "owner-approval.mjs");
+  fs.writeFileSync(verifier, "// installed by another component\n");
+  const apply = f.run();
+  assert.equal(apply.status, 1);
+  assert.match(apply.stderr, /added-file paths already exist/);
+  assert.equal(f.run("--undo").status, 0);
+  assert.equal(fs.readFileSync(verifier, "utf8"), "// installed by another component\n");
+  assert.equal(fs.readFileSync(f.target, "utf8"), ORIGINAL);
+  assert.equal(fs.readFileSync(f.routes, "utf8"), ROUTES);
+});
+
+test("undo preserves the entire connector when a managed file changed", (t) => {
+  const f = fixture(t);
+  const install = f.run();
+  assert.equal(install.status, 0, install.stderr);
+  const verifier = path.join(f.dir, "owner-approval.mjs");
+  fs.appendFileSync(verifier, "\n// later operator change\n");
+  const before = [f.target, f.routes, verifier].map((file) => fs.readFileSync(file, "utf8"));
+  const undo = f.run("--undo");
+  assert.equal(undo.status, 1);
+  assert.match(undo.stderr, /package changed after install/);
+  assert.deepEqual([f.target, f.routes, verifier].map((file) => fs.readFileSync(file, "utf8")), before);
+});
+
+test("checks require the tracked install record", (t) => {
+  const f = fixture(t);
+  const result = f.run();
+  assert.equal(result.status, 0, result.stderr);
+  const receipt = path.join(f.root, "backup", "active-install.json");
+  fs.renameSync(receipt, path.join(f.root, "stand-in-backup.json"));
+  for (const args of [["--check"], [], ["--undo"]]) {
+    const result = f.run(...args);
+    assert.equal(result.status, 1);
+    assert.match(result.stderr, /complete install backup/);
+  }
+  assert.match(fs.readFileSync(f.target, "utf8"), /ownerChangeMcpCapabilities/);
+});
+
+test("apply and undo respect the runtime lock", (t) => {
+  const f = fixture(t);
+  const lock = path.resolve(f.dir, "../..", ".mcp-owner-change.lock");
+  fs.writeFileSync(lock, "", { flag: "wx" });
+  for (const args of [[], ["--undo"]]) {
+    const result = f.run(...args);
+    assert.equal(result.status, 1);
+    assert.match(result.stderr, /installer lock exists/);
+  }
+  assert.ok(fs.existsSync(lock));
+  assert.equal(fs.readFileSync(f.target, "utf8"), ORIGINAL);
+  assert.equal(fs.readFileSync(f.routes, "utf8"), ROUTES);
 });
 
 test("an unfamiliar connector is left alone", (t) => {
