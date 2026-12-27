@@ -405,7 +405,8 @@ class Wrapper:
         with self.wlock:
             pending = self.waiters.pop(json.dumps(wire_id), None)
             if pending is not None:
-                self.receipt_wire_ids.discard(wire_id)
+                if self.is_clean_non_receipt_reply(msg):
+                    self.receipt_wire_ids.discard(wire_id)
                 q, request = pending
                 if request is not None:
                     request["wire_id"] = None
@@ -417,7 +418,7 @@ class Wrapper:
                     self.late_receipt = self.late_receipt or start_receipt(self.text_of(msg))
                 except (AttributeError, TypeError):
                     pass  # A malformed late reply must not stop the reader thread.
-                else:
+                if self.is_clean_non_receipt_reply(msg):
                     self.receipt_wire_ids.discard(wire_id)
         # Always consume our internal response IDs. A timeout/cancel removed the waiter,
         # but a late child response must not become a second client response.
@@ -472,6 +473,55 @@ class Wrapper:
     @staticmethod
     def is_error(resp):
         return resp is None or "error" in resp or bool(((resp or {}).get("result") or {}).get("isError"))
+
+    @staticmethod
+    def is_clean_non_receipt_reply(resp):
+        """True only for a well-formed, non-error MCP reply containing no start-receipt marker."""
+        if not isinstance(resp, dict) or "error" in resp:
+            return False
+        result = resp.get("result")
+        if not isinstance(result, dict):
+            return False
+        is_error = result.get("isError", False)
+        if not isinstance(is_error, bool) or is_error:
+            return False
+        content = result.get("content")
+        if not isinstance(content, list):
+            return False
+        parts = []
+        for item in content:
+            if not isinstance(item, dict):
+                return False
+            block_type = item.get("type")
+            if block_type == "text":
+                text = item.get("text")
+                if not isinstance(text, str):
+                    return False
+                parts.append(text)
+            elif block_type in ("image", "audio"):
+                if not (isinstance(item.get("data"), str) and isinstance(item.get("mimeType"), str)):
+                    return False
+                if "text" in item:
+                    if not isinstance(item["text"], str):
+                        return False
+                    parts.append(item["text"])
+            elif block_type == "resource_link":
+                if not isinstance(item.get("uri"), str):
+                    return False
+                if "text" in item:
+                    if not isinstance(item["text"], str):
+                        return False
+                    parts.append(item["text"])
+            elif block_type == "resource":
+                if not isinstance(item.get("resource"), dict):
+                    return False
+                if "text" in item:
+                    if not isinstance(item["text"], str):
+                        return False
+                    parts.append(item["text"])
+            else:
+                return False
+        return "BU-START-RECEIPT" not in "".join(parts)
 
     def exec_internal(self, code, timeout, base=None):
         params = dict(base or {})

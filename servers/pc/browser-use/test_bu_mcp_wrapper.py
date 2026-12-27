@@ -657,6 +657,130 @@ class BrowserLifecycleTests(unittest.TestCase):
         self.assertEqual(self.w.receipt_wire_ids, set())
         self.assertIsNone(self.w.late_receipt)
 
+    def test_malformed_error_and_incomplete_receipt_replies_retain_wire_id_until_valid_late_receipt(self):
+        real = wrapper.Wrapper.call_child
+        cases = (
+            ("content_none", {"result": {"content": None}}),
+            ("content_missing", {"result": {}}),
+            ("content_str", {"result": {"content": "oops"}}),
+            ("content_dict", {"result": {"content": {"type": "text", "text": ""}}}),
+            ("content_int_item", {"result": {"content": [123]}}),
+            ("result_none", {"result": None}),
+            ("result_str", {"result": "oops"}),
+            ("text_none", {"result": {"content": [{"type": "text", "text": None}]}}),
+            ("text_missing", {"result": {"content": [{"type": "text"}]}}),
+            ("text_int", {"result": {"content": [{"type": "text", "text": 42}]}}),
+            ("block_missing_type", {"result": {"content": [{"text": ""}]}}),
+            ("block_unknown_type", {"result": {"content": [{"type": "unknown", "text": ""}]}}),
+            ("block_incomplete_image", {"result": {"content": [{"type": "image"}]}}),
+            ("jsonrpc_error", {"error": {"code": -32603, "message": "boom"}}),
+            ("jsonrpc_error_none", {"error": None, "result": {"content": [{"type": "text", "text": ""}]}}),
+            ("is_error_true", {"result": {"content": [{"type": "text", "text": "err"}], "isError": True}}),
+            ("is_error_non_bool", {"result": {"content": [{"type": "text", "text": ""}], "isError": "false"}}),
+            ("malformed_receipt_json", reply("BU-START-RECEIPT {truncated")),
+            ("empty_receipt_id", reply('BU-START-RECEIPT {"id":""}')),
+            ("bare_receipt_marker", reply("BU-START-RECEIPT")),
+            ("split_receipt_marker", {"result": {"content": [{"type": "text", "text": "BU-START-"}, {"type": "text", "text": 'RECEIPT {"id":""}'}]}}),
+            ("image_block_with_receipt_marker", {"result": {"content": [{"type": "image", "data": "AA==", "mimeType": "image/png", "text": "BU-START-RECEIPT {truncated"}]}}),
+        )
+        for target in ("start", "empty"):
+            for phase in ("pending", "late"):
+                for label, body in cases:
+                    with self.subTest(target=target, phase=phase, case=label):
+                        self.w.cloud_active = False
+                        self.w.session_uncertain = False
+                        self.w.execution_uncertain = False
+                        self.w.session_receipt = None
+                        self.w.late_receipt = None
+                        self.w.receipt_wire_ids = set()
+                        self.w.waiters = {}
+                        self.w.client_requests = {}
+                        self.w.seq = itertools.count(1)
+                        sent = []
+                        respond_inline = False
+
+                        def fake_send(msg):
+                            sent.append(msg)
+                            if respond_inline:
+                                self.w.route_child_response({"id": msg["id"], **body})
+
+                        self.w.send_child = fake_send
+                        self.w.call_child = lambda *a, **k: real(self.w, *a, **{**k, "timeout": 1 if respond_inline else 0})
+
+                        if target == "start":
+                            respond_inline = phase == "pending"
+                            self.assertIn("CLOUD_SESSION_UNCERTAIN", self.registered({"code": "start_remote_daemon()"}))
+                            bad_wire = sent[0]["id"]
+                            expected_wires = {bad_wire}
+                        else:
+                            respond_inline = False
+                            self.assertIn("CLOUD_SESSION_UNCERTAIN", self.registered({"code": "start_remote_daemon()"}))
+                            start_wire = sent[0]["id"]
+                            respond_inline = phase == "pending"
+                            self.assertIn("CLOUD_SESSION_UNCERTAIN", self.registered({"code": ""}))
+                            bad_wire = sent[1]["id"]
+                            expected_wires = {start_wire, bad_wire}
+
+                        if phase == "late":
+                            self.assertEqual(self.w.receipt_wire_ids, expected_wires)
+                            self.assertTrue(self.w.route_child_response({"id": bad_wire, **body}))
+                            self.assertIsNone(self.w.late_receipt)
+
+                        self.assertTrue(self.w.start_unresolved())
+                        self.assertEqual(self.w.receipt_wire_ids, expected_wires)
+
+                        recovered_id = f"recovered-{target}-{phase}-{label}"
+                        self.assertTrue(self.w.route_child_response({"id": bad_wire, **reply(f'BU-START-RECEIPT {{"id":"{recovered_id}"}}')}))
+                        self.log.reset_mock()
+                        self.w.call_child = mock.Mock(return_value=reply())
+                        self.assertIn(recovered_id, self.registered({"code": "start_remote_daemon()"}))
+                        self.w.call_child.assert_not_called()
+                        self.assertEqual(self.w.owned_session_id(), recovered_id)
+                        self.assertTrue(self.w.cloud_active)
+                        self.assertTrue(self.w.execution_uncertain)
+                        self.assertFalse(self.w.session_uncertain)
+                        self.assertIsNone(self.w.late_receipt)
+                        self.assertEqual(self.w.receipt_wire_ids, set())
+
+    def test_clean_empty_and_non_text_mcp_replies_retire_wire_ids(self):
+        real = wrapper.Wrapper.call_child
+        clean_bodies = (
+            {"result": {"content": []}},
+            {"result": {"content": [{"type": "text", "text": ""}], "isError": False}},
+            {"result": {"content": [{"type": "text", "text": "[earlier browser_exec still running (60 s)]"}]}},
+            {"result": {"content": [{"type": "image", "data": "AA==", "mimeType": "image/png"}]}},
+            {"result": {"content": [{"type": "audio", "data": "AA==", "mimeType": "audio/wav"}]}},
+            {"result": {"content": [{"type": "resource_link", "uri": "https://example.test/item"}]}},
+            {"result": {"content": [{"type": "resource", "resource": {"uri": "https://example.test/res"}}]}},
+        )
+        sent = []
+        inline_body = None
+
+        def fake_send(msg):
+            sent.append(msg)
+            if inline_body is not None:
+                self.w.route_child_response({"id": msg["id"], **inline_body})
+
+        self.w.send_child = fake_send
+        self.w.call_child = lambda *a, **k: real(self.w, *a, **{**k, "timeout": 1 if inline_body is not None else 0})
+
+        self.w.handle_call({"id": 60, "params": {"name": "browser_exec", "arguments": {"code": "start_remote_daemon()"}}})
+        start_wire = sent[0]["id"]
+        self.assertEqual(self.w.receipt_wire_ids, {start_wire})
+
+        for idx, body in enumerate(clean_bodies):
+            with self.subTest(phase="pending", idx=idx):
+                inline_body = body
+                self.w.handle_call({"id": 70 + idx, "params": {"name": "browser_exec", "arguments": {"code": ""}}})
+                self.assertEqual(self.w.receipt_wire_ids, {start_wire})
+            with self.subTest(phase="late", idx=idx):
+                inline_body = None
+                self.w.handle_call({"id": 90 + idx, "params": {"name": "browser_exec", "arguments": {"code": ""}}})
+                empty_wire = sent[-1]["id"]
+                self.assertEqual(self.w.receipt_wire_ids, {start_wire, empty_wire})
+                self.assertTrue(self.w.route_child_response({"id": empty_wire, **body}))
+                self.assertEqual(self.w.receipt_wire_ids, {start_wire})
+
     def test_stop_with_a_name_says_no_arguments(self):
         self.active()
         self.w.handle_call(call("stop_remote_daemon('owned')"))
