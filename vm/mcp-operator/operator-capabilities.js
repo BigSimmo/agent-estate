@@ -7,7 +7,10 @@
 // write, and it is read on every call, so emptying or removing it switches the tools off at once:
 //   <connection id>            list and cancel runs, cancel a busy task, pause agents, clear an agent's error, read service status and logs
 //   <connection id> resume     the same, and resume agents
+//   <connection id> read       worker state, runs and service status
+//   <connection id> action     read plus submission of a host-approved worker job
 // `admitted` runs in the patched executor before any stored result is looked up, and hides the tools elsewhere.
+import { createHash } from "node:crypto";
 import { execFile } from "node:child_process";
 import { closeSync, constants, existsSync, fstatSync, openSync, readFileSync, statSync } from "node:fs";
 import { pathToFileURL } from "node:url";
@@ -18,6 +21,8 @@ import { McpApiError, company, requestId, boundedLimit, object, pick, rows, path
 export const operatorSettings = {
     allowFile: "/etc/paperclip/mcp-operator-connections",
     allowFileOwner: 0,
+    jobFile: "/etc/paperclip/mcp-worker-job.json",
+    workerFile: "/opt/paperclip/worker/paperclip-cloud-worker.mjs",
     estopFile: "/var/lib/paperclip-control/ESTOP", // Same marker as the guard proxy.
     filterFile: "/opt/paperclip/services/paperclip-phi.mjs", // Loads the vendored patient filter beside it.
     // No shell, fixed programs, arguments built only from the allow-list below.
@@ -41,7 +46,7 @@ const recordTaskId = z.uuid().describe("The Paperclip task where you have alread
 const agentFields = ["id", "name", "status", "pauseReason", "pausedAt"];
 const runFields = ["id", "agentId", "agentName", "issueId", "status", "errorCode", "createdAt", "startedAt", "finishedAt"];
 
-/** "" is not listed, "basic" is listed, "resume" may also resume agents. Anything doubtful means not listed. */
+/** An unknown role grants nothing. Worker roles are separate from the legacy operator roles. */
 export function operatorLevel(connectionId) {
     let fd;
     try {
@@ -53,7 +58,7 @@ export function operatorLevel(connectionId) {
             const words = line.replace(/#.*/, "").trim().split(/\s+/);
             if (words[0] === "" || words[0] !== connectionId)
                 continue;
-            return words.length === 1 ? "basic" : words.length === 2 && words[1] === "resume" ? "resume" : "";
+            return words.length === 1 ? "basic" : words.length === 2 && ["resume", "read", "action"].includes(words[1]) ? words[1] : "";
         }
         return "";
     }
@@ -66,7 +71,7 @@ export function operatorLevel(connectionId) {
     }
 }
 
-const listed = (principal) => principal.actor?.type === "board" && operatorLevel(principal.grant.id) !== "";
+const listed = (principal) => principal.actor?.type === "board" && ["basic", "resume"].includes(operatorLevel(principal.grant.id));
 const mayResume = (principal) => principal.actor?.type === "board" && operatorLevel(principal.grant.id) === "resume";
 
 // The one form the relay writes: a full UTC time. Date.parse alone also accepts loose dates such as "2020".
@@ -309,9 +314,92 @@ async function cancelTask(principal, args, api) {
     }
 }
 
+const mayOperate = (p) => p.actor?.type === "board" && operatorLevel(p.grant.id) === "action";
+const workerReader = (p) => p.actor?.type === "board" && ["read", "action"].includes(operatorLevel(p.grant.id));
+const operations = ["deploy", "rollback", "verify"];
+const jobUnit = (j) => `paperclip-worker-${j.operation}-${j.commit}-${j.requestId}.service`;
+const revision = /^[a-f0-9]{40}$/;
+const uuid = /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/;
+
+// The host publishes one short-lived job. No caller-supplied paths or unit names.
+function approvedJob(p, a) {
+    let fd;
+    try {
+        fd = openSync(operatorSettings.jobFile, constants.O_RDONLY | constants.O_NONBLOCK | constants.O_NOFOLLOW);
+        const st = fstatSync(fd);
+        if (!st.isFile() || st.uid !== operatorSettings.allowFileOwner || (st.mode & 0o022) || st.size > 4096) return null;
+        const j = JSON.parse(readFileSync(fd, "utf8"));
+        const now = Date.now();
+        if (j.connectionId !== p.grant.id || j.companyId !== a.companyId ||
+            !operations.includes(j.operation) || typeof j.commit !== "string" || !revision.test(j.commit) ||
+            typeof j.requestId !== "string" || !uuid.test(j.requestId) || typeof j.recordTaskId !== "string" ||
+            !uuid.test(j.recordTaskId) || !Number.isSafeInteger(j.from) || !Number.isSafeInteger(j.until) ||
+            j.from > now || now >= j.until || j.until - j.from > 900000) return null;
+        return pick(j, ["operation", "commit", "requestId", "recordTaskId", "until"]);
+    } catch {
+        return null;
+    } finally {
+        if (fd !== undefined) closeSync(fd);
+    }
+}
+
+async function workerState(p, a, api) {
+    await api(p, "GET", `/companies/${pathId(a.companyId)}`);
+    if (!workerReader(p)) refuse("Worker access disabled.", 403);
+    let sha256 = null;
+    try {
+        sha256 = createHash("sha256").update(readFileSync(operatorSettings.workerFile)).digest("hex");
+    } catch { /* unavailable is different from verified */ }
+    const job = mayOperate(p) ? approvedJob(p, a) : null;
+    let jobState = null;
+    if (job) {
+        try {
+            const result = await operatorSettings.run("/usr/bin/systemctl",
+                ["show", jobUnit(job), "--property=ActiveState", "--value", "--no-pager"]);
+            const value = result.stdout.trim();
+            if (["active", "activating", "failed", "inactive", "deactivating"].includes(value)) jobState = value;
+        } catch { /* never forward system errors */ }
+        if (!mayOperate(p) || approvedJob(p, a)?.requestId !== job.requestId) refuse("Worker approval changed.", 403);
+    }
+    return { installedFileSha256: sha256, stopped: estopActive(), approvedJob: job, jobState };
+}
+
+async function runWorkerJob(p, a, api) {
+    const record = object(await api(p, "GET", `/issues/${pathId(a.recordTaskId)}`));
+    if (record.companyId !== a.companyId || record.id !== a.recordTaskId) refuse("Invalid change record.", 403);
+    if (!mayOperate(p)) refuse("Worker actions disabled.", 403);
+    if (estopActive()) refuse("Emergency stop active.", 423);
+    const job = approvedJob(p, a);
+    if (!job || !["operation", "commit", "requestId", "recordTaskId"].every(k => job[k] === a[k]))
+        refuse("No matching host approval in the current window.", 403);
+    const unit = jobUnit(job);
+    const audit = `[mcp-operator] ${unit} commit=${job.commit} record=${job.recordTaskId} connection=${p.grant.id}`;
+    console.log(audit, "request");
+    try {
+        await operatorSettings.run("/usr/bin/systemctl", ["--no-ask-password", "--no-block", "start", unit]);
+        console.log(audit, "submitted");
+        return { submitted: true, operation: job.operation, requestId: job.requestId, commit: job.commit };
+    } catch {
+        console.log(audit, "unknown");
+        throw Object.assign(new Error("Job submission unconfirmed. Check the host before retrying."), { outcomeUnknown: true });
+    }
+}
+
+const readable = (p) => listed(p) || workerReader(p);
 export const operatorMcpCapabilities = [
     {
-        name: "paperclip_list_runs", admitted: listed,
+        name: "paperclip_worker_state", admitted: workerReader,
+        description: "Read the installed worker file digest, local stop state and any job approved for this action connection.",
+        schema: z.object({ ...company }).strict(), run: workerState,
+    },
+    {
+        name: "paperclip_worker_job", admitted: mayOperate, configure: true, destructive: true,
+        description: "Submit the exact pre-approved host job once. Use the request ID from worker state. Submission does not verify completion.",
+        schema: z.object({ ...company, requestId, recordTaskId, operation: z.enum(operations), commit: z.string().regex(revision) }).strict(),
+        run: runWorkerJob,
+    },
+    {
+        name: "paperclip_list_runs", admitted: readable,
         description: "List recent agent runs, newest first, to find a stuck run before cancelling it. Read only.",
         schema: z.object({ ...company, agentId: z.uuid().optional(), limit: boundedLimit }).strict(),
         run: async (p, a, api) => {
@@ -322,7 +410,7 @@ export const operatorMcpCapabilities = [
         },
     },
     {
-        name: "paperclip_service_status", admitted: listed,
+        name: "paperclip_service_status", admitted: readable,
         description: "Show whether the Paperclip server's own services are running. Read only: it cannot restart or stop anything.",
         schema: z.object({ ...company, service: service.optional() }).strict(),
         run: async (p, a, api) => {

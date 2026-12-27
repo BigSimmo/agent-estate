@@ -170,14 +170,23 @@ test('tools: admission, ESTOP, company, state and hold checks', async (t) => {
   assert.deepEqual(await seen({ actor: { type: 'board' }, grant: { id: 'conn-2' } }), [[], []]);
   assert.deepEqual(calls, []);
 
-  // Listed without "resume": everything but resume.
+  const legacy = names.filter(x => !x.startsWith("paperclip_worker_"));
+  for (const role of ["read", "action"]) {
+    setAllow("conn-1 " + role);
+    const permitted = names.filter(x => ["paperclip_worker_state", "paperclip_list_runs", "paperclip_service_status"].includes(x)
+      || (role === "action" && x === "paperclip_worker_job"));
+    assert.deepEqual(await seen(), [permitted, permitted]);
+    await isOff(role, names.filter(x => !permitted.includes(x)));
+    await isOff("agent", names, { actor: { type: "agent" }, grant: { id: "conn-1" } });
+  }
+  // Legacy grants never inherit deployment access.
   setAllow('conn-1 # Claude\n');
   await isOff('resume not switched on', ['paperclip_resume_agent']);
-  const basic = names.filter((x) => x !== 'paperclip_resume_agent');
+  const basic = legacy.filter((x) => x !== 'paperclip_resume_agent');
   assert.deepEqual(await seen(), [basic, basic]);
 
   setAllow('conn-1 resume # Claude\n');
-  assert.deepEqual(await seen(), [names, names]);
+  assert.deepEqual(await seen(), [legacy, legacy]);
   assert.equal((await use('paperclip_resume_agent')).agent.secret, undefined);
   assert.equal(calls.at(-1), 'POST /agents/a/resume');
   assert.deepEqual(lines.map((l) => l.split(' ')[1]), ['attempt', 'done']);
@@ -499,4 +508,61 @@ test('cancel task: stops its runs first, then closes it, and never hides a half-
   w = await cancel({ runs: { r1: { status: 'running' }, r2: { status: 'running' } }, hook: (_m, u) => { if (u.endsWith('r1/cancel')) fs.writeFileSync(stop, ''); } });
   assert.deepEqual([w.writes, w.result.closed, w.result.stoppedRuns], [['POST /heartbeat-runs/r1/cancel'], false, ['r1']]);
   assert.match(w.result.message, /not cancelled.*emergency stop/);
+});
+
+test('worker job requires a matching short-lived host ticket and an action grant', async t => {
+  const f = fixture(t);
+  f.run();
+  const { createPublicMcpExecutor } = await import(pathToFileURL(f.target));
+  const { operatorSettings: settings } = await import(pathToFileURL(path.join(f.dir, 'operator-capabilities.js')));
+  const commands = [];
+  Object.assign(settings, {
+    allowFile: path.join(f.root, 'access'), allowFileOwner: process.getuid?.() ?? 0,
+    jobFile: path.join(f.root, 'ticket'), workerFile: path.join(f.root, 'worker'), estopFile: path.join(f.root, 'stop'),
+    run: async (...args) => { commands.push(args); return { stdout: '' }; },
+  });
+  const p = { actor: { type: 'board' }, grant: { id: 'conn' } };
+  const a = { requestId: 'abcd1234-ffff-4444-8888-111111111111', companyId: 'company', operation: 'deploy',
+    recordTaskId: 'abcd1234-ffff-4444-8888-222222222222', commit: 'a'.repeat(40) };
+  const record = { id: a.recordTaskId, companyId: a.companyId };
+  const exec = createPublicMcpExecutor(new Map(), p, async () => record);
+  const job = () => exec('paperclip_worker_job', a);
+  const now = Date.now();
+  const ticket = extra => fs.writeFileSync(settings.jobFile, JSON.stringify({
+    ...a, connectionId: 'conn', from: now - 1000, until: now + 60000, ...extra,
+  }), { mode: 0o600 });
+  fs.writeFileSync(settings.workerFile, 'worker');
+  fs.writeFileSync(settings.allowFile, 'conn read');
+  ticket();
+  const state = await exec('paperclip_worker_state', {companyId: a.companyId});
+  assert.match(state.installedFileSha256, /^[0-9a-f]{64}$/);
+  assert.equal(state.approvedJob, null);
+  await assert.rejects(job(), /Unknown/);
+  fs.writeFileSync(settings.allowFile, 'conn action');
+  for (const bad of [{operation: 'rollback'}, {companyId: 'x'}, {connectionId:'other'}, {commit:'b'.repeat(40)},
+    {until: now - 1}, {from: now + 50000}, {until: now + 1000000}, {requestId:'bad'}, {recordTaskId:'bad'}]) {
+    ticket(bad);
+    await assert.rejects(job(), /approval/);
+  }
+  fs.unlinkSync(settings.jobFile);
+  await assert.rejects(job(), /approval/);
+  ticket();
+  record.companyId = 'other';
+  await assert.rejects(job(), /record/);
+  record.companyId = a.companyId;
+  fs.writeFileSync(settings.estopFile, '{}');
+  await assert.rejects(job(), /stop/);
+  fs.unlinkSync(settings.estopFile);
+  assert.deepEqual(commands, []);
+  assert.equal((await job()).submitted, true);
+  assert.equal((await job()).submitted, true);
+  assert.deepEqual(commands, [['/usr/bin/systemctl', ['--no-ask-password', '--no-block', 'start',
+    'paperclip-worker-deploy-' + a.commit + '-' + a.requestId + '.service']]]);
+  settings.run = async () => ({stdout: "active\n"});
+  const current = await exec('paperclip_worker_state', {companyId: a.companyId, requestId: 'fresh'});
+  assert.equal(current.jobState, 'active');
+  assert.equal(current.approvedJob.commit, a.commit);
+  assert.equal(current.approvedJob.connectionId, undefined);
+  fs.writeFileSync(settings.allowFile, 'conn read');
+  await assert.rejects(job(), /Unknown/);
 });
