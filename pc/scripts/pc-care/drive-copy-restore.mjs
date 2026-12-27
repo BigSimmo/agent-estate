@@ -46,11 +46,19 @@ async function testBundle(file, work) {
   return { ok: true, checksum, refs };
 }
 
-export async function run(root, { folder } = {}) {
+export async function run(root, { folder, expected, now = new Date() } = {}) {
   const dir = folder ?? await newestDatedFolder(root);
   if (!dir) return { ok: false, reason: 'no dated folder found', bundles: [] };
   const all = (await readdir(dir, { withFileTypes: true })).filter(e => e.isFile()).map(e => e.name);
   const names = all.filter(n => n.toLowerCase().endsWith('.bundle')).sort();
+  // Weekly exports use a calendar date. Allow one day of scheduling drift.
+  const date = /^(\d{4})-?(\d{2})-?(\d{2})/.exec(path.basename(dir));
+  const day = date?.slice(1).join('-');
+  const stamp = Date.parse(day);
+  const ageDays = Math.floor(now.getTime() / 86400000) - stamp / 86400000;
+  const recent = Number.isFinite(stamp) && new Date(stamp).toISOString().startsWith(day) && ageDays >= 0 && ageDays <= 8;
+  const listed = Array.isArray(expected) && expected.length > 0 && expected.every(n => typeof n === 'string' && /\.bundle$/i.test(n));
+  const missing = listed ? expected.filter(n => !names.includes(n)) : [];
   const bundles = [];
   for (const name of names) {
     const work = await mkdtemp(path.join(tmpdir(), 'drive-copy-test-'));
@@ -61,17 +69,21 @@ export async function run(root, { folder } = {}) {
     }
   }
   const untested = all.filter(n => !/\.bundle(\.sha256)?$/i.test(n)).length;
-  return { ok: bundles.length > 0 && bundles.every(b => b.ok), folder: path.basename(dir), bundles, untestedFiles: untested,
-    ...(!bundles.length && { reason: 'no bundle files in the folder' }) };
+  const reason = !listed ? 'expected bundle inventory missing or invalid'
+    : !recent ? 'backup date invalid, future or more than eight days old'
+    : missing.length ? 'expected bundles missing'
+    : !bundles.every(b => b.ok) ? 'bundle verification failed' : null;
+  return { ok: !reason, reason, missing, ageDays, folder: path.basename(dir), bundles, untestedFiles: untested };
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   const [root, ...rest] = process.argv.slice(2);
-  if (!root || (rest.length && rest[0] !== '--folder')) {
-    console.error('usage: node drive-copy-restore.mjs <Estate Backups folder> [--folder <one dated folder>]');
+  if (!root || rest[0] !== '--expected' || !rest[1] || !(rest.length === 2 || (rest.length === 4 && rest[2] === '--folder'))) {
+    console.error('usage: node drive-copy-restore.mjs <Estate Backups folder> --expected <inventory.json> [--folder <one dated folder>]');
     process.exit(2);
   }
-  const result = await run(root, { folder: rest[1] });
+  const expected = JSON.parse((await readFile(rest[1], 'utf8')).replace(/^\uFEFF/, ''));
+  const result = await run(root, { expected, folder: rest[3] });
   console.log(JSON.stringify(result, null, 2));
   process.exit(result.ok ? 0 : 1);
 }

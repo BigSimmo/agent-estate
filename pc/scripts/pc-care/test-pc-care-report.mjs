@@ -8,7 +8,7 @@ import { evaluate, main, nodePinFrom } from './pc-care-report.mjs';
 
 const PIN = 'A'.repeat(64);
 const good = { drives: [{ name: 'C:', freeGB: 200, totalGB: 900 }, { name: 'D:', freeGB: 40, totalGB: 100 }], uptimeDays: 3, rebootPending: false,
-  lastUpdateDays: 10, defenderOn: true, defenderAgeDays: 1, bitlockerC: 1, nodeHash: PIN, goldenConfigDays: 5, failingTasks: [] };
+  lastUpdateDays: 10, defenderOn: true, defenderAgeDays: 1, bitlockerC: 1, nodeHash: PIN, goldenConfigDays: 5, failingTasks: [], requestedTasks: 1, unreadTasks: [] };
 const kit = { steps: [{ stage: 'sign-in', item: 'x', status: 'pending-owner' }, { stage: 'winget', item: 'Made.Up', status: 'planned' }] };
 
 test('a healthy PC has nothing to look at; kit gaps are listed but are not alarms', () => {
@@ -54,4 +54,12 @@ test('writes a report, notifies only when needed, and fails if the PC could not 
   calls.length = 0;
   assert.equal(await main(argv, { run: runner(null), env: {}, now }), 1);
   assert.equal(calls.length, 3, 'a notice when the PC could not be read');
+});
+
+test('incomplete protection and task observations remain unknown', () => {
+  for (const bitlockerC of [null, 0, -1, 3, '1']) {
+    const r = evaluate({ ...good, bitlockerC, unreadTasks: ['hidden'] }, kit, PIN);
+    assert.deepEqual(r.unknown, ['disk encryption', 'scheduled job: hidden']);
+  }
+  assert.ok(evaluate({ ...good, requestedTasks: 0 }, kit, PIN).unknown.includes('scheduled job coverage'));
 });

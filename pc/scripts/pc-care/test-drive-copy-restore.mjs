@@ -30,7 +30,13 @@ test('picks the newest dated folder and restores a full bundle', async t => {
   const f = fixture(t);
   assert.equal(path.basename(await newestDatedFolder(f.backups)), '2026-12-20');
   writeFileSync(f.full + '.sha256', sum(f.full) + '  made-up.bundle\n');
-  const r = await run(f.backups);
+  const now = new Date('2026-12-27T12:00:00Z');
+  const expected = ['made-up.bundle'];
+  assert.equal((await run(f.backups, { now })).ok, false);
+  assert.equal((await run(f.backups, { now, expected: [...expected, 'omitted.bundle'] })).ok, false);
+  assert.equal((await run(f.backups, { now: new Date('2026-12-29'), expected })).ok, false);
+  assert.equal((await run(f.backups, { now: new Date('2026-12-19'), expected })).ok, false);
+  const r = await run(f.backups, { now, expected });
   assert.equal(r.ok, true, JSON.stringify(r));
   assert.equal(r.bundles[0].checksum, 'match');
   assert.ok(r.bundles[0].refs >= 1);

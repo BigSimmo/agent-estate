@@ -46,9 +46,13 @@ test('After passes only after a real restart with the same D:', { skip }, t => {
   const s = setup(t);
   assert.equal(s.run('After', after).status, 1, 'no Before record');
   assert.equal(s.run('Before', {}, '-RecoveryKeyListed', 'yes').status, 0);
-  const ok = s.run('After', after);
-  assert.equal(ok.status, 0, ok.stdout + ok.stderr);
   assert.match(s.run('After', {}).stdout, /has not restarted/);
   assert.match(s.run('After', { ...after, dReady: false }).stdout, /D: is not there/);
   assert.match(s.run('After', { ...after, dSizeBytes: 5 }).stdout, /different disk/);
+  const ok = s.run('After', after);
+  assert.equal(ok.status, 0, ok.stdout + ok.stderr);
+  assert.equal(s.run('After', after).status, 1, 'already consumed');
+  assert.equal(s.run('Before', {}, '-RecoveryKeyListed', 'yes').status, 0);
+  assert.equal(s.run('Before', { dReady: false }, '-RecoveryKeyListed', 'yes').status, 1);
+  assert.equal(s.run('After', after).status, 1, 'failed Before invalidated old evidence');
 });

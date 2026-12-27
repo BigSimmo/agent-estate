@@ -36,6 +36,8 @@ function Get-Facts {
   }
 }
 
+# Invalidate old evidence before collecting facts, even when collection fails.
+if ($Stage -eq 'Before' -and [IO.File]::Exists($StateFile)) { [IO.File]::Delete($StateFile) }
 $facts = Get-Facts
 $problems = @()
 if (-not $facts.dReady) { $problems += 'D: is not there' }
@@ -76,5 +78,5 @@ if ($problems.Count) {
   exit 1
 }
 if ($Stage -eq 'Before') { Write-Output 'PASS (Before): safe to restart. Restart now, sign in, then run -Stage After without opening anything on D:.' }
-else { Write-Output 'PASS (After): Windows restarted and D: came back by itself.' }
+else { [IO.File]::Delete($StateFile); Write-Output 'PASS (After): Windows restarted and D: came back by itself.' }
 exit 0

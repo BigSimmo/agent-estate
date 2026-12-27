@@ -30,9 +30,11 @@ export function evaluate(facts, kit, nodePin) {
   check(f.lastUpdateDays, f.lastUpdateDays > 45, `No Windows update installed for ${f.lastUpdateDays} days`, `Last Windows update ${f.lastUpdateDays} days ago`, 'Windows updates');
   check(f.rebootPending, f.rebootPending === true, 'Windows is waiting for a restart', 'No restart waiting', 'pending restart');
   check(f.uptimeDays, f.uptimeDays > 30, `Not restarted for ${Math.round(f.uptimeDays)} days`, `Restarted ${Math.round(f.uptimeDays)} days ago`, 'last restart');
-  check(f.bitlockerC, f.bitlockerC === 2, 'Disk encryption on C: is off', 'Disk encryption on C: is on or starting', 'disk encryption');
+  check([1, 2].includes(f.bitlockerC) ? f.bitlockerC : null, f.bitlockerC === 2, 'Disk encryption on C: is off', 'Disk encryption on C: is on or starting', 'disk encryption');
   check(nodePin && f.nodeHash, String(f.nodeHash).toUpperCase() !== nodePin, 'Node is not the version agent messaging is locked to, so messaging will refuse to run', 'Node matches the messaging lock', 'Node lock');
   check(f.goldenConfigDays, f.goldenConfigDays > 45, `The settings snapshot for a rebuild is ${f.goldenConfigDays} days old`, `Rebuild settings snapshot ${f.goldenConfigDays} days old`, 'rebuild settings snapshot (none found: run ai-rules scripts\\export-golden-config.ps1)');
+  if (!(f.requestedTasks > 0) || !Array.isArray(f.unreadTasks)) unknown.push('scheduled job coverage');
+  else for (const name of f.unreadTasks) unknown.push('scheduled job: ' + name);
   for (const t of f.failingTasks ?? []) attention.push(`Scheduled job "${t.name}" failed last time (code ${t.result})`);
   // What a new PC would be missing. Information, not an alarm: folders and tasks move on purpose.
   const gaps = (kit?.steps ?? []).filter(s => s.stage !== 'sign-in' && s.status !== 'ok').map(s => `${s.stage}: ${s.item}`);
