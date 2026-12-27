@@ -73,6 +73,7 @@ test('writes a report, passes tasks via -File -TasksBase64, notifies only when n
   assert.equal(await main(argv, { run: runner({ ...good, nodeHash: pin, rebootPending: true }, { notifyStatus: 1 }), env: {}, now }), 1);
   assert.equal(calls.length, 3, 'notifies when attention needed');
   assert.ok(calls[2].includes('-NonInteractive'), 'notify call must include -NonInteractive');
+  assert.ok(!calls[2].at(-1).includes(out), 'the notice must not hold the report folder');
 
   // Non-zero collector status is rejected even if stdout happens to be JSON.
   calls.length = 0;
@@ -83,6 +84,26 @@ test('writes a report, passes tasks via -File -TasksBase64, notifies only when n
   calls.length = 0;
   assert.equal(await main(argv, { run: runner(null), env: {}, now }), 1);
   assert.equal(calls.length, 3, 'a notice when the PC could not be read');
+});
+
+test('the default report folder comes from LOCALAPPDATA, and the notice holds no real path', async t => {
+  const home = mkdtempSync(path.join(tmpdir(), 'pc-care-home-'));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const env = { LOCALAPPDATA: path.join(home, 'made-up-user', 'AppData', 'Local'), USERPROFILE: path.join(home, 'made-up-user'), USERNAME: 'made-up-user' };
+  const calls = [];
+  const run = (cmd, args) => { calls.push(args); return { status: 0, stdout: '' }; };
+  const now = new Date(2027, 0, 4, 9);
+  assert.equal(await main(['--notify', 'made-up.ps1'], { run, env, now }), 1);
+  assert.match(readFileSync(path.join(env.LOCALAPPDATA, 'pc-care', 'pc-care-2027-01-04.md'), 'utf8'), /PC care/);
+  const notice = calls.at(-1).at(-1);
+  assert.match(notice, /^AMBER Monthly PC care: .*Report is in %LOCALAPPDATA%\\pc-care$/);
+  for (const secret of [home, ...Object.values(env)]) assert.ok(!notice.includes(secret), secret);
+  assert.doesNotMatch(notice, /[A-Za-z]:\\|\/|Users/);
+
+  // No LOCALAPPDATA and no --out: refuse before running anything, never write into the current folder.
+  calls.length = 0;
+  for (const bare of [{}, { LOCALAPPDATA: '' }]) assert.equal(await main(['--notify', 'made-up.ps1'], { run, env: bare, now }), 2);
+  assert.equal(calls.length, 0);
 });
 
 test('incomplete protection and task observations remain unknown; unprotected BitLocker states raise attention', () => {

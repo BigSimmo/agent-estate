@@ -136,9 +136,9 @@ export async function run(root, { folder, expected, now = new Date() } = {}) {
   const entries = await readdir(dir, { withFileTypes: true });
   const names = entries.filter(e => e.isFile() && e.name.toLowerCase().endsWith('.bundle')).map(e => e.name).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
   const validSidecars = new Set(names.map(n => `${n}.sha256`));
-  // Weekly exports use a calendar date. Allow one day of scheduling drift.
+  // Weekly exports use a local calendar date, so count days on the local calendar. Allow one day of scheduling drift.
   const parsed = parseDatePrefix(path.basename(dir));
-  const ageDays = parsed ? Math.floor(now.getTime() / 86400000) - parsed.stamp / 86400000 : null;
+  const ageDays = parsed ? (Date.UTC(now.getFullYear(), now.getMonth(), now.getDate()) - parsed.stamp) / 86400000 : null;
   const recent = parsed !== null && ageDays >= 0 && ageDays <= 8;
   const listed = Array.isArray(expected) && expected.length > 0 && expected.every(
     n => typeof n === 'string' && path.basename(n) === n && !/[\\/\0]/.test(n) && /^.+\.bundle$/i.test(n) && n.toLowerCase() !== '.bundle'

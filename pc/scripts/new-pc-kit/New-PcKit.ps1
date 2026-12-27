@@ -80,6 +80,11 @@ function Resolve-GitExecutable {
   return $null
 }
 
+# True only when winget list output shows this exact version as the installed one (the word right after the id; "Available" comes later).
+function Test-PinnedVersionListed([string]$listing, [string]$id, [string]$version) {
+  return ($listing -match ('(?im)\s' + [regex]::Escape($id) + '[ \t]+' + [regex]::Escape($version) + '(?:\s|$)'))
+}
+
 # 2. Programs via winget (single cached snapshot; idempotent check)
 $hasWinget = (-not $SkipSystemProbe) -and ($null -ne (Get-Command winget -ErrorAction SilentlyContinue))
 $wingetSnapshot = ''
@@ -107,8 +112,7 @@ foreach ($pkg in @($manifest.wingetPackages)) {
   if ($hasWinget -and $wingetSnapshot) {
     $escapedId = [regex]::Escape($id)
     if ($pinnedVer) {
-      $escapedVer = [regex]::Escape($pinnedVer)
-      $installed = ($wingetSnapshot -match "(?im)\s$escapedId\s+$escapedVer(?:\s|$)")
+      $installed = Test-PinnedVersionListed $wingetSnapshot $id $pinnedVer
     } else {
       $installed = ($wingetSnapshot -match "(?im)\s$escapedId\s")
     }
@@ -124,10 +128,15 @@ foreach ($pkg in @($manifest.wingetPackages)) {
     $prevEap = $ErrorActionPreference
     $ErrorActionPreference = 'Continue'
     $wingetOut = $null
+    $pinnedList = ''
     $rc = 1
     try {
       $wingetOut = & winget install --id $id --exact @ver --silent --accept-package-agreements --accept-source-agreements 2>&1
       $rc = $LASTEXITCODE
+      # For a pinned version these codes can also mean a newer version is installed, so ask which one it is.
+      if ($pinnedVer -and $rc -in @(0x8A150061, 0x8A15002B)) {
+        $pinnedList = (& winget list --id $id --exact --accept-source-agreements 2>&1 | Out-String)
+      }
     } finally {
       $ErrorActionPreference = $prevEap
     }
@@ -135,9 +144,14 @@ foreach ($pkg in @($manifest.wingetPackages)) {
     # winget exit codes that still mean the package is there: already installed, no newer version, restart to finish.
     $action = 'installed'
     $good = $rc -eq 0
-    if ($rc -in @(0x8A150061, 0x8A15002B)) { $good = $true; $action = 'already-installed' }
+    $otherVersion = $false
+    if ($rc -in @(0x8A150061, 0x8A15002B)) {
+      if ($pinnedVer -and -not (Test-PinnedVersionListed $pinnedList $id $pinnedVer)) { $otherVersion = $true }
+      else { $good = $true; $action = 'already-installed' }
+    }
     if ($rc -in @(3010, 0x8A150109)) { $good = $true; $wingetInstalledAny = $true; $action = 'installed (restart Windows to finish)' }
     if (-not $good) { $action = "winget install failed (exit $rc)" }
+    if ($otherVersion) { $action = "another version is installed; uninstall it first (pinned: $pinnedVer)" }
     $steps.Add([ordered]@{ stage = 'winget'; item = $id; action = $action; status = $(if ($good) { 'ok' } else { 'failed' }) })
   }
 }

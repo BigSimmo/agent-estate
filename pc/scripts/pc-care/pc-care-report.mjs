@@ -103,7 +103,11 @@ export async function main(argv, { run = spawnSync, env = process.env, now = new
       return 2;
     }
   }
-  const out = outArg ?? path.join(env.LOCALAPPDATA ?? '.', 'pc-care');
+  if (!outArg && !env.LOCALAPPDATA) {
+    console.error('LOCALAPPDATA is not set, so there is no place for the report. Set it or use --out <folder>.');
+    return 2;
+  }
+  const out = outArg ?? path.join(env.LOCALAPPDATA, 'pc-care');
   const kitDir = path.join(here, '..', 'new-pc-kit');
   const manifest = await readFile(path.join(kitDir, 'manifest.example.json'), 'utf8').then(t => JSON.parse(t.replace(/^\uFEFF/, ''))).catch(() => null);
   const tasks = (manifest?.scheduledTaskGroups ?? [])
@@ -132,8 +136,10 @@ export async function main(argv, { run = spawnSync, env = process.env, now = new
   let notified = true;
   if (notify && (result.attention.length || !facts)) {
     const count = result.attention.length;
+    // The notice leaves this PC, so it never holds a real path (that would show the Windows user name).
+    const where = outArg ? 'the folder given with --out' : '%LOCALAPPDATA%\\pc-care';
     const r = run('powershell.exe', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', notify,
-      `AMBER Monthly PC care: ${count ? `${count} thing(s) need a look` : 'the check could not read your PC'}. Report: ${file}`], { encoding: 'utf8', timeout: 120_000, windowsHide: true });
+      `AMBER Monthly PC care: ${count ? `${count} thing(s) need a look` : 'the check could not read your PC'}. Report is in ${where}`], { encoding: 'utf8', timeout: 120_000, windowsHide: true });
     notified = !r?.error && r?.status === 0;
   }
   console.log(JSON.stringify({ report: file, attention: result.attention.length, unknown: result.unknown.length, notified }));

@@ -37,13 +37,28 @@ test('picks the newest dated folder and restores a full bundle', async t => {
   const expected = ['made-up.bundle'];
   assert.equal((await run(f.backups, { now })).ok, false);
   assert.equal((await run(f.backups, { now, expected: [...expected, 'omitted.bundle'] })).ok, false);
-  assert.equal((await run(f.backups, { now: new Date('2026-12-29'), expected })).ok, false);
-  assert.equal((await run(f.backups, { now: new Date('2026-12-19'), expected })).ok, false);
+  assert.equal((await run(f.backups, { now: new Date(2026, 11, 29), expected })).ok, false);
+  assert.equal((await run(f.backups, { now: new Date(2026, 11, 19), expected })).ok, false);
   const r = await run(f.backups, { now, expected });
   assert.equal(r.ok, true, JSON.stringify(r));
   assert.equal(r.bundles[0].checksum, 'match');
   assert.equal(r.untestedFiles, 0);
   assert.ok(r.bundles[0].refs >= 1);
+});
+
+test('counts the age in local calendar days, so today in Perth is not the future before 8 am', async t => {
+  const f = fixture(t);
+  const prevTz = process.env.TZ;
+  process.env.TZ = 'Australia/Perth';
+  t.after(() => { if (prevTz === undefined) delete process.env.TZ; else process.env.TZ = prevTz; });
+  const at = iso => run(f.backups, { now: new Date(iso), expected: ['made-up.bundle'] });
+  const early = await at('2026-12-20T00:30:00+08:00');
+  assert.deepEqual([early.ok, early.ageDays], [true, 0], JSON.stringify(early));
+  const future = await at('2026-12-19T23:30:00+08:00');
+  assert.deepEqual([future.ok, future.ageDays], [false, -1]);
+  assert.match(future.reason, /future/);
+  assert.equal((await at('2026-12-28T23:30:00+08:00')).ok, true);
+  assert.equal((await at('2026-12-29T00:30:00+08:00')).ok, false);
 });
 
 test('fails on a wrong checksum, mismatched checksum filename, damaged file, and part-only bundle', async t => {

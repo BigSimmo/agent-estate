@@ -138,6 +138,20 @@ try {
   $exactVerStep = @(($exactVerRaw | ConvertFrom-Json).steps | Where-Object { $_.stage -eq 'winget' })[0]
   if ($exactVerStep.status -ne 'ok' -or $exactVerStep.action -ne 'skip-already-installed') { throw "Exact pinned version was not skipped: $exactVerRaw" }
 
+  # Pinned version with a "nothing newer" exit code: a newer installed version fails (even when the pin is listed as Available
+  # or is only part of the installed version), the pinned one passes.
+  foreach ($case in @(
+    @{ row = 'Pinned Synthetic.Pinned 1.3.0 winget'; status = 'failed' },
+    @{ row = 'Pinned Synthetic.Pinned 1.3.0 1.2.3 winget'; status = 'failed' },
+    @{ row = 'Pinned Synthetic.Pinned 1.2.3.1 winget'; status = 'failed' },
+    @{ row = 'Pinned Synthetic.Pinned 1.2.3 winget'; status = 'ok' }
+  )) {
+    $newerRaw = powershell -NoProfile -ExecutionPolicy Bypass -Command "function winget { if (`$args[0] -eq 'install') { `$global:LASTEXITCODE = 0x8A15002B } else { `$global:LASTEXITCODE = 0; 'Name Id Version Available Source'; if (`$args -contains '--id') { '$($case.row)' } } }; & '$script' -ManifestPath '$pinManifest' -Apply -AllowExistingPc -Json" | Out-String
+    $newerStep = @(($newerRaw | ConvertFrom-Json).steps | Where-Object { $_.stage -eq 'winget' })[0]
+    if ($newerStep.status -ne $case.status) { throw "Pinned re-check wrong for [$($case.row)]: $newerRaw" }
+    if ($case.status -eq 'failed' -and $newerStep.action -notlike 'another version is installed; uninstall it first*') { throw "Pinned re-check message wrong: $newerRaw" }
+  }
+
   # Verify Resolve-GitExecutable fallback when git is missing from PATH (ProgramFiles\Git\cmd\git.exe).
   $pfCheck = Join-Path $fakePf 'Git\cmd\git.exe'
   New-Item -ItemType File -Force -Path $pfCheck | Out-Null
