@@ -1,12 +1,15 @@
 {
-  "generatedAt": "2026-12-26",
+  "generatedAt": "2026-12-27",
   "counts": {
-    "total": 631,
+    "total": 629,
     "expiring30": 9,
-    "expiring14": 4,
+    "expiring14": 5,
     "expired": 0,
     "retired": 1,
-    "stale": 565
+    "stale": 563,
+    "renewOverdue": 60,
+    "renewDue14": 130,
+    "renewDue30": 189
   },
   "items": [
     {
@@ -82,6 +85,15 @@
       "stale": false
     },
     {
+      "id": "automations:hermes-cloud-768a519272677868",
+      "kind": "automations",
+      "owner": "hermes-cloud",
+      "expectedVersion": null,
+      "expiresOn": null,
+      "checkedOn": null,
+      "stale": true
+    },
+    {
       "id": "automations:paperclip-morning-brief",
       "kind": "automations",
       "owner": "paperclip-ops",
@@ -148,15 +160,6 @@
       "id": "connections:colab-headless",
       "kind": "connections",
       "owner": "hermes-local",
-      "expectedVersion": null,
-      "expiresOn": null,
-      "checkedOn": null,
-      "stale": true
-    },
-    {
-      "id": "connections:colab-mcp",
-      "kind": "connections",
-      "owner": "hermes-cloud",
       "expectedVersion": null,
       "expiresOn": null,
       "checkedOn": null,
@@ -260,15 +263,6 @@
       "expiresOn": null,
       "checkedOn": "2026-12-22",
       "stale": false
-    },
-    {
-      "id": "connections:hermes-cloud",
-      "kind": "connections",
-      "owner": "hermes-cloud",
-      "expectedVersion": null,
-      "expiresOn": null,
-      "checkedOn": null,
-      "stale": true
     },
     {
       "id": "connections:hermes",

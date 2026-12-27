@@ -177,7 +177,7 @@ Credentials and renewals are shown as counts only.
 | Daily Morning Brief | - | not checked |
 | Weekly PC control test | - | not checked |
 | credit and save check | - | not checked |
-| Crosswalk — Hermes Cloud — joshagentshq | - | not checked |
+| Crosswalk — Hermes Cloud — joshagentshq | hermes-cloud | not checked |
 | Monthly memory hygiene | - | not checked |
 | Josh decisions inbox | - | not checked |
 | Rollback reconciler | - | not checked |
@@ -349,7 +349,6 @@ Credentials and renewals are shown as counts only.
 | clinical-rag | hermes-local | not checked |
 | cloudflare | josh | not checked |
 | colab-headless | hermes-local | not checked |
-| colab-mcp | hermes-cloud | not checked |
 | composio | josh | not checked |
 | context7 | josh | not checked |
 | deepwiki | josh | not checked |
@@ -362,7 +361,6 @@ Credentials and renewals are shown as counts only.
 | gmail | josh | 2026-12-22 |
 | google-drive | josh | 2026-12-22 |
 | hermes | hermes-cloud | not checked |
-| hermes-cloud (connection) | hermes-cloud | not checked |
 | hugging_face | josh | not checked |
 | josh-estate-mcp-portal | hermes-cloud | not checked |
 | josh-gateway | hermes-cloud | not checked |

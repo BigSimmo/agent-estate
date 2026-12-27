@@ -14,5 +14,16 @@ class T(unittest.TestCase):
         self.assertIn("is back", lines[4])
 
 
+    def test_greeting_default_limit_and_atomic_write(self):
+        import inspect, tempfile
+        self.assertEqual(inspect.signature(vm_health.greeting).parameters["limit"].default, 35)
+        with tempfile.TemporaryDirectory() as tmp:
+            target = os.path.join(tmp, "vm-health.json")
+            vm_health._write_atomic(target, '{"ok":true}')
+            with open(target) as f:
+                self.assertEqual(f.read(), '{"ok":true}')
+            self.assertEqual(os.listdir(tmp), ["vm-health.json"])
+
+
 if __name__ == "__main__":
     unittest.main()

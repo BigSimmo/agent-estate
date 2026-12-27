@@ -33,6 +33,52 @@ if ($resolvedDest -like "C:\Users\joshs\Backups*") {
     throw "SAFETY VIOLATION: DestDir must NEVER target C:\Users\joshs\Backups\"
 }
 
+function Assert-NotGoogleDrive {
+    param([string]$Path)
+    if ($Path -match '(?i)^G:\\' -or $Path -match '(?i)[\\/](Google Drive|GoogleDrive|My Drive|Shared drives)([\\/]|$)') {
+        throw "SAFETY VIOLATION: DestDir must NEVER target Google Drive ($Path)"
+    }
+    try {
+        $root = [System.IO.Path]::GetPathRoot($Path)
+        if ($root) {
+            $drive = New-Object System.IO.DriveInfo($root)
+            if ($drive.IsReady -and $drive.VolumeLabel -match '(?i)Google\s*Drive') {
+                throw "SAFETY VIOLATION: DestDir must NEVER target a Google Drive volume ($root)"
+            }
+        }
+    } catch {
+        if ($_.Exception.Message -like 'SAFETY VIOLATION*') { throw }
+    }
+}
+
+function Assert-NoReparsePoint {
+    param([string]$Path, [string]$Label = 'Target')
+    $cur = [System.IO.Path]::GetFullPath($Path)
+    $root = [System.IO.Path]::GetPathRoot($cur)
+    while (-not [string]::IsNullOrEmpty($cur)) {
+        if (Test-Path -LiteralPath $cur) {
+            $attrs = [System.IO.File]::GetAttributes($cur)
+            if (($attrs -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+                throw "SAFETY VIOLATION: $Label path is or traverses a junction/symlink/reparse point: $cur"
+            }
+        }
+        if ($cur -eq $root) { break }
+        $parent = [System.IO.Path]::GetDirectoryName($cur)
+        if ([string]::IsNullOrEmpty($parent) -or $parent -eq $cur) { break }
+        $cur = $parent
+    }
+}
+
+function Test-DrillRunning {
+    $pattern = '(?i)(real-drill\.mjs|drill-via-agentvault\.mjs|monthly-drill-wrapper\.ps1|sandbox-drill\.ps1)'
+    $procs = @(Get-CimInstance Win32_Process -ErrorAction Stop)
+    return @($procs | Where-Object { $_.CommandLine -and ($_.CommandLine -match $pattern) })
+}
+
+Assert-NotGoogleDrive -Path $DestDir
+Assert-NotGoogleDrive -Path $resolvedDest
+Assert-NoReparsePoint -Path $resolvedDest -Label 'DestDir'
+
 function Write-Log {
     param([string]$Msg)
     $ts = (Get-Date).ToString("yyyy-MM-dd HH:mm:ss")
@@ -123,11 +169,27 @@ $syncArgs = @(
 )
 
 if ($DryRun) {
+    try {
+        $activeDrills = @(Test-DrillRunning)
+        if ($activeDrills.Count -gt 0) { Write-Log "[DRY-RUN] WARNING: restore drill appears to be running ($($activeDrills.Count) process(es)); a live run would stop." }
+    } catch {
+        Write-Log "[DRY-RUN] WARNING: could not check running restore drills."
+    }
     if ($Decrypt) { Write-Log "[DRY-RUN] Would decrypt newest archive with age.exe after sync" }
     Write-Log "[DRY-RUN] aws $($syncArgs -join ' ')"
     Write-Log "[DRY-RUN] Would prune *.age files older than $KeepDays days in $resolvedDest"
     return
 }
+
+$activeDrills = @(Test-DrillRunning)
+if ($activeDrills.Count -gt 0) {
+    throw "SAFETY HOLD: a restore drill appears to be running ($($activeDrills.Count) process(es)); skipping R2 backup pull and prune."
+}
+
+$dailyCheck = Join-Path $resolvedDest 'daily'
+$hermesCheck = Join-Path $resolvedDest 'hermes'
+if (Test-Path -LiteralPath $dailyCheck) { Assert-NoReparsePoint -Path $dailyCheck -Label 'daily' }
+if (Test-Path -LiteralPath $hermesCheck) { Assert-NoReparsePoint -Path $hermesCheck -Label 'hermes' }
 
 # Newest $KeepHermes Hermes backups only, so a copy pruned here is not downloaded again the next night.
 $hermesRx = '^hermes-daily-[0-9]{8}T[0-9]{6}Z\.enc$'
@@ -155,27 +217,58 @@ $cutoff = (Get-Date).AddDays(-$KeepDays)
 if ($newest.LastWriteTime -lt $cutoff) { throw "Newest backup is older than retention window" }
 $daily = Join-Path $resolvedDest 'daily'
 if (Test-Path -LiteralPath $daily -PathType Container) {
+    Assert-NoReparsePoint -Path $daily -Label 'daily'
     $pending = @(Get-ChildItem -LiteralPath $daily -Filter "*.age" -File |
         Where-Object { $_.LastWriteTime -lt $cutoff }).Count
     if ($pending) { Write-Warning "$pending expired nested copies retained for review" }
 }
-$expired = Get-ChildItem -Path $resolvedDest -Filter "*.age" -File -ErrorAction SilentlyContinue |
-    Where-Object { $_.LastWriteTime -lt $cutoff }
 
-foreach ($file in $expired) {
-    Write-Log "Pruning expired local R2 copy: $($file.FullName)"
-    Remove-Item -LiteralPath $file.FullName -Force
+# Re-check immediately before pruning in case a drill started during sync.
+$activeDrills = @(Test-DrillRunning)
+if ($activeDrills.Count -gt 0) {
+    throw "SAFETY HOLD: a restore drill started during sync ($($activeDrills.Count) process(es)); skipping prune."
 }
 
+$expired = @(Get-ChildItem -LiteralPath $resolvedDest -Filter "*.age" -File -ErrorAction SilentlyContinue |
+    Where-Object { $_.LastWriteTime -lt $cutoff -and $_.FullName -ne $newest.FullName })
+
 $hermesDir = Join-Path $resolvedDest 'hermes'
+$oldHermes = @()
 if (Test-Path -LiteralPath $hermesDir -PathType Container) {
+    Assert-NoReparsePoint -Path $hermesDir -Label 'hermes'
     $oldHermes = @(Get-ChildItem -LiteralPath $hermesDir -Filter 'hermes-daily-*.enc' -File |
         Where-Object { $_.Name -cmatch $hermesRx } | Sort-Object Name -Descending | Select-Object -Skip $KeepHermes)
-    foreach ($file in $oldHermes) {
-        Write-Log "Pruning old local Hermes copy: $($file.Name)"
-        Remove-Item -LiteralPath $file.FullName -Force
-        Remove-Item -LiteralPath ($file.FullName + '.sha256') -Force -ErrorAction SilentlyContinue
+}
+
+$toDelete = @()
+foreach ($file in $expired) {
+    Assert-NoReparsePoint -Path $file.FullName -Label 'expired archive'
+    $toDelete += [PSCustomObject]@{ Kind = 'expired-age'; File = $file }
+}
+foreach ($file in $oldHermes) {
+    Assert-NoReparsePoint -Path $file.FullName -Label 'old hermes backup'
+    $toDelete += [PSCustomObject]@{ Kind = 'old-hermes'; File = $file }
+    $shaPath = $file.FullName + '.sha256'
+    if (Test-Path -LiteralPath $shaPath -PathType Leaf) {
+        Assert-NoReparsePoint -Path $shaPath -Label 'old hermes checksum'
+        $toDelete += [PSCustomObject]@{ Kind = 'old-hermes-sha256'; File = (Get-Item -LiteralPath $shaPath -Force) }
     }
+}
+
+if ($toDelete.Count -gt 0) {
+    Write-Log "Pre-delete list ($($toDelete.Count) file(s)):"
+    foreach ($entry in $toDelete) {
+        $item = $entry.File
+        Write-Log "  DELETE [$($entry.Kind)]: $($item.FullName) ($($item.Length) bytes, $($item.LastWriteTime.ToString('o')))"
+    }
+    foreach ($entry in $toDelete) {
+        $item = $entry.File
+        Assert-NoReparsePoint -Path $item.FullName -Label $entry.Kind
+        Write-Log "Pruning $($entry.Kind): $($item.FullName)"
+        Remove-Item -LiteralPath $item.FullName -Force
+    }
+} else {
+    Write-Log "Pre-delete list: 0 file(s)."
 }
 
 Write-Log "R2 backup pull complete."

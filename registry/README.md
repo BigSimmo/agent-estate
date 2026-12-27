@@ -50,11 +50,11 @@ python -B registry/nudge.py --as-of DATE --journal JOURNAL --reconcile KEY
 
 | Command | Output |
 | --- | --- |
-| `python registry/build.py dashboard` | Inventory for the authenticated Hub. Each category has item IDs and names. Mailbox visibility is enforced here. |
+| `python registry/build.py dashboard` | Inventory for the authenticated Hub. Each category has item IDs and names; active system-map categories (`agents`, `servers`, `connections`, `browser-routes`) also emit `place` and `monitoring`. Mailbox visibility is enforced here. |
 | `python registry/build.py paperclip` | Paperclip inventory with provenance and existing Paperclip IDs where available. |
 | `python registry/build.py fingerprints --rules-root ../ai-rules` | Canonical rule check-in payload for the Hub: `agent=ai-rules`, `kind=source`, and SHA-256 hashes of the files listed in `rules.json`. Hash UTF-8 file bytes with CRLF converted to LF on all hosts. |
 | `python registry/build.py automation-register` | Existing Paperclip checker format. Only records with a `checker` object enter this view. The checker still reads run evidence from JOSA-770. |
-| `python registry/build.py status [--as-of YYYY-MM-DD]` | Compact status for the Hub dashboard (JOSA-1043): `generatedAt`, `counts` (total, expiring30, expiring14, expired, retired, stale) and `items` with owner, expectedVersion, expiresOn, checkedOn and stale. Credentials are counted only, never listed. The date defaults to today in Perth (+08:00). The committed copy is `registry/views/status.json`; regenerate it with `--as-of <date> --output registry/views/status.json` (a test fails if it is out of date or over 20 KB). |
+| `python registry/build.py status [--as-of YYYY-MM-DD]` | Compact status for the Hub dashboard (JOSA-1043): `generatedAt`, `counts` (total, expiring30, expiring14, expired, retired, stale, renewOverdue, renewDue14, renewDue30) and `items` with owner, expectedVersion, expiresOn, checkedOn and stale. `renewOverdue`/`renewDue14`/`renewDue30` count `renewOn` dates on `connections` and `credentials` (aggregate counts only; credentials are never listed). The date defaults to today in Perth (+08:00). The committed copy is `registry/views/status.json`; regenerate it with `--as-of <date> --output registry/views/status.json` (a test fails if it is out of date or over 20 KB). |
 | `python registry/build.py incidents` | Incident register (JOSA-1073): one line per incident with `id`, `owner`, `status`, `openedOn`, `closedOn`, sorted by `openedOn`. |
 | `python registry/build.py data-map` | Where each kind of information lives (JOSA-1077): records grouped by `privacyClass`, each with `id`, `name`, `location`, `infoKind`, `owner`. |
 | `python registry/build.py connection-tests` | Connection test coverage (JOSA-1098): one row per connection, sorted by ID, with `id`, `owner`, `version`, `testCall` and `missing` (which of `version` and `testCall` are not recorded). |
@@ -83,10 +83,18 @@ Each record needs a `name` and a `source`, and may carry `checkedOn` (YYYY-MM-DD
 - The ordered browser ladder is tool door, page fetch, cloud browser, PC
   agent browser and screen control. Each entry declares daily test
   cadence. Check-in evidence and scheduling remain with the runtime owner.
-- Gemini CLI and Copilot CLI registry records are archived under
-  `retired-agents/`; neither appears in active views. The installed
-  configurations are outside this move. Grok Bot stays listed as paused
-  with its documented recovery path under JOSA-932. Antigravity stays active.
+- Copilot CLI is archived under `retired-agents/` and does not appear in
+  active views. Gemini CLI remains listed in `agents/` as an on-demand PC
+  agent (`place: "PC"`, `monitoring: "on-demand"`), matching
+  `working-rules.md` and `core-facts.md`. The retired browser-connect
+  `colab-mcp` connection (superseded by `colab-headless`) is archived under
+  `retired-connections/`. Grok Bot stays listed as paused with its documented
+  recovery path under JOSA-932. Antigravity stays active.
+- Active `agents`, `servers`, `connections` and `browser-routes` records carry
+  `place` (`PC`, `VM` or `Cloud`) and `monitoring` (`live`, `paused`,
+  `on-demand`, `passive`, `paid-unprobed` or `sensitive`) so the Hub System
+  Map places every item and never fakes live status for passive, paused,
+  paid or sensitive services.
 
 ## Least access (F129)
 

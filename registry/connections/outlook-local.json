@@ -13,5 +13,7 @@
   ],
   "renewOn": "2026-12-22",
   "replacementPath": "issuer",
-  "testCall": "outlook_stores"
+  "testCall": "outlook_stores",
+  "place": "PC",
+  "monitoring": "live"
 }

@@ -410,24 +410,8 @@ _DISMISS_BANNERS_JS = r"""(function() {
 
 
 def _is_sensitive_origin(url):
-    """Return True if URL is non-http(s), missing host, or on a sensitive domain/host label."""
-    if not url or not isinstance(url, str):
-        return True
-    u = urllib.parse.urlsplit(url.strip())
-    scheme = (u.scheme or "").lower()
-    if scheme not in ("http", "https"):
-        return True
-    host = (u.hostname or "").lower().rstrip(".")
-    if not host:
-        return True
-    for domain in bu_session._SENSITIVE_DOMAINS:
-        if host == domain or host.endswith("." + domain):
-            return True
-    labels = [tok for part in host.split(".") for tok in part.split("-") if tok]
-    for lbl in bu_session._SENSITIVE_HOST_LABELS:
-        if lbl in labels:
-            return True
-    return False
+    """Return True if URL is non-http(s), malformed, missing host, or on a sensitive domain/host label."""
+    return bu_session._is_sensitive_origin(url)
 
 
 def _sanitize_url(url):
@@ -623,7 +607,10 @@ def _act_goto(args):
     url = (args.url or args.target or "").strip()
     if not url:
         sys.exit("act goto requires a URL (positional or --url).")
-    parsed = urllib.parse.urlparse(url)
+    try:
+        parsed = urllib.parse.urlparse(url)
+    except ValueError:
+        sys.exit("Refusing act goto: invalid URL.")
     if parsed.scheme.lower() not in ("http", "https") or not parsed.netloc:
         sys.exit(f"Refusing act goto: unsupported or incomplete URL scheme ({parsed.scheme!r}).")
     if _is_sensitive_origin(url):

@@ -33,41 +33,6 @@ CMD="\$ProgressPreference='SilentlyContinue'; $CMD"
 B64=$(printf '%s' "$CMD" | iconv -f UTF-8 -t UTF-16LE | base64 -w0)
 backoff=(2 5 15)
 MUX_DIR=/opt/data/pc-ssh
-MUX_COUNT=/opt/data/pc-ssh/mux-timeouts.count
-MUX_ARCHIVE=/opt/data/cache/pc-mux-archive
-# Recycle only PC control sockets; never include tunnel-cm.
-evict_pc_mux() {
-  timeout -k 1 3 ssh -F "$MUX_DIR/config" -O exit pc >/dev/null 2>&1 || true
-  local socket archived
-  for socket in "$MUX_DIR"/cm-*; do
-    [[ -S $socket ]] || continue
-    (umask 077; mkdir -p -- "$MUX_ARCHIVE") || return 1
-    [[ -d $MUX_ARCHIVE && ! -L $MUX_ARCHIVE ]] || return 1
-    archived=$(mktemp -d "$MUX_ARCHIVE/pc-mux.XXXXXXXX") || return 1
-    mv -T -- "$socket" "$archived/${socket##*/}" || return 1
-  done
-}
-reset_mux_timeouts() {
-  ( umask 077; flock -w 4 -x 8 && printf '0\n' >"$MUX_COUNT" ) 8>>"$MUX_DIR/mux-timeouts.lock"
-}
-record_mux_timeout() {
-  (
-    umask 077
-    flock -w 4 -x 8 || exit 1
-    local count=0
-    if [[ -f $MUX_COUNT ]]; then read -r count <"$MUX_COUNT" || count=0; fi
-    if [[ $count == 1 ]]; then
-      evict_pc_mux && printf '0\n' >"$MUX_COUNT"
-    else
-      printf '1\n' >"$MUX_COUNT"
-    fi
-  ) 8>>"$MUX_DIR/mux-timeouts.lock"
-}
-if [[ -n $(find "$MUX_DIR" -maxdepth 1 -type s -name 'cm-*' -mmin +240 -print -quit) ]]; then
-  evict_pc_mux
-  reset_mux_timeouts
-fi
-trap 'trap "" TERM INT; record_mux_timeout; exit 124' TERM INT
 # Route choice (JOSA-1894). A route counts only once its login is open. Nothing has been sent by then, so
 # trying the next route is safe. The command then goes once, over the open link. Order file: one route per line.
 ROUTE_DIR=${PC_ROUTE_DIR:-/opt/data/cf-route}
@@ -75,12 +40,14 @@ ROUTE_SOCK=''
 close_route() {
   [[ -n $ROUTE_SOCK ]] || return 0
   timeout -k 1 3 ssh -F "$ROUTE_CFG" -o ControlPath="$ROUTE_SOCK" -O exit "$ROUTE_HOST" >/dev/null 2>&1 || true
+  [[ -S $ROUTE_SOCK ]] && rm -f -- "$ROUTE_SOCK"
   rm -f -- "${ROUTE_SOCK%/*}/e"
   rmdir -- "${ROUTE_SOCK%/*}" 2>/dev/null || true
   ROUTE_SOCK=''
 }
+trap 'trap "" TERM INT; close_route; exit 124' TERM INT
 open_route() {
-  local order name dir down='' first='' last=''
+  local order name dir stale down='' first='' last=''
   order=$(cat "$ROUTE_DIR/order" 2>/dev/null) || order=tailscale
   # A route the health check found down in the last 15 minutes goes last, so short callers reach the good one.
   [[ -n $(find "$ROUTE_DIR/down" -mmin -15 2>/dev/null) ]] && down=$(cat "$ROUTE_DIR/down")
@@ -88,7 +55,24 @@ open_route() {
     if [[ " ${down//$'\n'/ } " == *" $name "* ]]; then last+=" $name"; else first+=" $name"; fi
   done
   order="$first $last"
-  find "$ROUTE_DIR/run" -mindepth 1 -maxdepth 1 -type d -mmin +15 -empty -delete 2>/dev/null || true
+  for stale in "$ROUTE_DIR"/run/*/; do
+    [[ -d $stale && ! -L $stale ]] || continue
+    [[ -n $(find "$stale" -maxdepth 0 -mmin +15 2>/dev/null) ]] || continue
+    if [[ -S ${stale}s ]]; then
+      python3 -B -c 'import errno,socket,sys
+s=socket.socket(socket.AF_UNIX)
+s.settimeout(0.2)
+try:
+    s.connect(sys.argv[1])
+except OSError as e:
+    sys.exit(0 if e.errno in (errno.ECONNREFUSED, errno.ENOENT) else 1)
+finally:
+    s.close()
+sys.exit(1)' "${stale}s" && rm -f -- "${stale}s" || continue
+    fi
+    rm -f -- "${stale}e"
+    rmdir -- "$stale" 2>/dev/null || true
+  done
   for name in $order; do
     case $name in
       cloudflare) ROUTE_CFG=$ROUTE_DIR/config; ROUTE_HOST=pc-cf ;;
@@ -99,8 +83,8 @@ open_route() {
     dir=$(mktemp -d "$ROUTE_DIR/run/XXXXXX") || return 1
     ROUTE_SOCK=$dir/s
     # --foreground: the caller's TERM must reach this ssh, or a stalled login outlives the caller's limit.
-    if timeout --foreground -k 2 "${PC_ROUTE_OPEN_TIMEOUT:-60}" ssh -F "$ROUTE_CFG" -o ControlMaster=yes -o ControlPath="$ROUTE_SOCK" \
-        -o ControlPersist=60 -o ConnectTimeout=20 -fN "$ROUTE_HOST" </dev/null >/dev/null 2>"$dir/e" && [[ -S $ROUTE_SOCK ]]; then
+    if timeout --foreground -k 2 "${PC_ROUTE_OPEN_TIMEOUT:-20}" ssh -F "$ROUTE_CFG" -o ControlMaster=yes -o ControlPath="$ROUTE_SOCK" \
+        -o ControlPersist=60 -o ConnectTimeout=10 -fN "$ROUTE_HOST" </dev/null >/dev/null 2>"$dir/e" && [[ -S $ROUTE_SOCK ]]; then
       return 0
     fi
     echo "pc: the $name route did not open. $(tail -n 1 "$dir/e" 2>/dev/null | cut -c1-200)" >&2
@@ -122,9 +106,9 @@ for attempt in 0 1 2 3; do
     close_route
   fi
   case "$rc" in
-    124|137) record_mux_timeout; exit "$rc" ;;
-    255) evict_pc_mux; reset_mux_timeouts ;;
-    *) reset_mux_timeouts; exit "$rc" ;;
+    124|137) exit "$rc" ;;
+    255) ;;
+    *) exit "$rc" ;;
   esac
   if [[ -z $retry_why && -z $sent ]]; then
     echo "pc: no route to the PC opened, so nothing was sent." >&2

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
-  buildBody, cpuPercent, diskFromStatfs, driveRoots, gatherMetrics, isSendUrl, main, missingDrives, parsePowercfgRequests, parseVersion, readToken, sendBody, worstDisk,
+  buildBody, buildExecSpec, cpuPercent, diskFromStatfs, driveRoots, gatherMetrics, isSendUrl, main, missingDrives, parsePowercfgRequests, parseVersion, readToken, sendBody, worstDisk,
 } from './pc-health-metrics.mjs';
 
 const NONE = (n) => `${n}:\nNone.\n`;
@@ -158,8 +158,53 @@ test('--send without a token, with a bad URL, or on an HTTP error fails without 
   assert.equal(await main(['--send'], { ...io, env: { EDGE_HUB_TOKEN: 't' } }), 3);
   assert.equal(fetched, 1);
   assert.equal(await main(['--bogus'], { ...io, env: {} }), 2);
-  const boom = await sendBody('https://x.invalid/', {}, 't', async () => { throw Object.assign(new Error('x'), { name: 'TimeoutError' }); });
+  const boom = await sendBody('https://x.invalid/', {}, 't', async () => { throw Object.assign(new Error('x'), { name: 'TimeoutError' }); }, { retries: 0 });
   assert.deepEqual(boom, { ok: false, status: 0, error: 'TimeoutError' });
+});
+
+test('sendBody retries once on transient TimeoutError and 5xx, not on 401', async () => {
+  let calls = 0;
+  const okAfterTimeout = await sendBody('https://x.invalid/', {}, 't', async () => {
+    calls += 1;
+    if (calls === 1) throw Object.assign(new Error('slow'), { name: 'TimeoutError' });
+    return { ok: true, status: 200, body: null };
+  }, { retries: 1, backoffMs: 0 });
+  assert.deepEqual(okAfterTimeout, { ok: true, status: 200 });
+  assert.equal(calls, 2);
+
+  calls = 0;
+  const okAfter503 = await sendBody('https://x.invalid/', {}, 't', async () => {
+    calls += 1;
+    return calls === 1 ? { ok: false, status: 503, body: null } : { ok: true, status: 200, body: null };
+  }, { retries: 1, backoffMs: 0 });
+  assert.deepEqual(okAfter503, { ok: true, status: 200 });
+  assert.equal(calls, 2);
+
+  calls = 0;
+  const noRetry401 = await sendBody('https://x.invalid/', {}, 't', async () => {
+    calls += 1;
+    return { ok: false, status: 401, body: null };
+  }, { retries: 2, backoffMs: 0 });
+  assert.deepEqual(noRetry401, { ok: false, status: 401 });
+  assert.equal(calls, 1);
+});
+
+test('buildExecSpec avoids shell:true (fixes Node DEP0190 on Windows)', () => {
+  const nodeSpec = buildExecSpec('node', ['--version'], 'win32', {});
+  assert.equal(nodeSpec.file, process.execPath);
+  assert.deepEqual(nodeSpec.args, ['--version']);
+  assert.equal(nodeSpec.options.shell, undefined);
+
+  const claudeSpec = buildExecSpec('claude', ['--version'], 'win32', { ComSpec: 'C:\\Windows\\System32\\cmd.exe' });
+  assert.equal(claudeSpec.file, 'C:\\Windows\\System32\\cmd.exe');
+  assert.deepEqual(claudeSpec.args, ['/d', '/s', '/c', '"claude --version"']);
+  assert.equal(claudeSpec.options.windowsVerbatimArguments, true);
+  assert.equal(claudeSpec.options.shell, undefined);
+
+  assert.throws(() => buildExecSpec('claude', ['--version & calc'], 'win32', {}));
+  const posixSpec = buildExecSpec('claude', ['--version'], 'linux', {});
+  assert.equal(posixSpec.file, 'claude');
+  assert.deepEqual(posixSpec.args, ['--version']);
 });
 
 test('token comes from env or a token file, and the url check allows https or local http only', () => {

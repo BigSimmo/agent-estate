@@ -134,10 +134,22 @@ function descend(root, path, what) {
   let cur = root;
   for (const p of path) {
     if (cur[p] === undefined) cur[p] = {};
-    else if (typeof cur[p] !== "object" || Array.isArray(cur[p])) fail(`${what}: key conflict at ${p}`);
+    else if (Array.isArray(cur[p]) && cur[p].length > 0 && typeof cur[p].at(-1) === "object" && !Array.isArray(cur[p].at(-1))) {
+      cur = cur[p].at(-1);
+      continue;
+    } else if (typeof cur[p] !== "object" || cur[p] === null || Array.isArray(cur[p])) fail(`${what}: key conflict at ${p}`);
     cur = cur[p];
   }
   return cur;
+}
+function descendArray(root, path, what) {
+  const parent = descend(root, path.slice(0, -1), what);
+  const last = path.at(-1);
+  if (parent[last] === undefined) parent[last] = [];
+  else if (!Array.isArray(parent[last])) fail(`${what}: key conflict at ${last}`);
+  const item = {};
+  parent[last].push(item);
+  return item;
 }
 export function parseToml(text) {
   const root = {};
@@ -148,7 +160,12 @@ export function parseToml(text) {
     let line = stripComment(lines[n]).trim();
     if (!line) continue;
     if (line.startsWith("[")) {
-      if (line.startsWith("[[") || !line.endsWith("]")) fail(`${what}: unsupported or malformed table header`);
+      if (line.startsWith("[[")) {
+        if (!line.endsWith("]]")) fail(`${what}: malformed array-of-tables header`);
+        cur = descendArray(root, parseKeyPath(line.slice(2, -2), what), what);
+        continue;
+      }
+      if (!line.endsWith("]")) fail(`${what}: unsupported or malformed table header`);
       cur = descend(root, parseKeyPath(line.slice(1, -1), what), what);
       continue;
     }
@@ -168,18 +185,72 @@ export function parseToml(text) {
   return root;
 }
 
-// ---- YAML (block maps, block lists of scalars, flow values) ----
+// ---- YAML (block maps, block lists of scalars, block scalars, flow values) ----
+const BLOCK_SCALAR_RE = /^([|>])([+-]?[1-9]?|[1-9][+-]?)$/;
 export function parseYaml(text) {
+  const rawLines = text.split(/\r?\n/);
   const rows = [];
-  text.split(/\r?\n/).forEach((raw, idx) => {
+  rawLines.forEach((raw, idx) => {
     if (/\t/.test(raw.match(/^\s*/)[0])) fail(`YAML line ${idx + 1}: tab indentation`);
     const l = stripComment(raw).replace(/\s+$/, "");
     if (!l.trim() || l.trim() === "---") return;
-    rows.push({ indent: l.match(/^ */)[0].length, text: l.trim(), n: idx + 1 });
+    rows.push({ indent: l.match(/^ */)[0].length, text: l.trim(), n: idx + 1, rawIdx: idx });
   });
   let p = 0;
-  function scalarOrFlow(s, n) {
+  function readBlockScalar(header, parentIndent, afterRawIdx) {
+    const m = BLOCK_SCALAR_RE.exec(header);
+    const style = m[1];
+    const ind = m[2];
+    const chomp = ind.includes("-") ? "strip" : ind.includes("+") ? "keep" : "clip";
+    const explicitDigit = ind.match(/[1-9]/);
+    let blockIndent = explicitDigit ? parentIndent + Number(explicitDigit[0]) : null;
+    const collected = [];
+    let lastRaw = afterRawIdx;
+    for (let idx = afterRawIdx + 1; idx < rawLines.length; idx++) {
+      const raw = rawLines[idx];
+      if (/^\s*$/.test(raw)) {
+        collected.push({ blank: true, content: "" });
+        lastRaw = idx;
+        continue;
+      }
+      if (/\t/.test(raw.match(/^\s*/)[0])) fail(`YAML line ${idx + 1}: tab indentation`);
+      const spaces = raw.match(/^ */)[0].length;
+      if (blockIndent === null) {
+        if (spaces <= parentIndent) break;
+        blockIndent = spaces;
+      } else if (spaces < blockIndent) {
+        break;
+      }
+      collected.push({ blank: false, content: raw.slice(blockIndent) });
+      lastRaw = idx;
+    }
+    while (p < rows.length && rows[p].rawIdx <= lastRaw) p++;
+    let trailingBlanks = 0;
+    while (collected.length && collected.at(-1).blank) {
+      collected.pop();
+      trailingBlanks++;
+    }
+    if (!collected.length) return chomp === "keep" ? "\n".repeat(trailingBlanks) : "";
+    let body;
+    if (style === "|") {
+      body = collected.map((item) => item.content).join("\n");
+    } else {
+      body = "";
+      for (let i = 0; i < collected.length; i++) {
+        const cur = collected[i];
+        if (i === 0) body = cur.content;
+        else if (cur.blank) body += "\n";
+        else if (collected[i - 1].blank) body += cur.content;
+        else body += ` ${cur.content}`;
+      }
+    }
+    if (chomp === "strip") return body;
+    if (chomp === "keep") return `${body}\n${"\n".repeat(trailingBlanks)}`;
+    return `${body}\n`;
+  }
+  function scalarOrFlow(s, n, parentIndent = 0, rawIdx = -1) {
     const what = `YAML line ${n}`;
+    if (BLOCK_SCALAR_RE.test(s)) return readBlockScalar(s, parentIndent, rawIdx);
     const f = makeFlow(s, ":", what);
     if (/^["'\[{]/.test(s)) {
       const v = f.value();
@@ -196,15 +267,15 @@ export function parseYaml(text) {
     if (p >= rows.length) return {};
     if (rows[p].text.startsWith("- ") || rows[p].text === "-") {
       const arr = [];
-      while (p < rows.length && rows[p].indent === indent && (rows[p].text.startsWith("- "))) {
-        arr.push(scalarOrFlow(rows[p].text.slice(2).trim(), rows[p].n));
-        p++;
+      while (p < rows.length && rows[p].indent === indent && rows[p].text.startsWith("- ")) {
+        const row = rows[p++];
+        arr.push(scalarOrFlow(row.text.slice(2).trim(), row.n, row.indent, row.rawIdx));
       }
       return arr;
     }
     const obj = {};
     while (p < rows.length && rows[p].indent === indent) {
-      const { text: t, n } = rows[p];
+      const { text: t, n, rawIdx } = rows[p];
       let k, rest;
       if (t[0] === '"' || t[0] === "'") {
         const m = t.match(/^("([^"]*)"|'([^']*)')\s*:(\s+(.*))?$/);
@@ -220,7 +291,7 @@ export function parseYaml(text) {
         if (p < rows.length && rows[p].indent > indent) obj[k] = block(rows[p].indent);
         else if (p < rows.length && rows[p].indent === indent && rows[p].text.startsWith("- ")) obj[k] = block(indent);
         else obj[k] = null;
-      } else obj[k] = scalarOrFlow(rest, n);
+      } else obj[k] = scalarOrFlow(rest, n, indent, rawIdx);
     }
     if (p < rows.length && rows[p].indent > indent) fail(`YAML line ${rows[p].n}: unexpected indentation`);
     return obj;
@@ -261,6 +332,7 @@ function extractServers(format, text) {
   return map;
 }
 
+const SENSITIVE_HEADER_RE = /^([A-Za-z0-9-]*(?:authorization|token|secret|key|cookie|password)[A-Za-z0-9-]*\s*:\s*).+$/i;
 function redactArgs(args) {
   if (args === undefined || args === null) return [];
   if (!Array.isArray(args)) fail("args must be an array");
@@ -272,6 +344,9 @@ function redactArgs(args) {
     if (SECRET_FLAGS.has(s.toLowerCase())) { out.push(s); hide = true; continue; }
     const eq = s.indexOf("=");
     if (eq >= 0) { out.push(`${s.slice(0, eq)}=[REDACTED]`); continue; }
+    if (/\bbearer\s+\S+/i.test(s)) { out.push(s.replace(/\b(bearer\s+)\S+/gi, "$1[REDACTED]")); continue; }
+    const hdr = SENSITIVE_HEADER_RE.exec(s);
+    if (hdr) { out.push(`${hdr[1]}[REDACTED]`); continue; }
     if (/^[A-Za-z0-9+/_-]{20,}={0,2}$/.test(s)) { out.push("[REDACTED]"); continue; }
     out.push(s);
   }
@@ -282,31 +357,78 @@ function hostOf(url) {
   try { return new URL(url).hostname.toLowerCase(); } catch { return fail(`invalid server url`); }
 }
 
+function hostsInArgs(args) {
+  if (!Array.isArray(args)) return [];
+  const hosts = [];
+  for (const a of args) {
+    const matches = String(a).match(/https?:\/\/[^\s"'<>]+/ig);
+    if (!matches) continue;
+    for (const raw of matches) {
+      try {
+        const h = new URL(raw).hostname.toLowerCase();
+        if (h) hosts.push(h);
+      } catch {
+        // Ignore unparseable URL-like tokens in stdio args.
+      }
+    }
+  }
+  return hosts;
+}
+
+const isLocalHost = (h) => h === "localhost" || h === "127.0.0.1" || h === "[::1]" || h === "::1";
+
 function classify(name, cfg) {
   const url = cfg.url ?? cfg.httpUrl ?? cfg.serverUrl;
-  const lname = name.toLowerCase();
   let host = null;
   let transport = "stdio";
   if (typeof url === "string") {
     host = hostOf(url);
     transport = cfg.type === "sse" || cfg.transport === "sse" ? "sse" : "http";
   } else if (typeof cfg.command !== "string") fail(`server "${name}" has neither command nor url`);
+  else {
+    const argHosts = hostsInArgs(cfg.args);
+    if (argHosts.includes(PORTAL_HOST)) host = PORTAL_HOST;
+    else if (argHosts.includes(GATEWAY_HOST)) host = GATEWAY_HOST;
+    else {
+      const remote = argHosts.find((h) => !isLocalHost(h));
+      if (remote) host = remote;
+    }
+  }
   let cls;
   if (host === PORTAL_HOST) cls = "portal";
-  else if (host === GATEWAY_HOST || host?.includes("josh-mcp-gateway") || lname.includes("josh-mcp-gateway")) cls = "gateway";
-  else if (host === null || host === "localhost" || host === "127.0.0.1") cls = "local";
+  else if (host === GATEWAY_HOST) cls = "gateway";
+  else if (host === null && transport === "stdio" && lname(name) === "josh-mcp-gateway") cls = "gateway";
+  else if (host === null || isLocalHost(host)) cls = "local";
   else cls = "other";
   return { cls, host, transport };
 }
 
-function allowedTools(cfg) {
+function toolList(cfg, keys) {
   const out = [];
-  for (const k of ["allowedTools", "allowed_tools", "enabled_tools", "alwaysAllow", "tools"]) {
+  for (const k of keys) {
     if (Array.isArray(cfg[k])) out.push(...cfg[k].map(String));
     else if (isObj(cfg[k])) out.push(...Object.keys(cfg[k]));
   }
   return out;
 }
+
+function isExcludedTool(tool, excluded) {
+  const t = tool.toLowerCase();
+  for (const ex of excluded) {
+    if (ex.endsWith("*") ? t.startsWith(ex.slice(0, -1)) : t === ex) return true;
+  }
+  return false;
+}
+
+function allowedTools(cfg) {
+  const included = toolList(cfg, ["allowedTools", "allowed_tools", "enabledTools", "enabled_tools", "alwaysAllow", "tools"]);
+  const excluded = toolList(cfg, ["excludedTools", "excluded_tools", "disabledTools", "disabled_tools"]).map((t) => t.toLowerCase());
+  if (!excluded.length) return included;
+  return included.filter((t) => !isExcludedTool(t, excluded));
+}
+
+const MAIL_SERVER_RE = /(?:mail|outlook|gmail|wa[_-]?health)/i;
+const MAIL_TOOL_RE = /(?:^|[:._-])(?:mail|outlook|gmail|wa[_-]?health)(?:[:._-]|$)/i;
 
 export function audit(file, text, requested = "auto") {
   const format = requested === "auto" ? detect(file, text) : requested;
@@ -325,9 +447,9 @@ export function audit(file, text, requested = "auto") {
     if (isObj(hdr)) entry.headerKeys = Object.keys(hdr);
     servers.push(entry);
     if (cls === "portal") {
-      if (lname(name).includes("mail")) flags.push({ flag: "mailViaPortal", server: name, reason: "server name contains mail" });
-      else if (allowedTools(cfg).some((t) => t.toLowerCase().startsWith("mail_")))
-        flags.push({ flag: "mailViaPortal", server: name, reason: "allowed tools include mail_*" });
+      if (MAIL_SERVER_RE.test(name)) flags.push({ flag: "mailViaPortal", server: name, reason: "server name hints mail" });
+      else if (allowedTools(cfg).some((t) => MAIL_TOOL_RE.test(t)))
+        flags.push({ flag: "mailViaPortal", server: name, reason: "allowed tools include mail/outlook/wa_health" });
     }
   }
   counts.mailViaPortal = flags.filter((f) => f.flag === "mailViaPortal").length;

@@ -21,7 +21,7 @@ function Complete-Drill([int]$Code) {
       $ErrorActionPreference = 'Stop'
       $notify = Join-Path $PSScriptRoot '..\notify-josh.ps1'
       $global:LASTEXITCODE = 0
-      & $notify -Note "AMBER Monthly real restore drill failed (exit $Code). Check the task and local receipt." | Out-Null
+      & $notify -Note "RED Monthly real restore drill failed (exit $Code). Check the task and local receipt." | Out-Null
       # Check the notifier's exit code too: $? alone may not reflect a script's nonzero exit.
       if (-not $? -or $LASTEXITCODE -ne 0) { throw 'Notifier failed' }
     } catch {

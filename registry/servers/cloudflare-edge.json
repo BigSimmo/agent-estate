@@ -1,5 +1,7 @@
 {
   "name": "Cloudflare Edge Hub (server)",
   "source": "https://github.com/BigSimmo/ai-rules/blob/0fdcdf50/core.md",
-  "checkedOn": "2026-12-23"
+  "checkedOn": "2026-12-23",
+  "place": "Cloud",
+  "monitoring": "live"
 }

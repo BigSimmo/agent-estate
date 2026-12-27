@@ -8,5 +8,7 @@
     "hermes_local"
   ],
   "renewOn": "2026-12-23",
-  "replacementPath": "identify"
+  "replacementPath": "identify",
+  "place": "PC",
+  "monitoring": "passive"
 }
