@@ -1,4 +1,4 @@
-import { realpathSync } from "node:fs";
+import { appendFileSync, existsSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
 
@@ -158,13 +158,28 @@ function parseBvgAssignments(code) {
   return vars;
 }
 
+// Replies of the merged servers/pc/browser-use/bu_mcp_wrapper.py. One engine is one wrapper process.
+const LOGIN_HINT =
+  "Not signed in to Browser Use Cloud. Call the browser_login tool (it opens the browser to approve), then retry.";
+const UNCERTAIN =
+  "CLOUD_SESSION_UNCERTAIN: reconcile the previous operation with provider evidence before further execution or allocation.";
+const UNRESOLVED = `${UNCERTAIN} Allocation ID unknown. Only browser_exec with code "" is allowed: it allocates nothing and waits for the start receipt.`;
+const STILL_RUNNING = 'Browser server reply: (no output)Still running after 50 s; call browser_exec with code ""';
+
 export function createBrowserMcpEngine(options = {}) {
+  // none -> active -> stopped; "unresolved" is a start whose receipt has not arrived, "late" one that came late
+  let lifecycle = "none";
+  let emptyCells = 0;
+  const sessionId = `fake-session-${process.pid}`;
   const vault = new Map(Object.entries(options.vault || {}));
   const cookies = new Map();
   let currentUrl = "";
   let currentHtml = "";
   let cleanupCalled = false;
   const execCalls = [];
+  const log = (event) => options.logFile && appendFileSync(options.logFile, `${event}\n`);
+  const error = (text) => ({ content: [{ type: "text", text }], isError: true });
+  const owned = `${UNCERTAIN} Owned session ID: ${sessionId}.`;
 
   function storeSetCookies(res) {
     const headerList = typeof res.headers.getSetCookie === "function"
@@ -239,32 +254,52 @@ export function createBrowserMcpEngine(options = {}) {
     const code = String(args?.code || "");
     execCalls.push(code);
 
-    if (code.trim() === "stop_remote_daemon()") {
-      cleanupCalled = true;
-      options.onCleanup?.();
-      if (options.failCleanup) {
-        return { content: [{ type: "text", text: "stop_remote_daemon failed" }], isError: true };
+    const standalone = code.trim();
+    if (lifecycle === "unresolved" && standalone === "") {
+      emptyCells += 1;
+      if (options.slowStart === "never" || emptyCells < 2) return error(`${UNRESOLVED}\n${STILL_RUNNING}`);
+      lifecycle = "late";
+      return error(`${owned} Only one stop_remote_daemon() with no arguments is allowed.`);
+    }
+    if (lifecycle === "unresolved") return error(UNRESOLVED);
+    if (lifecycle === "stopped") return error(owned);
+    if (lifecycle === "late" && standalone !== "stop_remote_daemon()") {
+      return error(`${owned} Only one stop_remote_daemon() with no arguments is allowed.`);
+    }
+
+    if (standalone === "start_remote_daemon()") {
+      if (lifecycle === "active") {
+        return error("CLOUD_SESSION_ACTIVE: reuse or reconcile the existing owned session; no additional allocation.");
       }
-      return { content: [{ type: "text", text: "stopped" }], isError: false };
+      log("start");
+      if (options.cloudAuthFail) return error(LOGIN_HINT);
+      if (options.customExecErrorText || options.slowStart) {
+        lifecycle = "unresolved";
+        const reply = options.customExecErrorText ? `Browser server reply: ${options.customExecErrorText}` : STILL_RUNNING;
+        return error(`${UNRESOLVED}\n${reply}`);
+      }
+      lifecycle = "active";
+      if (options.profileFile && existsSync(options.profileFile)) {
+        for (const [k, v] of JSON.parse(readFileSync(options.profileFile, "utf8"))) cookies.set(k, v);
+      }
+      const receipt = `BU-START-RECEIPT ${JSON.stringify({ id: sessionId, timeoutAt: "2030-01-01" })}`;
+      return { content: [{ type: "text", text: `${receipt}\n${options.leakText || ""}` }], isError: false };
     }
-
-    if (options.customExecErrorText) {
-      return {
-        content: [{ type: "text", text: String(options.customExecErrorText) }],
-        isError: true
-      };
+    if (/\b(?:start|stop)_remote_daemon\(/.test(code) && standalone !== "stop_remote_daemon()") {
+      return error("Lifecycle calls must be separate explicit start_remote_daemon() or stop_remote_daemon() requests.");
     }
-
-    if (options.cloudAuthFail) {
-      return {
-        content: [
-          {
-            type: "text",
-            text: "Not signed in to Browser Use Cloud. Call the browser_login tool"
-          }
-        ],
-        isError: true
-      };
+    if (lifecycle === "none") {
+      if (standalone === "" || standalone === "stop_remote_daemon()") {
+        return { content: [{ type: "text", text: "No cloud browser is running in this server." }], isError: false };
+      }
+      return error("CLOUD_SESSION_REQUIRED: metered Cloud Browser Use requires a separate explicitly authorised and budgeted start.");
+    }
+    if (standalone === "stop_remote_daemon()") {
+      log("stop");
+      cleanupCalled = true;
+      lifecycle = "stopped";
+      if (options.failCleanup) return error(`Stop failed or was not confirmed. ${owned}`);
+      return error(`Stop acknowledged, provider termination unverified. ${owned}`);
     }
 
     if (options.failWithLeakError && options.leakText) {
@@ -310,6 +345,9 @@ export function createBrowserMcpEngine(options = {}) {
           owner_reason: null
         });
       }
+      if (options.hostedSignIn && /^BVG_FRESH_SESSION_ALLOWED = False$/m.test(code)) {
+        return formatBvgResponse({ step: "vault_sign_in", ok: false, needs_fresh_session: true });
+      }
       const itemRef = vars.BVG_VAULT_ITEM;
       const cred = vault.get(itemRef);
       if (!cred) {
@@ -336,6 +374,13 @@ export function createBrowserMcpEngine(options = {}) {
         headers: { "Content-Type": "application/x-www-form-urlencoded" },
         body: formBody
       });
+      if (options.hostedSignIn) {
+        // The hosted run signs in elsewhere and saves cookies to the profile; this browser does not get them.
+        log("hosted-run");
+        writeFileSync(options.profileFile, JSON.stringify([...cookies]));
+        cookies.clear();
+        return formatBvgResponse({ step: "vault_sign_in", ok: true, filled: true, submitted: true, needs_fresh_session: true });
+      }
       currentUrl = page.url;
       currentHtml = page.html;
       const indicators = detectPromptIndicators(currentHtml);
@@ -507,7 +552,12 @@ if (isCliEntrypoint()) {
   const engine = createBrowserMcpEngine({
     vault: vaultObj,
     leakText: process.env.FAKE_BROWSER_LEAK_TEXT || "",
-    cloudAuthFail: process.env.FAKE_BROWSER_CLOUD_AUTH_FAIL === "1"
+    cloudAuthFail: process.env.FAKE_BROWSER_CLOUD_AUTH_FAIL === "1",
+    hostedSignIn: Boolean(process.env.FAKE_BROWSER_PROFILE_FILE),
+    profileFile: process.env.FAKE_BROWSER_PROFILE_FILE,
+    logFile: process.env.FAKE_BROWSER_LOG_FILE,
+    failCleanup: process.env.FAKE_BROWSER_FAIL_CLEANUP === "1",
+    slowStart: process.env.FAKE_BROWSER_SLOW_START
   });
   if (process.env.FAKE_BROWSER_STDOUT_BANNER) {
     process.stdout.write(`${process.env.FAKE_BROWSER_STDOUT_BANNER}\n`);

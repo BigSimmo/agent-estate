@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import http from "node:http";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -15,6 +15,7 @@ import { BROWSER_MCP_TOOLS, createBrowserMcpEngine } from "./fixtures/fake-brows
 
 const here = dirname(fileURLToPath(import.meta.url));
 const gateScript = join(here, "browser-vault-gate.mjs");
+const wrapperScript = join(here, "..", "..", "servers", "pc", "browser-use", "bu_mcp_wrapper.py");
 const stdioFixture = join(here, "fixtures", "fake-browser-mcp-stdio.mjs");
 
 const USER_SENTINEL = ["synth", "user", "acct", "42"].join("-");
@@ -64,6 +65,11 @@ function startLoginSite({ require2fa = false, markerOn2fa = false } = {}) {
     const cookieHeader = req.headers.cookie || "";
 
     if (req.method === "GET" && path === "/login") {
+      if (cookieHeader.includes(`session=${validSession}`)) {
+        res.writeHead(302, { Location: "/dashboard" });
+        res.end();
+        return;
+      }
       res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
       res.end(
         `<!doctype html><html><body>` +
@@ -162,6 +168,8 @@ function startFakeHttpMcp(options = {}) {
     overrideOwnerReason: options.overrideOwnerReason || null,
     toolsOverride: options.toolsOverride,
     failCleanup: options.failCleanup || false,
+    hostedSignIn: options.hostedSignIn || false,
+    slowStart: options.slowStart,
     skipFill: options.skipFill || false
   });
   const sessionId = "fake-mcp-session-1";
@@ -247,8 +255,9 @@ function startFakeHttpMcp(options = {}) {
   }));
 }
 
-function runGate(args, env = {}) {
+function runGate(args, env = {}, allowPaidStarts = "2") {
   return new Promise((resolve, reject) => {
+    if (allowPaidStarts !== null) args = [...args, "--allow-paid-starts", allowPaidStarts];
     const childEnv = { PATH: process.env.PATH, ...env };
     const child = spawn(process.execPath, [gateScript, ...args], { env: childEnv });
     let stdout = "";
@@ -421,8 +430,9 @@ test("6. Browser Use Cloud browser_login prompt fails with owner step needed", a
     const report = parseReport(r.stdout);
     assert.equal(report.status, "FAIL");
     assert.equal(report.ownerStepNeeded, true);
-    assert.equal(report.cleanupOk, true);
-    assert.equal(mcp.getState().cleanupCalled, true);
+    assert.equal(report.browserStarts, 0);
+    assert.equal(report.cleanupOk, null);
+    assert.deepEqual(mcp.getState().execCalls, ["start_remote_daemon()"], "a refused start is not retried");
     assert.match(report.reason, /owner step needed/i);
     assert.match(r.stdout, /\[PROOF\] browser_vault_gate .*owner step needed/i);
     assertNoCreds(r.stdout, r.stderr);
@@ -663,6 +673,7 @@ test("13. generated browser_exec Python snippets compile cleanly with Python", (
   const snippets = [
     ["open_login", buildOpenLoginCode("http://127.0.0.1:8080/login?next=%2Fapp&x=1")],
     ["vault_sign_in", buildVaultSignInCode("abcdefghijklmnop1234567890", "http://127.0.0.1:8080/login?a=1&b=2")],
+    ["vault_sign_in_one_start", buildVaultSignInCode("abcdefghijklmnop1234567890", "http://127.0.0.1:8080/login", false)],
     ["verify_session_text", buildVerifySessionCode(`Welcome "admin's" dashboard`, "text")],
     ["verify_session_selector", buildVerifySessionCode(`[data-testid="signed-in"]`, "selector")]
   ];
@@ -863,10 +874,14 @@ test("17. wrapper auto-start non-auth failure does not false-positive as ownerSt
   }
 });
 
-test("18. sign-in snippet has no literal daemon lifecycle calls (wrapper would reset active session)", () => {
-  const code = buildVaultSignInCode(VAULT_REF_OK, "http://127.0.0.1:8080/login");
-  assert.ok(!code.includes("stop_remote_daemon("), "stop_remote_daemon( literal present");
-  assert.ok(!code.includes("start_remote_daemon("), "start_remote_daemon( literal present");
+test("18. step snippets never touch the daemon lifecycle (the wrapper allows it only in standalone cells)", () => {
+  for (const code of [
+    buildOpenLoginCode("http://127.0.0.1:8080/login"),
+    buildVaultSignInCode(VAULT_REF_OK, "http://127.0.0.1:8080/login"),
+    buildVerifySessionCode("signed-in dashboard", "text")
+  ]) {
+    assert.doesNotMatch(code, /remote_daemon/);
+  }
 });
 
 test("19. hosted v4 run still running after max-wait is stopped via v4-stop", (t) => {
@@ -937,4 +952,287 @@ test("20. optional passkey button beside a password form is not a 2FA challenge"
   assert.equal(optional.has_login_form, true);
   const challenge = run(false, "Use your passkey to continue");
   assert.equal(challenge.two_factor, true);
+});
+
+// Runs the gate over stdio against the fake wrapper, whose sign-in is the hosted run that saves cookies to a profile.
+async function runHostedGate(env = {}, allowPaidStarts = "2") {
+  const site = await startLoginSite();
+  const dir = mkdtempSync(join(tmpdir(), "bvg-hosted-"));
+  const logFile = join(dir, "lifecycle.log");
+  try {
+    const r = await runGate(
+      [
+        "--browser-mcp", `"${process.execPath}"`,
+        "--browser-mcp-arg", stdioFixture,
+        "--login-url", `${site.url}/login`,
+        "--vault-item", VAULT_REF_OK,
+        "--logged-in-marker", "signed-in dashboard"
+      ],
+      {
+        FAKE_BROWSER_VAULT_JSON: JSON.stringify(defaultVault()),
+        FAKE_BROWSER_PROFILE_FILE: join(dir, "profile.json"),
+        FAKE_BROWSER_LOG_FILE: logFile,
+        ...env
+      },
+      allowPaidStarts
+    );
+    assertNoCreds(r.stdout, r.stderr);
+    assert.ok(!/fake-session|CLOUD_SESSION|BU-START-RECEIPT/.test(r.stdout + r.stderr), "raw wrapper text leaked");
+    const events = existsSync(logFile) ? readFileSync(logFile, "utf8").trim().split("\n") : [];
+    return { ...r, events, report: r.code === 2 ? null : parseReport(r.stdout) };
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+    await site.close();
+  }
+}
+
+test("21. hosted sign-in is verified in a second browser from a fresh stdio wrapper process", async () => {
+  const r = await runHostedGate();
+  assert.equal(r.code, 0, r.stdout + r.stderr);
+  assert.deepEqual(r.events, ["start", "hosted-run", "stop", "start", "stop"]);
+  assert.equal(r.report.browserStarts, 2);
+  assert.equal(r.report.cleanupOk, true);
+  assert.match(r.stdout, /status=PASS .*browser_starts=2 cleanup_ok=true/);
+});
+
+test("22. no paid start without the flag, and never more than it allows", async () => {
+  for (const [value, message] of [[null, /--allow-paid-starts is required/], ["0", /must be 1 or 2/], ["3", /must be 1 or 2/]]) {
+    const refused = await runHostedGate({}, value);
+    assert.equal(refused.code, 2);
+    assert.match(refused.stderr, /status=REFUSED/);
+    assert.match(refused.stderr, message);
+    assert.deepEqual(refused.events, []);
+  }
+  const one = await runHostedGate({}, "1");
+  assert.equal(one.code, 1);
+  assert.match(one.report.reason, /pass --allow-paid-starts 2/);
+  assert.deepEqual(one.events, ["start", "stop"], "the hosted run must not be paid for when it cannot be verified");
+  assert.equal(one.report.cleanupOk, true);
+});
+
+test("23. slow start: the receipt is collected with empty cells, then only the owned stop is sent", async () => {
+  const late = await runHostedGate({ FAKE_BROWSER_SLOW_START: "late" });
+  assert.equal(late.code, 1);
+  assert.match(late.report.reason, /start too slow/);
+  assert.deepEqual(late.events, ["start", "stop"]);
+  assert.equal(late.report.browserStarts, 1);
+  assert.equal(late.report.cleanupOk, true);
+
+  const mcp = await startFakeHttpMcp({ slowStart: "never" });
+  try {
+    const r = await runGate([
+      "--browser-mcp", `${mcp.url}/mcp`,
+      "--login-url", "http://127.0.0.1:9/login",
+      "--vault-item", VAULT_REF_OK,
+      "--logged-in-marker", "signed-in dashboard"
+    ]);
+    const report = parseReport(r.stdout);
+    assert.equal(report.reason, "browser start not confirmed");
+    assert.equal(report.browserStarts, 1);
+    assert.equal(report.cleanupOk, false);
+    assert.deepEqual(mcp.getState().execCalls, ["start_remote_daemon()", "", "", "", "stop_remote_daemon()"]);
+  } finally {
+    await mcp.close();
+  }
+});
+
+test("24. an unconfirmed first stop is not repeated and no second browser is started", async () => {
+  const r = await runHostedGate({ FAKE_BROWSER_FAIL_CLEANUP: "1" });
+  assert.equal(r.code, 1);
+  assert.equal(r.report.reason, "browser cleanup failed");
+  assert.equal(r.report.cleanupOk, false);
+  assert.deepEqual(r.events, ["start", "hosted-run", "stop"]);
+});
+
+test("25. HTTP server: no second start, and a used server's session is left alone", async () => {
+  const site = await startLoginSite();
+  const hosted = await startFakeHttpMcp({ hostedSignIn: true });
+  const args = [
+    "--browser-mcp", `${hosted.url}/mcp`,
+    "--login-url", `${site.url}/login`,
+    "--vault-item", VAULT_REF_OK,
+    "--logged-in-marker", "signed-in dashboard"
+  ];
+  try {
+    const first = await runGate(args);
+    assert.equal(first.code, 1);
+    const report = parseReport(first.stdout);
+    assert.match(report.reason, /which an HTTP server cannot give; use a stdio command/);
+    assert.equal(report.browserStarts, 1);
+    assert.equal(report.cleanupOk, true);
+
+    const callsBefore = hosted.getState().execCalls.length;
+    const second = await runGate(args);
+    assert.equal(second.code, 1);
+    const used = parseReport(second.stdout);
+    assert.match(used.reason, /already used its one start/);
+    assert.equal(used.browserStarts, 0);
+    assert.equal(used.cleanupOk, null);
+    assert.deepEqual(hosted.getState().execCalls.slice(callsBefore), ["start_remote_daemon()"]);
+  } finally {
+    await Promise.all([hosted.close(), site.close()]);
+  }
+});
+
+// Offline stand-in for the browser-use package. The real wrapper and the real bu_mcp_cloudonly.py run on top of it.
+const FAKE_BROWSER_USE = `
+import contextlib, io, json, os, pathlib, socket, subprocess, sys, traceback
+
+def _no_network(*a, **k):
+    raise OSError("offline test: no network")
+socket.socket.connect = _no_network
+socket.create_connection = _no_network
+_real_popen = subprocess.Popen
+class _Popen(_real_popen):
+    """Only the fake bu_session.py may run; in particular not the wrapper's real watcher."""
+    def __init__(self, args, *a, **k):
+        if os.environ["BU_SESSION_PY"] not in args:
+            raise OSError("offline test: process refused")
+        super().__init__(args, *a, **k)
+subprocess.Popen = _Popen
+
+ROOT = pathlib.Path(os.environ["FAKE_ROOT"])
+PROFILE = ROOT / "profile"
+SLOW = os.environ.get("FAKE_SLOW") == "1"
+
+def log(event):
+    with open(ROOT / "events.log", "a") as fh:
+        fh.write(event + "\\n")
+
+class CLIMCPServer:
+    def _attach(self):
+        pass
+
+    def _use_my_chrome(self):
+        raise RuntimeError("never")
+
+    def __init__(self):
+        self.url = "about:blank"
+        self.signed_in = False
+        self.pending = ""
+        def start_remote_daemon(name="remote", profileName=None, **kw):
+            assert kw["networkPolicyId"] and kw["timeout"] == 15, kw
+            log("start " + str(profileName))
+            self._cloud_started = True
+            self.signed_in = PROFILE.exists()
+            return {"id": "synthetic-%d" % os.getpid(), "timeoutAt": "2030-01-01", "liveUrl": "https://live.browser-use.com?wss=x"}
+        def stop_remote_daemon():
+            log("stop")
+            self._cloud_started = False
+        def page_info():
+            self._attach()
+            return {"url": self.url}
+        def goto_url(url):
+            self._attach()
+            self.url = url
+        def js(script):
+            self._attach()
+            return json.dumps({"has_login_form": not self.signed_in, "marker_found": self.signed_in,
+                               "matched_by": "text", "two_factor": False, "owner_prompt": False, "owner_reason": None})
+        self.ns = {"start_remote_daemon": start_remote_daemon, "stop_remote_daemon": stop_remote_daemon,
+                   "page_info": page_info, "goto_url": goto_url, "js": js, "wait_for_load": lambda timeout=0: None}
+
+    def execute(self, code):
+        if not code.strip():
+            text, self.pending = self.pending, ""
+            return text, False
+        out, failed = io.StringIO(), False
+        with contextlib.redirect_stdout(out):
+            try:
+                exec(compile(code, "<string>", "exec"), self.ns)
+            except Exception:
+                traceback.print_exc(file=out)
+                failed = True
+        if SLOW and "_bu_wrap_allow_start = True" in code:
+            self.pending = out.getvalue()
+            return '(no output)Still running after 50 s; call browser_exec with code ""', False
+        return out.getvalue(), failed
+
+def main():
+    server = CLIMCPServer()
+    for line in sys.stdin:
+        msg = json.loads(line)
+        if "id" not in msg:
+            continue
+        if msg["method"] == "initialize":
+            result = {"protocolVersion": "2025-03-26", "capabilities": {}, "serverInfo": {"name": "offline", "version": "0"}}
+        elif msg["method"] == "tools/list":
+            result = {"tools": [{"name": "browser_exec", "description": "", "inputSchema": {"type": "object"}}]}
+        else:
+            text, failed = server.execute(msg["params"]["arguments"]["code"])
+            result = {"content": [{"type": "text", "text": text}], "isError": failed}
+        print(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": result}), flush=True)
+`;
+
+const FAKE_BU_SESSION = `
+import json, os, pathlib, sys
+root = pathlib.Path(os.environ["FAKE_ROOT"])
+with open(root / "events.log", "a") as fh:
+    fh.write(sys.argv[1] + "\\n")
+(root / "profile").write_text("signed in")
+print(json.dumps({"id": "run_1", "status": "finished", "output": "done"}))
+`;
+
+test("26. real bu_mcp_wrapper.py with an offline child: two starts pass, a slow start is only stopped", async (t) => {
+  let python = null;
+  for (const cand of ["python3", "python"]) {
+    const probe = spawnSync(cand, ["-c", "import sys; assert sys.version_info >= (3, 9); print(sys.executable)"], { encoding: "utf8" });
+    if (probe.status === 0) {
+      python = probe.stdout.trim();
+      break;
+    }
+  }
+  if (!python) {
+    t.skip("python not available in PATH");
+    return;
+  }
+  for (const slow of [false, true]) {
+    const root = mkdtempSync(join(tmpdir(), "bvg-real-"));
+    try {
+      const pkg = join(root, "lib", "browser_use");
+      mkdirSync(join(pkg, "mcp"), { recursive: true });
+      writeFileSync(join(pkg, "__init__.py"), "");
+      writeFileSync(join(pkg, "mcp", "__init__.py"), "");
+      writeFileSync(join(pkg, "mcp", "cli_mcp.py"), FAKE_BROWSER_USE);
+      writeFileSync(join(pkg, "cli.py"), "from browser_use.mcp.cli_mcp import main\n");
+      writeFileSync(join(root, "bu_session.py"), FAKE_BU_SESSION);
+      // runGate passes only PATH and these, so no key or profile setting of this machine is used.
+      const r = await runGate(
+        [
+          "--browser-mcp", `"${python}"`,
+          "--browser-mcp-arg", wrapperScript,
+          "--login-url", "http://login.example.test/login",
+          "--vault-item", "abcdefghijklmnopqrstuvwxyz",
+          "--logged-in-marker", "signed-in dashboard"
+        ],
+        {
+          HOME: root,
+          USERPROFILE: root,
+          SYSTEMROOT: process.env.SYSTEMROOT || "",
+          PYTHONPATH: join(root, "lib"),
+          PYTHONDONTWRITEBYTECODE: "1",
+          BU_TEST_NO_SIDE_EFFECTS: "1",
+          BU_TOOL_PYTHON: python,
+          BU_SESSION_PY: join(root, "bu_session.py"),
+          FAKE_ROOT: root,
+          FAKE_SLOW: slow ? "1" : "0"
+        }
+      );
+      const events = readFileSync(join(root, "events.log"), "utf8").trim().split(/\r?\n/);
+      const report = parseReport(r.stdout);
+      assert.ok(!/synthetic-\d|live\.browser-use|CLOUD_SESSION/.test(r.stdout + r.stderr), "raw wrapper text leaked");
+      assert.equal(report.cleanupOk, true, r.stdout + r.stderr);
+      if (slow) {
+        assert.equal(r.code, 1);
+        assert.match(report.reason, /start too slow/);
+        assert.deepEqual(events, ["start josh-shared", "stop"]);
+      } else {
+        assert.equal(r.code, 0, r.stdout + r.stderr);
+        assert.equal(report.browserStarts, 2);
+        assert.deepEqual(events, ["start josh-shared", "v4-run", "stop", "start josh-shared", "stop"]);
+      }
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  }
 });

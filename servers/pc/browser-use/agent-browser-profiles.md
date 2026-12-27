@@ -22,7 +22,7 @@ Agent id rules: 1-40 characters of `a-z`, `0-9`, `-`; starts and ends alphanumer
 
 ## Sign-ins
 
-Unchanged. Sign-ins come only through the existing agentvault route (`find_login` -> `run` -> `bu-session fill-login`, or the Browser Use Cloud `_1password` plugin). This code stores no passwords, cookies or tokens and loosens no agentvault refusal (OTP, cards, banks, government, health and webmail stay refused). The existing browser-vault gate (`vm/verification/browser-vault-gate.mjs`) is untouched.
+Unchanged. Sign-ins come only through the existing agentvault route (`find_login` -> `run` -> `bu-session fill-login`, or the Browser Use Cloud `_1password` plugin). This code stores no passwords, cookies or tokens and loosens no agentvault refusal (OTP, cards, banks, government, health and webmail stay refused). The browser-vault gate (`vm/verification/browser-vault-gate.mjs`) checks that route end to end. It starts paid browsers, so it refuses to run without `--allow-paid-starts <1|2>`. The hosted sign-in needs `2` and a stdio wrapper command: one start to sign in and one, in a fresh wrapper process, to check the saved cookies. A shared HTTP wrapper allows only one start, so there it fails with that reason.
 
 ## Hub inventory
 

@@ -11,6 +11,15 @@ import { createRedactor, mcpRpcCall } from "./mcp-portal-proof.mjs";
 
 const DEFAULT_TIMEOUT_MS = 60000;
 const MAX_TOOLS_LIST_PAGES = 20;
+// browser-use answers a slow start or stop only after 50 s, so never give up on one sooner.
+const LIFECYCLE_TIMEOUT_MS = 60000;
+const START_COLLECT_CALLS = 3;
+// Exact replies of servers/pc/browser-use/bu_mcp_wrapper.py.
+const LOGIN_HINT =
+  "Not signed in to Browser Use Cloud. Call the browser_login tool (it opens the browser to approve), then retry.";
+const OWNED_SESSION =
+  "CLOUD_SESSION_UNCERTAIN: reconcile the previous operation with provider evidence before further execution or allocation. Owned session ID: ";
+const STOP_ACKNOWLEDGED = `Stop acknowledged, provider termination unverified. ${OWNED_SESSION}`;
 const RESULT_PREFIX = "__BVG_RESULT__";
 const KNOWN_BROWSER_MCP_TOOLS = new Set([
   "browser_exec",
@@ -36,8 +45,15 @@ Options:
   --vault-item <ref>              Agent vault item reference (required; never raw credentials)
   --logged-in-marker <marker>     Logged-in text or CSS selector (required)
   --marker-type <auto|text|selector>  How to match marker (default: auto)
+  --allow-paid-starts <1|2>       Most cloud browsers this run may start (required). Each start costs money, and
+                                  so does the hosted sign-in run. That run saves its cookies to the profile, so
+                                  checking them needs a second start in a fresh stdio server: pass 2. The second
+                                  start follows an acknowledged stop, which is not the provider's proof that the
+                                  first browser ended. An HTTP server gets one start at most, so it can pass
+                                  only if it offers fill_from_vault. No start is ever retried.
   --out <path>                    Write JSON report to path (optional)
-  --timeout-ms <ms>               Per-call timeout in ms (default: ${DEFAULT_TIMEOUT_MS})
+  --timeout-ms <ms>               Per-call timeout in ms (default: ${DEFAULT_TIMEOUT_MS}; browser start and stop wait
+                                  at least ${LIFECYCLE_TIMEOUT_MS})
   -h, --help                      Show this help message
 
 Exit codes:
@@ -142,6 +158,16 @@ function validateHttpUrl(raw, flagName) {
   return parsed;
 }
 
+function validatePaidStarts(raw) {
+  if (raw === null || raw === undefined) {
+    throw new InputError("--allow-paid-starts is required: this gate starts paid cloud browsers (1 or 2)");
+  }
+  if (!/^[12]$/.test(String(raw))) {
+    throw new InputError("--allow-paid-starts must be 1 or 2");
+  }
+  return Number(raw);
+}
+
 export function parseArgs(argv) {
   const cfg = {
     browserMcp: null,
@@ -155,6 +181,7 @@ export function parseArgs(argv) {
     vaultItem: null,
     loggedInMarker: null,
     markerType: "auto",
+    allowPaidStarts: null,
     out: null,
     timeoutMs: DEFAULT_TIMEOUT_MS,
     help: false
@@ -209,6 +236,9 @@ export function parseArgs(argv) {
       case "--marker-type":
         cfg.markerType = value;
         break;
+      case "--allow-paid-starts":
+        cfg.allowPaidStarts = value;
+        break;
       case "--out":
         if (value.trim() === "") throw new InputError("--out requires a non-empty path");
         cfg.out = value;
@@ -231,6 +261,8 @@ export function parseArgs(argv) {
       throw new InputError(`${flag} is required`);
     }
   }
+
+  cfg.allowPaidStarts = validatePaidStarts(cfg.allowPaidStarts);
 
   if (/[\u0000-\u001f\u007f]/.test(cfg.browserMcp)) {
     throw new InputError("--browser-mcp must not contain control characters");
@@ -362,10 +394,13 @@ print("__BVG_RESULT__" + json.dumps(_bvg_out))
 `;
 }
 
-export function buildVaultSignInCode(vaultItem, loginUrl) {
+// freshSessionAllowed: whether the gate can check the saved cookies in a second browser. Without that the
+// hosted run could never be verified, so the cell stops before it spends money or uses the vault.
+export function buildVaultSignInCode(vaultItem, loginUrl, freshSessionAllowed = true) {
   return `BVG_STEP = "vault_sign_in"
 BVG_VAULT_ITEM = ${JSON.stringify(vaultItem)}
 BVG_LOGIN_URL = ${JSON.stringify(loginUrl)}
+BVG_FRESH_SESSION_ALLOWED = ${freshSessionAllowed ? "True" : "False"}
 import json, os, re, shutil, subprocess, sys, time as _bvg_time
 from pathlib import Path
 from urllib.parse import urlparse
@@ -404,6 +439,8 @@ def _bvg_run_bu_v4_item_login(vault_item, login_url):
     bu_args = _bvg_find_bu_session_cmd()
     if not bu_args:
         return False, False, False, False, None
+    if not BVG_FRESH_SESSION_ALLOWED:
+        return False, False, False, False, "fresh_session"
     task = f"Open {login_url} and sign in using login_username and login_password. Stop immediately if 2FA, OTP, CAPTCHA, or owner approval appears."
     cmd = [*bu_args, "v4-run", "--task", task, "--item", vault_item, "--domains", host, "--wait", "--max-wait", "30"]
     try:
@@ -434,28 +471,7 @@ def _bvg_run_bu_v4_item_login(vault_item, login_url):
         return False, True, True, True, "owner_prompt"
     if status not in ("finished", "completed", "succeeded", "ok"):
         return False, False, False, False, None
-    # Reload josh-shared profile cookies saved by v4-run into the MCP cloud browser before verification.
-    # Looked up by name (no call-syntax literal) so bu_mcp_wrapper.py's textual stop/start detection
-    # does not see a lifecycle call and reset its active-session state for this snippet.
-    _stop_fn = globals().get("stop_remote_daemon")
-    _start_fn = globals().get("start_remote_daemon")
-    try:
-        if callable(_stop_fn):
-            _stop_fn()
-    except Exception:
-        pass
-    try:
-        if callable(_start_fn):
-            globals()["_bu_auto"] = _start_fn()
-    except Exception:
-        pass
-    try:
-        goto_url(login_url)
-    except Exception:
-        try:
-            new_tab(login_url)
-        except Exception:
-            pass
+    # The cookies are now in the saved profile, not in this browser. The gate checks them in a fresh one.
     return True, True, True, False, None
 
 _bvg_out = {
@@ -463,6 +479,7 @@ _bvg_out = {
     "ok": False,
     "filled": False,
     "submitted": False,
+    "needs_fresh_session": False,
     "url": "",
     "owner_prompt": False,
     "two_factor": False,
@@ -473,6 +490,7 @@ try:
     _pre_url = _bvg_clean_url(_pre_info.get("url") if isinstance(_pre_info, dict) else "")
     _v4_owner = False
     _v4_reason = None
+    _fresh = False
     _fn = globals().get("fill_from_vault")
     if callable(_fn):
         _res = _fn(BVG_VAULT_ITEM, submit=True)
@@ -486,12 +504,13 @@ try:
             _ok = bool(_res)
     else:
         _ok, _filled, _submitted, _v4_owner, _v4_reason = _bvg_run_bu_v4_item_login(BVG_VAULT_ITEM, BVG_LOGIN_URL)
+        _fresh = _ok or _v4_reason == "fresh_session"
 
     if _v4_owner:
         _bvg_out["owner_prompt"] = True
         _bvg_out["two_factor"] = (_v4_reason == "2fa_page")
         _bvg_out["owner_reason"] = _v4_reason
-    elif _ok and _submitted:
+    elif _ok and _submitted and not _fresh:
         _nav_deadline = _bvg_time.monotonic() + 5.0
         while _bvg_time.monotonic() < _nav_deadline:
             try:
@@ -505,7 +524,7 @@ try:
             except Exception:
                 pass
             _bvg_time.sleep(0.25)
-    if _ok and not _v4_owner:
+    if _ok and not _v4_owner and not _fresh:
         try:
             wait_for_load(timeout=15.0)
         except Exception:
@@ -537,6 +556,7 @@ try:
     _bvg_out["ok"] = bool(_ok)
     _bvg_out["filled"] = bool(_filled)
     _bvg_out["submitted"] = bool(_submitted)
+    _bvg_out["needs_fresh_session"] = bool(_fresh)
 except Exception:
     _bvg_out["ok"] = False
 
@@ -999,6 +1019,112 @@ function evaluateExecStep(stepName, callOutcome) {
   return { ok: true, ownerStepNeeded: false, ownerReason: null, parsed, errorCategory: null };
 }
 
+function ownedSessionId(text, prefix = OWNED_SESSION) {
+  return text.startsWith(prefix) ? text.slice(prefix.length).match(/^(\S+)\.(?:\s|$)/)?.[1] ?? null : null;
+}
+
+function startReceiptId(text) {
+  const line = text.split(/\r?\n/).find((l) => l.startsWith("BU-START-RECEIPT "));
+  try {
+    const { id } = JSON.parse(line.slice("BU-START-RECEIPT ".length));
+    return typeof id === "string" && id ? id : null;
+  } catch {
+    return null;
+  }
+}
+
+// One paid browser in one wrapper process: one start, then one stop, neither ever repeated.
+function createBrowserSession(client, timeoutMs) {
+  const lifecycleMs = Math.max(timeoutMs, LIFECYCLE_TIMEOUT_MS);
+  let sessionId = null; // never leaves this function
+  let stopOwed = false;
+
+  const exec = (code, callTimeoutMs = timeoutMs) =>
+    client.request("tools/call", { name: "browser_exec", arguments: { code } }, callTimeoutMs);
+
+  return {
+    exec,
+    async start() {
+      stopOwed = true; // until a reply proves that nothing was allocated for this gate
+      const call = await exec("start_remote_daemon()", lifecycleMs);
+      const text = extractResultText(call.result);
+      if (call.ok && call.result?.isError !== true) {
+        sessionId = startReceiptId(text);
+        return { ok: sessionId !== null, reason: "browser start gave no receipt", loginNeeded: false, mayHaveStarted: true };
+      }
+      if (text.trim() === LOGIN_HINT || text.startsWith("Refused before dispatch:")) {
+        stopOwed = false;
+        return { ok: false, reason: "browser start refused", loginNeeded: text.trim() === LOGIN_HINT, mayHaveStarted: false };
+      }
+      if (text.startsWith("CLOUD_SESSION_ACTIVE:") || ownedSessionId(text) !== null) {
+        // A known ID in reply to a start is an earlier session of a shared server. It is not ours to stop.
+        stopOwed = false;
+        return {
+          ok: false,
+          reason: "browser server already used its one start; restart it or use a stdio command",
+          loginNeeded: false,
+          mayHaveStarted: false
+        };
+      }
+      // Slow or unknown start: an empty cell allocates nothing and waits for the receipt, which allows only the stop.
+      for (let i = 0; i < START_COLLECT_CALLS && sessionId === null; i += 1) {
+        sessionId = ownedSessionId(extractResultText((await exec("", lifecycleMs)).result));
+      }
+      return {
+        ok: false,
+        reason: sessionId ? "browser start too slow; the wrapper then allows only its stop" : "browser start not confirmed",
+        loginNeeded: detectBrowserLoginError(text),
+        mayHaveStarted: true
+      };
+    },
+    // null: no stop owed; true: the wrapper acknowledged the stop of this session; false: not confirmed.
+    async stop() {
+      if (!stopOwed) return null;
+      stopOwed = false;
+      try {
+        const call = await exec("stop_remote_daemon()", lifecycleMs);
+        const stoppedId = ownedSessionId(extractResultText(call.result), STOP_ACKNOWLEDGED);
+        return call.result?.isError === true && stoppedId !== null && (sessionId === null || stoppedId === sessionId);
+      } catch {
+        return false;
+      }
+    }
+  };
+}
+
+// initialize -> notifications/initialized -> tools/list
+async function connectMcp(client) {
+  const fail = (reason, detail = reason) => ({ ok: false, reason, detail, tools: [], toolCount: 0 });
+  const initRes = await client.request("initialize", {
+    protocolVersion: "2025-03-26",
+    capabilities: {},
+    clientInfo: { name: "browser-vault-gate", version: "1.0.0" }
+  });
+  if (!initRes.ok) return fail("mcp initialize failed");
+  const notifRes = await client.notifyInitialized();
+  if (!notifRes.ok) return fail("mcp initialize failed", "notifications/initialized failed");
+
+  const allTools = [];
+  let cursor;
+  let complete = false;
+  for (let page = 0; page < MAX_TOOLS_LIST_PAGES && !complete; page += 1) {
+    const listRes = await client.request("tools/list", cursor ? { cursor } : {});
+    if (!listRes.ok || !isPlainObject(listRes.result) || !Array.isArray(listRes.result.tools)) break;
+    allTools.push(...listRes.result.tools);
+    cursor = listRes.result.nextCursor;
+    complete = typeof cursor !== "string" || cursor.length === 0;
+  }
+  if (!complete) return fail("mcp tools/list failed");
+
+  const tools = allTools
+    .map((t) => (isPlainObject(t) && typeof t.name === "string" ? t.name.trim() : ""))
+    .filter((name) => KNOWN_BROWSER_MCP_TOOLS.has(name));
+  if (!tools.includes("browser_exec")) {
+    return { ...fail("browser_exec tool missing"), tools, toolCount: allTools.length };
+  }
+  return { ok: true, reason: null, detail: `connected (${allTools.length} tools)`, tools, toolCount: allTools.length };
+}
+
 function normalizeRuntimeConfig(rawCfg) {
   const loginParsed = validateHttpUrl(rawCfg.loginUrl, "--login-url");
   const markerType = rawCfg.markerType ?? "auto";
@@ -1016,6 +1142,7 @@ function normalizeRuntimeConfig(rawCfg) {
       "--vault-item", rawCfg.vaultItem,
       "--logged-in-marker", rawCfg.loggedInMarker,
       "--marker-type", markerType,
+      ...(rawCfg.allowPaidStarts == null ? [] : ["--allow-paid-starts", String(rawCfg.allowPaidStarts)]),
       "--timeout-ms", String(timeoutMs)
     ]);
     return parsed;
@@ -1029,6 +1156,7 @@ function normalizeRuntimeConfig(rawCfg) {
   } else if (typeof stdioCommand !== "string" || stdioCommand.trim() === "") {
     throw new InputError("--browser-mcp stdio command is required");
   }
+  const allowPaidStarts = validatePaidStarts(rawCfg.allowPaidStarts);
   const vaultItem = validateVaultItem(rawCfg.vaultItem);
   if (typeof rawCfg.loggedInMarker !== "string" || rawCfg.loggedInMarker.trim() === "") {
     throw new InputError("--logged-in-marker requires a non-empty value");
@@ -1054,6 +1182,7 @@ function normalizeRuntimeConfig(rawCfg) {
     loginUrl: loginParsed.toString(),
     loginOrigin: rawCfg.loginOrigin || `${loginParsed.origin}${loginParsed.pathname}`,
     markerType,
+    allowPaidStarts,
     timeoutMs: timeoutNum
   };
 }
@@ -1080,21 +1209,26 @@ export async function runGate(rawCfg, env = process.env) {
     httpHeaders["CF-Access-Client-Secret"] = cfSecret;
   }
 
-  const client =
+  let client =
     cfg.transport === "http"
       ? createHttpClient(cfg.mcpUrl, httpHeaders, cfg.timeoutMs, redact)
       : createStdioClient(cfg.stdioCommand, cfg.stdioArgs, cfg.timeoutMs, env);
 
+  // An HTTP server is one shared wrapper process, so it can never give a second start.
+  const maxStarts = cfg.transport === "stdio" ? cfg.allowPaidStarts : 1;
+
   const checks = {
     mcpConnect: { status: "FAIL", detail: "not run" },
+    startBrowser: { status: "FAIL", detail: "not run" },
     openLogin: { status: "FAIL", detail: "not run" },
     vaultSignIn: { status: "FAIL", detail: "not run" },
     verifySession: { status: "FAIL", detail: "not run" },
     noOwnerStep: { status: "PASS", detail: "no owner prompt observed" }
   };
 
-  let mcpConnected = false;
-  let openLoginAttempted = false;
+  let browserReady = false;
+  let session = null;
+  let browserStarts = 0;
   let cleanupOk = null;
   let mcpTools = [];
   let mcpToolCount = 0;
@@ -1104,82 +1238,75 @@ export async function runGate(rawCfg, env = process.env) {
   let matchedBy = null;
   let failureReason = null;
 
+  const skipChecks = (why, ...keys) => {
+    for (const key of keys) checks[key] = { status: "FAIL", detail: `skipped (${why})` };
+  };
+
+  async function startBrowser() {
+    session = createBrowserSession(client, cfg.timeoutMs);
+    const start = await session.start();
+    if (start.mayHaveStarted) browserStarts += 1;
+    if (start.ok) {
+      checks.startBrowser = { status: "PASS", detail: `browser started (${browserStarts} of ${maxStarts} allowed)` };
+      return true;
+    }
+    failureReason = start.reason;
+    checks.startBrowser = { status: "FAIL", detail: start.reason };
+    if (start.loginNeeded) {
+      ownerStepNeeded = true;
+      ownerReason = "browser_login_required";
+      checks.noOwnerStep = { status: "FAIL", detail: `owner step needed (${ownerReason})` };
+    }
+    return false;
+  }
+
+  async function endSession() {
+    const stopped = session ? await session.stop() : null;
+    if (stopped !== null) cleanupOk = stopped && cleanupOk !== false;
+    await client.close();
+  }
+
+  // The hosted sign-in saved its cookies to the profile, which only a newly started browser loads. A wrapper
+  // process allows one start even after a clean stop, so stop and close it, then start in a fresh process.
+  async function openFreshSession() {
+    await endSession();
+    if (cleanupOk !== true) {
+      failureReason = "browser cleanup failed";
+      return false;
+    }
+    client = createStdioClient(cfg.stdioCommand, cfg.stdioArgs, cfg.timeoutMs, env);
+    const connection = await connectMcp(client);
+    if (!connection.ok) {
+      failureReason = connection.reason;
+      return false;
+    }
+    if (!(await startBrowser())) return false;
+    // Only the navigation counts here: verify_session makes its own owner-step checks on a signed-in page.
+    const opened = evaluateExecStep("open_login", await session.exec(buildOpenLoginCode(cfg.loginUrl)));
+    if (opened.parsed?.ok !== true) {
+      failureReason = "open_login failed in the fresh session";
+      return false;
+    }
+    return true;
+  }
+
   try {
-    // Connect: initialize -> notifications/initialized -> tools/list
-    const initRes = await client.request("initialize", {
-      protocolVersion: "2025-03-26",
-      capabilities: {},
-      clientInfo: { name: "browser-vault-gate", version: "1.0.0" }
-    });
-    if (!initRes.ok) {
-      failureReason = "mcp initialize failed";
-      checks.mcpConnect = { status: "FAIL", detail: failureReason };
-      checks.openLogin = { status: "FAIL", detail: "skipped (mcpConnect failed)" };
-      checks.vaultSignIn = { status: "FAIL", detail: "skipped (mcpConnect failed)" };
-      checks.verifySession = { status: "FAIL", detail: "skipped (mcpConnect failed)" };
+    const connection = await connectMcp(client);
+    mcpTools = connection.tools;
+    mcpToolCount = connection.toolCount;
+    checks.mcpConnect = { status: connection.ok ? "PASS" : "FAIL", detail: connection.detail };
+    if (!connection.ok) {
+      failureReason = connection.reason;
+      skipChecks("mcpConnect failed", "startBrowser", "openLogin", "vaultSignIn", "verifySession");
+    } else if (!(await startBrowser())) {
+      skipChecks("startBrowser failed", "openLogin", "vaultSignIn", "verifySession");
     } else {
-      const notifRes = await client.notifyInitialized();
-      if (!notifRes.ok) {
-        failureReason = "mcp initialize failed";
-        checks.mcpConnect = { status: "FAIL", detail: "notifications/initialized failed" };
-        checks.openLogin = { status: "FAIL", detail: "skipped (mcpConnect failed)" };
-        checks.vaultSignIn = { status: "FAIL", detail: "skipped (mcpConnect failed)" };
-        checks.verifySession = { status: "FAIL", detail: "skipped (mcpConnect failed)" };
-      } else {
-        const allTools = [];
-        let cursor = undefined;
-        let listOk = true;
-        for (let page = 0; page < MAX_TOOLS_LIST_PAGES; page += 1) {
-          const listRes = await client.request("tools/list", cursor ? { cursor } : {});
-          if (!listRes.ok || !isPlainObject(listRes.result) || !Array.isArray(listRes.result.tools)) {
-            listOk = false;
-            break;
-          }
-          allTools.push(...listRes.result.tools);
-          if (typeof listRes.result.nextCursor === "string" && listRes.result.nextCursor.length > 0) {
-            cursor = listRes.result.nextCursor;
-          } else {
-            cursor = undefined;
-            break;
-          }
-        }
-        if (listOk && cursor !== undefined) {
-          listOk = false;
-        }
-
-        if (!listOk) {
-          failureReason = "mcp tools/list failed";
-          checks.mcpConnect = { status: "FAIL", detail: failureReason };
-          checks.openLogin = { status: "FAIL", detail: "skipped (mcpConnect failed)" };
-          checks.vaultSignIn = { status: "FAIL", detail: "skipped (mcpConnect failed)" };
-          checks.verifySession = { status: "FAIL", detail: "skipped (mcpConnect failed)" };
-        } else {
-          mcpToolCount = allTools.length;
-          mcpTools = allTools
-            .map((t) => (isPlainObject(t) && typeof t.name === "string" ? t.name.trim() : ""))
-            .filter((name) => KNOWN_BROWSER_MCP_TOOLS.has(name));
-
-          if (!mcpTools.includes("browser_exec")) {
-            failureReason = "browser_exec tool missing";
-            checks.mcpConnect = { status: "FAIL", detail: failureReason };
-            checks.openLogin = { status: "FAIL", detail: "skipped (browser_exec missing)" };
-            checks.vaultSignIn = { status: "FAIL", detail: "skipped (browser_exec missing)" };
-            checks.verifySession = { status: "FAIL", detail: "skipped (browser_exec missing)" };
-          } else {
-            mcpConnected = true;
-            checks.mcpConnect = { status: "PASS", detail: `connected (${mcpToolCount} tools)` };
-          }
-        }
-      }
+      browserReady = true;
     }
 
     // Step 1: open_login
-    if (mcpConnected) {
-      openLoginAttempted = true;
-      const openCall = await client.request("tools/call", {
-        name: "browser_exec",
-        arguments: { code: buildOpenLoginCode(cfg.loginUrl) }
-      });
+    if (browserReady) {
+      const openCall = await session.exec(buildOpenLoginCode(cfg.loginUrl));
       const step1 = evaluateExecStep("open_login", openCall);
       if (step1.ownerStepNeeded) {
         ownerStepNeeded = true;
@@ -1201,10 +1328,7 @@ export async function runGate(rawCfg, env = process.env) {
         };
 
         // Step 2: vault_sign_in
-        const signInCall = await client.request("tools/call", {
-          name: "browser_exec",
-          arguments: { code: buildVaultSignInCode(cfg.vaultItem, cfg.loginUrl) }
-        });
+        const signInCall = await session.exec(buildVaultSignInCode(cfg.vaultItem, cfg.loginUrl, maxStarts > 1));
         const step2 = evaluateExecStep("vault_sign_in", signInCall);
         if (step2.ownerStepNeeded) {
           ownerStepNeeded = true;
@@ -1213,6 +1337,13 @@ export async function runGate(rawCfg, env = process.env) {
           checks.vaultSignIn = { status: "FAIL", detail: `owner step needed (${ownerReason})` };
           checks.noOwnerStep = { status: "FAIL", detail: `owner step needed (${ownerReason})` };
           checks.verifySession = { status: "FAIL", detail: "skipped (owner step needed)" };
+        } else if (step2.parsed?.needs_fresh_session === true && maxStarts < 2) {
+          failureReason =
+            cfg.transport === "http"
+              ? "hosted sign-in needs a second browser start, which an HTTP server cannot give; use a stdio command"
+              : "hosted sign-in needs a second browser start; pass --allow-paid-starts 2";
+          checks.vaultSignIn = { status: "FAIL", detail: failureReason };
+          skipChecks("no second browser start", "verifySession");
         } else if (!step2.ok) {
           failureReason = step2.errorCategory;
           checks.vaultSignIn = { status: "FAIL", detail: step2.errorCategory };
@@ -1221,6 +1352,9 @@ export async function runGate(rawCfg, env = process.env) {
           failureReason = "vault_sign_in did not fill and submit";
           checks.vaultSignIn = { status: "FAIL", detail: failureReason };
           checks.verifySession = { status: "FAIL", detail: "skipped (vault_sign_in did not fill and submit)" };
+        } else if (step2.parsed.needs_fresh_session === true && !(await openFreshSession())) {
+          checks.vaultSignIn = { status: "PASS", detail: "vault fill and submit ok" };
+          skipChecks("no fresh session", "verifySession");
         } else {
           checks.vaultSignIn = {
             status: "PASS",
@@ -1228,10 +1362,7 @@ export async function runGate(rawCfg, env = process.env) {
           };
 
           // Step 3: verify_session
-          const verifyCall = await client.request("tools/call", {
-            name: "browser_exec",
-            arguments: { code: buildVerifySessionCode(cfg.loggedInMarker, cfg.markerType) }
-          });
+          const verifyCall = await session.exec(buildVerifySessionCode(cfg.loggedInMarker, cfg.markerType));
           const step3 = evaluateExecStep("verify_session", verifyCall);
           if (step3.parsed) {
             markerFound = step3.parsed.marker_found === true;
@@ -1267,28 +1398,16 @@ export async function runGate(rawCfg, env = process.env) {
       }
     }
   } finally {
-    if (mcpConnected && openLoginAttempted) {
-      try {
-        const stopTimeout = Math.min(cfg.timeoutMs, 10000);
-        const stopCall = await client.request(
-          "tools/call",
-          { name: "browser_exec", arguments: { code: "stop_remote_daemon()" } },
-          stopTimeout
-        );
-        cleanupOk = Boolean(stopCall.ok && stopCall.result?.isError !== true);
-      } catch {
-        cleanupOk = false;
-      }
-    }
-    await client.close();
+    await endSession();
   }
 
   const allPass =
     !ownerStepNeeded &&
     !failureReason &&
     markerFound &&
-    cleanupOk !== false &&
+    cleanupOk === true &&
     checks.mcpConnect.status === "PASS" &&
+    checks.startBrowser.status === "PASS" &&
     checks.openLogin.status === "PASS" &&
     checks.vaultSignIn.status === "PASS" &&
     checks.verifySession.status === "PASS" &&
@@ -1316,6 +1435,7 @@ export async function runGate(rawCfg, env = process.env) {
     mcpTools,
     mcpToolCount,
     checks,
+    browserStarts,
     cleanupOk
   };
 
@@ -1323,7 +1443,7 @@ export async function runGate(rawCfg, env = process.env) {
     ([key, chk]) => `[PROOF] browser_vault_gate check=${key} status=${chk.status} ${JSON.stringify(chk.detail)}`
   );
   lines.push(
-    `[PROOF] browser_vault_gate status=${report.status} owner_step_needed=${ownerStepNeeded} marker_found=${markerFound} reason=${JSON.stringify(reason)}`
+    `[PROOF] browser_vault_gate status=${report.status} owner_step_needed=${ownerStepNeeded} marker_found=${markerFound} browser_starts=${browserStarts} cleanup_ok=${cleanupOk} reason=${JSON.stringify(reason)}`
   );
 
   const redactedReport = JSON.parse(redact(JSON.stringify(report)));
