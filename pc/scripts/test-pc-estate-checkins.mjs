@@ -276,3 +276,22 @@ test('sendCheckins retries transient timeout once without stalling batch', async
   assert.equal(attempts.get('zotero'), 2);
   assert.equal(attempts.get('pc-monitor'), 1);
 });
+
+test('sendCheckins enforces overallBudgetMs and reports partial results cleanly', async () => {
+  let clock = 1000;
+  const res = await sendCheckins(
+    'https://edge.joshsimpson.me/api/checkin',
+    [{ agent: 'zotero' }, { agent: 'pc-monitor' }, { agent: 'estate-heal' }],
+    't',
+    async () => {
+      clock += 600;
+      return { ok: true, status: 200, body: { cancel: async () => {} } };
+    },
+    { concurrency: 1, overallBudgetMs: 500, now: () => clock, retries: 0 },
+  );
+  assert.equal(res.sent, 1);
+  assert.equal(res.failed, 2);
+  assert.equal(res.results[0].ok, true);
+  assert.equal(res.results[1].error, 'budget_exceeded');
+  assert.equal(res.results[2].error, 'budget_exceeded');
+});

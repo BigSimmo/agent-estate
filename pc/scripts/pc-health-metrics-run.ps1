@@ -113,7 +113,8 @@ try {
 
   if (-not $SkipEstate -and (Test-Path -LiteralPath $estateScript -PathType Leaf)) {
     if ($Send) {
-      $e = Invoke-NodeBounded -ScriptPath $estateScript -ExtraArgs @('--send') -TimeoutMs 90000
+      # Collection (~15s max) + sendCheckins overallBudgetMs (75s) + margin, staying under PT5M combined with metrics.
+      $e = Invoke-NodeBounded -ScriptPath $estateScript -ExtraArgs @('--send') -TimeoutMs 150000
     } else {
       $e = Invoke-NodeBounded -ScriptPath $estateScript -ExtraArgs @() -TimeoutMs 60000
     }

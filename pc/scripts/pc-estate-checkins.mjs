@@ -53,7 +53,8 @@ const PROBE_TIMEOUT_MS = 4000;
 const AGENTVAULT_TIMEOUT_MS = 5000;
 const DRIVE_DOCTOR_TIMEOUT_MS = 12000;
 const SEND_TIMEOUT_MS = 20000;
-const SEND_CONCURRENCY = 4;
+const SEND_CONCURRENCY = 8;
+const SEND_OVERALL_BUDGET_MS = 75000;
 
 const DEFAULT_PYTHON_PATHS = [
   'C:\\Users\\joshs\\AppData\\Local\\Programs\\Python\\Python312\\python.exe',
@@ -661,7 +662,7 @@ export async function gatherEstateCheckins(deps = {}) {
   return { checkins, skipped };
 }
 
-/** Sends check-in bodies with bounded concurrency. Returns per-id status without leaking tokens or bodies. */
+/** Sends check-in bodies with bounded concurrency and an overall time budget. Returns per-id status without leaking tokens or bodies. */
 export async function sendCheckins(url, checkins, token, fetchImpl = fetch, opts = {}) {
   if (!token) return { sent: 0, failed: checkins.length, error: 'token not set', results: [] };
   if (!isSendUrl(url)) return { sent: 0, failed: checkins.length, error: 'url must be https', results: [] };
@@ -670,6 +671,11 @@ export async function sendCheckins(url, checkins, token, fetchImpl = fetch, opts
   const timeoutMs = opts.timeoutMs ?? SEND_TIMEOUT_MS;
   const retries = opts.retries ?? 1;
   const backoffMs = opts.backoffMs ?? 1000;
+  const overallBudgetMs = Number.isFinite(opts.overallBudgetMs) && opts.overallBudgetMs > 0
+    ? opts.overallBudgetMs
+    : SEND_OVERALL_BUDGET_MS;
+  const now = typeof opts.now === 'function' ? opts.now : Date.now;
+  const deadline = now() + overallBudgetMs;
   const results = new Array(checkins.length);
   let cursor = 0;
 
@@ -677,7 +683,16 @@ export async function sendCheckins(url, checkins, token, fetchImpl = fetch, opts
     while (cursor < checkins.length) {
       const idx = cursor++;
       const body = checkins[idx];
-      const res = await sendBody(url, body, token, fetchImpl, { timeoutMs, retries, backoffMs, wait: opts.wait });
+      const remaining = deadline - now();
+      if (remaining <= 0) {
+        results[idx] = { agent: body.agent, ok: false, status: 0, error: 'budget_exceeded' };
+        continue;
+      }
+      const reqTimeoutMs = Math.max(1, Math.min(timeoutMs, remaining));
+      const reqRetries = remaining > reqTimeoutMs + backoffMs ? retries : 0;
+      const res = await sendBody(url, body, token, fetchImpl, {
+        timeoutMs: reqTimeoutMs, retries: reqRetries, backoffMs, wait: opts.wait,
+      });
       results[idx] = { agent: body.agent, ok: res.ok, status: res.status, ...(res.error ? { error: res.error } : {}) };
     }
   }
