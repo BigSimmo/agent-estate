@@ -29,6 +29,7 @@ def run(env_extra, args):
     env["BU_TEST_NO_SIDE_EFFECTS"] = "1"
     code = "ARGS = %r\n" % (args,) + CODE % HERE
     out = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True, timeout=60)
+    out.check_returncode()
     return out.stdout.split("\n")[:-1], out.stderr
 
 
