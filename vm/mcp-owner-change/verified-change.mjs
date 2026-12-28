@@ -59,8 +59,8 @@ export function boundStep({ action, change, issue, executor, requestId }) {
   return `paperclip-change.${action}.${executor}.${changeDigest({ requestId, snapshot, change })}`;
 }
 
-export function ownerChangeReceiptArgs({ issueId, action, change, issueVersion, executor, record }) {
-  return { issueId, action, change, issueVersion, executor, recordId: record?.id ?? null, recordDigest: changeDigest(record) };
+export function ownerChangeReceiptArgs({ companyId, issueId, requestId, action, change, issueVersion, executor, record }) {
+  return { companyId, issueId, requestId, action, change, issueVersion, executor, recordId: record?.id ?? null, recordDigest: changeDigest(record) };
 }
 
 export function reviewPending(issue) {

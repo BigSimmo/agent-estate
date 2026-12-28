@@ -9,6 +9,7 @@ import {
   ChangeError,
   SUPPORTED_EXECUTORS,
   applyVerifiedOwnerChange,
+  boundStep,
   loadOwnerPublicKeys,
   ownerChangeReceiptArgs,
   reviewRequired,
@@ -192,7 +193,10 @@ async function recoverCommittedChange(principal, args, api) {
   } catch {
     return null;
   }
-  const parsed = comments.map((comment) => parseAuditComment(comment?.body)).find((entry) => entry?.snapshot?.requestId === args.requestId);
+  const parsed = comments.map((comment) => parseAuditComment(comment?.body)).find((entry) => {
+    const committedRequestId = entry?.snapshot?.requestId;
+    return typeof committedRequestId === "string" && receiptKey(committedRequestId) === receiptKey(args.requestId);
+  });
   if (!parsed?.snapshot) return null;
   if (stable(parsed.binding) !== stable(receiptArgs(args))) {
     refuse("idempotency-conflict: This request id was already used with different arguments.");
@@ -288,7 +292,7 @@ async function boardFromApi(principal, args, api) {
 async function persistLiveChange(principal, args, api, result, before) {
   if (ownerChangeSettings.board) return;
   const current = await api(principal, "GET", `/issues/${encodeURIComponent(args.taskId)}`);
-  if (!current || current.updatedAt !== args.issueVersion) {
+  if (!current || boundStep({ ...args, issue: current }) !== before.signedStep) {
     refuse("issue-version-changed: The issue changed after the approval was asked.");
   }
   const comment = auditComment(result, args);
@@ -299,8 +303,7 @@ async function persistLiveChange(principal, args, api, result, before) {
   if (typeof args.change?.title === "string") patch.title = args.change.title;
   if (typeof args.change?.description === "string") patch.description = args.change.description;
   if (result.issue.status && result.issue.status !== before.status) patch.status = result.issue.status;
-  if (Number.isInteger(current.statusVersion)) patch.expectedStatusVersion = current.statusVersion;
-  else if (Number.isInteger(before.statusVersion)) patch.expectedStatusVersion = before.statusVersion;
+  patch.expectedStatusVersion = before.statusVersion;
   // Review approval is a stage decision. Paperclip requires the decision comment
   // in the same PATCH; a status-only write is the original MCP_REVIEW_REQUIRED path.
   if (before.reviewPending && patch.status) {
@@ -356,7 +359,9 @@ export const ownerChangeMcpCapabilities = [
         stageId: liveIssue?.executionState?.currentStageId ?? null,
       };
       try {
+        if (!ownerChangeSettings.board) before.signedStep = boundStep({ ...args, issue: liveIssue });
         const result = applyVerifiedOwnerChange(board, {
+          companyId: args.companyId,
           requestId: args.requestId,
           issueId: args.taskId,
           action: args.action,

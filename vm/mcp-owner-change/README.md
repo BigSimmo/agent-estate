@@ -20,7 +20,7 @@ JOSA-993 is the existing cross-channel approval task. The signed record, verifie
    - The intent includes the request id, company and issue ids, content, status and workflow snapshot, both issue version fields and the exact proposed fields. Timestamp-only approval records must be reissued.
 4. Paperclip verifies the record with `verifyOwnerApprovalV2` (public key only), then checks ESTOP, the current issue version, the authorised executor, and every proposed field, before changing anything.
 5. A terminal status (`done` or `cancelled`) uses the same review checks and execution-stage completion, whether the action is `close-done` or an edit. Review stays required when a review stage exists, even if `reviewPending` is already false. An owner approval may accept an already completed review. It cannot invent missing review evidence, clear ESTOP, resume an agent, or set a task to `in_progress`. A refused edit leaves the issue, version, audit trail and receipt unchanged.
-6. The same `requestId` returns the stored result. A lost response or a duplicate submit does not change the issue twice and does not wake the failed run.
+6. A retry with the same company, exact `requestId`, signed record and other arguments returns the stored result. A lost response or a duplicate submit does not change the issue twice and does not wake the failed run.
 7. The audit comment records who approved (`josh`), who executed (the agent channel), the record id, the action and the outcome.
 
 Supported executors are the agents already named by the v2 verifier: `hermes-local`, `hermes-cloud`, `openclaw-local`, `openclaw-cloud`, `codex`, `claude-cli`, `dot`, `grok-bot`, `antigravity`.
