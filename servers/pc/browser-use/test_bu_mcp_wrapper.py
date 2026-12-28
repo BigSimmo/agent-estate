@@ -673,6 +673,11 @@ class BrowserLifecycleTests(unittest.TestCase):
             ("block_missing_type", {"result": {"content": [{"text": ""}]}}),
             ("block_unknown_type", {"result": {"content": [{"type": "unknown", "text": ""}]}}),
             ("block_incomplete_image", {"result": {"content": [{"type": "image"}]}}),
+            ("block_incomplete_resource_link", {"result": {"content": [{"type": "resource_link", "uri": "https://example.test/item"}]}}),
+            ("block_incomplete_resource", {"result": {"content": [{"type": "resource", "resource": {"uri": "https://example.test/res"}}]}}),
+            ("block_missing_resource_uri", {"result": {"content": [{"type": "resource", "resource": {"text": "data"}}]}}),
+            ("error_with_receipt", reply('BU-START-RECEIPT {"id":"failed"}', error=True)),
+            ("jsonrpc_error_with_receipt", {"error": {"code": -32603, "message": "boom"}, **reply('BU-START-RECEIPT {"id":"failed"}')}),
             ("jsonrpc_error", {"error": {"code": -32603, "message": "boom"}}),
             ("jsonrpc_error_none", {"error": None, "result": {"content": [{"type": "text", "text": ""}]}}),
             ("is_error_true", {"result": {"content": [{"type": "text", "text": "err"}], "isError": True}}),
@@ -750,8 +755,8 @@ class BrowserLifecycleTests(unittest.TestCase):
             {"result": {"content": [{"type": "text", "text": "[earlier browser_exec still running (60 s)]"}]}},
             {"result": {"content": [{"type": "image", "data": "AA==", "mimeType": "image/png"}]}},
             {"result": {"content": [{"type": "audio", "data": "AA==", "mimeType": "audio/wav"}]}},
-            {"result": {"content": [{"type": "resource_link", "uri": "https://example.test/item"}]}},
-            {"result": {"content": [{"type": "resource", "resource": {"uri": "https://example.test/res"}}]}},
+            {"result": {"content": [{"type": "resource_link", "uri": "https://example.test/item", "name": "item"}]}},
+            {"result": {"content": [{"type": "resource", "resource": {"uri": "https://example.test/res", "text": "data"}}]}},
         )
         sent = []
         inline_body = None

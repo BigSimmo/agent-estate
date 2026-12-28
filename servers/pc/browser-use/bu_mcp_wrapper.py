@@ -405,7 +405,7 @@ class Wrapper:
         with self.wlock:
             pending = self.waiters.pop(json.dumps(wire_id), None)
             if pending is not None:
-                if self.is_clean_non_receipt_reply(msg):
+                if wire_id in self.receipt_wire_ids and self.is_clean_non_receipt_reply(msg):
                     self.receipt_wire_ids.discard(wire_id)
                 q, request = pending
                 if request is not None:
@@ -414,12 +414,11 @@ class Wrapper:
                 q.put(msg)
             elif self.start_unresolved() and wire_id in self.receipt_wire_ids:
                 # Only the unresolved start and its empty waits may supply a late receipt.
-                try:
-                    self.late_receipt = self.late_receipt or start_receipt(self.text_of(msg))
-                except (AttributeError, TypeError):
-                    pass  # A malformed late reply must not stop the reader thread.
-                if self.is_clean_non_receipt_reply(msg):
-                    self.receipt_wire_ids.discard(wire_id)
+                text = self.successful_reply_text(msg)
+                if text is not None:
+                    self.late_receipt = self.late_receipt or start_receipt(text)
+                    if "BU-START-RECEIPT" not in text:
+                        self.receipt_wire_ids.discard(wire_id)
         # Always consume our internal response IDs. A timeout/cancel removed the waiter,
         # but a late child response must not become a second client response.
         return True
@@ -455,6 +454,15 @@ class Wrapper:
             return {**response, "id": rid} if rid is not None else response
 
     @staticmethod
+    def text_parts(resp):
+        result = (resp or {}).get("result")
+        content = result.get("content") if isinstance(result, dict) else None
+        if not isinstance(content, list):
+            return []
+        return [item["text"] for item in content
+                if isinstance(item, dict) and isinstance(item.get("text"), str)]
+
+    @staticmethod
     def text_of(resp):
         res = (resp or {}).get("result") or {}
         return "".join(c.get("text", "") for c in res.get("content", []) if isinstance(c, dict))
@@ -466,62 +474,62 @@ class Wrapper:
         if error:
             text = str(error.get("message") if isinstance(error, dict) else error)
         else:
-            res = (resp or {}).get("result") or {}
-            text = "\n".join(c.get("text", "").strip("\n") for c in res.get("content", []) if isinstance(c, dict))
+            text = "\n".join(part.strip("\n") for part in Wrapper.text_parts(resp))
         return _sanitize_event_str(text)
 
     @staticmethod
     def is_error(resp):
-        return resp is None or "error" in resp or bool(((resp or {}).get("result") or {}).get("isError"))
+        if resp is None or "error" in resp:
+            return True
+        result = resp.get("result")
+        return not isinstance(result, dict) or bool(result.get("isError"))
 
     @staticmethod
-    def is_clean_non_receipt_reply(resp):
-        """True only for a well-formed, non-error MCP reply containing no start-receipt marker."""
+    def successful_reply_text(resp):
+        """Return text for a complete, successful MCP reply, or None if the reply is uncertain."""
         if not isinstance(resp, dict) or "error" in resp:
-            return False
+            return None
         result = resp.get("result")
         if not isinstance(result, dict):
-            return False
+            return None
         is_error = result.get("isError", False)
         if not isinstance(is_error, bool) or is_error:
-            return False
+            return None
         content = result.get("content")
         if not isinstance(content, list):
-            return False
+            return None
         parts = []
         for item in content:
             if not isinstance(item, dict):
-                return False
+                return None
             block_type = item.get("type")
             if block_type == "text":
-                text = item.get("text")
-                if not isinstance(text, str):
-                    return False
-                parts.append(text)
+                if not isinstance(item.get("text"), str):
+                    return None
             elif block_type in ("image", "audio"):
-                if not (isinstance(item.get("data"), str) and isinstance(item.get("mimeType"), str)):
-                    return False
-                if "text" in item:
-                    if not isinstance(item["text"], str):
-                        return False
-                    parts.append(item["text"])
+                if not all(isinstance(item.get(field), str) for field in ("data", "mimeType")):
+                    return None
             elif block_type == "resource_link":
-                if not isinstance(item.get("uri"), str):
-                    return False
-                if "text" in item:
-                    if not isinstance(item["text"], str):
-                        return False
-                    parts.append(item["text"])
+                if not all(isinstance(item.get(field), str) for field in ("uri", "name")):
+                    return None
             elif block_type == "resource":
-                if not isinstance(item.get("resource"), dict):
-                    return False
-                if "text" in item:
-                    if not isinstance(item["text"], str):
-                        return False
-                    parts.append(item["text"])
+                resource = item.get("resource")
+                if not isinstance(resource, dict) or not isinstance(resource.get("uri"), str):
+                    return None
+                if not any(isinstance(resource.get(field), str) for field in ("text", "blob")):
+                    return None
             else:
-                return False
-        return "BU-START-RECEIPT" not in "".join(parts)
+                return None
+            text = item.get("text", "")
+            if not isinstance(text, str):
+                return None
+            parts.append(text)
+        return "".join(parts)
+
+    @staticmethod
+    def is_clean_non_receipt_reply(resp):
+        text = Wrapper.successful_reply_text(resp)
+        return text is not None and "BU-START-RECEIPT" not in text
 
     def exec_internal(self, code, timeout, base=None):
         params = dict(base or {})
@@ -588,7 +596,7 @@ class Wrapper:
                                            track_receipt=True)
                     if resp is not None and resp.get("_cancelled_before_dispatch"):
                         return err_result(rid, "Request cancelled before dispatch; no operation was sent.")
-                    self.adopt_late_receipt(start_receipt(self.text_of(resp)))
+                    self.adopt_late_receipt(start_receipt(self.successful_reply_text(resp) or ""))
                     return err_result(rid, self.uncertain_session_message(resp))
                 if self.session_uncertain:
                     return err_result(rid, self.uncertain_session_message())
@@ -628,9 +636,9 @@ class Wrapper:
                     return err_result(rid, "Request cancelled before dispatch; no operation was sent.")
                 if resp is None:
                     return err_result(rid, self.uncertain_session_message())
-                txt = self.text_of(resp)
+                txt = "".join(self.text_parts(resp)) if calls_start else self.text_of(resp)
                 if calls_start:
-                    receipt = None if self.is_error(resp) else start_receipt(txt)
+                    receipt = start_receipt(self.successful_reply_text(resp) or "")
                     if not receipt:
                         if self.is_error(resp) and txt.strip() == LOGIN_HINT:
                             with self.wlock:
