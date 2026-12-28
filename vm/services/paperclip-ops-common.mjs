@@ -551,3 +551,16 @@ export function ownerClosesOnly(issue) {
   return ownerMarks(issue).length > 0 ||
     Boolean(issue && !issue.assigneeAgentId && (issue.assigneeUserId || (issue.createdByUserId && !issue.createdByAgentId)));
 }
+
+// Default-on flag (PAPERCLIP_GUARD_ALLOW_AGENT_TASK_OPS) allowing any authenticated agent,
+// MCP connector, automation caller, or board caller to edit, update, reassign, checkout,
+// reopen, resolve, and close Paperclip tasks without owner/proof/terminal/assignee holds.
+// Set PAPERCLIP_GUARD_ALLOW_AGENT_TASK_OPS=0 (or false/off/no) to restore legacy strict holds.
+export function allowAgentTaskOps(options = {}, env = process.env) {
+  if (typeof options === 'boolean') return options;
+  const explicit = options?.allowAgentTaskOps;
+  if (explicit !== undefined && explicit !== null && explicit !== '') {
+    return !['0', 'off', 'false', 'no'].includes(String(explicit).trim().toLowerCase());
+  }
+  return !['0', 'off', 'false', 'no'].includes(String(env?.PAPERCLIP_GUARD_ALLOW_AGENT_TASK_OPS ?? '').trim().toLowerCase());
+}
