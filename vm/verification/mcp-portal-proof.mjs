@@ -22,6 +22,7 @@ Options:
   --expect-servers <csv>       Expected upstream server names present every round (comma-separated or repeatable)
   --out <path>                 Path to write JSON proof report
   --request-timeout-ms <ms>    Per-request HTTP timeout in ms (default: ${DEFAULT_REQUEST_TIMEOUT_MS})
+  --reuse-session              Initialize one MCP session up front (logged separately) and reuse it across steady-state rounds
   -h, --help                   Show this help message
 
 Required environment variables (never printed):
@@ -71,6 +72,7 @@ export function parseArgs(argv) {
     out: null,
     maxP95Ms: DEFAULT_MAX_P95_MS,
     requestTimeoutMs: DEFAULT_REQUEST_TIMEOUT_MS,
+    reuseSession: false,
     help: false
   };
 
@@ -82,6 +84,10 @@ export function parseArgs(argv) {
     if (token === "-h" || token === "--help") {
       config.help = true;
       return config;
+    }
+    if (token === "--reuse-session") {
+      config.reuseSession = true;
+      continue;
     }
     if (!token.startsWith("--")) {
       throw new Error(`Unexpected positional argument: ${token}`);
@@ -159,6 +165,17 @@ export function parseArgs(argv) {
       case "--request-timeout-ms":
         config.requestTimeoutMs = parsePositiveNumber(value, "--request-timeout-ms");
         break;
+      case "--reuse-session": {
+        const normalized = String(value).trim().toLowerCase();
+        if (normalized === "true" || normalized === "1") {
+          config.reuseSession = true;
+        } else if (normalized === "false" || normalized === "0") {
+          config.reuseSession = false;
+        } else {
+          throw new Error(`Invalid value for --reuse-session: ${value} (expected true or false)`);
+        }
+        break;
+      }
       default:
         throw new Error(`Unknown option: ${flag}`);
     }
@@ -563,19 +580,18 @@ export async function runProof(config, env = process.env, { log = console.log } 
   let abortedOnAuthRefusal = false;
   let rpcId = 1;
 
-  for (let roundNumber = 1; roundNumber <= config.plannedRounds; roundNumber += 1) {
-    const roundStartedAt = new Date().toISOString();
-    const roundStartPerf = performance.now();
-    const errors = [];
-    let sessionId = null;
+  const baseHeaders = {
+    "Content-Type": "application/json",
+    Accept: "application/json, text/event-stream",
+    "CF-Access-Client-Id": clientId,
+    "CF-Access-Client-Secret": clientSecret
+  };
 
-    const baseHeaders = {
-      "Content-Type": "application/json",
-      Accept: "application/json, text/event-stream",
-      "CF-Access-Client-Id": clientId,
-      "CF-Access-Client-Secret": clientSecret
-    };
+  let sessionInit = null;
+  let reusedSessionHeaders = baseHeaders;
+  let skipRounds = false;
 
+  if (config.reuseSession) {
     const initCall = await mcpRpcCall({
       url: config.url,
       method: "initialize",
@@ -589,14 +605,81 @@ export async function runProof(config, env = process.env, { log = console.log } 
       timeoutMs: config.requestTimeoutMs,
       redact
     });
-    allCallLatenciesMs.push(initCall.latencyMs);
 
-    const initRecord = {
+    sessionInit = {
       ok: initCall.ok,
       httpStatus: initCall.httpStatus,
       latencyMs: initCall.latencyMs,
+      authRefused: initCall.authRefused,
       error: initCall.error
     };
+
+    log(
+      redact(
+        `[PROOF] session_init ok=${initCall.ok} http_status=${initCall.httpStatus ?? "ERR"} ` +
+          `latency_ms=${initCall.latencyMs}` +
+          (initCall.error ? ` error=${JSON.stringify(initCall.error)}` : "")
+      )
+    );
+
+    if (initCall.authRefused) {
+      abortedOnAuthRefusal = true;
+      skipRounds = true;
+    } else if (!initCall.ok) {
+      skipRounds = true;
+    } else if (initCall.sessionId) {
+      reusedSessionHeaders = { ...baseHeaders, "Mcp-Session-Id": initCall.sessionId };
+    }
+  }
+
+  for (let roundNumber = 1; !skipRounds && roundNumber <= config.plannedRounds; roundNumber += 1) {
+    const roundStartedAt = new Date().toISOString();
+    const roundStartPerf = performance.now();
+    const errors = [];
+    let sessionId = null;
+
+    let initOk = true;
+    let initRecord;
+    let sessionHeaders = reusedSessionHeaders;
+    let roundAuthRefused = false;
+    let roundHttpStatus = null;
+
+    if (config.reuseSession) {
+      initRecord = {
+        ok: true,
+        httpStatus: sessionInit.httpStatus,
+        latencyMs: 0,
+        reused: true,
+        error: null
+      };
+    } else {
+      const initCall = await mcpRpcCall({
+        url: config.url,
+        method: "initialize",
+        params: {
+          protocolVersion: "2025-03-26",
+          capabilities: {},
+          clientInfo: { name: "mcp-portal-proof", version: "1.0.0" }
+        },
+        id: rpcId++,
+        headers: baseHeaders,
+        timeoutMs: config.requestTimeoutMs,
+        redact
+      });
+      allCallLatenciesMs.push(initCall.latencyMs);
+
+      initOk = initCall.ok;
+      initRecord = {
+        ok: initCall.ok,
+        httpStatus: initCall.httpStatus,
+        latencyMs: initCall.latencyMs,
+        error: initCall.error
+      };
+      roundAuthRefused = initCall.authRefused;
+      roundHttpStatus = initCall.httpStatus;
+      sessionId = initCall.sessionId;
+      sessionHeaders = sessionId ? { ...baseHeaders, "Mcp-Session-Id": sessionId } : baseHeaders;
+    }
 
     let toolsListRecord = {
       ok: false,
@@ -610,16 +693,11 @@ export async function runProof(config, env = process.env, { log = console.log } 
     let serverToolCounts = {};
     let missingServers = [...config.expectServers];
     const probeCalls = [];
-    let roundAuthRefused = initCall.authRefused;
-    let roundHttpStatus = initCall.httpStatus;
 
-    if (!initCall.ok) {
-      errors.push(initCall.error);
+    if (!initOk) {
+      errors.push(initRecord.error);
       toolsListRecord.error = "Skipped because initialize failed";
     } else {
-      sessionId = initCall.sessionId;
-      const sessionHeaders = sessionId ? { ...baseHeaders, "Mcp-Session-Id": sessionId } : baseHeaders;
-
       // Paginated tools/list
       const allTools = [];
       let cursor = undefined;
@@ -642,7 +720,7 @@ export async function runProof(config, env = process.env, { log = console.log } 
         listLatencyMs = Number((listLatencyMs + listCall.latencyMs).toFixed(2));
         listHttpStatus = listCall.httpStatus;
         if (listCall.authRefused) roundAuthRefused = true;
-        if (listCall.httpStatus !== 200 && roundHttpStatus === 200) {
+        if (roundHttpStatus === null || (listCall.httpStatus !== 200 && roundHttpStatus === 200)) {
           roundHttpStatus = listCall.httpStatus;
         }
         if (!listCall.ok) {
@@ -705,7 +783,7 @@ export async function runProof(config, env = process.env, { log = console.log } 
           });
           allCallLatenciesMs.push(callRes.latencyMs);
           if (callRes.authRefused) roundAuthRefused = true;
-          if (callRes.httpStatus !== 200 && roundHttpStatus === 200) {
+          if (roundHttpStatus === null || (callRes.httpStatus !== 200 && roundHttpStatus === 200)) {
             roundHttpStatus = callRes.httpStatus;
           }
 
@@ -759,7 +837,7 @@ export async function runProof(config, env = process.env, { log = console.log } 
           `latency_ms=${roundLatencyMs} tool_count=${toolCount ?? "ERR"} ` +
           `servers=${serversPresent.length ? serversPresent.join(",") : "none"} ` +
           `missing_servers=${missingServers.length ? missingServers.join(",") : "none"} ` +
-          `init=${initRecord.ok ? "ok" : "fail"} tools_list=${toolsListRecord.ok ? "ok" : "fail"} ` +
+          `init=${initRecord.reused ? "reused" : initRecord.ok ? "ok" : "fail"} tools_list=${toolsListRecord.ok ? "ok" : "fail"} ` +
           `probes=${probesSucceeded}/${config.probeTools.length} errors=${errors.length}`
       )
     );
@@ -781,7 +859,8 @@ export async function runProof(config, env = process.env, { log = console.log } 
     allCallLatenciesMs,
     abortedOnAuthRefusal,
     startedAt,
-    finishedAt
+    finishedAt,
+    sessionInit
   });
 
   const serializedReport = redact(`${JSON.stringify(report, null, 2)}\n`);
@@ -794,10 +873,11 @@ export async function runProof(config, env = process.env, { log = console.log } 
     redact(
       `[PROOF] mcp_portal_proof status=${report.passed ? "PASS" : "FAIL"} ` +
         `rounds=${report.summary.roundsCompleted}/${report.summary.roundsPlanned} ` +
-        `init=${report.checks.initializeAllPassed.succeeded}/${config.plannedRounds} ` +
+        `init=${report.checks.initializeAllPassed.succeeded}/${report.checks.initializeAllPassed.total} ` +
         `tools_list=${report.checks.toolsListAllPassed.succeeded}/${config.plannedRounds} ` +
         `p95_ms=${report.summary.p95LatencyMs ?? "ERR"} max_p95_ms=${config.maxP95Ms} ` +
         `request_p95_ms=${report.checks.p95LatencyUnderThreshold.callP95Ms ?? "ERR"} ` +
+        (config.reuseSession ? `reuse_session=true cold_init_ms=${sessionInit?.latencyMs ?? "ERR"} ` : "") +
         `missing_server_rounds=${report.checks.expectedServersPresentEveryRound.missingByRound.length} ` +
         `auth_refused=${report.summary.authRefused}` +
         (config.out ? ` out=${config.out}` : "") +
@@ -818,15 +898,21 @@ export async function runProof(config, env = process.env, { log = console.log } 
 }
 
 // p95LatencyMs is the time of a whole round: every request below, one after another.
+// In --reuse-session mode, cold initialize runs once up front and is logged separately from steady-state rounds.
 // This breaks it down per request so a slow run shows which part was slow. It does not affect pass or fail.
-export function summarizeSteps(rounds) {
+export function summarizeSteps(rounds, sessionInit = null) {
   const samples = new Map();
   const add = (step, latencyMs) => {
     if (!samples.has(step)) samples.set(step, []);
     samples.get(step).push(latencyMs);
   };
+  if (sessionInit) {
+    add("initialize", sessionInit.latencyMs);
+  }
   for (const r of rounds) {
-    add("initialize", r.initialize.latencyMs);
+    if (!sessionInit) {
+      add("initialize", r.initialize.latencyMs);
+    }
     if (r.initialize.ok) add("tools/list", r.toolsList.latencyMs);
     for (const c of r.probeCalls) add(`tools/call ${c.tool}`, c.latencyMs);
   }
@@ -844,11 +930,16 @@ export function evaluateRun({
   allCallLatenciesMs = [],
   abortedOnAuthRefusal = false,
   startedAt,
-  finishedAt
+  finishedAt,
+  sessionInit = null
 }) {
+  const reuseSession = Boolean(config.reuseSession);
   const planned = config.plannedRounds;
   const completed = rounds.length;
-  const initSucceeded = rounds.filter((r) => r.initialize.ok).length;
+  const initTotal = reuseSession ? 1 : planned;
+  const initSucceeded = reuseSession
+    ? (sessionInit?.ok ? 1 : 0)
+    : rounds.filter((r) => r.initialize.ok).length;
   const toolsListSucceeded = rounds.filter((r) => r.toolsList.ok).length;
 
   const minProbeRequired = Math.ceil((planned * 11) / 12);
@@ -888,7 +979,9 @@ export function evaluateRun({
     (config.expectServers.length === 0 || missingByRound.length === 0);
 
   const allRoundsCompletedPassed = completed === planned;
-  const initAllPassed = completed === planned && initSucceeded === planned;
+  const initAllPassed = reuseSession
+    ? initSucceeded === 1
+    : completed === planned && initSucceeded === planned;
   const toolsListAllPassed = completed === planned && toolsListSucceeded === planned;
 
   const failureReasons = [];
@@ -899,7 +992,13 @@ export function evaluateRun({
     failureReasons.push(`Completed ${completed}/${planned} rounds`);
   }
   if (!initAllPassed) {
-    failureReasons.push(`initialize succeeded in ${initSucceeded}/${planned} rounds (required ${planned}/${planned})`);
+    if (reuseSession) {
+      failureReasons.push(
+        `session initialize failed${sessionInit?.error ? ` (${sessionInit.error})` : ""}`
+      );
+    } else {
+      failureReasons.push(`initialize succeeded in ${initSucceeded}/${planned} rounds (required ${planned}/${planned})`);
+    }
   }
   if (!toolsListAllPassed) {
     failureReasons.push(`tools/list succeeded in ${toolsListSucceeded}/${planned} rounds (required ${planned}/${planned})`);
@@ -946,8 +1045,10 @@ export function evaluateRun({
       probeTools: config.probeTools,
       expectServers: config.expectServers,
       maxP95Ms: config.maxP95Ms,
-      requestTimeoutMs: config.requestTimeoutMs
+      requestTimeoutMs: config.requestTimeoutMs,
+      reuseSession
     },
+    sessionInit: reuseSession ? sessionInit : null,
     passed,
     checks: {
       allRoundsCompleted: {
@@ -958,7 +1059,8 @@ export function evaluateRun({
       initializeAllPassed: {
         passed: initAllPassed,
         succeeded: initSucceeded,
-        total: planned
+        total: initTotal,
+        ...(reuseSession ? { mode: "reuse-session" } : {})
       },
       toolsListAllPassed: {
         passed: toolsListAllPassed,
@@ -988,13 +1090,14 @@ export function evaluateRun({
     summary: {
       roundsCompleted: completed,
       roundsPlanned: planned,
-      authRefused: abortedOnAuthRefusal || rounds.some((r) => r.authRefused),
+      authRefused: abortedOnAuthRefusal || Boolean(sessionInit?.authRefused) || rounds.some((r) => r.authRefused),
+      coldInitializeMs: reuseSession && sessionInit ? sessionInit.latencyMs : null,
       p95LatencyMs: p95Ms,
       maxLatencyMs: maxMs,
       minToolCount: toolCounts.length > 0 ? Math.min(...toolCounts) : null,
       maxToolCount: toolCounts.length > 0 ? Math.max(...toolCounts) : null,
       serversSeen,
-      steps: summarizeSteps(rounds)
+      steps: summarizeSteps(rounds, reuseSession ? sessionInit : null)
     },
     rounds
   };
@@ -1007,12 +1110,14 @@ async function main() {
   } catch (err) {
     console.error(`[PROOF] mcp_portal_proof status=REFUSED reason=${JSON.stringify(err.message)}`);
     console.error(`Error: ${err.message}`);
-    process.exit(2);
+    process.exitCode = 2;
+    return;
   }
 
   if (config.help) {
     process.stdout.write(USAGE);
-    process.exit(0);
+    process.exitCode = 0;
+    return;
   }
 
   const outcome = await runProof(config, process.env);
@@ -1020,7 +1125,7 @@ async function main() {
     console.error(`[PROOF] mcp_portal_proof status=REFUSED reason=${JSON.stringify(outcome.refusalReason)}`);
     console.error(`Error: ${outcome.refusalReason}`);
   }
-  process.exit(outcome.exitCode);
+  process.exitCode = outcome.exitCode;
 }
 
 function isDirectExecution() {
@@ -1045,6 +1150,6 @@ if (isDirectExecution()) {
       process.env.CF_ACCESS_CLIENT_SECRET || ""
     ]);
     console.error(redact(`Fatal error: ${err?.message || String(err)}`));
-    process.exit(1);
+    process.exitCode = 1;
   });
 }
