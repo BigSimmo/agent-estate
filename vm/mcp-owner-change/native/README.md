@@ -33,3 +33,33 @@ changing the issue. Verify full workflow behavior before enabling the caller.
 
 Undo the source patch with `git apply -R "$PATCH_FILE"` from the patched checkout.
 Use the original deployment artifact to roll back a deployed build.
+
+## Native title transaction prerequisite
+
+`native-title-transaction.patch` applies after `issue-content-version.patch`
+on the same pinned Paperclip source. It stages an internal title-only operation
+with the existing title service. In the caller's transaction the service locks
+the issue and run, compares the approved content, and records the title, audit
+and run-scoped receipt together. It requires the current native run to own the
+issue and its persisted source issue to match. Drift, a mismatched retry or a
+title that would be normalized or redacted is refused.
+
+Check and apply the second patch in the staged Paperclip checkout. Run the
+existing PostgreSQL, title route and cap suites with the server's pinned
+dependencies from the Paperclip repository root.
+
+```sh
+git apply --check "$NATIVE_TRANSACTION_PATCH"
+git apply "$NATIVE_TRANSACTION_PATCH"
+pnpm --filter @paperclipai/server exec vitest run src/__tests__/task-title-secrets-postgres.test.ts src/__tests__/task-title-routes.test.ts src/__tests__/cross-issue-influence-limit.test.ts
+```
+
+This prerequisite adds no callable operation. Keep it out of production until
+the entry point verifies the signed approval, current native admission and
+ESTOP within the write boundary. Grok bridge admission must join the same
+transaction. The run-scoped receipt covers retries within that run. Recovery
+across replacement runs requires protected durable receipt storage. The
+description and review-close paths need their own acceptance.
+
+Undo the second overlay with `git apply -R "$NATIVE_TRANSACTION_PATCH"`
+before undoing the first overlay.
