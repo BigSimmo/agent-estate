@@ -195,6 +195,7 @@ import {
   classifyStaleIssue, decideUsageRetry, FALLBACK_LIVE_ROLES, formatMorningBrief,
   formatReassignHandoffComment, hasAssigneeProofSinceCheckout, NO_REWAKE_AGENT_NAMES,
   parseSweeperArgs, pingSweeperHealthcheck, selectFallbackAgent, staleDigestLists,
+  OPEN_ISSUES_RETRY_WINDOW_MS, OPEN_ISSUES_RETRY_INTERVAL_MS,
   askReviewer, REVIEW_ROTA_DEFAULT, reviewRota, reviewRouterMode,
   loadSweeperState, mapLimit, stuckReassignMode, suggestOwnersForUnownedTasks, sweepOnce, QUEUED_HOLD_MARKER, QUEUED_HOLD_MAX_RELEASES_PER_PASS,
 } from './paperclip-sweeper.mjs';
@@ -396,7 +397,7 @@ async function mockSweep(t, routes = {}) {
   const port = server.address().port;
   const stateFile = join(dir, 'state.json');
   const options = { paperclipHost: '127.0.0.1', paperclipPort: port, sidecarHost: '127.0.0.1', sidecarPort: port,
-    companyId: 'company', stateFile,
+    companyId: 'company', stateFile, openIssuesRetryWindowMs: 0,
     nowMs: at('05:20:00'), notify: () => assert.fail('Unexpected notification') };
   return { options, requests, writes: () => requests.filter(([method]) => method !== 'GET') };
 }
@@ -1213,6 +1214,100 @@ test('a failed task-list read saves an unknown brief, and a later sweep replaces
   assert.match(doc.body, /## Needs you \(0\)\n- None\n/);
   assert.match(doc.body, /Synthetic appended line/);
   assert.equal(doc.baseRevisionId, 'r1');
+});
+
+test('open-issues read retries a transient startup failure and then succeeds', async (t) => {
+  assert.equal(OPEN_ISSUES_RETRY_WINDOW_MS, 60_000);
+  assert.equal(OPEN_ISSUES_RETRY_INTERVAL_MS, 5_000);
+  let companyReads = 0;
+  const { options } = await mockSweep(t, {
+    '/api/companies/company/issues': () => (++companyReads < 3
+      ? { statusCode: 502, error: 'upstream_error' } : []),
+    '/api/issues': { statusCode: 502, error: 'upstream_error' },
+  });
+  const waits = [];
+  const report = await sweepOnce({
+    ...options,
+    automationCheck: false,
+    openIssuesRetryWindowMs: OPEN_ISSUES_RETRY_WINDOW_MS,
+    openIssuesRetryIntervalMs: OPEN_ISSUES_RETRY_INTERVAL_MS,
+    openIssuesRetrySleep: async (ms) => { waits.push(ms); },
+  });
+  assert.ok(companyReads >= 3);
+  assert.deepEqual(waits, [5_000, 5_000]);
+  assert.deepEqual(report.stale48h, []);
+});
+
+test('open-issues read retries a connection error and a non-JSON reply, then succeeds', async (t) => {
+  let reads = 0;
+  const flake = (req, _body, res) => {
+    reads += 1;
+    if (reads === 1) {
+      req.socket.destroy();
+      return undefined;
+    }
+    if (reads === 2) {
+      res.statusCode = 200;
+      res.end('starting');
+      return undefined;
+    }
+    return [];
+  };
+  const { options } = await mockSweep(t, {
+    '/api/companies/company/issues': flake,
+    '/api/issues': flake,
+  });
+  const waits = [];
+  await sweepOnce({
+    ...options,
+    automationCheck: false,
+    openIssuesRetryWindowMs: 60_000,
+    openIssuesRetryIntervalMs: 5_000,
+    openIssuesRetrySleep: async (ms) => { waits.push(ms); },
+  });
+  assert.ok(waits.length >= 1);
+  assert.ok(reads >= 3);
+});
+
+test('open-issues read still fails after the retry window when Paperclip stays unavailable', async (t) => {
+  const { options } = await mockSweep(t, {
+    '/api/companies/company/issues': { statusCode: 502, error: 'upstream_error' },
+    '/api/issues': { statusCode: 502, error: 'upstream_error' },
+  });
+  let now = 0;
+  const waits = [];
+  await assert.rejects(sweepOnce({
+    ...options,
+    automationCheck: false,
+    openIssuesRetryWindowMs: 60_000,
+    openIssuesRetryIntervalMs: 5_000,
+    openIssuesRetryClock: () => now,
+    openIssuesRetrySleep: async (ms) => { waits.push(ms); now += ms; },
+  }), /Could not read open Paperclip issues/);
+  assert.ok(waits.length >= 1);
+  assert.ok(now >= 60_000);
+});
+
+test('open-issues read fails immediately on HTTP 4xx without retrying', async (t) => {
+  let reads = 0;
+  const refuse = () => {
+    reads += 1;
+    return { statusCode: 401, error: 'unauthorized' };
+  };
+  const { options } = await mockSweep(t, {
+    '/api/companies/company/issues': refuse,
+    '/api/issues': refuse,
+  });
+  const waits = [];
+  await assert.rejects(sweepOnce({
+    ...options,
+    automationCheck: false,
+    openIssuesRetryWindowMs: 60_000,
+    openIssuesRetryIntervalMs: 5_000,
+    openIssuesRetrySleep: async (ms) => { waits.push(ms); },
+  }), /Could not read open Paperclip issues/);
+  assert.deepEqual(waits, []);
+  assert.equal(reads, 2);
 });
 
 test('the 07:00 brief lists assignment evidence and usage retries held for review, by identifier only', () => {
