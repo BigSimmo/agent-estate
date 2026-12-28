@@ -1,6 +1,6 @@
 {
   "name": "Paperclip_R2_Backup_Pull",
-  "source": "Windows Task Scheduler, 2026-12-19 AWST",
+  "source": "Windows Task Scheduler, 2026-12-19 AWST; daily 04:15 AWST Priority=4 verified (EE-20261218-013004wy, EE-20261223-132600uy); duplicate of alias on pc-paperclip-backup-prune-and-r2-pull pending live pc-schedule-list check",
   "host": "pc",
-  "cadence": "unknown"
+  "cadence": "daily 04:15 Australia/Perth"
 }

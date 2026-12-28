@@ -202,6 +202,7 @@ Credentials and renewals are shown as counts only.
 | Cloud housekeeping (memory + kanban tidy) | - | not checked |
 | Cloud encrypted backup (daily) | - | not checked |
 | Subscriptions 648 — register and calendar shadow | - | not checked |
+| PC route health check (pc_route_health.py) | - | not checked |
 | notion-long | - | not checked |
 | inbox-results-forwarder | - | not checked |
 | chat-export-then-prune | - | not checked |
@@ -230,6 +231,8 @@ Credentials and renewals are shown as counts only.
 | Daily Paperclip work-mail trim dry run (timer shipped but NOT ENABLED) | - | not checked |
 | Weekly 10% Done spot-audit notification (sweeper) | - | not checked |
 | Runs approved admin requests every minute while logged on (task AgentAdminBroker) | - | not checked |
+| AgentSshTunnel (Windows service) | - | not checked |
+| AgentSshTunnel_BootRetry | - | not checked |
 | AI_Setup_Backups_Drive_Sync | - | not checked |
 | Antigravity_Cloud_Handoff_Pickup | - | not checked |
 | Antigravity_Cloud_Handoff_Receiver | - | not checked |
@@ -254,6 +257,7 @@ Credentials and renewals are shown as counts only.
 | Estate_Keep_Logins_Warm | - | not checked |
 | Estate_Maintain_Agent_Stores | - | not checked |
 | Estate_MCP_Auth_Watch | - | not checked |
+| Estate monthly real restore drill | - | not checked |
 | Estate monthly restore drill | - | not checked |
 | Estate_Monthly_Stress_Drill | - | not checked |
 | Estate_Nightly_Route_Canary | - | not checked |
@@ -278,7 +282,7 @@ Credentials and renewals are shown as counts only.
 | Hermes-Log-Rotate | - | not checked |
 | Hermes_MCP_Watchdog | - | not checked |
 | Hermes Minute Ticker | - | not checked |
-| Hermes Nightly Backup | - | not checked |
+| Hermes Nightly Backup | hermes-local | not checked |
 | Hermes_Nightly_Encrypted_Backup | - | not checked |
 | Hermes-Notion-V4-Origin07 | - | not checked |
 | Hermes_Outlook_MCP_HTTP | - | not checked |

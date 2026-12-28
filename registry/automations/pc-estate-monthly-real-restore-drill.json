@@ -1,0 +1,6 @@
+{
+  "name": "Estate monthly real restore drill",
+  "source": "pc/scripts/backup-gate/install-monthly-drill.ps1; installed 2026-12-20 AWST, first run 2027-01-01, hub posting off (EE-20261220-234550gt)",
+  "host": "pc",
+  "cadence": "monthly day 1 10:00 Australia/Perth"
+}
