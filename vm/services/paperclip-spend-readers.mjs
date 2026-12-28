@@ -38,11 +38,37 @@ export function railwayReading(bill, usage, period) {
     note: note + `Counted the pre-tax net cycle estimate (${day(start)} to ${day(end)}), including the plan fee. Prior cycle overlap is excluded.` };
 }
 
+export async function freshestRailway(files, period) {
+  let newest = -Infinity;
+  let result;
+  let unavailable;
+  for (const file of files) {
+    try {
+      const value = await snapshot(file, period);
+      if (!value || Date.parse(value.asOf) <= newest) continue;
+      const reading = railwayReading(value.bill, value.usage, period);
+      if (!reading.amounts) {
+        unavailable ??= reading;
+        continue;
+      }
+      newest = Date.parse(value.asOf);
+      result = reading;
+    } catch {
+      unavailable ??= missing('Railway snapshot unreadable or invalid.');
+    }
+  }
+  return result ?? unavailable ?? missing('No fresh Railway connector bill and calendar usage snapshot');
+}
+
 export function spendReaders(env = process.env) {
   return {
     'Railway': async period => {
-      const value = await snapshot(env.PAPERCLIP_SPEND_RAILWAY_FILE, period);
-      return value ? railwayReading(value.bill, value.usage, period) : missing('No fresh Railway connector bill and calendar usage snapshot');
+      const hub = env.PAPERCLIP_SPEND_RAILWAY_FILE;
+      // The PC and Hub publish independently. Only combine them on the
+      // deployed VM, never for a missing or custom workspace configuration.
+      const files = hub === '/var/lib/paperclip-spend/railway.json'
+        ? [hub, '/var/lib/paperclip-control/railway-spend.json'] : [hub];
+      return freshestRailway(files, period);
     },
     'Cloudflare': async period => {
       const account = env.CLOUDFLARE_SPEND_ACCOUNT_ID;
