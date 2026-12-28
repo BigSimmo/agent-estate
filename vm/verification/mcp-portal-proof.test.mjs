@@ -558,6 +558,7 @@ test("supports paginated tools/list across pages and --help exits 0 without auth
   assert.equal(helpRes.code, 0);
   assert.match(helpRes.stdout, /--url/);
   assert.match(helpRes.stdout, /--expect-servers/);
+  assert.match(helpRes.stdout, /--reuse-session/);
 
   const tmpDir = mkdtempSync(join(tmpdir(), "mcp-portal-proof-pages-"));
   const outPath = join(tmpDir, "report.json");
@@ -601,4 +602,414 @@ test("supports paginated tools/list across pages and --help exits 0 without auth
     await fake.close();
     rmSync(tmpDir, { recursive: true, force: true });
   }
+});
+
+test("--reuse-session runs cold initialize once (logged separately) and passes steady-state rounds under unchanged 5000ms threshold", async () => {
+  const tmpDir = mkdtempSync(join(tmpdir(), "mcp-portal-proof-reuse-pass-"));
+  const outPath = join(tmpDir, "report.json");
+  let initCalls = 0;
+  const seenSessionIds = [];
+
+  const fake = await startFakeMcpServer(async (req, res) => {
+    assert.equal(req.headers["cf-access-client-id"], TEST_CLIENT_ID);
+    assert.equal(req.headers["cf-access-client-secret"], TEST_CLIENT_SECRET);
+
+    const { id, method, params } = req.body;
+    if (method === "initialize") {
+      initCalls += 1;
+      // Simulate cold portal initialize exceeding 5000ms (JOSA-1167 steady-state scenario).
+      await new Promise((r) => setTimeout(r, 5150));
+      sendJsonRpc(
+        res,
+        id,
+        { protocolVersion: "2025-03-26", capabilities: { tools: {} }, serverInfo: { name: "fake-portal", version: "1.0" } },
+        { headers: { "Mcp-Session-Id": "reused-sess-1" } }
+      );
+      return;
+    }
+
+    seenSessionIds.push({ method, sessionId: req.headers["mcp-session-id"] });
+
+    if (method === "tools/list") {
+      sendJsonRpc(res, id, { tools: makeDefaultTools() });
+      return;
+    }
+
+    if (method === "tools/call") {
+      sendJsonRpc(res, id, {
+        content: [{ type: "text", text: JSON.stringify({ ok: true, tool: params.name }) }],
+        isError: false
+      });
+      return;
+    }
+
+    sendJsonRpcError(res, id, -32601, `Unknown method: ${method}`);
+  });
+
+  try {
+    const res = await runProofCli([
+      "--reuse-session",
+      "--url", fake.url,
+      "--interval-sec", "0.005",
+      "--duration-min", "0.001",
+      "--probe-tools", "a13-control_ping,a13-comms__health",
+      "--expect-servers", "a13-control,a13-comms,a13-broker",
+      "--out", outPath
+    ]);
+
+    assert.equal(res.code, 0, `expected exit 0, got ${res.code}\nstdout:\n${res.stdout}\nstderr:\n${res.stderr}`);
+    assert.match(res.stdout, /\[PROOF\] session_init ok=true http_status=200 latency_ms=.* session_id_present=true/);
+    assert.match(res.stdout, /init=reused/);
+    assert.match(res.stdout, /status=PASS/);
+    assert.match(res.stdout, /init=1\/1/);
+    assert.match(res.stdout, /reuse_session=true cold_init_ms=/);
+
+    const rawReport = readFileSync(outPath, "utf8");
+    assertNoSecretLeak(res.stdout, "reuse stdout");
+    assertNoSecretLeak(res.stderr, "reuse stderr");
+    assertNoSecretLeak(rawReport, "reuse report");
+
+    const report = JSON.parse(rawReport);
+    assert.equal(initCalls, 1, "initialize must be called exactly once in --reuse-session mode");
+    assert.equal(report.passed, true);
+    assert.equal(report.config.reuseSession, true);
+    assert.equal(report.config.maxP95Ms, 5000);
+    assert.equal(report.sessionInit.ok, true);
+    assert.equal(report.sessionInit.httpStatus, 200);
+    assert.equal(report.sessionInit.sessionIdPresent, true);
+    assert.ok(report.sessionInit.latencyMs >= 5000);
+    assert.ok(report.summary.coldInitializeMs >= 5000);
+    assert.equal(report.rounds.length, 12);
+    assert.equal(report.checks.initializeAllPassed.passed, true);
+    assert.equal(report.checks.initializeAllPassed.succeeded, 1);
+    assert.equal(report.checks.initializeAllPassed.total, 1);
+    assert.equal(report.checks.initializeAllPassed.mode, "reuse-session");
+    assert.equal(report.checks.p95LatencyUnderThreshold.passed, true);
+    assert.equal(report.checks.p95LatencyUnderThreshold.thresholdMs, 5000);
+    assert.ok(report.checks.p95LatencyUnderThreshold.p95Ms < 5000);
+    assert.equal(report.checks.expectedServersPresentEveryRound.passed, true);
+
+    for (const round of report.rounds) {
+      assert.equal(round.httpStatus, 200);
+      assert.equal(round.initialize.ok, true);
+      assert.equal(round.initialize.reused, true);
+      assert.equal(round.initialize.latencyMs, 0);
+      assert.ok(round.latencyMs < 5000);
+    }
+
+    assert.equal(seenSessionIds.length, 36); // 12 tools/list + 24 tools/call
+    assert.ok(seenSessionIds.every((entry) => entry.sessionId === "reused-sess-1"));
+
+    const steps = Object.fromEntries(report.summary.steps.map((s) => [s.step, s]));
+    assert.equal(steps.initialize.count, 1);
+    assert.ok(steps.initialize.maxMs >= 5000);
+    assert.equal(steps["tools/list"].count, 12);
+    assert.equal(steps["tools/call a13-control_ping"].count, 12);
+    assert.equal(steps["tools/call a13-comms__health"].count, 12);
+  } finally {
+    await fake.close();
+    rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("--reuse-session still fails when steady-state round p95 reaches 5000ms", async () => {
+  const tmpDir = mkdtempSync(join(tmpdir(), "mcp-portal-proof-reuse-slow-"));
+  const outPath = join(tmpDir, "report.json");
+  let listCount = 0;
+
+  const fake = await startFakeMcpServer(async (req, res) => {
+    const { id, method } = req.body;
+    if (method === "initialize") {
+      sendJsonRpc(res, id, { protocolVersion: "2025-03-26", capabilities: {} }, { headers: { "Mcp-Session-Id": "sess-slow" } });
+      return;
+    }
+    if (method === "tools/list") {
+      listCount += 1;
+      if (listCount === 2) {
+        await new Promise((r) => setTimeout(r, 5150));
+      }
+      sendJsonRpc(res, id, { tools: makeDefaultTools() });
+      return;
+    }
+    if (method === "tools/call") {
+      sendJsonRpc(res, id, { content: [{ type: "text", text: "ok" }], isError: false });
+      return;
+    }
+    sendJsonRpcError(res, id, -32601, "unknown");
+  });
+
+  try {
+    const res = await runProofCli([
+      "--url", fake.url,
+      "--interval-sec", "0.005",
+      "--duration-min", "0.00025",
+      "--probe-tools", "a13-control_ping",
+      "--expect-servers", "a13-control,a13-comms,a13-broker",
+      "--reuse-session",
+      "--out", outPath
+    ]);
+
+    assert.equal(res.code, 1, `expected exit 1 on slow steady-state round, got ${res.code}\n${res.stdout}`);
+    const report = JSON.parse(readFileSync(outPath, "utf8"));
+    assert.equal(report.passed, false);
+    assert.equal(report.config.reuseSession, true);
+    assert.equal(report.checks.p95LatencyUnderThreshold.thresholdMs, 5000);
+    assert.equal(report.checks.p95LatencyUnderThreshold.passed, false);
+    assert.ok(report.checks.p95LatencyUnderThreshold.p95Ms >= 5000);
+  } finally {
+    await fake.close();
+    rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("--reuse-session fails fast on cold initialize auth refusal (403) and server error (500) without leaking secrets", async () => {
+  const tmpDir = mkdtempSync(join(tmpdir(), "mcp-portal-proof-reuse-init-fail-"));
+
+  for (const [label, status, expectAuthRefused] of [
+    ["auth-403", 403, true],
+    ["err-500", 500, false]
+  ]) {
+    const outPath = join(tmpDir, `${label}.json`);
+    const fake = await startFakeMcpServer((req, res) => {
+      res.writeHead(status, { "Content-Type": "text/plain" });
+      res.end(`Rejected (${status}) id=${req.headers["cf-access-client-id"]} secret=${req.headers["cf-access-client-secret"]}`);
+    });
+
+    try {
+      const res = await runProofCli([
+        "--url", fake.url,
+        "--interval-sec", "30",
+        "--duration-min", "6",
+        "--probe-tools", "a13-control_ping",
+        "--expect-servers", "a13-control",
+        "--reuse-session=true",
+        "--out", outPath
+      ]);
+
+      assert.equal(res.code, 1, `${label}: expected exit 1, got ${res.code}`);
+      assert.equal(fake.requests.length, 1, `${label}: must stop after failed cold initialize`);
+      const rawReport = readFileSync(outPath, "utf8");
+      assertNoSecretLeak(res.stdout, `${label} stdout`);
+      assertNoSecretLeak(res.stderr, `${label} stderr`);
+      assertNoSecretLeak(rawReport, `${label} report`);
+
+      const report = JSON.parse(rawReport);
+      assert.equal(report.passed, false);
+      assert.equal(report.rounds.length, 0);
+      assert.equal(report.sessionInit.ok, false);
+      assert.equal(report.sessionInit.httpStatus, status);
+      assert.equal(report.summary.authRefused, expectAuthRefused);
+      assert.equal(report.checks.initializeAllPassed.passed, false);
+      assert.equal(report.checks.initializeAllPassed.succeeded, 0);
+      assert.equal(report.checks.initializeAllPassed.total, 1);
+      assert.equal(report.sessionInit.sessionIdPresent, false);
+      assert.equal(
+        report.failureReasons.some((r) => r.includes("()")),
+        false,
+        `${label}: failureReasons must not emit empty parentheses: ${JSON.stringify(report.failureReasons)}`
+      );
+      assert.ok(
+        report.failureReasons.some((r) => r.includes("expected upstream server(s) not verified (completed 0/12 rounds)")),
+        `${label}: expected clean unverified upstream reason, got ${JSON.stringify(report.failureReasons)}`
+      );
+    } finally {
+      await fake.close();
+    }
+  }
+
+  const badFlag = await runProofCli(["--url", "http://127.0.0.1:9/mcp", "--reuse-session=maybe"]);
+  assert.equal(badFlag.code, 2);
+  assert.match(badFlag.stderr + badFlag.stdout, /Invalid value for --reuse-session/);
+
+  rmSync(tmpDir, { recursive: true, force: true });
+});
+
+test("--reuse-session handles mid-run session expiry (404) and mid-run auth refusal (401) cleanly", async () => {
+  const tmpDir = mkdtempSync(join(tmpdir(), "mcp-portal-proof-reuse-midrun-"));
+
+  // Case 1: mid-run 404 (expired session on round 2) fails tools/list check cleanly
+  {
+    const outPath = join(tmpDir, "expired-404.json");
+    let listCalls = 0;
+    const fake = await startFakeMcpServer((req, res) => {
+      const { id, method } = req.body;
+      if (method === "initialize") {
+        sendJsonRpc(res, id, { protocolVersion: "2025-03-26", capabilities: {} }, { headers: { "Mcp-Session-Id": "sess-exp" } });
+        return;
+      }
+      if (method === "tools/list") {
+        listCalls += 1;
+        if (listCalls === 2) {
+          res.writeHead(404, { "Content-Type": "text/plain" });
+          res.end("Session not found");
+          return;
+        }
+        sendJsonRpc(res, id, { tools: makeDefaultTools() });
+        return;
+      }
+      if (method === "tools/call") {
+        sendJsonRpc(res, id, { content: [{ type: "text", text: "ok" }], isError: false });
+        return;
+      }
+      sendJsonRpcError(res, id, -32601, "unknown");
+    });
+
+    try {
+      const res = await runProofCli([
+        "--url", fake.url,
+        "--interval-sec", "0.005",
+        "--duration-min", "0.00025",
+        "--probe-tools", "a13-control_ping",
+        "--expect-servers", "a13-control,a13-comms,a13-broker",
+        "--reuse-session",
+        "--out", outPath
+      ]);
+      assert.equal(res.code, 1, `expected exit 1 on mid-run 404, got ${res.code}\n${res.stdout}`);
+      const report = JSON.parse(readFileSync(outPath, "utf8"));
+      assert.equal(report.passed, false);
+      assert.equal(report.checks.initializeAllPassed.passed, true);
+      assert.equal(report.checks.toolsListAllPassed.passed, false);
+      assert.equal(report.rounds[1].toolsList.httpStatus, 404);
+    } finally {
+      await fake.close();
+    }
+  }
+
+  // Case 2: mid-run 401 auth refusal fails fast on round 2 without sleeping for remaining rounds or leaking secrets
+  {
+    const outPath = join(tmpDir, "auth-401.json");
+    let listCalls = 0;
+    const fake = await startFakeMcpServer((req, res) => {
+      const { id, method } = req.body;
+      if (method === "initialize") {
+        sendJsonRpc(res, id, { protocolVersion: "2025-03-26", capabilities: {} }, { headers: { "Mcp-Session-Id": "sess-auth" } });
+        return;
+      }
+      if (method === "tools/list") {
+        listCalls += 1;
+        if (listCalls === 2) {
+          res.writeHead(401, { "Content-Type": "text/plain" });
+          res.end(`Unauthorized id=${req.headers["cf-access-client-id"]} secret=${req.headers["cf-access-client-secret"]}`);
+          return;
+        }
+        sendJsonRpc(res, id, { tools: makeDefaultTools() });
+        return;
+      }
+      if (method === "tools/call") {
+        sendJsonRpc(res, id, { content: [{ type: "text", text: "ok" }], isError: false });
+        return;
+      }
+      sendJsonRpcError(res, id, -32601, "unknown");
+    });
+
+    try {
+      const res = await runProofCli([
+        "--url", fake.url,
+        "--interval-sec", "0.005",
+        "--duration-min", "0.001",
+        "--probe-tools", "a13-control_ping",
+        "--expect-servers", "a13-control,a13-comms,a13-broker",
+        "--reuse-session",
+        "--out", outPath
+      ]);
+      assert.equal(res.code, 1, `expected exit 1 on mid-run 401, got ${res.code}`);
+      const rawReport = readFileSync(outPath, "utf8");
+      assertNoSecretLeak(res.stdout, "midrun 401 stdout");
+      assertNoSecretLeak(res.stderr, "midrun 401 stderr");
+      assertNoSecretLeak(rawReport, "midrun 401 report");
+      const report = JSON.parse(rawReport);
+      assert.equal(report.passed, false);
+      assert.equal(report.summary.authRefused, true);
+      assert.equal(report.rounds.length, 2, "must abort immediately after round 2 auth refusal");
+    } finally {
+      await fake.close();
+    }
+  }
+
+  rmSync(tmpDir, { recursive: true, force: true });
+});
+
+test("--reuse-session=false restores per-round initialize and stateless --reuse-session records sessionIdPresent=false", async () => {
+  const tmpDir = mkdtempSync(join(tmpdir(), "mcp-portal-proof-reuse-modes-"));
+
+  // Case 1: --reuse-session=false overrides earlier --reuse-session and calls initialize every round
+  {
+    const outPath = join(tmpDir, "reuse-false.json");
+    let initCalls = 0;
+    const fake = await startFakeMcpServer((req, res) => {
+      const { id, method } = req.body;
+      if (method === "initialize") {
+        initCalls += 1;
+        sendJsonRpc(res, id, { protocolVersion: "2025-03-26", capabilities: {} });
+        return;
+      }
+      if (method === "tools/list") {
+        sendJsonRpc(res, id, { tools: makeDefaultTools() });
+        return;
+      }
+      sendJsonRpcError(res, id, -32601, "unknown");
+    });
+
+    try {
+      const res = await runProofCli([
+        "--url", fake.url,
+        "--interval-sec", "0.01",
+        "--duration-min", "0.0005",
+        "--expect-servers", "a13-control,a13-comms,a13-broker",
+        "--reuse-session",
+        "--reuse-session=false",
+        "--out", outPath
+      ]);
+      assert.equal(res.code, 0, res.stdout + res.stderr);
+      const report = JSON.parse(readFileSync(outPath, "utf8"));
+      assert.equal(report.passed, true);
+      assert.equal(report.config.reuseSession, false);
+      assert.equal(report.sessionInit, null);
+      assert.equal(initCalls, 3);
+      assert.equal(report.checks.initializeAllPassed.total, 3);
+    } finally {
+      await fake.close();
+    }
+  }
+
+  // Case 2: stateless server returning no Mcp-Session-Id header still passes with sessionIdPresent=false
+  {
+    const outPath = join(tmpDir, "stateless.json");
+    let initCalls = 0;
+    const fake = await startFakeMcpServer((req, res) => {
+      const { id, method } = req.body;
+      if (method === "initialize") {
+        initCalls += 1;
+        sendJsonRpc(res, id, { protocolVersion: "2025-03-26", capabilities: {} });
+        return;
+      }
+      if (method === "tools/list") {
+        assert.equal(req.headers["mcp-session-id"], undefined);
+        sendJsonRpc(res, id, { tools: makeDefaultTools() });
+        return;
+      }
+      sendJsonRpcError(res, id, -32601, "unknown");
+    });
+
+    try {
+      const res = await runProofCli([
+        "--url", fake.url,
+        "--interval-sec", "0.01",
+        "--duration-min", "0.0005",
+        "--expect-servers", "a13-control,a13-comms,a13-broker",
+        "--reuse-session",
+        "--out", outPath
+      ]);
+      assert.equal(res.code, 0, res.stdout + res.stderr);
+      assert.match(res.stdout, /session_id_present=false/);
+      const report = JSON.parse(readFileSync(outPath, "utf8"));
+      assert.equal(report.passed, true);
+      assert.equal(initCalls, 1);
+      assert.equal(report.sessionInit.sessionIdPresent, false);
+    } finally {
+      await fake.close();
+    }
+  }
+
+  rmSync(tmpDir, { recursive: true, force: true });
 });
