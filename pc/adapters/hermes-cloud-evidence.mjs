@@ -24,8 +24,18 @@ with os.fdopen(fd, "rb") as source:
     data = source.read(${LIMIT + 1})
 print("${FRAME}" + base64.b64encode(data).decode("ascii"))`;
 
+const UNSAFE_EVIDENCE_RE = /(?:password|passwd|private[_-]?key|token|secret|api[_-]?key|session[_-]?id)["']?\s*[:=]|:\/\/[^/\s:@]+:[^/\s@]+@|\bsshpass\b|(?:authorization|cookie|x-auth)["']?\s*[:=]/i;
+const CURL_CMD_RE = /\bcurl\b/i;
+const CURL_AUTH_FLAG_RE = /(?:\s-[buH]|\s--(?:user|cookie|header))/i;
+
 export function unsafeEvidence(text) {
-  return /(?:password|passwd|token|secret|api[_-]?key|sessionid)["']?\s*[:=]|:\/\/[^/\s]+:[^/\s]+@|\bsshpass\b|\bcurl\b[^\n]*(?:\s-[buH]|\s--(?:user|cookie|header))|(?:authorization|cookie|x-auth)\s*:/i.test(text);
+  const value = String(text ?? "");
+  if (UNSAFE_EVIDENCE_RE.test(value)) return true;
+  for (const line of value.split(/\r?\n/)) {
+    const match = CURL_CMD_RE.exec(line);
+    if (match && CURL_AUTH_FLAG_RE.test(line.slice(match.index + match[0].length))) return true;
+  }
+  return false;
 }
 
 export function evidenceComment(content) {
