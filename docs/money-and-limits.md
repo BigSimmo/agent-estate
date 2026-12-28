@@ -63,6 +63,8 @@ Josh, 19 Dec 2026: "ultra token conservative across all tasks". Full text: `ai-r
 
 Run usage: for PC-adapter runs the run record shows usage 0. Cost events, linked by `heartbeatRunId`, are the only usage source. Paperclip has no write route for run usage (`docs/josa-1302-run-usage-zero.md`).
 
+Model switchboard (F201, built): per-adapter default, light, and subagent model choices live in `pc/adapters/model-switchboard.json` (loaded by `pc/adapters/model-switchboard.mjs`, tested in `pc/adapters/tests/model-switchboard.test.mjs`; see [README.md](../README.md#model-switchboard-f201)).
+
 ## Planned, not built
 
-Master plan B12 items (plan page, not in this repo), none with an acceptance test recorded: per-agent token and cost tile (F11, F82), spend tile against caps (F19), subscriptions calendar (F59), budget-aware autonomy (F93), model ladder (F127), model switchboard (F201). Marked Drop: shared result cache (F126), provider fallback (F137).
+Master plan B12 items (plan page, not in this repo), none with an acceptance test recorded: per-agent token and cost tile (F11, F82), spend tile against caps (F19), subscriptions calendar (F59), budget-aware autonomy (F93), model ladder (F127). Marked Drop: shared result cache (F126), provider fallback (F137).
