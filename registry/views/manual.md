@@ -231,8 +231,8 @@ Credentials and renewals are shown as counts only.
 | Daily Paperclip work-mail trim dry run (timer shipped but NOT ENABLED) | - | not checked |
 | Weekly 10% Done spot-audit notification (sweeper) | - | not checked |
 | Runs approved admin requests every minute while logged on (task AgentAdminBroker) | - | not checked |
-| AgentSshTunnel (Windows service) | - | not checked |
 | AgentSshTunnel_BootRetry | - | not checked |
+| AgentSshTunnel (Windows service) | - | not checked |
 | AI_Setup_Backups_Drive_Sync | - | not checked |
 | Antigravity_Cloud_Handoff_Pickup | - | not checked |
 | Antigravity_Cloud_Handoff_Receiver | - | not checked |

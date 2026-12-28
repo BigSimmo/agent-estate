@@ -1392,17 +1392,17 @@
       },
       {
         "labels": [
-          "pc-agent-ssh-tunnel"
+          "pc-agentsshtunnel-bootretry"
         ],
-        "name": "agentsshtunnel (windows service)",
+        "name": "agentsshtunnel_bootretry",
         "expected": true,
         "checked": false
       },
       {
         "labels": [
-          "pc-agent-ssh-tunnel-boot-retry"
+          "pc-agentsshtunnel-windows-service"
         ],
-        "name": "agentsshtunnel_bootretry",
+        "name": "agentsshtunnel (windows service)",
         "expected": true,
         "checked": false
       },
