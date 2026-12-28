@@ -502,18 +502,24 @@ async function main() {
   }
   // A stop signal (e.g. the wrapper's systemctl stop) must not leave the gate looking like a pass.
   let partial = null;
-  for (const sig of ["SIGTERM", "SIGINT"]) process.once(sig, () => {
-    console.error(`gate stopped by ${sig}`);
-    if (flags.out && partial) {
-      const probes = partial.seats.filter((e) => e.issueId && e.status !== "done").map((e) => e.issueId);
-      const out = { ...partial, pass: false, abortReason: `stopped by ${sig}`, liveProbeIssues: probes };
-      try { writeFileSync(flags.out, redact(JSON.stringify(out, null, 2)) + "\n"); } catch { /* best effort */ }
-    }
-    process.exit(1);
-  });
+  const signalHandlers = [];
+  for (const sig of ["SIGTERM", "SIGINT"]) {
+    const onSignal = () => {
+      console.error(`gate stopped by ${sig}`);
+      if (flags.out && partial) {
+        const probes = partial.seats.filter((e) => e.issueId && e.status !== "done").map((e) => e.issueId);
+        const out = { ...partial, pass: false, abortReason: `stopped by ${sig}`, liveProbeIssues: probes };
+        try { writeFileSync(flags.out, redact(JSON.stringify(out, null, 2)) + "\n"); } catch { /* best effort */ }
+      }
+      process.exit(1);
+    };
+    signalHandlers.push([sig, onSignal]);
+    process.once(sig, onSignal);
+  }
   let report;
   try { report = await runGate(flags, { onReport: (r) => { partial = r; } }); }
   catch (e) { report = { gate: "cloud_cutover_gate", pass: false, seats: [], error: redact(e.message) }; }
+  finally { for (const [sig, fn] of signalHandlers) process.off(sig, fn); }
   const out = redact(JSON.stringify(report, null, 2));
   console.log(out);
   for (const l of proofLines(report)) console.log(redact(l));
