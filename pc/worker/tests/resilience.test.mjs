@@ -209,6 +209,26 @@ test("standby probe is shared across slots, cached for 60 s, and skipped after t
   assert.equal(probes, 2);
 });
 
+test("poll logs rejected HTTP responses without reading the body", async (t) => {
+  const root = mkdtempSync(path.join(os.tmpdir(), "pc-poll-http-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const logs = [];
+  const worker = new PaperclipPcWorker({
+    workerToken: "t",
+    freezeDir: root,
+    logFn: (line) => logs.push(line),
+    uptimeSecondsFn: () => 5000,
+    fetchFn: async () => ({
+      status: 403,
+      ok: false,
+      json: () => assert.fail("rejected response body should not be read"),
+    }),
+  });
+
+  assert.deepEqual(await worker.pollOnce({ lane: "pc" }), { status: "poll_error", statusCode: 403 });
+  assert.deepEqual(logs, ["[pc-worker] Poll returned HTTP 403 (lane pc)"]);
+});
+
 test("poll slots back off exponentially on errors and poll_error, and reset on success", async () => {
   const seq = ["throw", "poll_error", "throw", "idle", "throw"];
   let i = 0, run = true;
