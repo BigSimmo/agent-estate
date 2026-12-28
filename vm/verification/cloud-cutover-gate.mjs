@@ -484,7 +484,7 @@ export function proofLines(report) {
 async function main() {
   let flags;
   try { flags = parseArgs(process.argv.slice(2), process.env); }
-  catch (e) { console.error(`input error: ${e.message}`); process.exit(2); }
+  catch (e) { console.error(`input error: ${e.message}`); process.exitCode = 2; return; }
   const redact = makeRedactor([flags.apiKey, flags.workerToken, flags.pcCheckinToken]);
   if (flags.dryRun) {
     console.log(JSON.stringify({ dryRun: true, apiUrl: flags.apiUrl, companyId: flags.companyId, seats: flags.seats,
@@ -498,7 +498,7 @@ async function main() {
   // Fail fast on an unwritable --out, rather than after a 4-hour pass (which would look like a failure).
   if (flags.out) {
     try { writeFileSync(flags.out, ""); }
-    catch (e) { console.error(`cannot write --out: ${redact(e.message)}`); process.exit(2); }
+    catch (e) { console.error(`cannot write --out: ${redact(e.message)}`); process.exitCode = 2; return; }
   }
   // A stop signal (e.g. the wrapper's systemctl stop) must not leave the gate looking like a pass.
   let partial = null;
@@ -521,7 +521,7 @@ async function main() {
     try { writeFileSync(flags.out, out + "\n"); }
     catch (e) { console.error(`could not write --out (verdict unchanged): ${redact(e.message)}`); }
   }
-  process.exit(report.pass ? 0 : 1);
+  process.exitCode = report.pass ? 0 : 1;
 }
 
 if (import.meta.url === pathToFileURL(process.argv[1] || "").href) main();
