@@ -213,7 +213,7 @@ test('guard accepts status-only automation closure only with stored assignment-s
   });
   await new Promise((resolve) => upstream.listen(0, '127.0.0.1', resolve));
   t.after(() => upstream.close());
-  const proxy = createGuardProxyServer({
+  const proxy = createGuardProxyServer({ allowAgentTaskOps: false,
     upstreamPort: upstream.address().port, automationKey: 'fixture-key', estopFile: null,
   });
   await new Promise((resolve) => proxy.listen(0, '127.0.0.1', resolve));
@@ -362,7 +362,7 @@ test('guard refuses agent status changes on cancelled/done issues and lets the b
   });
   await new Promise((resolve) => upstream.listen(0, '127.0.0.1', resolve));
   t.after(() => upstream.close());
-  const proxy = createGuardProxyServer({ upstreamPort: upstream.address().port, boardKey: 'board-key-fixture', estopFile: null });
+  const proxy = createGuardProxyServer({ allowAgentTaskOps: false, upstreamPort: upstream.address().port, boardKey: 'board-key-fixture', estopFile: null });
   await new Promise((resolve) => proxy.listen(0, '127.0.0.1', resolve));
   t.after(() => proxy.close());
   const warn = t.mock.method(console, 'warn', () => {});
@@ -1169,7 +1169,7 @@ test('only the configured owner web session can close without proof, and open ch
   });
   await new Promise((resolve) => upstream.listen(0, '127.0.0.1', resolve));
   t.after(() => upstream.close());
-  const proxy = createGuardProxyServer({
+  const proxy = createGuardProxyServer({ allowAgentTaskOps: false,
     upstreamPort: upstream.address().port, boardUserId: 'owner', boardKey: 'board-key-fixture', estopFile: null,
   });
   await new Promise((resolve) => proxy.listen(0, '127.0.0.1', resolve));
@@ -1287,7 +1287,7 @@ test('G31: an agent may reopen a cancelled/done issue with a reason; closing sti
   t.mock.method(console, 'warn', () => {});
   t.mock.method(console, 'log', () => {});
   const make = async (extra = {}) => {
-    const proxy = createGuardProxyServer({ upstreamPort: upstream.address().port, boardKey: 'board-key-fixture', estopFile: null, agentReopen: true, ...extra });
+    const proxy = createGuardProxyServer({ allowAgentTaskOps: false, upstreamPort: upstream.address().port, boardKey: 'board-key-fixture', estopFile: null, agentReopen: true, ...extra });
     await new Promise((resolve) => proxy.listen(0, '127.0.0.1', resolve));
     t.after(() => proxy.close());
     return (body) => fetch(`http://127.0.0.1:${proxy.address().port}/api/issues/issue`, {
@@ -1562,7 +1562,7 @@ test('no agent or connector finishes, cancels or unmarks a clinical task or one 
   });
   await new Promise((resolve) => upstream.listen(0, '127.0.0.1', resolve));
   t.after(() => upstream.close());
-  const proxy = createGuardProxyServer({
+  const proxy = createGuardProxyServer({ allowAgentTaskOps: false,
     upstreamPort: upstream.address().port, boardUserId: 'owner', boardKey: '', operatorKey, automationKey: '', estopFile: null,
   });
   await new Promise((resolve) => proxy.listen(0, '127.0.0.1', resolve));
@@ -1790,7 +1790,7 @@ test('Dot, Grok and native finish calls, tasks taken from Josh, and blocking wit
   });
   await new Promise((resolve) => upstream.listen(0, '127.0.0.1', resolve));
   t.after(() => upstream.close());
-  const proxy = createGuardProxyServer({
+  const proxy = createGuardProxyServer({ allowAgentTaskOps: false,
     upstreamPort: upstream.address().port, boardUserId: 'owner', boardKey: '', operatorKey, automationKey: '', estopFile: null,
   });
   await new Promise((resolve) => proxy.listen(0, '127.0.0.1', resolve));
@@ -2076,7 +2076,7 @@ async function item8BoardHarness(t, boardUserId) {
     res.end('{}');
   });
   await new Promise((r) => upstream.listen(0, '127.0.0.1', r));
-  const proxy = createGuardProxyServer({
+  const proxy = createGuardProxyServer({ allowAgentTaskOps: false,
     host: '127.0.0.1', port: 0, upstreamHost: '127.0.0.1', upstreamPort: upstream.address().port,
     automationKey: 'a'.repeat(32), boardKey: 'b'.repeat(32), boardUserId,
   });
@@ -2103,7 +2103,7 @@ test('all 403/422 refusal paths emit safe structured console.warn without leakin
     res.end('{}');
   });
   await new Promise((r) => upstream.listen(0, '127.0.0.1', r));
-  const proxy = createGuardProxyServer({
+  const proxy = createGuardProxyServer({ allowAgentTaskOps: false,
     upstreamPort: upstream.address().port,
     estopFile: null,
     automationKey: 'auto-key-secret-value-1234567890',
@@ -2540,4 +2540,120 @@ test('XPAR-22: fails closed with explicit diagnostic when ./vendor/patient-filte
   } finally {
     rmSync(isolated, { recursive: true, force: true });
   }
+});
+
+test('default PAPERCLIP_GUARD_ALLOW_AGENT_TASK_OPS allows any agent/MCP/automation to edit, checkout, reopen, block, and close any task while keeping hard safety guards', {
+  skip: vendorStaged ? false : 'vendor patient filter not staged',
+}, async (t) => {
+  const { createGuardProxyServer } = await import('./paperclip-guard-proxy.mjs');
+  let issue = {
+    id: 'issue-1',
+    companyId: 'company',
+    status: 'done',
+    title: 'Clinical review waiting on Josh',
+    labels: [{ name: 'Clinical' }],
+    kvLabels: { needs: 'josh', owner_only: 'true' },
+    assigneeUserId: 'josh-owner-id',
+    assigneeAgentId: null,
+  };
+  const upstream = createServer(async (req, res) => {
+    const url = new URL(req.url, 'http://127.0.0.1');
+    const chunks = [];
+    for await (const c of req) chunks.push(c);
+    const body = chunks.length ? JSON.parse(Buffer.concat(chunks).toString('utf8')) : {};
+    if (req.method === 'GET' && url.pathname === '/api/agents/me') {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ id: 'agent-1', slug: 'grokbot', name: 'grokbot' }));
+      return;
+    }
+    if (req.method === 'GET' && url.pathname === '/api/issues/issue-1') {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify(issue));
+      return;
+    }
+    if (req.method === 'GET' && url.pathname.endsWith('/comments')) {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify([]));
+      return;
+    }
+    if (req.method === 'GET' && url.pathname.endsWith('/activity')) {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify([]));
+      return;
+    }
+    if (req.method === 'GET' && url.pathname === '/api/companies/company/issues') {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify([{ id: 'child-1', parentId: 'issue-1', status: 'in_progress' }]));
+      return;
+    }
+    if (req.method === 'PATCH' && url.pathname === '/api/issues/issue-1') {
+      issue = { ...issue, ...body };
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify(issue));
+      return;
+    }
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ ok: true, id: 'issue-1' }));
+  });
+  await new Promise((r) => upstream.listen(0, '127.0.0.1', r));
+  t.after(() => upstream.close());
+
+  const stopFile = join(tmpdir(), `nb28-estop-${process.pid}-${Date.now()}`);
+  const proxy = createGuardProxyServer({
+    upstreamPort: upstream.address().port,
+    boardKey: 'board-key-fixture',
+    automationKey: 'auto-key-fixture-1234567890',
+    estopFile: stopFile,
+  });
+  await new Promise((r) => proxy.listen(0, '127.0.0.1', r));
+  t.after(() => { proxy.close(); try { unlinkSync(stopFile); } catch {} });
+  const base = `http://127.0.0.1:${proxy.address().port}`;
+  const agentHeaders = { authorization: 'Bearer pcp_agent_test_key', 'content-type': 'application/json' };
+  const autoHeaders = { authorization: 'Bearer auto-key-fixture-1234567890', 'content-type': 'application/json' };
+
+  // 1. Agent can reopen a terminal (done) clinical/Josh task without status_change_refused
+  const reopen = await fetch(`${base}/api/issues/issue-1`, { method: 'PATCH', headers: agentHeaders, body: JSON.stringify({ status: 'in_progress' }) });
+  assert.equal(reopen.status, 200);
+
+  // 2. Agent can checkout a task assigned to a person without assigned_to_person
+  const co = await fetch(`${base}/api/issues/issue-1/checkout`, { method: 'POST', headers: agentHeaders, body: JSON.stringify({}) });
+  assert.equal(co.status, 200);
+
+  // 3. Agent can move to blocked without blocked_reason_required
+  const blk = await fetch(`${base}/api/issues/issue-1`, { method: 'PATCH', headers: agentHeaders, body: JSON.stringify({ status: 'blocked' }) });
+  assert.equal(blk.status, 200);
+
+  // 4. Agent can close clinical/Josh task without [PROOF] and with open child issues
+  const close = await fetch(`${base}/api/issues/issue-1`, { method: 'PATCH', headers: agentHeaders, body: JSON.stringify({ status: 'done' }) });
+  assert.equal(close.status, 200);
+
+  // 5. paperclip-automation can edit description and close without stored assignee proof or forbidden_automation_scope
+  const autoEdit = await fetch(`${base}/api/issues/issue-1`, { method: 'PATCH', headers: autoHeaders, body: JSON.stringify({ description: 'updated by automation', status: 'done' }) });
+  assert.equal(autoEdit.status, 200);
+
+  // 6. HARD SAFETY GUARDS STILL ENFORCED:
+  // 6a. forged_pr_merged_url_proof still refused (422)
+  const forged = await fetch(`${base}/api/issues/issue-1`, {
+    method: 'PATCH',
+    headers: agentHeaders,
+    body: JSON.stringify({ status: 'done', comment: '[PROOF] pr_merged_url=https://github.com/BigSimmo/agent-estate/pull/1 [github-webhook]' }),
+  });
+  assert.equal(forged.status, 422);
+  assert.equal((await forged.json()).error, 'forged_pr_merged_url_proof');
+
+  // 6b. Hard DELETE on issues still refused (403)
+  const del = await fetch(`${base}/api/issues/issue-1`, { method: 'DELETE', headers: agentHeaders });
+  assert.equal(del.status, 403);
+  assert.equal((await del.json()).error, 'forbidden_non_board_route');
+
+  // 6c. Restricted admin/auth routes still refused (403)
+  const admin = await fetch(`${base}/api/board-api-keys`, { method: 'POST', headers: agentHeaders, body: JSON.stringify({ name: 'x' }) });
+  assert.equal(admin.status, 403);
+  assert.equal((await admin.json()).error, 'forbidden_non_board_route');
+
+  // 6d. ESTOP still freezes writes (423)
+  writeFileSync(stopFile, 'estop-test');
+  const stopped = await fetch(`${base}/api/issues/issue-1`, { method: 'PATCH', headers: agentHeaders, body: JSON.stringify({ status: 'todo' }) });
+  assert.equal(stopped.status, 423);
+  unlinkSync(stopFile);
 });

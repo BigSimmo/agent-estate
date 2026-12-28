@@ -14,7 +14,7 @@
 // A verdict counts only when the agent currently assigned wrote it, for the exact commit.
 // A verdict never closes a clinical task or one of Josh's: that is held, with the reason in the report.
 // It never posts to GitHub, approves, merges, or moves a job marked for one agent or mentioning private material.
-import { ownerClosesOnly, readEstop, takenFromOwner } from './paperclip-ops-common.mjs';
+import { allowAgentTaskOps, ownerClosesOnly, readEstop, takenFromOwner } from './paperclip-ops-common.mjs';
 import { handsOff } from './paperclip-recovery-guards.mjs';
 
 const MIN = 60_000;
@@ -213,13 +213,14 @@ export async function runReviewHandoverPass({ report, issues, call, readLeases, 
   };
   /** Write the verdict on the task and close it. Returns why not, or null. */
   const record = async ({ issue, route, head, verdict, by, extra = '' }) => {
-    if (ownerClosesOnly(issue)) return 'josh_or_clinical';
+    const enforceOwnerHold = !allowAgentTaskOps(options);
+    if (enforceOwnerHold && ownerClosesOnly(issue)) return 'josh_or_clinical';
     if (write) {
       const fresh = await read(route, 'issue');
-      if (ownerClosesOnly(fresh)) return 'josh_or_clinical';
+      if (enforceOwnerHold && ownerClosesOnly(fresh)) return 'josh_or_clinical';
       if (!sameJob(issue, fresh)) return 'changed';
-      if (fresh.projectId && !fresh.project?.name) return 'project_unavailable';
-      if (takenFromOwner(fresh, await read(`${route}/activity`, 'activity'))) return 'josh_or_clinical';
+      if (enforceOwnerHold && fresh.projectId && !fresh.project?.name) return 'project_unavailable';
+      if (enforceOwnerHold && takenFromOwner(fresh, await read(`${route}/activity`, 'activity'))) return 'josh_or_clinical';
       await send('PATCH', route, { status: 'done', kvLabels: { ...labelsOf(fresh), verdict: verdict.verdict, verdict_head: head },
         comment: `Review verdict recorded: ${verdict.verdict} for ${head}, by ${by} (comment ${verdict.commentId}).${extra}\n` +
           `[PROOF] command=review-handover-verdict-check verified_at=${new Date(nowMs).toISOString()}` });

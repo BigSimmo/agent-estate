@@ -8,7 +8,7 @@ import { createHmac, timingSafeEqual } from 'node:crypto';
 import { pathToFileURL } from 'node:url';
 import {
   readEstop, estopFile, isWeakSecret, requireStrongSecret, textHasValidProof, findStoredAssigneeProof, commentsSinceCheckout, hasStalledClosure,
-  storedAssigneeProofRefusal, isCompletionProof, terminalStatusRefusal, latestHumanStatusChange, TERMINAL_ISSUE_STATUSES, ownerClosesOnly, ownerMarks, takenFromOwner,
+  allowAgentTaskOps, storedAssigneeProofRefusal, isCompletionProof, terminalStatusRefusal, latestHumanStatusChange, TERMINAL_ISSUE_STATUSES, ownerClosesOnly, ownerMarks, takenFromOwner,
 } from './paperclip-ops-common.mjs';
 let redactObjectPatientData;
 try {
@@ -501,7 +501,7 @@ async function loadOpenChildren(upstreamHost, upstreamPort, ctx, reqHeaders) {
   return ctx;
 }
 
-function checkIssueWideProofAndChildren(context, requestBody, caller, { allowMissingProof = false } = {}) {
+function checkIssueWideProofAndChildren(context, requestBody, caller, { allowMissingProof = false, allowOpenChildren = false } = {}) {
   const isVerifiedWebhook = caller.role === 'github-webhook';
   const candidateTexts = [];
 
@@ -549,23 +549,25 @@ function checkIssueWideProofAndChildren(context, requestBody, caller, { allowMis
     };
   }
 
-  if (!Array.isArray(context.children)) {
-    return {
-      ok: false,
-      error: 'issue_children_unavailable',
-      message: 'Cannot close issue: its child issues could not be read, so open children cannot be ruled out',
-    };
-  }
-  const openChildren = context.children.filter(
-    (ch) => !['done', 'cancelled'].includes(ch.status.toLowerCase()),
-  );
-  if (openChildren.length > 0) {
-    return {
-      ok: false,
-      error: 'open_child_issues',
-      message: `Cannot close issue while ${openChildren.length} child issue(s) remain open`,
-      openChildIds: openChildren.map((c) => c.id),
-    };
+  if (!allowOpenChildren) {
+    if (!Array.isArray(context.children)) {
+      return {
+        ok: false,
+        error: 'issue_children_unavailable',
+        message: 'Cannot close issue: its child issues could not be read, so open children cannot be ruled out',
+      };
+    }
+    const openChildren = context.children.filter(
+      (ch) => !['done', 'cancelled'].includes(ch.status.toLowerCase()),
+    );
+    if (openChildren.length > 0) {
+      return {
+        ok: false,
+        error: 'open_child_issues',
+        message: `Cannot close issue while ${openChildren.length} child issue(s) remain open`,
+        openChildIds: openChildren.map((c) => c.id),
+      };
+    }
   }
 
   return { ok: true };
@@ -781,6 +783,8 @@ export function createGuardProxyServer(userOptions = {}) {
     agentReopen: userOptions.agentReopen ?? switchOnExplicit(process.env.PAPERCLIP_GUARD_AGENT_REOPEN),
     // PAPERCLIP_GUARD_UPLOADS=0 restores the blanket refusal of non-JSON attachment uploads.
     uploads: userOptions.uploads ?? switchOn(process.env.PAPERCLIP_GUARD_UPLOADS),
+    // PAPERCLIP_GUARD_ALLOW_AGENT_TASK_OPS=0 restores legacy owner/proof/terminal/assignee/automation holds.
+    allowAgentTaskOps: allowAgentTaskOps(userOptions),
     operatorKey: userOptions.operatorKey ?? process.env.PAPERCLIP_SWEEPER_WRITER_KEY ?? '',
     operatorAgentIds: parseOperatorAgentIds(
       userOptions.operatorAgentIds ?? process.env.PAPERCLIP_OPERATOR_AGENT_IDS ?? '',
@@ -1063,7 +1067,7 @@ export function createGuardProxyServer(userOptions = {}) {
     message: 'To set a task to blocked, say why in `comment`, and name who or what unblocks it in `unblockDescriptor` or `blockedByIssueIds`. Add a check date if there is one.' } };
 
   // A connector acts under Josh's login, so its calls get these checks whatever the role.
-  const ownerRulesApply = (caller) => caller.role !== 'board' || Boolean(caller.connector);
+  const ownerRulesApply = (caller) => !opts.allowAgentTaskOps && (caller.role !== 'board' || Boolean(caller.connector));
 
   // A connector's own token cannot read /api, so its lookups (only reads) use a server key.
   function lookupHeaders(caller, reqHeaders) {
@@ -1091,6 +1095,7 @@ export function createGuardProxyServer(userOptions = {}) {
   // Finds the task behind a run session's finish call. A bot's call names only its assignment, which its own connection
   // can read, and that names the run.
   async function finishRefusal(toolName, args, pathname, caller, reqHeaders) {
+    if (opts.allowAgentTaskOps) return null;
     let runId = normalisePath(pathname).match(NATIVE_RUN_RE)?.[1];
     if (!runId) {
       const body = JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: {
@@ -1170,7 +1175,11 @@ export function createGuardProxyServer(userOptions = {}) {
       }
 
       if (bodyObj.status === 'done') {
-        if (caller.role === 'paperclip-automation') {
+        if (opts.allowAgentTaskOps) {
+          // Still enforce forged_pr_merged_url_proof even when agent task ops are allowed.
+          const proofCheck = checkIssueWideProofAndChildren(ctx, bodyObj, caller, { allowMissingProof: true, allowOpenChildren: true });
+          if (!proofCheck.ok) return { status: 422, payload: proofCheck };
+        } else if (caller.role === 'paperclip-automation') {
           // Only ACK and proof posted since the latest checkout or reassignment count, as in the sweeper,
           // and the proof must be scoped to the whole assignment (scope=assignment, JOSA-543 format).
           const activity = await upstreamRequest(opts.upstreamHost, opts.upstreamPort, 'GET',
@@ -1233,7 +1242,7 @@ export function createGuardProxyServer(userOptions = {}) {
       // human's latest cancelled/done decision (a comment wake can move it to in_progress in core).
       // Fails closed for the status field only: if the issue or its activity cannot be read, the
       // status change is refused (409) and the agent can retry or comment instead.
-      if (caller.role !== 'board' && !caller.taskTool && Object.hasOwn(bodyObj, 'status')) {
+      if (!opts.allowAgentTaskOps && caller.role !== 'board' && !caller.taskTool && Object.hasOwn(bodyObj, 'status')) {
         const refusal = await nonBoardStatusRefusal(issueId, ctx.issue, bodyObj.status, reqHeaders, caller, bodyObj);
         if (refusal) return refusal;
       }
@@ -1241,7 +1250,7 @@ export function createGuardProxyServer(userOptions = {}) {
       // Paperclip already refuses a move to blocked that names nobody and nothing to unblock it, so only the reason is
       // checked here: with the change, or in the agent's own comment just before it. The connector's own task tools
       // have no field for one.
-      if (!['board', 'paperclip-automation', 'github-webhook'].includes(caller.role) && (!caller.taskTool || caller.runSession) &&
+      if (!opts.allowAgentTaskOps && !['board', 'paperclip-automation', 'github-webhook'].includes(caller.role) && (!caller.taskTool || caller.runSession) &&
           lower(bodyObj.status) === 'blocked' && lower(ctx.issue?.status) !== 'blocked' &&
           !String(bodyObj.comment ?? '').trim() &&
           !ctx.comments.some((c) => caller.agentId && c?.authorAgentId === caller.agentId && Date.now() - Date.parse(c.createdAt) < 600_000)) {
@@ -1266,11 +1275,11 @@ export function createGuardProxyServer(userOptions = {}) {
     if (checkoutMatch && caller.role !== 'board') {
       const issueId = decodeURIComponent(checkoutMatch[1]);
       const ctx = await fetchIssueContext(opts.upstreamHost, opts.upstreamPort, issueId, readHeaders);
-      if (ctx.issue && TERMINAL_ISSUE_STATUSES.has(String(ctx.issue.status || '').toLowerCase())) {
+      if (!opts.allowAgentTaskOps && ctx.issue && TERMINAL_ISSUE_STATUSES.has(String(ctx.issue.status || '').toLowerCase())) {
         return terminalStatusResponse(issueId, caller, 'issue_terminal_status', ctx.issue.status, 'checkout');
       }
       // Checkout takes a task off a person without a trace, which would hide that it was his (takenFromOwner).
-      if (ctx.issue?.assigneeUserId) return PERSON_REFUSAL;
+      if (!opts.allowAgentTaskOps && ctx.issue?.assigneeUserId) return PERSON_REFUSAL;
     }
 
     const commentMatch =
@@ -1283,8 +1292,8 @@ export function createGuardProxyServer(userOptions = {}) {
         if (!ctx.issue || ctx.issue?.status === 'in_review') {
           const refusal = await ownerCloseRefusal(ctx.issue, caller, reqHeaders);
           if (refusal) return refusal;
-          await loadOpenChildren(opts.upstreamHost, opts.upstreamPort, ctx, readHeaders);
-          const proofCheck = checkIssueWideProofAndChildren(ctx, bodyObj, caller);
+          if (!opts.allowAgentTaskOps) await loadOpenChildren(opts.upstreamHost, opts.upstreamPort, ctx, readHeaders);
+          const proofCheck = checkIssueWideProofAndChildren(ctx, bodyObj, caller, { allowMissingProof: opts.allowAgentTaskOps, allowOpenChildren: opts.allowAgentTaskOps });
           if (!proofCheck.ok) return { status: 422, payload: proofCheck };
         }
       }
@@ -1301,8 +1310,8 @@ export function createGuardProxyServer(userOptions = {}) {
         const refusal = await ownerCloseRefusal(ctx.issue, caller, reqHeaders);
         if (refusal) return refusal;
         if (!closes) return null;
-        await loadOpenChildren(opts.upstreamHost, opts.upstreamPort, ctx, readHeaders);
-        const proofCheck = checkIssueWideProofAndChildren(ctx, bodyObj, caller);
+        if (!opts.allowAgentTaskOps) await loadOpenChildren(opts.upstreamHost, opts.upstreamPort, ctx, readHeaders);
+        const proofCheck = checkIssueWideProofAndChildren(ctx, bodyObj, caller, { allowMissingProof: opts.allowAgentTaskOps, allowOpenChildren: opts.allowAgentTaskOps });
         if (!proofCheck.ok) return { status: 422, payload: proofCheck };
       }
     }
@@ -1437,7 +1446,7 @@ export function createGuardProxyServer(userOptions = {}) {
       }
 
       // 2. Scoped paperclip-automation allow-list (403)
-      if (caller.role === 'paperclip-automation') {
+      if (!opts.allowAgentTaskOps && caller.role === 'paperclip-automation') {
         if (!isAutomationAllowedRoute(method, pathname, parsedBody)) {
           return sendRefusal(res, 403, {
             error: 'forbidden_automation_scope',
@@ -1501,7 +1510,7 @@ export function createGuardProxyServer(userOptions = {}) {
                 message: `MCP ${toolName} cannot access ${subMethod} ${subPath}`,
               }, { method, pathname, caller, req, tool: toolName, subMethod, subPath });
             }
-            if (caller.role === 'paperclip-automation' && !isAutomationAllowedRoute(subMethod, subPath, subBody)) {
+            if (!opts.allowAgentTaskOps && caller.role === 'paperclip-automation' && !isAutomationAllowedRoute(subMethod, subPath, subBody)) {
               return sendRefusal(res, 403, {
                 error: 'forbidden_automation_scope',
                 message: `MCP ${toolName} exceeds paperclip-automation allow-list`,

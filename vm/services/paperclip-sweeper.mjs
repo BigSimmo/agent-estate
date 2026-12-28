@@ -14,7 +14,7 @@ import https from 'node:https';
 import fs from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { commentsSinceCheckout, findStoredAssigneeProof, hasStalledClosure, latestHumanStatusChange, ownerClosesOnly, ownerMarks, readEstop, storedAssigneeProofRefusal, takenFromOwner, textHasValidProof, WorkerKeyStore } from './paperclip-ops-common.mjs';
+import { allowAgentTaskOps, commentsSinceCheckout, findStoredAssigneeProof, hasStalledClosure, latestHumanStatusChange, ownerClosesOnly, ownerMarks, readEstop, storedAssigneeProofRefusal, takenFromOwner, textHasValidProof, WorkerKeyStore } from './paperclip-ops-common.mjs';
 import { redactForStoreSend } from './paperclip-phi.mjs';
 import { reconcileShadow } from './paperclip-shadow.mjs';
 import { completeCheckOverdue, DEFAULT_CHECK_INTERVAL_MS, DEFAULT_REGISTER_PATH, ensureHubOpen, loadRegister, parseDocKeys, resolveRegister, runAutomationCheck, STALE_TITLE_PREFIX } from './paperclip-automation-checker.mjs';
@@ -1203,7 +1203,8 @@ export function latestCloseRequest(comments, allowedAgents = new Set()) {
  * His login also makes the test, alert and weekly lounge tasks, so for those only the marks and who holds it decide.
  */
 const markedOrHeldByPerson = (issue) => ownerMarks(issue).length > 0 || Boolean(issue.assigneeUserId && !issue.assigneeAgentId);
-async function ownerCloseHold(fresh, call, his = markedOrHeldByPerson) {
+async function ownerCloseHold(fresh, call, his = markedOrHeldByPerson, options = {}) {
+  if (allowAgentTaskOps(options)) return null;
   if (his(fresh)) return 'owner_closes_only';
   if (fresh.projectId && !fresh.project?.name) return 'project_unavailable';
   const activity = completeProofList(
@@ -1273,7 +1274,7 @@ export async function runCloseRequestPass({ report, issues, call, dryRun, writer
       if (trackingOnly(fresh)) { held(issue, 'tracking_only'); continue; }
       // josh, 23 Dec 2026: an agent cannot close a clinical task or one that waits on him. Agents share his login
       // through the connector, so a request from a board login is held too: he closes those himself in Paperclip.
-      const ownerHold = await ownerCloseHold(fresh, call, ownerClosesOnly);
+      const ownerHold = await ownerCloseHold(fresh, call, ownerClosesOnly, options);
       if (ownerHold) { held(issue, ownerHold); continue; }
       // The sweeper's own proof line below passes the board's check, so a real one must already be on the task.
       if (request.status === 'done' && !hasProofForClose(rows)) { held(issue, 'proof_missing'); continue; }
@@ -1433,11 +1434,14 @@ export async function runRetryCapPass({ report, issues, call, dryRun, writerKey,
       if (retryCapHasMarker(comments)) continue;
       const locked = (i) => Boolean(i?.executionLockedAt || i?.checkoutRunId || i?.executionRunId);
       if (locked(issue)) { rc.held.push({ issueId: issue.id, reason: 'execution_locked' }); continue; }
+      const completedWork = allowAgentTaskOps(options) && hasProofForClose(comments);
       const latest = events.reduce((a, b) => (Date.parse(b.createdAt) > Date.parse(a.createdAt) ? b : a));
-      rc.candidates.push({ issueId: issue.id, identifier: label, status: issue.status, count: events.length });
-      rc.count = rc.candidates.length;
+      if (!completedWork) {
+        rc.candidates.push({ issueId: issue.id, identifier: label, status: issue.status, count: events.length });
+        rc.count = rc.candidates.length;
+      }
       if (!write) continue;
-      if (rc.capped.length >= cfg.maxPerRun) { rc.held.push({ issueId: issue.id, reason: 'per_run_cap' }); continue; }
+      if (!completedWork && rc.capped.length >= cfg.maxPerRun) { rc.held.push({ issueId: issue.id, reason: 'per_run_cap' }); continue; }
       const fail = (reason) => rc.failures.push({ issueId: issue.id, reason });
       if (!writerKey) {
         if (!keyReported) { fail('writer credential required'); keyReported = true; }
@@ -1452,6 +1456,17 @@ export async function runRetryCapPass({ report, issues, call, dryRun, writerKey,
         rc.held.push({ issueId: issue.id, reason: 'issue_changed' }); continue;
       }
       if (locked(current)) { rc.held.push({ issueId: issue.id, reason: 'execution_locked' }); continue; }
+      if (completedWork) {
+        const closed = await call('PATCH', route, { status: 'done',
+          comment: `Closed as done by the sweeper: valid completion proof is already on this task, avoiding a blocked retry-cap dead-end (${events.length} disposition-repair notices).` }).catch(() => null);
+        if (!closed || closed.statusCode < 200 || closed.statusCode >= 300) {
+          fail(closed ? `HTTP ${closed.statusCode}` : 'request failed');
+          if (closed?.statusCode === 401 || closed?.statusCode === 403) stopped = true;
+          continue;
+        }
+        (rc.closed ??= []).push({ issueId: issue.id, count: events.length, priorStatus: current.status });
+        continue;
+      }
       // 'board', not the agent: naming the agent wakes it again, which is the loop this ends.
       const patched = await call('PATCH', route, { status: 'blocked',
         unblockDescriptor: { owner: 'board', action: 'Check what the task needs, then finish it with proof or name the missing input.' },
@@ -2648,7 +2663,7 @@ export async function sweepOnce(options = {}) {
         recordFailure('execution_locked');
         continue;
       }
-      const ownerHold = await ownerCloseHold(current.json, call);
+      const ownerHold = await ownerCloseHold(current.json, call, markedOrHeldByPerson, options);
       if (ownerHold) {
         recordFailure(ownerHold);
         continue;
@@ -2823,7 +2838,7 @@ export async function sweepOnce(options = {}) {
   await runRetryCapPass({ report, issues, call, dryRun, writerKey, estopFile: options.estopFile, nowMs, options, commentCache });
   await runCloseRequestPass({ report, issues, call, dryRun, writerKey, estopFile: options.estopFile, nowMs, options, commentCache });
   await runHubClearedAlertsPass({ report, issues, call, dryRun, writerKey, estopActive: () => readEstop(options.estopFile).active, nowMs, options,
-    openStatuses: OPEN_STATUSES, replayHold: issueReplayHold, trackingOnly, ownerCloseHold, readLeases, completeList: completeProofList,
+    openStatuses: OPEN_STATUSES, replayHold: issueReplayHold, trackingOnly, ownerCloseHold: (fresh, c) => ownerCloseHold(fresh, c, markedOrHeldByPerson, options), readLeases, completeList: completeProofList,
     terminalRuns: STALE_LOCK_TERMINAL });
 
   const issuePath = (id) => `/api/issues/${encodeURIComponent(id)}`;
@@ -2923,7 +2938,7 @@ export async function sweepOnce(options = {}) {
       const current = await call('GET', route);
       if (current.statusCode !== 200) throw new Error(`HTTP ${current.statusCode}`);
       if (current.json?.id !== issue.id || !OPEN_STATUSES.includes(current.json.status) || trackingOnly(current.json)) continue;
-      const ownerHold = await ownerCloseHold(current.json, call);
+      const ownerHold = await ownerCloseHold(current.json, call, markedOrHeldByPerson, options);
       if (ownerHold) {
         report.alertAutoCloseFailures.push({ id: issue.id, reason: ownerHold });
         continue;
@@ -3597,7 +3612,7 @@ export async function sweepOnce(options = {}) {
           if (readEstop(options.estopFile).active) { report.lounge.failures.push({ issueId: old.id, reason: 'estop_active' }); break; }
           const route = `/api/issues/${encodeURIComponent(old.id)}`;
           const fresh = await call('GET', route).catch(() => null);
-          const ownerHold = fresh?.statusCode === 200 && fresh.json?.id === old.id ? await ownerCloseHold(fresh.json, call) : 'issue_state_unavailable';
+          const ownerHold = fresh?.statusCode === 200 && fresh.json?.id === old.id ? await ownerCloseHold(fresh.json, call, markedOrHeldByPerson, options) : 'issue_state_unavailable';
           if (ownerHold) { report.lounge.failures.push({ issueId: old.id, reason: ownerHold }); continue; }
           const closed = await call('PATCH', route, { status: 'cancelled' }).catch(() => null);
           if (closed?.statusCode >= 200 && closed.statusCode < 300) report.lounge.closed.push(old.identifier || old.id);

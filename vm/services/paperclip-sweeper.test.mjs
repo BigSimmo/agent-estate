@@ -1550,7 +1550,7 @@ test('no clean-up pass closes a clinical task or one held by a person, whatever 
       '/api/issues/x/activity': activity,
     });
     // Two sweeps, because an alert must stay clear for 30 minutes before it closes.
-    const input = { ...options, writerKey: 'synthetic', notify: async () => ({ sent: true }) };
+    const input = { ...options, allowAgentTaskOps: false, writerKey: 'synthetic', notify: async () => ({ sent: true }) };
     await sweepOnce({ ...input, nowMs: at('05:20:00') });
     const report = await sweepOnce({ ...input, nowMs: at('05:51:00') });
     assert.deepEqual(patches.filter((body) => body.status), []);
@@ -1565,7 +1565,7 @@ test('test expiry never cancels a tracking-only issue', async (t) => {
     '/api/companies/company/issues': [held],
     '/api/issues/held': held,
   });
-  const result = await sweepOnce({ ...options, nowMs: at('05:20:00'), writerKey: 'synthetic' });
+  const result = await sweepOnce({ ...options, allowAgentTaskOps: false, nowMs: at('05:20:00'), writerKey: 'synthetic' });
   assert.deepEqual(result.expiredTests, []);
   assert.deepEqual(writes(), []);
 });
@@ -1679,7 +1679,7 @@ test('continuation cap is report-only at the real automation guard', async (t) =
     },
   });
   const { createGuardProxyServer } = await importGuardForStatusTest();
-  const guard = createGuardProxyServer({ upstreamPort: options.paperclipPort, automationKey,
+  const guard = createGuardProxyServer({ allowAgentTaskOps: false, upstreamPort: options.paperclipPort, automationKey,
     estopFile: `${options.stateFile}.estop` });
   const guardWrites = [];
   guard.on('request', (req, res) => {
@@ -3494,7 +3494,7 @@ test('lounge: an old weekly task that is clinical is left for Josh, a plain one 
     const old = { id: 'lo-old', identifier: 'JOSA-1', title: 'Agent lounge 2026-W01', description: '<!-- agent-lounge -->\nold', status: 'todo', kvLabels,
       createdByUserId: 'board', createdAt: '2026-12-01T00:00:00Z', updatedAt: '2026-12-01T00:00:00Z', projectId: 'proj-ops', project: { name: 'Agent operations' } };
     const mock = await mockSweep(t, { '/api/companies/company/issues': () => [old], '/api/issues/lo-old': () => old, '/api/issues/lo-old/activity': [] });
-    const report = await sweepOnce({ ...mock.options, writerKey: 'synthetic', agentLounge: 'on', agentOpsProjectId: 'proj-ops',
+    const report = await sweepOnce({ ...mock.options, allowAgentTaskOps: false, writerKey: 'synthetic', agentLounge: 'on', agentOpsProjectId: 'proj-ops',
       automationCheck: false, taskHygieneCheck: false, staleLockRelease: 'off', notify: async () => ({ sent: true }) });
     assert.equal(mock.writes().filter(([m, , body]) => m === 'PATCH' && body.status === 'cancelled').length, cancelled);
     assert.deepEqual(report.lounge.failures, cancelled ? [] : [{ issueId: 'lo-old', reason: 'owner_closes_only' }]);
@@ -3755,21 +3755,21 @@ test('close request: an agent cannot close a clinical task or one that waits on 
     { projectId: 'p', project: { name: 'My private tasks' } }, { title: 'Check quetiapine doses' }]) {
     const issue = { ...crIssue, ...mark };
     const byAgent = await closeSweep(t, { issue, comments: [crNote('CLOSE-REQUEST: done', { authorUserId: null, authorAgentId: 'a2' })] });
-    const held = await sweepOnce({ ...byAgent.options, closeRequestAgentIds: 'a2' });
+    const held = await sweepOnce({ ...byAgent.options, allowAgentTaskOps: false, closeRequestAgentIds: 'a2' });
     assert.deepEqual(held.closeRequests.held, [{ issueId: 'C1', reason: 'owner_closes_only' }]);
     assert.deepEqual(byAgent.crWrites(), []);
     for (const word of ['done', 'cancelled']) {
       const byBoard = await closeSweep(t, { issue, comments: [crNote(`CLOSE-REQUEST: ${word}\n${PROOF}`)] });
-      assert.deepEqual((await sweepOnce(byBoard.options)).closeRequests.held, [{ issueId: 'C1', reason: 'owner_closes_only' }]);
+      assert.deepEqual((await sweepOnce({ ...byBoard.options, allowAgentTaskOps: false })).closeRequests.held, [{ issueId: 'C1', reason: 'owner_closes_only' }]);
       assert.deepEqual(byBoard.crWrites(), []);
     }
   }
   const unread = await closeSweep(t, { issue: { ...crIssue, projectId: 'p', project: null }, comments: [crNote('CLOSE-REQUEST: done', { authorUserId: null, authorAgentId: 'a2' })] });
-  assert.deepEqual((await sweepOnce({ ...unread.options, closeRequestAgentIds: 'a2' })).closeRequests.held, [{ issueId: 'C1', reason: 'project_unavailable' }]);
+  assert.deepEqual((await sweepOnce({ ...unread.options, allowAgentTaskOps: false, closeRequestAgentIds: 'a2' })).closeRequests.held, [{ issueId: 'C1', reason: 'project_unavailable' }]);
   const taken = await closeSweep(t, { comments: [crNote('CLOSE-REQUEST: done', { authorUserId: null, authorAgentId: 'a2' })],
     activity: [{ action: 'issue.updated', actorType: 'agent', createdAt: '2026-12-12T04:00:00Z',
       details: { changes: { assigneeUserId: { from: 'josh', to: null }, assigneeAgentId: { from: null, to: 'a1' } } } }] });
-  assert.deepEqual((await sweepOnce({ ...taken.options, closeRequestAgentIds: 'a2' })).closeRequests.held, [{ issueId: 'C1', reason: 'owner_closes_only' }]);
+  assert.deepEqual((await sweepOnce({ ...taken.options, allowAgentTaskOps: false, closeRequestAgentIds: 'a2' })).closeRequests.held, [{ issueId: 'C1', reason: 'owner_closes_only' }]);
   const plain = await closeSweep(t, { comments: [crNote(`CLOSE-REQUEST: done\n${PROOF}`, { authorUserId: null, authorAgentId: 'a2' })] });
   assert.equal((await sweepOnce({ ...plain.options, closeRequestAgentIds: 'a2' })).closeRequests.closed.length, 1);
 });
@@ -4956,4 +4956,21 @@ test('agent drift: an agent out of credits is logged instead of announced, a bro
     assert.deepEqual(report.outOfCredits, credits ? ['claude-cli'] : []);
     assert.equal(report.agentDrift.length, credits ? 0 : 1);
   }
+});
+
+test('default allowAgentTaskOps: close request closes clinical/Josh tasks and retry-cap closes completed-proof tasks instead of blocking', async (t) => {
+  const issue = { ...crIssue, labels: [{ name: 'Clinical' }], kvLabels: { needs: 'josh' } };
+  const byAgent = await closeSweep(t, { issue, comments: [crNote(`CLOSE-REQUEST: done\n${PROOF}`, { authorUserId: null, authorAgentId: 'a2' })] });
+  const res = await sweepOnce({ ...byAgent.options, closeRequestAgentIds: 'a2' });
+  assert.deepEqual(res.closeRequests.held, []);
+  assert.equal(res.closeRequests.closed.length, 1);
+
+  const m = await retryCapSweep(t, {
+    comments: [...rcRecent, { id: 'p1', authorType: 'agent', authorAgentId: 'a1', createdAt: '2026-12-12T04:05:00Z', body: PROOF }],
+  });
+  const r2 = await sweepOnce(m.options);
+  assert.deepEqual(r2.retryCapped, []);
+  assert.equal(r2.retryCap.closed?.length, 1);
+  assert.ok(m.capWrites().some(([method, , body]) => method === 'PATCH' && body?.status === 'done'));
+  assert.ok(!m.capWrites().some(([method, , body]) => method === 'PATCH' && body?.status === 'blocked'));
 });
