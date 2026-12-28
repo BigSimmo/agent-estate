@@ -69,3 +69,13 @@ Undo: remove `pr-gate` from the required checks, then take the repository out of
 If `agent-estate` becomes private, allow the other repositories to use its workflows in its Actions settings, and give the checkout step access, or the gate stops and required checks block every merge.
 
 Tests: `node --test tools/pr-gate/pr-gate.test.mjs`.
+
+## Working together on one PR
+
+Use one writer and as many independent reviewers or testers as needed. Give each concurrent session a short distinct name such as `codex-a` or `codex-b`. Keep your real agent identity for authorship and approvals. Two sessions of one author are never independent reviewers of that author's work.
+
+1. The writer posts `CLAIM: codex-a | project: AI System` using the actual owning project. Wait for `working: codex-a` and recheck the latest claim, expiry and branch head before each push. If another session wins or the head changes unexpectedly, stop and coordinate. Release with `RELEASE: codex-a | project: AI System`.
+2. For a longer review or test, post just one line as a separate comment. Use `TEAM: reviewing claude-b` or `TEAM: testing hermes-c`. A quick read needs no comment. Check existing comments to avoid duplicate work. Work on a separate checkout at the stated commit and send proposed changes to the writer. Only the writer updates the PR branch.
+3. Include the tested or reviewed commit in findings. Recheck after a push. Finish with a separate comment such as `TEAM: testing hermes-c done` or `TEAM: reviewing claude-b done`.
+
+Filter the PR list by `team: reviewing` or `team: testing`. Each label stays until the last session in that role finishes or times out (four hours by default, refreshed by repeating the start comment). The next gate run cleans up expired tags. Only trusted comments count. These tags never claim ownership, approve, hold or authorise a merge. Use the existing hold process if a finding must block merging.
