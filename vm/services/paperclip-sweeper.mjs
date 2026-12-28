@@ -56,6 +56,15 @@ const REQUEST_TIMEOUT_MS = 15_000;
 // The board computes blocker, review and recovery details for every open issue before it answers, so a
 // whole-list read takes longer than any other call (15.5 and 17.9 s live on 22 Dec 2026).
 const ISSUE_LIST_TIMEOUT_MS = 60_000;
+// paperclip.service recovery after a restart is about 30–40 s, while the guard proxy on 3101 is already
+// listening and answers 502. Retry the first open-issues read across that window before failing closed.
+export const OPEN_ISSUES_RETRY_WINDOW_MS = 60_000;
+export const OPEN_ISSUES_RETRY_INTERVAL_MS = 5_000;
+const TRANSIENT_PAPERCLIP_ERROR_CODES = new Set([
+  'ECONNREFUSED', 'ECONNRESET', 'ETIMEDOUT', 'EPIPE', 'ECONNABORTED', 'EAI_AGAIN',
+  'UND_ERR_SOCKET', 'UND_ERR_CONNECT_TIMEOUT', 'UND_ERR_HEADERS_TIMEOUT',
+  'TimeoutError', 'AbortError',
+]);
 // How far the board's clock may be behind this one when judging whether a stop happened during this sweep.
 const EXPIRY_CLOCK_SKEW_MS = 60_000;
 
@@ -816,6 +825,26 @@ export function sendTelegram(text, env = process.env) {
     req.write(body);
     req.end();
   });
+}
+
+function retryMs(value, fallback) {
+  return Number.isFinite(value) ? Math.max(0, value) : fallback;
+}
+
+function isTransientPaperclipError(error) {
+  const codes = [error?.code, error?.cause?.code, error?.name, error?.cause?.name];
+  if (codes.some((code) => TRANSIENT_PAPERCLIP_ERROR_CODES.has(code))) return true;
+  return /ECONNREFUSED|ECONNRESET|ETIMEDOUT|socket hang up|network|timeout/i.test(error?.message ?? '');
+}
+
+// 4xx is a real refusal (auth, missing route) and must fail immediately. 5xx, a missing body, or a
+// 2xx/3xx reply that is not an issue list is treated as Paperclip still starting or the proxy upstream
+// being down.
+function isTransientIssuesResponse(res) {
+  if (!res) return true;
+  if (res.statusCode >= 500) return true;
+  if (res.statusCode >= 400) return false;
+  return !(Array.isArray(res.json) || Array.isArray(res.json?.issues));
 }
 
 function httpJson(host, port, method, reqPath, headers, body, timeoutMs) {
@@ -2603,14 +2632,41 @@ export async function sweepOnce(options = {}) {
   const asList = (res) => (Array.isArray(res?.json) ? res.json : Array.isArray(res?.json?.issues) ? res.json.issues : []);
   let issuesRes = null;
   try {
-    if (companyId && companyId !== 'default') {
-      issuesRes = await paperclip('GET', `/api/companies/${encodeURIComponent(companyId)}/issues${openQuery}`, authHeaders);
+    const retryWindowMs = retryMs(options.openIssuesRetryWindowMs, OPEN_ISSUES_RETRY_WINDOW_MS);
+    const retryIntervalMs = retryMs(options.openIssuesRetryIntervalMs, OPEN_ISSUES_RETRY_INTERVAL_MS);
+    const wait = options.openIssuesRetrySleep ?? ((ms) => new Promise((resolve) => setTimeout(resolve, ms)));
+    const clock = options.openIssuesRetryClock ?? Date.now;
+    const deadline = clock() + retryWindowMs;
+    const readOpenIssuesOnce = async () => {
+      let result = null;
+      if (companyId && companyId !== 'default') {
+        result = await paperclip('GET', `/api/companies/${encodeURIComponent(companyId)}/issues${openQuery}`, authHeaders);
+      }
+      if (!hasValidIssuesShape(result)) {
+        result = await paperclip('GET', `/api/issues${openQuery}`, authHeaders);
+      }
+      return result;
+    };
+    for (;;) {
+      let thrown = null;
+      try {
+        issuesRes = await readOpenIssuesOnce();
+      } catch (error) {
+        thrown = error;
+        issuesRes = null;
+      }
+      // Filter client-side too, in case a server ignores the status query.
+      if (!thrown && hasValidIssuesShape(issuesRes)) break;
+      const transient = thrown ? isTransientPaperclipError(thrown) : isTransientIssuesResponse(issuesRes);
+      const remaining = deadline - clock();
+      if (!transient || remaining <= 0 || retryWindowMs <= 0) {
+        if (thrown) throw thrown;
+        throw new Error('Could not read open Paperclip issues');
+      }
+      const waitMs = Math.min(retryIntervalMs, remaining);
+      console.warn(`[paperclip-sweeper] open Paperclip issues unavailable; retrying in ${waitMs}ms`);
+      await wait(waitMs);
     }
-    if (!hasValidIssuesShape(issuesRes)) {
-      issuesRes = await paperclip('GET', `/api/issues${openQuery}`, authHeaders);
-    }
-    // Filter client-side too, in case a server ignores the status query.
-    if (!hasValidIssuesShape(issuesRes)) throw new Error('Could not read open Paperclip issues');
   } catch (error) {
     const writerKey = options.writerKey ?? process.env.PAPERCLIP_SWEEPER_WRITER_KEY;
     const issueId = options.briefIssueId ?? process.env.PAPERCLIP_DAILY_BRIEF_ISSUE_ID;
