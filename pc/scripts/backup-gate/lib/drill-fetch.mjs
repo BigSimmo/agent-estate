@@ -11,7 +11,7 @@ import { pipeline } from 'node:stream/promises';
 export const NAME_PATTERNS = {
   paperclip: /^paperclip-cloud-(\d{8}-\d{6})\.tar\.gz\.age$/,
   hermes: /^hermes-daily-(\d{8}T\d{6}Z)\.enc$/,
-  'hermes-full': /^hermes-full-(\d{8}T\d{6}Z)\.enc$/,
+  'hermes-full': /^hermes-(?:monthly|full|weekly)-(\d{8}T\d{6}Z)\.enc$/,
   openclaw: /^openclaw-cloud-(\d{8}T\d{6}Z)\.enc$/,
   browsernode: /^OpenClaw-BrowserNode-(\d{8}-\d{6})\.ocbackup$/,
   wardflow: /^ward-flow-dedicated-(\d{4}-\d{2}-\d{2}(?:T\d{6}Z)?)(?:-[A-Za-z0-9_-]{8})?\.bundle$/,

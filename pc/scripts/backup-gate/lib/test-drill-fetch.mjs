@@ -13,7 +13,14 @@ test('newest is picked by the timestamp in the name, for every kind', () => {
   const cases = {
     paperclip: ['paperclip-cloud-20260102-030000.tar.gz.age', 'paperclip-cloud-20260101-235959.tar.gz.age', 'paperclip-20270101-000000.sql.gz'],
     hermes: ['hermes-daily-20260102T192500Z.enc', 'hermes-daily-20260102T185701Z.enc', 'hermes-daily-20270101T000000Z.enc.sha256'],
-    'hermes-full': ['hermes-full-20260108T192500Z.enc', 'hermes-full-20260101T192500Z.enc', 'hermes-full-20270101T000000Z.enc.sha256', 'hermes-daily-20270101T000000Z.enc'],
+    'hermes-full': [
+      'hermes-monthly-20260109T192500Z.enc',
+      'hermes-full-20260108T192500Z.enc',
+      'hermes-weekly-20260101T192500Z.enc',
+      'hermes-monthly-20270101T000000Z.enc.sha256',
+      'hermes-full-20270101T000000Z.enc.sha256',
+      'hermes-daily-20270101T000000Z.enc',
+    ],
     openclaw: ['openclaw-cloud-20260102T202500Z.enc', 'openclaw-cloud-20251231T202500Z.enc', 'hermes-daily-20270101T000000Z.enc'],
     browsernode: ['OpenClaw-BrowserNode-20260102-041940.ocbackup', 'OpenClaw-BrowserNode-20260101-041940.ocbackup'],
     wardflow: ['ward-flow-dedicated-2026-01-02T180001Z-Ab3dEf_-.bundle', 'ward-flow-dedicated-2026-01-02.bundle', 'ward-flow-2027-01-01T180001Z-Ab3dEfGh.bundle', 'ward-flow-dedicated-2027-01-01T180001Z-Ab3dEfGh.bundle.metadata'],
@@ -24,6 +31,11 @@ test('newest is picked by the timestamp in the name, for every kind', () => {
   }
   assert.equal(DRILL_KINDS.includes('hermes-full'), false);
   assert.deepEqual(DRILL_KINDS, ['paperclip', 'hermes', 'openclaw', 'browsernode', 'wardflow']);
+  assert.equal(stampOf('hermes-full', 'hermes-monthly-20260109T192500Z.enc'), '20260109192500');
+  assert.equal(stampOf('hermes-full', 'hermes-full-20260108T192500Z.enc'), '20260108192500');
+  assert.equal(stampOf('hermes-full', 'hermes-weekly-20260101T192500Z.enc'), '20260101192500');
+  assert.equal(stampOf('hermes-full', 'hermes-monthly-20270101T000000Z.enc.sha256'), undefined);
+  assert.equal(stampOf('hermes-full', 'hermes-daily-20270101T000000Z.enc'), undefined);
   assert.equal(newestByName('hermes', ['notes.txt']), undefined);
   assert.equal(stampOf('nope', 'x'), undefined);
 });
