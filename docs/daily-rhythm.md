@@ -34,7 +34,7 @@ The sweeper's saved brief has these sections: Needs you; Spend meter; Deferred d
 | Sunday 07:30 | Handbook drift check. Reports only. Writes one "Weekly laptop dependencies" line into that day's brief document. | PC Codex worker; `ai-rules/scripts/handbook-weekly-routine.md` |
 | Sunday 09:00 | 10% spot-audit of Done tasks | Sweeper (`paperclip-weekly-done-spot-audit`) |
 | Sunday 10:00 | 10-minute review in the private Agent Ops Daily brief | Hermes Cloud (`cloud-sunday-review`) |
-| Sunday 03:30 | Library cloud sync | PC task (`pc-library-cloud-sync`) |
+| Sunday 03:30 (paused) | Library cloud sync (paused 27 Dec 2026, EE-20261227-201300qu) | PC task (`pc-library-cloud-sync`) |
 | First Sunday of the month | Tidy-up: close idle chats, file reports into the Notion Reports index, prune empty Supermemory spaces | Handbook section 5 |
 | 1 Jan, Apr, Jul, Oct at 10:30 | 90-day rule reference scan; one private ai-rules PR proposal, never auto-published | Hermes Cloud (`cloud-quarterly-rule-prune`) |
 
