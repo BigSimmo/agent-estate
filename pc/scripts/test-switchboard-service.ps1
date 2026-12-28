@@ -160,13 +160,14 @@ function Invoke-SwitchboardProvisionOp([string]$OpPath,[string[]]$Arguments,[str
 '@)
 # Made-up stand-ins for the next shared rules, put in place later while the service runs.
 $live='C:\Users\joshs\ai-rules'
-foreach ($name in 'protect-ward-flow.mjs','save-before-delete.mjs') {
+foreach ($name in 'hardstops.mjs','protect-ward-flow.mjs','save-before-delete.mjs') {
     foreach ($copy in 'now','later') { $null=New-Item -ItemType Directory -Force "$work\rules-$copy"; Copy-Item -LiteralPath "$live\$name" -Destination "$work\rules-$copy" }
     [IO.File]::AppendAllText("$work\rules-later\$name","`n// later`n")
 }
 $service="$work\pc\scripts\switchboard-service.ps1"
 $text=[IO.File]::ReadAllText($service).
-    Replace('C7D6C43515AE6513D39B6E42C613174992128A780C0029FF1179F8456F9EE7AA',(Get-FileHash "$work\rules-later\protect-ward-flow.mjs").Hash).
+    Replace('1390945B80BFBEB04B4070A70D7C41890B68253345B02716584E3B9283A9C9D2',(Get-FileHash "$work\rules-later\hardstops.mjs").Hash).
+    Replace('A02F0D3A5827C83551A6FE5949E148F1D10C2918912B4BB1ED16036CD12E46C7',(Get-FileHash "$work\rules-later\protect-ward-flow.mjs").Hash).
     Replace('A0A0A78BC87DC7017B600C95E23DDAA274E6ECF5C17B97BC2364C12AE44109CD',(Get-FileHash "$work\rules-later\save-before-delete.mjs").Hash)
 foreach ($name in 'isolation','store','owner','release','trial-tasks','desktop-trial','standing') {
     $file="switchboard-$name.ps1"
