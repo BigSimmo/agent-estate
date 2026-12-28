@@ -20,9 +20,9 @@ const check = (over) => agentsOutOfCredits({ agents: [claude], companyId: 'co', 
 
 test('real credits notices count; other failures do not', () => {
   assert.deepEqual(creditsNotice(run('r', AT), AT), { kind: 'plan_limit', until: RESET });
-  for (const line of ['Credit balance is too low', '[codex] error: insufficient_quota']) assert.equal(creditsNotice(run('r', AT, line), AT)?.kind, 'no_credit', line);
+  for (const line of ['Credit balance is too low', '[codex] error: insufficient_quota', 'billing_hard_limit_reached', 'error: credit_limit_exceeded', 'insufficient_balance']) assert.equal(creditsNotice(run('r', AT, line), AT)?.kind, 'no_credit', line);
   for (const line of ['HTTP 429 Too Many Requests', 'Error: rate limit exceeded', '[remote-run] queue_unclaimed', 'ESTOP active', '',
-    "The note says you've hit your weekly limit.", 'You exceeded your current quota, please retry in 38s.']) assert.equal(creditsNotice(run('r', AT, line), AT), null, line);
+    "The note says you've hit your weekly limit.", 'The docs mention billing_hard_limit_reached.', 'You exceeded your current quota, please retry in 38s.']) assert.equal(creditsNotice(run('r', AT, line), AT), null, line);
   assert.equal(parseReset('try again in 1 day and 2 hours', AT), AT + 26 * H);
 });
 

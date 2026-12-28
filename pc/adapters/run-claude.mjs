@@ -8,6 +8,7 @@ import {
 } from "./agents-browser.mjs";
 import { CLAUDE_QUOTA_EXIT, claudeQuotaNotice } from "./claude-quota.mjs";
 import { allowanceWait, cooldownLine, watchAllowance } from "./claude-allowance.mjs";
+import { adapterTaskDisposition } from "./codex-task-disposition.mjs";
 import {
   checkAndAdvanceRoute,
   computeRemainingRunTimeoutMs,
@@ -20,6 +21,7 @@ import {
   isOwnReviewWake,
   reviewerPreamble,
   parseWrapperArgs,
+  registerActiveRun,
   reportRunResult,
   recordBridgeTelemetry,
   resolvePaperclipMcpBypass,
@@ -321,21 +323,27 @@ if (!isPaperclipMode) {
   const allowance = backgroundJob && !timeoutBudget.preExpired
     ? watchAllowance({ args: cliArgs, executable: claudeExe, env: childEnv, cwd: brief.projectCwd })
     : { args: cliArgs, pausedUntil: () => null, stop: () => {} };
-  const res = timeoutBudget.preExpired
-    ? {
-        exitCode: 124,
-        stdout: "",
-        stderr: `[run-claude] Run queued ${Math.round(timeoutBudget.elapsedQueueMs / 1000)}s before PC lease; remaining server budget (${Math.round(timeoutBudget.remainingServerMs / 1000)}s) below safety margin.`,
-        timedOut: true,
-      }
-    : await execChecked({
-        executable: claudeExe,
-        args: buildClaudeArgs(brief.issue?.id ? prompt + deadlineNote(timeoutBudget.timeoutMs) : prompt, allowance.args),
-        env: childEnv,
-        cwd: brief.projectCwd,
-        defaultTimeoutMs: timeoutBudget.timeoutMs,
-        allowEnvTimeoutOverride: false,
-      });
+  const activeRun = registerActiveRun({ issue: brief.issue });
+  let res;
+  try {
+    res = timeoutBudget.preExpired
+      ? {
+          exitCode: 124,
+          stdout: "",
+          stderr: `[run-claude] Run queued ${Math.round(timeoutBudget.elapsedQueueMs / 1000)}s before PC lease; remaining server budget (${Math.round(timeoutBudget.remainingServerMs / 1000)}s) below safety margin.`,
+          timedOut: true,
+        }
+      : await execChecked({
+          executable: claudeExe,
+          args: buildClaudeArgs(brief.issue?.id ? prompt + deadlineNote(timeoutBudget.timeoutMs) : prompt, allowance.args),
+          env: childEnv,
+          cwd: brief.projectCwd,
+          defaultTimeoutMs: timeoutBudget.timeoutMs,
+          allowEnvTimeoutOverride: false,
+        });
+  } finally {
+    activeRun.cleanup();
+  }
 
   browserRun?.cleanUp();
 
@@ -364,6 +372,9 @@ if (!isPaperclipMode) {
 
   let reported = true;
   if (brief.issue?.id) {
+    let disposition = !pausedUntil
+      ? adapterTaskDisposition({ ...res, exitCode: effectiveExitCode }, brief.issue)
+      : undefined;
     let summary = pausedUntil
       ? `[claude-cli] Paused for the Claude allowance until ${pausedUntil}:\n${res.stdout.trim()}`
       : effectiveExitCode === 0
@@ -371,6 +382,7 @@ if (!isPaperclipMode) {
       : `[claude-cli] Run exited ${effectiveExitCode}:\n${(res.stderr || res.stdout || "(no output)").trim().slice(0, 1500)}`;
     if (hasSensitiveContent(summary).blocked) {
       summary = "[claude-cli] Run completed (output redacted by secret/PHI guard).";
+      disposition = undefined;
     }
     if (route.routePresent && route.envelope) {
       summary = `${route.envelope}\n${summary}`;
@@ -378,7 +390,7 @@ if (!isPaperclipMode) {
     reported = await reportRunResult(
       brief.issue,
       summary,
-      effectiveExitCode === 0 && !res.timedOut && !pausedUntil ? "done" : undefined,
+      disposition,
       { wakeReason: brief.wakeReason, needsStatedDone: true },
     );
   }

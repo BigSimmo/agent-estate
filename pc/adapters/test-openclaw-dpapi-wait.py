@@ -447,17 +447,136 @@ class WaitModeTests(unittest.TestCase):
         self.assertTrue(out["pending"])
 
     def test_unattributed_history_neither_resends_nor_claims_another_runs_reply(self):
+        now = 1_800_000_000.0
         for history in ([], [user("[run:other] task", 1)], [assistant("step", i) for i in range(120)],
                         [user("[run:abc123] task", 1), user("[run:other] task", 2)]):
             FakeGW.history = history + [assistant("Unrelated. STATUS: done", 999)]
-            code, out = run(self.mod, ["wait", "--session", "josa-1", "--token", "abc123",
-                                       "--wait", "60", "--started-at", "1"])
+            with mock.patch.object(self.mod.time, "time", lambda: now):
+                code, out = run(self.mod, ["wait", "--session", "josa-1", "--token", "abc123",
+                                           "--wait", "60", "--started-at", str(int(now - 60))])
             self.assertEqual(code, 1)
             self.assertTrue(out["pending"])
+            self.assertTrue(out["tokenMissing"])
+            self.assertFalse(out["hasActiveRun"])
             self.assertNotIn("lost", out)
             self.assertNotIn("lastSig", out)
             self.assertNotIn("reply", out)
             self.assertEqual(FakeGW.sent, [])
+
+    def test_unattributed_history_still_detects_gateway_restart_and_stale_run(self):
+        now = 1_800_000_000.0
+        FakeGW.history = [user("[run:other] task", 1), assistant("Unrelated.", 2)]
+        FakeGW.uptime_ms = 60_000  # restarted 1m ago
+        with mock.patch.object(self.mod.time, "time", lambda: now):
+            code, out = run(self.mod, ["wait", "--session", "josa-1", "--token", "abc123",
+                                       "--wait", "10", "--started-at", str(int(now - 600))])
+        self.assertEqual(code, 1)
+        self.assertTrue(out["lost"])
+        self.assertEqual(out["reason"], "gateway_restarted")
+
+        FakeGW.uptime_ms = None
+        with mock.patch.object(self.mod.time, "time", lambda: now):
+            code, out = run(self.mod, ["wait", "--session", "josa-1", "--token", "abc123",
+                                       "--wait", "10", "--started-at", str(int(now - 10_000))])
+        self.assertEqual(code, 1)
+        self.assertTrue(out["lost"])
+        self.assertEqual(out["reason"], "stale")
+
+    def test_unattributed_history_preserves_active_run_past_stale_window(self):
+        now = 1_800_000_000.0
+        FakeGW.history = [user("[run:other] task", 1), assistant("Unrelated.", 2)]
+        FakeGW.uptime_ms = None
+        FakeGW.history_active = True
+        try:
+            with mock.patch.object(self.mod.time, "time", lambda: now):
+                code, out = run(self.mod, ["wait", "--session", "josa-1", "--token", "abc123",
+                                           "--wait", "10", "--started-at", str(int(now - 10_000))])
+            self.assertEqual(code, 1)
+            self.assertTrue(out["pending"])
+            self.assertTrue(out["tokenMissing"])
+            self.assertTrue(out["hasActiveRun"])
+            self.assertNotIn("lost", out)
+
+            # A confirmed gateway restart after started_at still reports lost even if sessionInfo reports active.
+            FakeGW.uptime_ms = 60_000
+            with mock.patch.object(self.mod.time, "time", lambda: now):
+                code, out = run(self.mod, ["wait", "--session", "josa-1", "--token", "abc123",
+                                           "--wait", "10", "--started-at", str(int(now - 600))])
+            self.assertEqual(code, 1)
+            self.assertTrue(out["lost"])
+            self.assertEqual(out["reason"], "gateway_restarted")
+        finally:
+            FakeGW.history_active = False
+
+    def test_long_reply_preserves_trailing_proof_and_caps_by_utf8_bytes(self):
+        proof = "[PROOF] command=check exit_code=0"
+        long_text = ("A" * 20_000) + "\n" + proof
+        FakeGW.history = [user("[run:abc123] task", 1), assistant(long_text, 1)]
+        code, out = run(self.mod, ["wait", "--session", "josa-1", "--token", "abc123", "--wait", "60"])
+        self.assertEqual(code, 0)
+        self.assertNotIn("truncated", out)
+        self.assertEqual(out["reply"], long_text)
+        self.assertTrue(out["reply"].endswith(proof))
+
+        multibyte = "é" * 70_000  # 70k chars, 140k UTF-8 bytes (> 120k byte cap)
+        FakeGW.history = [user("[run:abc123] task", 1), assistant(multibyte, 1)]
+        code, out = run(self.mod, ["wait", "--session", "josa-1", "--token", "abc123", "--wait", "60"])
+        self.assertEqual(code, 0)
+        self.assertTrue(out["truncated"])
+        self.assertLessEqual(len(out["reply"].encode("utf-8")), self.mod.MAX_REPLY_BYTES)
+        self.assertEqual(out["reply"], "é" * 60_000)
+
+    def test_presend_exits_emit_not_sent_while_chat_send_error_and_wait_stay_fenced(self):
+        # 1. no task text
+        code, out = run(self.mod, ["send", "--session", "josa-1"])
+        self.assertEqual((code, out.get("notSent")), (1, True))
+
+        # 2. gateway connect failed in send vs wait
+        class DownGW(FakeGW):
+            def connect(self, _deadline):
+                return {"ok": False, "error": "down"}
+
+        with mock.patch.object(self.mod.watchdog_gw, "GW", DownGW):
+            code, send_out = run(self.mod, ["send", "synthetic", "--session", "josa-1", "--wait", "10"])
+            self.assertEqual((code, send_out.get("notSent")), (1, True))
+            code, wait_out = run(self.mod, ["wait", "--session", "josa-1", "--token", "abc123", "--wait", "10"])
+            self.assertEqual(code, 1)
+            self.assertNotIn("notSent", wait_out)
+
+        # 3. baseline history failed
+        class BadHistGW(FakeGW):
+            def call(self, method, params, _deadline):
+                if method == "chat.history":
+                    return {"ok": False, "error": "hist boom"}
+                return super().call(method, params, _deadline)
+
+        with mock.patch.object(self.mod.watchdog_gw, "GW", BadHistGW):
+            code, out = run(self.mod, ["send", "synthetic", "--session", "josa-1", "--wait", "10"])
+            self.assertEqual((code, out.get("notSent")), (1, True))
+
+        # 4. baseline history session mismatch
+        FakeGW.history_session = "agent:main:peer-wrong"
+        code, out = run(self.mod, ["send", "synthetic", "--session", "josa-1", "--wait", "10"])
+        self.assertEqual((code, out.get("notSent")), (1, True))
+        FakeGW.history_session = None
+
+        # 5. all fallback chats archived
+        FakeGW.archived = {"agent:main:peer-josa-9"} | {f"agent:main:peer-josa-9-r{n}" for n in range(2, 7)} | {"agent:main:peer-josa-9-uabcdef12"}
+        code, out = run(self.mod, ["send", "synthetic", "--session", "josa-9", "--token", "abcdef1234", "--wait", "10"])
+        self.assertEqual((code, out.get("archived"), out.get("notSent")), (1, True, True))
+        FakeGW.archived = set()
+
+        # Non-archived chat.send failure MUST stay fenced (no notSent).
+        class FailSendGW(FakeGW):
+            def call(self, method, params, _deadline):
+                if method == "chat.send":
+                    return {"ok": False, "error": "internal gateway error"}
+                return super().call(method, params, _deadline)
+
+        with mock.patch.object(self.mod.watchdog_gw, "GW", FailSendGW):
+            code, out = run(self.mod, ["send", "synthetic", "--session", "josa-1", "--wait", "10"])
+            self.assertEqual(code, 1)
+            self.assertNotIn("notSent", out)
 
     def test_token_can_reappear_after_a_compacted_read(self):
         real_read = self.mod.call_read_with_retry
@@ -636,6 +755,29 @@ class GuardCheckTests(unittest.TestCase):
         FakeGW.plugins = guard_plugins(shared_guard=None)
         run(self.mod, ["wait", "--session", "guarded", "--token", "tok1", "--wait", "1"])
         self.assertEqual(FakeGW.plugin_calls, 0)
+
+    def test_guards_mode_uses_single_bounded_connect_within_40s(self):
+        calls = []
+
+        class SlowFailGW(FakeGW):
+            def __init__(self, deadline=None):
+                super().__init__()
+                calls.append(deadline)
+
+            def connect(self, deadline):
+                calls.append(("connect", deadline))
+                return {"ok": False, "error": "timeout"}
+
+        clock = [100.0]
+        with mock.patch.object(self.mod.watchdog_gw, "GW", SlowFailGW):
+            code, out = run(self.mod, ["guards"], clock=clock)
+        self.assertEqual(code, 1)
+        self.assertFalse(out["ok"])
+        # Single initial connect attempt only (no 3x retry loop), bounded strictly below 40s.
+        self.assertEqual(len(calls), 2)
+        self.assertLessEqual(calls[0] - 100.0, 25.0)
+        self.assertEqual(calls[1][0], "connect")
+        self.assertLessEqual(calls[1][1] - 100.0, 34.0)
 
 
 if __name__ == "__main__":

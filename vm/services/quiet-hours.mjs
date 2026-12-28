@@ -62,11 +62,66 @@ export function loadQuietHours(configPath = DEFAULT_QUIET_HOURS_PATH) {
   }
 }
 
-export function awstMinutesOfDay(now) {
+const DAY_NAMES = ['sun', 'mon', 'tue', 'wed', 'thu', 'fri', 'sat'];
+const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
+
+function awstContext(now) {
   const ms = now instanceof Date ? now.getTime() : typeof now === 'number' ? now : Date.parse(String(now));
   if (!Number.isFinite(ms)) return null;
   const d = new Date(ms + AWST_OFFSET_MS);
-  return d.getUTCHours() * 60 + d.getUTCMinutes();
+  const prev = new Date(ms + AWST_OFFSET_MS - 24 * 60 * 60 * 1000);
+  return {
+    minute: d.getUTCHours() * 60 + d.getUTCMinutes(),
+    date: d.toISOString().slice(0, 10),
+    prevDate: prev.toISOString().slice(0, 10),
+    dow: d.getUTCDay(),
+    prevDow: prev.getUTCDay(),
+  };
+}
+
+export function awstMinutesOfDay(now) {
+  return awstContext(now)?.minute ?? null;
+}
+
+function inWindow(minute, startMin, endMin) {
+  if (startMin > endMin) {
+    // Overnight window, e.g. 21:00 -> 07:00
+    return minute >= startMin || minute < endMin;
+  }
+  return minute >= startMin && minute < endMin;
+}
+
+function normalizeDay(value) {
+  if (typeof value === 'number' && Number.isInteger(value) && value >= 0 && value <= 6) return value;
+  if (typeof value === 'string') {
+    const idx = DAY_NAMES.indexOf(value.trim().toLowerCase().slice(0, 3));
+    if (idx >= 0) return idx;
+  }
+  return null;
+}
+
+function matchesShift(shift, ctx) {
+  if (!shift || typeof shift !== 'object' || Array.isArray(shift)) return false;
+  const startMin = parseMinutes(shift.start);
+  const endMin = parseMinutes(shift.end);
+  if (startMin === null || endMin === null || startMin === endMin) return false;
+  if (!inWindow(ctx.minute, startMin, endMin)) return false;
+
+  // For overnight shifts, the post-midnight tail belongs to the previous AWST date/weekday.
+  const onPrevDay = startMin > endMin && ctx.minute < endMin;
+  const date = onPrevDay ? ctx.prevDate : ctx.date;
+  const dow = onPrevDay ? ctx.prevDow : ctx.dow;
+
+  if (shift.date !== undefined) {
+    if (typeof shift.date !== 'string' || !DATE_RE.test(shift.date.trim())) return false;
+    if (shift.date.trim() !== date) return false;
+  }
+  if (shift.days !== undefined) {
+    if (!Array.isArray(shift.days) || shift.days.length === 0) return false;
+    const days = new Set(shift.days.map(normalizeDay).filter((v) => v !== null));
+    if (!days.has(dow)) return false;
+  }
+  return true;
 }
 
 export function shouldHold(category, now = Date.now(), configPath = DEFAULT_QUIET_HOURS_PATH) {
@@ -76,12 +131,10 @@ export function shouldHold(category, now = Date.now(), configPath = DEFAULT_QUIE
   const cfg = loadQuietHours(configPath);
   if (!cfg) return false; // fail-open when missing or corrupt
 
-  const minute = awstMinutesOfDay(now);
-  if (minute === null) return false;
+  const ctx = awstContext(now);
+  if (!ctx) return false;
 
-  if (cfg.startMin > cfg.endMin) {
-    // Overnight window, e.g. 21:00 -> 07:00
-    return minute >= cfg.startMin || minute < cfg.endMin;
-  }
-  return minute >= cfg.startMin && minute < cfg.endMin;
+  if (inWindow(ctx.minute, cfg.startMin, cfg.endMin)) return true;
+  // Clinical shifts (cross-repo note: sync with edge-platform/src/quietHours.ts).
+  return cfg.shifts.some((shift) => matchesShift(shift, ctx));
 }

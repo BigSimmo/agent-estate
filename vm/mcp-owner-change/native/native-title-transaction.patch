@@ -1,0 +1,221 @@
+diff --git a/server/src/__tests__/task-title-secrets-postgres.test.ts b/server/src/__tests__/task-title-secrets-postgres.test.ts
+index bec9a648..cac8cb43 100644
+--- a/server/src/__tests__/task-title-secrets-postgres.test.ts
++++ b/server/src/__tests__/task-title-secrets-postgres.test.ts
+@@ -1,7 +1,7 @@
+ import { randomBytes, randomUUID } from "node:crypto";
+-import { eq } from "drizzle-orm";
++import { and, eq } from "drizzle-orm";
+ import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+-import { agents, companies, createDb, heartbeatRuns, issues, type Db } from "@paperclipai/db";
++import { activityLog, agents, companies, createDb, heartbeatRuns, issues, type Db } from "@paperclipai/db";
+ import { REDACTED_EVENT_VALUE } from "../redaction.js";
+ import { getSecretProvider } from "../secrets/provider-registry.js";
+ import { setIssueTitle } from "../services/issue-title.js";
+@@ -38,6 +38,81 @@ describe("task titles never hold registered secrets", () => {
+     return { companyId, issueId, agentId: agent.id, run: runs[0]! };
+   }
+
++  async function conditionalTitleFixture() {
++    const { companyId, issueId, agentId, run } = await fixture(1);
++    await db.update(heartbeatRuns).set({ runtimeMode: "native", nativeIssueId: issueId }).where(eq(heartbeatRuns.id, run.id));
++    const [issue] = await db.update(issues).set({ status: "in_progress", executionRunId: run.id })
++      .where(eq(issues.id, issueId)).returning();
++    const expectedIssueContent = {
++      updatedAt: issue.updatedAt.toISOString(), statusVersion: issue.statusVersion,
++      title: issue.title, description: issue.description,
++    };
++    const input = { title: "Approved title", onlyIfProvisional: false, idempotencyKey: randomUUID() };
++    const actor = { actorType: "agent", actorId: agentId, agentId, runId: run.id } as const;
++    const apply = (tx: Db, patch = input, expected = expectedIssueContent) =>
++      setIssueTitle(tx, companyId, issueId, patch, actor, { expectedIssueContent: expected });
++    return { companyId, issue, run, input, expectedIssueContent, apply };
++  }
++
++  it("serializes conditional title changes and replays the committed receipt after a later edit", async () => {
++    const { issue, run, input, expectedIssueContent, apply } = await conditionalTitleFixture();
++    const proposed = [input, { ...input, title: "Another title", idempotencyKey: randomUUID() }];
++    const outcomes = await Promise.allSettled(proposed.map(patch => db.transaction(tx => apply(tx as unknown as Db, patch))));
++    const successfulIndex = outcomes.findIndex(outcome => outcome.status === "fulfilled");
++    const accepted = outcomes[successfulIndex];
++    expect(accepted?.status).toBe("fulfilled");
++    expect(outcomes[1 - successfulIndex]).toMatchObject({
++      status: "rejected", reason: { details: { code: "issue_content_version_changed" } },
++    });
++    if (!accepted || accepted.status !== "fulfilled") throw new Error("Expected a committed title mutation");
++    const [updated] = await db.select().from(issues).where(eq(issues.id, issue.id));
++    expect(updated).toMatchObject({ ...issue, title: accepted.value.result.title, updatedAt: expect.any(Date) });
++
++    await db.update(issues).set({ title: "Later title", description: "Later description" }).where(eq(issues.id, issue.id));
++    const [savedRun] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, run.id));
++    const replayInput = proposed[successfulIndex];
++    expect(Object.keys(savedRun.resultJson?.taskTitleReceipts as Record<string, unknown>)).toEqual([
++      `title:${replayInput.idempotencyKey}`,
++    ]);
++    const replay = await db.transaction(tx => apply(tx as unknown as Db, replayInput));
++    expect(replay).toEqual({ result: accepted.value.result, publication: null });
++    await expect(db.transaction(tx => apply(tx as unknown as Db, replayInput, {
++      ...expectedIssueContent, description: "Different approved preimage",
++    }))).rejects.toThrow("idempotency key was already used");
++    const [later] = await db.select().from(issues).where(eq(issues.id, issue.id));
++    expect(later).toMatchObject({ title: "Later title", description: "Later description" });
++    const audit = await db.select().from(activityLog).where(and(eq(activityLog.entityId, issue.id), eq(activityLog.action, "issue.updated")));
++    expect(audit).toHaveLength(1);
++  });
++
++  it("rolls back the title, audit and receipt together and refuses a drifted source issue", async () => {
++    const { issue, run, apply } = await conditionalTitleFixture();
++    await expect(db.transaction(async tx => {
++      await apply(tx as unknown as Db);
++      throw new Error("Abort the title transaction");
++    })).rejects.toThrow("Abort the title transaction");
++    await db.update(heartbeatRuns).set({ contextSnapshot: { issueId: randomUUID() } }).where(eq(heartbeatRuns.id, run.id));
++    await expect(db.transaction(tx => apply(tx as unknown as Db))).rejects.toThrow("native run that owns this task");
++    const [current] = await db.select().from(issues).where(eq(issues.id, issue.id));
++    expect(current).toEqual(issue);
++    const audit = await db.select().from(activityLog).where(and(eq(activityLog.entityId, issue.id), eq(activityLog.action, "issue.updated")));
++    expect(audit).toHaveLength(0);
++    const [currentRun] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, run.id));
++    expect(currentRun.resultJson?.taskTitleReceipts).toBeUndefined();
++  });
++
++  it("refuses a conditional edit when title screening would change the authorized title", async () => {
++    const { companyId, issue, run, input, apply } = await conditionalTitleFixture();
++    const secret = `synthetic-title-screening-${randomUUID()}`;
++    await createRunSecretRedactionRegistry(db).register(companyId, run.id, secret);
++    await expect(db.transaction(tx => apply(tx as unknown as Db, { ...input, title: `Rotate ${secret}` })))
++      .rejects.toThrow("exact conditional title cannot be saved");
++    const [current] = await db.select().from(issues).where(eq(issues.id, issue.id));
++    expect(current).toEqual(issue);
++    const [currentRun] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, run.id));
++    expect(currentRun.resultJson?.taskTitleReceipts).toBeUndefined();
++  });
++
+   it("removes secrets from any run of a task with a long history when an agent sets the title", async () => {
+     const { companyId, issueId, agentId, run } = await fixture(600);
+     const registry = createRunSecretRedactionRegistry(db);
+diff --git a/server/src/services/cross-issue-influence-limit.ts b/server/src/services/cross-issue-influence-limit.ts
+index 5ac3cde6..013d1415 100644
+--- a/server/src/services/cross-issue-influence-limit.ts
++++ b/server/src/services/cross-issue-influence-limit.ts
+@@ -39,7 +39,7 @@ function issueWriteRunContextUnavailableError() {
+   return forbidden(body.error, body.details);
+ }
+
+-function readRunSourceIssueId(contextSnapshot: unknown) {
++export function readRunSourceIssueId(contextSnapshot: unknown) {
+   if (!contextSnapshot || typeof contextSnapshot !== "object" || Array.isArray(contextSnapshot)) return null;
+   const context = contextSnapshot as Record<string, unknown>;
+   for (const candidate of [context.issueId, context.taskId]) {
+diff --git a/server/src/services/issue-content-version.ts b/server/src/services/issue-content-version.ts
+index 476c7db3..53990a68 100644
+--- a/server/src/services/issue-content-version.ts
++++ b/server/src/services/issue-content-version.ts
+@@ -1,4 +1,4 @@
+-type IssueContentVersion = {
++export type IssueContentVersion = {
+   updatedAt: string;
+   statusVersion: number;
+   title: string;
+diff --git a/server/src/services/issue-title.ts b/server/src/services/issue-title.ts
+index 0b89771d..9fa470d5 100644
+--- a/server/src/services/issue-title.ts
++++ b/server/src/services/issue-title.ts
+@@ -9,26 +9,43 @@ import { badRequest, conflict, forbidden, notFound } from "../errors.js";
+ import { persistActivity, type ActivityPublication, type LogActivityInput } from "./activity-log.js";
+ import { issueReferenceService } from "./issue-references.js";
+ import { secretSafeTaskTitle } from "./task-title-secrets.js";
++import { readRunSourceIssueId } from "./cross-issue-influence-limit.js";
++import { matchesIssueContentVersion, type IssueContentVersion } from "./issue-content-version.js";
+
+ type TitleActor = Pick<LogActivityInput, "actorType" | "actorId" | "agentId" | "runId" | "agentApiKeyId">;
+ type TitleResult = { id: string; title: string; titleNeedsGeneration: boolean; changed: boolean };
+-type TitleReceipt = { issueId: string; title: string; requestedTitleSha256?: string; onlyIfProvisional: boolean; result: TitleResult };
++type TitleReceipt = {
++  issueId: string;
++  title: string;
++  requestedTitleSha256?: string;
++  onlyIfProvisional: boolean;
++  expectedContentFingerprint?: string;
++  result: TitleResult;
++};
++type TitleMutationOptions = {
++  /** The internal caller must verify the approval and hold current run admission in the caller-owned transaction. */
++  expectedIssueContent?: IssueContentVersion;
++};
+ type TitleMutationResult = { result: TitleResult; publication: ActivityPublication | null };
+
+ const MAX_TASK_TITLE_RECEIPTS_PER_RUN = 64;
+
+ /** Caller owns the transaction and publishes the activity only after commit. */
+-export function setIssueTitle(tx: Db, companyId: string, issueId: string, input: SetIssueTitle, actor: TitleActor): Promise<TitleMutationResult>;
+-export function setIssueTitle(tx: Db, companyId: string, issueId: string, input: SetIssueTitle, actor: TitleActor, options: { receiptOnly: true }): Promise<TitleMutationResult | null>;
++export function setIssueTitle(tx: Db, companyId: string, issueId: string, input: SetIssueTitle, actor: TitleActor, options?: TitleMutationOptions & { receiptOnly?: false }): Promise<TitleMutationResult>;
++export function setIssueTitle(tx: Db, companyId: string, issueId: string, input: SetIssueTitle, actor: TitleActor, options: TitleMutationOptions & { receiptOnly: true }): Promise<TitleMutationResult | null>;
+ export async function setIssueTitle(
+   tx: Db,
+   companyId: string,
+   issueId: string,
+   input: SetIssueTitle,
+   actor: TitleActor,
+-  options?: { receiptOnly: true },
++  options?: TitleMutationOptions & { receiptOnly?: boolean },
+ ): Promise<TitleMutationResult | null> {
+   const { title: requestedTitle, onlyIfProvisional, idempotencyKey } = setIssueTitleSchema.parse(input);
++  const expected = options?.expectedIssueContent;
++  if (expected && (!idempotencyKey || onlyIfProvisional || requestedTitle !== input.title)) {
++    throw badRequest("Conditional title edits require an exact title and retry key");
++  }
+   const predicate = and(eq(issues.id, issueId), eq(issues.companyId, companyId));
+   const [issue] = await tx.select().from(issues).where(predicate).for("update");
+   if (!issue) throw notFound("Task not found");
+@@ -51,7 +68,17 @@ export async function setIssueTitle(
+     }
+     authorizedRun = run;
+   }
++  if (expected && (actor.agentId !== actor.actorId
++      || authorizedRun?.runtimeMode !== "native"
++      || authorizedRun.nativeIssueId !== issueId
++      || issue.executionRunId !== authorizedRun.id
++      || readRunSourceIssueId(authorizedRun.contextSnapshot) !== issueId)) {
++    throw forbidden("Conditional title edits require the native run that owns this task");
++  }
+   if (idempotencyKey && !authorizedRun) throw badRequest("Title retry keys require an authenticated agent run");
++  const expectedContentFingerprint = expected
++    ? createHash("sha256").update(JSON.stringify([expected.updatedAt, expected.statusVersion, expected.title, expected.description])).digest("hex")
++    : undefined;
+   // Receipts keep a fingerprint of the requested title, never its plain text.
+   const requestedTitleSha256 = createHash("sha256").update(requestedTitle).digest("hex");
+   const receipts = (authorizedRun?.resultJson?.taskTitleReceipts ?? {}) as Record<string, TitleReceipt>;
+@@ -60,14 +87,19 @@ export async function setIssueTitle(
+   if (prior) {
+     // Receipts match the requested arguments; the saved title may differ after secret checks.
+     if (prior.issueId !== issueId || (prior.requestedTitleSha256 ? prior.requestedTitleSha256 !== requestedTitleSha256 : prior.title !== requestedTitle)
+-      || prior.onlyIfProvisional !== onlyIfProvisional) {
++      || prior.onlyIfProvisional !== onlyIfProvisional
++      || prior.expectedContentFingerprint !== expectedContentFingerprint) {
+       if (options?.receiptOnly) return null;
+       throw conflict("Task title idempotency key was already used with different arguments");
+     }
+     return { result: prior.result, publication: null };
+   }
+   if (options?.receiptOnly) return null;
++  if (expected && !matchesIssueContentVersion(issue, expected)) {
++    throw conflict("The issue changed. Read the issue again before editing its title.", { code: "issue_content_version_changed" });
++  }
+   const title = await secretSafeTaskTitle(tx, { companyId, issueId, title: requestedTitle, runIds: [actor.runId] });
++  if (expected && title !== requestedTitle) throw forbidden("The exact conditional title cannot be saved");
+   // Keep all accepted keys replayable, including after a user edit. Reject new
+   // keys at the limit instead of evicting receipts and allowing writes to replay.
+   if (receiptKey && Object.keys(receipts).length >= MAX_TASK_TITLE_RECEIPTS_PER_RUN) {
+@@ -76,7 +108,9 @@ export async function setIssueTitle(
+   const saveReceipt = async (result: TitleResult) => {
+     if (receiptKey && authorizedRun) {
+       await tx.update(heartbeatRuns).set({
+-        resultJson: { ...authorizedRun.resultJson, taskTitleReceipts: { ...receipts, [receiptKey]: { issueId, title, requestedTitleSha256, onlyIfProvisional, result } } },
++        resultJson: { ...authorizedRun.resultJson, taskTitleReceipts: { ...receipts, [receiptKey]: {
++          issueId, title, requestedTitleSha256, onlyIfProvisional, expectedContentFingerprint, result,
++        } } },
+         updatedAt: new Date(),
+       }).where(eq(heartbeatRuns.id, authorizedRun.id));
+     }

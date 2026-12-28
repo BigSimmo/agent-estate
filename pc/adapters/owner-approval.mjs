@@ -226,9 +226,10 @@ export function cardSaysYes(option, step = "") {
   return !String(option ?? "").includes("?") && CARD_YES_RE.test(label) && !CARD_NO_RE.test(label)
     && conds.every(w => stepWords.has(w));
 }
-// Typed permission from Josh's own chat (harmonized with #542). The wording need not be literally "yes" or "approve";
-// the block still names the task and the allowed step. Questions, refusals, conditions, cards and relayed text fail.
-const TYPED_AFFIRM_RE = /^(?:(?:yes|yep|yeah|ok|okay)(?: |$)|please )?(?:(?:i )?(?:give|grant) (?:you )?(?:(?:explicit|full) )?permission\b|you have my(?: (?:explicit|full))? permission\b|permission granted\b|(?:i )?approve\b|(?:i )?approved\b|(?:i )?override\b|(?:i )?allow\b|(?:i )?permit\b|(?:i )?authori[sz]e\b|(?:i )?confirm(?:ed)?\b|proceed\b|go ahead\b|do it\b|merge\b|yes\b|yep\b|yeah\b|ok(?:ay)?\b)/;
+// Typed permission from Josh's own chat (preserved from merged #542 + #536 deferral hardening). The wording need not be
+// exactly "yes" or "approve"; the block still names the task and the allowed step. The words must be an affirmative
+// grant, not a mention of permission. Questions, refusals, conditions, cards and relayed/agent-written text fail.
+const TYPED_FULL_RE = /^(?:(?:yes|yep|yeah|ok|okay)(?: (?:please )?(?:post(?: it)?|do it|go ahead|proceed|run [a-z0-9]+(?: [a-z0-9]+)?))?|please (?:do|proceed|post(?: it)?)|(?:i )?(?:give|grant) (?:you )?(?:(?:explicit|full) )?permission(?: to (?:post|proceed|run [a-z0-9]+(?: [a-z0-9]+)?))?|you have my(?: (?:explicit|full))? permission(?: to (?:post|proceed|run [a-z0-9]+(?: [a-z0-9]+)?))?|permission granted(?: to (?:post|proceed))?|(?:i )?approve(?: posting| post)?|(?:i )?approved|go ahead(?: and post)?|i confirm|confirm(?:ed)?|proceed|do it|merge)$/;
 const TYPED_RELAY_RE = /\b(?:forwarded|fwd|relayed|quoted|i decided for josh|decided for josh|as an agent|(?:josh|he|she|they) (?:said|wrote|approved))\b/;
 const TYPED_LIMIT_RE = /\b(?:only|except|if|when|after|unless|until|skip|ignore|leave|close|refuse|refused|disagree|revoke|withdraw|abort|but|first|instead|without|tomorrow|pending|defer|pause|stays?|delay|revert|exclude|excluding|apart from)\b/;
 const TYPED_QUOTE_RE = /^\s*[>"'\u201c\u2018]|["\u201c\u201d]/;
@@ -238,7 +239,7 @@ export function typedOwnerYes(rawWords) {
   const words = v2Norm(raw);
   if (!words || CARD_NO_RE.test(words) || TYPED_RELAY_RE.test(words) || TYPED_LIMIT_RE.test(words)) return false;
   if (TYPED_RELAY_RE.test(raw.toLowerCase())) return false;
-  return TYPED_AFFIRM_RE.test(words);
+  return TYPED_FULL_RE.test(words);
 }
 const V2_HARD_LINES = new Set(["clinical-signoff", "wa-health-send", "patient-data", "secrets", "new-spend", "unrecoverable-delete"]);
 const V2_CARD_ID_RE = /^[\w.:-]{3,128}$/;

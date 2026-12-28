@@ -32,6 +32,9 @@ test('config problems are listed without repeating config values', () => {
   const p = configProblems(c).join('|');
   assert.match(p, /workRoot/); assert.match(p, /DRILL_AGE_IDENTITY/); assert.match(p, /R2_ENDPOINT_URL/); assert.doesNotMatch(p, /secretkind|example-/);
   assert.deepEqual(configProblems([]), ['config must be a JSON object']);
+  const cFull = example(); cFull.workRoot = os.tmpdir();
+  cFull.sources['hermes-full'] = { type: 'r2', bucket: 'b', prefix: 'hermes-full/', offPc: true };
+  assert.deepEqual(configProblems(cFull), ['sources has an unknown kind']);
 });
 
 test('one vault call per keyed kind with only its own key, none for Ward Flow; everything cleaned up', async (t) => {
@@ -104,7 +107,7 @@ test('monthly failure alert is opt-in, generic and preserves task exit status', 
       ...(enabled ? ['-AlertOnFailure'] : [])], { env: { ...process.env, TEST_NOTE: note }, encoding: 'utf8' });
     assert.equal(result.status, code, result.stderr);
     if (code && enabled) {
-      assert.equal(fs.readFileSync(note, 'utf8'), 'AMBER Monthly real restore drill failed (exit ' + code + '). Check the task and local receipt.');
+      assert.equal(fs.readFileSync(note, 'utf8'), 'RED Monthly real restore drill failed (exit ' + code + '). Check the task and local receipt.');
       assert.match(result.stderr, /Monthly restore drill alert failed\./);
       fs.unlinkSync(note);
     } else assert.equal(fs.existsSync(note), false);

@@ -130,23 +130,17 @@ export function createHost({
       })
     }
     active.set(id, { agent, deadline: last + timeoutMs, finish })
-    child.once('error', failed)
-    // An unavailable runtime can exit before consuming stdin. Prefer its explicit exit status.
-    child.stdin.on('error', () => { inputFailed = true })
-    child.stdout.on('error', failed)
-    child.once('spawn', () => {
+    let beganSpawn = false
+    function onSpawn() {
+      if (beganSpawn || !active.has(id)) return
+      beganSpawn = true
       spawnedAt = Math.max(0, clock() - began)
       if (!poll() || !active.has(id)) return
       // On the wire 'started' means only that the process exists, not that the model replied.
       report({ id, status: 'started' })
       if (poll() && active.has(id)) child.stdin.end(text)
-    })
-    child.stdout.setEncoding('utf8').on('data', chunk => {
-      if (!active.has(id)) return
-      output += chunk
-      if (output.length > 8192) failed()
-    })
-    child.once('close', code => {
+    }
+    function onClose(code) {
       if (!poll() || !active.has(id)) return
       if (code === 75 || code === 77) return finish('unresolved', code === 75 ? 'limited' : 'signed out')
       if (code !== 0 || inputFailed) return failed(code)
@@ -156,7 +150,23 @@ export function createHost({
           Object.keys(result).length !== 2) return failed()
       if (!clean(result.text)) return finish('unresolved', 'refused by filter')
       if (poll()) finish('answered', null, answerLabel(agent) + result.text)
+    }
+    child.once('error', () => failed())
+    // An unavailable runtime can exit before consuming stdin. Prefer its explicit exit status.
+    child.stdin.on('error', () => { inputFailed = true })
+    child.stdout.on('error', () => failed())
+    child.once('spawn', onSpawn)
+    child.stdout.setEncoding('utf8').on('data', chunk => {
+      if (!active.has(id)) return
+      output += chunk
+      if (output.length > 8192) failed()
     })
+    child.once('close', onClose)
+    // The exchange treats a missing 'started' report as 'did not start'. A live child already
+    // has a pid, so do not wait only for the spawn event. A child that ended before these
+    // listeners were attached still has to settle, or the claim sits until the start window closes.
+    if (Number.isInteger(child.pid) && child.pid > 0) onSpawn()
+    if (Number.isInteger(child.exitCode) || typeof child.signalCode === 'string') onClose(child.exitCode)
     return true
   }
   return { receive, close }

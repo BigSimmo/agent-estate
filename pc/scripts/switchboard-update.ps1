@@ -2,6 +2,18 @@
 # keeps the earlier ones, so an update needs no new install, sign-in or pairing. Runs with everyday answering off.
 # Each earlier release that this version can be put over, newest first, and the folder that keeps its files. '' means no such file.
 $EarlierReleases=[ordered]@{
+    # Claude on its own plan, the everyday release in place on 27 December 2026.
+    'earlier-release-claude'=@{
+        'release1\vm\switchboard\agents.mjs'='58FF7C63CD8743223E671A9BEFCEEAC84339EFFFFB1CE580C462C4472A945A0C'
+        'release1\vm\switchboard\hermes-answer.py'='D188B400AD0C6EFC10FB36D0428F3ECA5A59523E3C78F02B911F7E58854D855F'
+        'release1\vm\switchboard\hermes-signin.mjs'='999E43F6E8D62114E244209E9FB4D04F6DB3AFE1DC1C2E28D582042EA1810BDE'
+        'release1\vm\switchboard\host.mjs'='A8BD7432828E8F2D891C03A447B6A30F1D835CB7477BC8B3197DFEF8A0DFEFDC'
+        'release1\vm\switchboard\pc-line.mjs'='9EFE4E462837CEEEB3694A5C214A40FC57C54BFEE41F8BBB37E42CA83BFC8FBB'
+        'release1\vm\switchboard\agy-answer.mjs'='07562BC88F6E1A9BA3D96C3C71D9753524552329645EE0DEC36CA2AEF92F2705'
+        'release1\vm\switchboard\agy-signin.mjs'='CBFB57CFE168DE9906A0C91D25C8EBA8F9E02A76B4CEDCC11084721869DA1CC7'
+        'release1\vm\switchboard\claude-answer.mjs'='040366E865851FD540D2209CF7696A92ED237495794DA1F64DD3F947B97FF65B'
+        'release1\vm\switchboard\claude-signin.mjs'='B10D95538483D3C7B5EFA72AF3F3268FC9A95D3AEA21CD605CB8A3DBEB0BD94A'
+    }
     # Antigravity and Grok on their own plans (89ccfe51), 26 December 2026.
     'earlier-release-antigravity'=@{
         'release1\vm\switchboard\agents.mjs'='B3DCB4234439CD7036E81E7C63B73892D0DFE359D62033F0EA8197FDD2223555'

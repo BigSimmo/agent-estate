@@ -2527,3 +2527,20 @@ test('identity resolution never probes /api/me and preserves cookie, OAuth beare
   // 4. Zero /api/me probes happened anywhere.
   assert.equal(upstreamCalls.filter((c) => c.path === '/api/me').length, 0);
 });
+
+test('XPAR-22: fails closed with explicit diagnostic when ./vendor/patient-filter.mjs is missing', async () => {
+  const { spawnSync } = await import('node:child_process');
+  const { cpSync } = await import('node:fs');
+  const isolated = mkdtempSync(join(tmpdir(), 'guard-no-vendor-'));
+  try {
+    for (const f of ['paperclip-guard-proxy.mjs', 'paperclip-ops-common.mjs', 'paperclip-me-cache.mjs', 'paperclip-upload-scan.mjs', 'paperclip-pdf-parser.mjs', 'paperclip-phi.mjs', 'filter-switches.mjs']) {
+      cpSync(new URL(`./${f}`, import.meta.url), join(isolated, f));
+    }
+    const target = new URL(`file://${join(isolated, 'paperclip-guard-proxy.mjs')}`).href;
+    const res = spawnSync(process.execPath, ['--input-type=module', '-e', `await import(${JSON.stringify(target)})`], { encoding: 'utf8' });
+    assert.notEqual(res.status, 0);
+    assert.match(res.stderr, /\[paperclip-guard-proxy\] FATAL \(fail-closed\): Missing required \.\/vendor\/patient-filter\.mjs/);
+  } finally {
+    rmSync(isolated, { recursive: true, force: true });
+  }
+});

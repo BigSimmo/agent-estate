@@ -23,7 +23,6 @@
     { "file": "vm/verification/tracker-ownership-http-fixture.test.mjs", "reason": "Needs the pinned upstream Paperclip repository (PAPERCLIP_NATIVE_CHECKOUT)." },
     { "file": "servers/pc/browser-use/test_bu_viewer.py", "reason": "Needs pytest, aiohttp and hermes/pc-control/agent-browser-live.py, which is not in this repository; 3 of 4 tests fail without it." },
     { "file": "vm/worker/tests/installed-credentials.e2e.sh", "reason": "Needs root and creates a system user; run it on the VM before go-live." },
-    { "file": "servers/tests/workers-parse.test.mjs", "skipTest": "Zero forbidden filenames or secret literals", "reason": "One test of 9 fails: the shared secret check flags pattern text and keyword arguments under servers/pc/browser-use. Needs a decision on what it scans." },
     { "file": "pc/scripts/new-pc-kit/test-new-pc-kit.ps1", "reason": "PowerShell; not run by this Linux check and not yet run in the Windows one." },
     { "file": "pc/scripts/test-paperclip-restart-locking.ps1", "reason": "PC only: loads scripts from C:\\Users\\joshs\\.paperclip." },
     { "file": "pc/scripts/test-prune-refuses-drive.ps1", "reason": "PowerShell; run by the Windows job in estate-snapshot.yml." },

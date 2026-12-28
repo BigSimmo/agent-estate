@@ -45,11 +45,18 @@ def read():
 
 
 def main():
+    if len(sys.argv) != 2 or not sys.argv[1].strip():
+        sys.stderr.write("usage: openclaw-credit-balance.py <output-path>\n")
+        return 2
     out = {**read(), "at": datetime.now(timezone.utc).isoformat(timespec="seconds")}
     target = pathlib.Path(sys.argv[1])
-    tmp = target.with_suffix(".tmp")
-    tmp.write_text(json.dumps(out), encoding="utf-8")
-    os.replace(tmp, target)
+    tmp = target.with_name(f"{target.name}.{os.getpid()}.tmp")
+    try:
+        tmp.write_text(json.dumps(out), encoding="utf-8")
+        os.replace(tmp, target)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
     return 1 if "error" in out else 0
 
 

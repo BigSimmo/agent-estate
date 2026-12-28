@@ -248,3 +248,38 @@ test('the run is red for a stale, failed or wholly unchecked result, and an unch
   assert.equal(results[0].issue, 9);
   assert.equal(exitCodeFor(results), 1);
 });
+
+test('hermes-full-r2 excludes .sha256 companions, unrelated keys, and undersized stubs with a 192h limit', async () => {
+  const xml = `<?xml version="1.0"?><ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">
+    <IsTruncated>false</IsTruncated>
+    <Contents><Key>hermes-full%2Fhermes-full-20261219T000000Z.enc.sha256</Key><Size>100</Size><LastModified>2026-12-19T23:00:00Z</LastModified></Contents>
+    <Contents><Key>hermes-full/hermes-full-20261219T120000Z.enc</Key><Size>512</Size><LastModified>2026-12-19T22:00:00Z</LastModified></Contents>
+    <Contents><Key>hermes-full/hermes-daily-20261219T120000Z.enc</Key><Size>4096</Size><LastModified>2026-12-19T21:00:00Z</LastModified></Contents>
+    <Contents><Key>hermes-full%2Fhermes-full-20261213T000000Z.enc</Key><Size>2048</Size><LastModified>2026-12-13T00:00:00Z</LastModified></Contents>
+  </ListBucketResult>`;
+  const results = await monitorBackups({
+    issueRepo, issueToken: 'mock-issues-token', now, env: r2Env,
+    fetch: async url => {
+      if (url.startsWith(r2Origin)) return new Response(xml);
+      return Response.json([]);
+    },
+  });
+  const full = results.find(r => r.source === 'hermes-full-r2');
+  assert.ok(full, 'hermes-full-r2 source missing');
+  assert.equal(full.maxAgeHours, 192);
+  assert.equal(full.newestAt, '2026-12-13T00:00:00.000Z');
+  assert.equal(full.ageHours, 168);
+  assert.equal(full.status, 'fresh');
+
+  const staleXml = xml.replace('2026-12-13T00:00:00Z', '2026-12-11T00:00:00Z');
+  const staleRes = await monitorBackups({
+    issueRepo, issueToken: 'mock-issues-token', now, env: r2Env,
+    fetch: async (url, opts) => {
+      if (url.startsWith(r2Origin)) return new Response(staleXml);
+      return Response.json(opts?.method === 'POST' ? { number: 77 } : []);
+    },
+  });
+  const fullStale = staleRes.find(r => r.source === 'hermes-full-r2');
+  assert.equal(fullStale.status, 'stale');
+  assert.equal(fullStale.issue, 77);
+});
