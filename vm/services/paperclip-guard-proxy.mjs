@@ -422,8 +422,17 @@ function isRestrictedNonBoardRoute(method, rawPath) {
   return removesMarks(method, pathname) || RESTRICTED_NON_BOARD_PATTERNS.some((re) => re.test(pathname));
 }
 
-function isAutomationAllowedRoute(method, pathname, parsedBody) {
+function isAutomationAllowedRoute(method, pathname, parsedBody, allowTaskOps = false) {
   if (method === 'GET' || method === 'HEAD') return true;
+  if (allowTaskOps) {
+    // Agent task ops widen the automation scope ONLY to issue/task routes and /api/admin/force-release.
+    // Non-issue admin/agent routes (e.g. POST /api/agents/:id/resume) stay outside the allow-list.
+    const p = normalisePath(pathname);
+    if (/^\/(?:api\/)?admin\/force-release(?:\/|$)/i.test(p)) return method === 'POST';
+    if (method === 'DELETE') return false;
+    if (/^\/(?:api\/)?issues(?:\/|$)/i.test(p)) return true;
+    if (/^\/(?:api\/)?companies\/[^/]+\/issues(?:\/|$)/i.test(p)) return true;
+  }
   if (method === 'POST') {
     if (
       /^\/(?:api\/)?issues\/[^/]+\/(?:checkout|release|force-release|admin\/force-release)(?:\/|$)/i.test(
@@ -1446,8 +1455,8 @@ export function createGuardProxyServer(userOptions = {}) {
       }
 
       // 2. Scoped paperclip-automation allow-list (403)
-      if (!opts.allowAgentTaskOps && caller.role === 'paperclip-automation') {
-        if (!isAutomationAllowedRoute(method, pathname, parsedBody)) {
+      if (caller.role === 'paperclip-automation') {
+        if (!isAutomationAllowedRoute(method, pathname, parsedBody, opts.allowAgentTaskOps)) {
           return sendRefusal(res, 403, {
             error: 'forbidden_automation_scope',
             message: 'paperclip-automation is restricted to checkout, release, force-release, assign, and status only',
@@ -1510,7 +1519,7 @@ export function createGuardProxyServer(userOptions = {}) {
                 message: `MCP ${toolName} cannot access ${subMethod} ${subPath}`,
               }, { method, pathname, caller, req, tool: toolName, subMethod, subPath });
             }
-            if (!opts.allowAgentTaskOps && caller.role === 'paperclip-automation' && !isAutomationAllowedRoute(subMethod, subPath, subBody)) {
+            if (caller.role === 'paperclip-automation' && !isAutomationAllowedRoute(subMethod, subPath, subBody, opts.allowAgentTaskOps)) {
               return sendRefusal(res, 403, {
                 error: 'forbidden_automation_scope',
                 message: `MCP ${toolName} exceeds paperclip-automation allow-list`,

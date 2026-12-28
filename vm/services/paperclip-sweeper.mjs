@@ -1227,8 +1227,27 @@ function hasProofForClose(rows, accept = (line) => textHasValidProof(line).valid
 }
 // Retry-cap auto-closure has no explicit finish request, so it needs assignment-scoped completion proof
 // (a preflight, dry-run or diagnostic [PROOF] line keeps the unfinished task visible instead).
-function hasCompletionProofForClose(rows) {
-  return hasProofForClose(rows, (line) => textHasValidProof(line).valid && isCompletionProof(line.replace(/^[ \t]*\[[\w-]+\][ \t]+(?=\[PROOF\])/, '').trim()));
+// Only comments since the latest checkout or reassignment count (commentsSinceCheckout), and a [PROOF] line
+// quoted inside a fenced code block is an example, not proof.
+function unfencedLines(body) {
+  const out = [];
+  let fence;
+  for (const line of String(body).split(/\r?\n/)) {
+    const marker = line.match(/^\s*(`{3,}|~{3,})/);
+    if (marker) {
+      if (!fence) fence = marker[1];
+      else if (marker[1][0] === fence[0] && marker[1].length >= fence.length) fence = undefined;
+      continue;
+    }
+    if (!fence) out.push(line);
+  }
+  return out;
+}
+function hasCompletionProofForClose(issue, comments, activity) {
+  if (!Array.isArray(comments) || !Array.isArray(activity)) return false;
+  const current = commentsSinceCheckout(issue, activity, comments)
+    .map((c) => (c && typeof c.body === 'string' ? { ...c, body: unfencedLines(c.body).join('\n') } : c));
+  return hasProofForClose(current, (line) => textHasValidProof(line).valid && isCompletionProof(line.replace(/^[ \t]*\[[\w-]+\][ \t]+(?=\[PROOF\])/, '').trim()));
 }
 
 export async function runCloseRequestPass({ report, issues, call, dryRun, writerKey, estopFile, nowMs, options = {}, commentCache = null }) {
@@ -1282,7 +1301,8 @@ export async function runCloseRequestPass({ report, issues, call, dryRun, writer
       const ownerHold = await ownerCloseHold(fresh, call, ownerClosesOnly, options);
       if (ownerHold) { held(issue, ownerHold); continue; }
       // The sweeper's own proof line below passes the board's check, so a real one must already be on the task.
-      if (request.status === 'done' && !hasProofForClose(rows)) { held(issue, 'proof_missing'); continue; }
+      // With agent task ops allowed, a proof-free close is accepted (as the guard proxy accepts it).
+      if (request.status === 'done' && !allowAgentTaskOps(options) && !hasProofForClose(rows)) { held(issue, 'proof_missing'); continue; }
       if (readEstop(estopFile).active) { fail(issue, 'estop_active'); stopped = true; continue; }
       attempted += 1;
       const baseNote = `Closed as ${request.status} by the sweeper on a close request ` +
@@ -1439,14 +1459,21 @@ export async function runRetryCapPass({ report, issues, call, dryRun, writerKey,
       if (retryCapHasMarker(comments)) continue;
       const locked = (i) => Boolean(i?.executionLockedAt || i?.checkoutRunId || i?.executionRunId);
       if (locked(issue)) { rc.held.push({ issueId: issue.id, reason: 'execution_locked' }); continue; }
-      const completedWork = allowAgentTaskOps(options) && hasCompletionProofForClose(comments);
-      const latest = events.reduce((a, b) => (Date.parse(b.createdAt) > Date.parse(a.createdAt) ? b : a));
-      if (!completedWork) {
-        rc.candidates.push({ issueId: issue.id, identifier: label, status: issue.status, count: events.length });
-        rc.count = rc.candidates.length;
+      let completedWork = false;
+      if (allowAgentTaskOps(options)) {
+        // Reassignment is recorded in the activity feed; without it, stale proof cannot be ruled out.
+        const activity = completeProofList(
+          await call('GET', `/api/issues/${encodeURIComponent(issue.id)}/activity`).catch(() => null), 'activity');
+        completedWork = Boolean(activity) && hasCompletionProofForClose(issue, comments, activity);
       }
+      const latest = events.reduce((a, b) => (Date.parse(b.createdAt) > Date.parse(a.createdAt) ? b : a));
+      // Report mode lists auto-close candidates too, so it shows everything apply mode will act on.
+      rc.candidates.push({ issueId: issue.id, identifier: label, status: issue.status, count: events.length,
+        ...(completedWork ? { action: 'close_done' } : {}) });
+      rc.count = rc.candidates.length;
       if (!write) continue;
-      if (!completedWork && rc.capped.length >= cfg.maxPerRun) { rc.held.push({ issueId: issue.id, reason: 'per_run_cap' }); continue; }
+      // Auto-closes count against the per-run cap like blocks do.
+      if (rc.capped.length + (rc.closed?.length ?? 0) >= cfg.maxPerRun) { rc.held.push({ issueId: issue.id, reason: 'per_run_cap' }); continue; }
       const fail = (reason) => rc.failures.push({ issueId: issue.id, reason });
       if (!writerKey) {
         if (!keyReported) { fail('writer credential required'); keyReported = true; }

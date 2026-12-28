@@ -143,6 +143,19 @@ test("patched assertMcpTaskParticipation allows in_review, clears queued/schedul
       (err) => err.status === 409 && err.details?.code === "MCP_ACTIVE_EXECUTION",
     );
 
+    // 3b. A running run listed after queued/scheduled_retry runs throws 409 without cancelling them
+    cancelled.length = 0;
+    rows = [
+      { id: "run-q2", status: "queued" },
+      { id: "run-r2", status: "scheduled_retry" },
+      { id: "run-active2", status: "running" },
+    ];
+    await assert.rejects(
+      () => handlers.assertMcpTaskParticipation(query, { id: "issue-4", companyId: "co-1", status: "in_progress" }),
+      (err) => err.status === 409 && err.details?.code === "MCP_ACTIVE_EXECUTION",
+    );
+    assert.deepEqual(cancelled, []);
+
     // 4. mcp_oauth board actor gets allowBoardOverride: true and cancels active run on cancelled status
     const mcpReq = { actor: { type: "board", source: "mcp_oauth" } };
     assert.equal(handlers.makeTransitionOpts(mcpReq).allowBoardOverride, true);
@@ -158,5 +171,10 @@ test('patch removes 403 MCP_REVIEW_REQUIRED but preserves the 409 MCP_ACTIVE_EXE
   assert.ok(mod.OLD_ASSERT_MCP.includes('MCP_REVIEW_REQUIRED'));
   assert.ok(!mod.NEW_ASSERT_MCP.includes('MCP_REVIEW_REQUIRED'));
   assert.ok(!mod.NEW_ASSERT_MCP.includes('forbidden('));
-  assert.match(mod.NEW_ASSERT_MCP, /run\.status === "running"\) \{\s*throw conflict\([^)]*\{ code: "MCP_ACTIVE_EXECUTION" \}\)/);
+  assert.match(mod.NEW_ASSERT_MCP, /run\.status === "running"\)\) \{\s*throw conflict\([^)]*\{ code: "MCP_ACTIVE_EXECUTION" \}\)/);
+  // The running check throws BEFORE any queued/scheduled_retry run is cancelled.
+  const runningAt = mod.NEW_ASSERT_MCP.indexOf('run.status === "running"');
+  const throwAt = mod.NEW_ASSERT_MCP.indexOf('MCP_ACTIVE_EXECUTION');
+  const cancelAt = mod.NEW_ASSERT_MCP.indexOf('heartbeat.cancelRun');
+  assert.ok(runningAt > 0 && throwAt > runningAt && cancelAt > throwAt, 'running check must precede cancellation');
 });

@@ -31,12 +31,14 @@ export const OLD_ASSERT_MCP = `    async function assertMcpTaskParticipation(que
 
 export const NEW_ASSERT_MCP = `    async function assertMcpTaskParticipation(query, issue) { ${MARKER}
         const activeRuns = await query.select({ id: heartbeatRuns.id, status: heartbeatRuns.status }).from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, issue.companyId), inArray(heartbeatRuns.status, ["queued", "running", "scheduled_retry"]), sql \`(\${heartbeatRuns.id} = \${issue.checkoutRunId ?? null}::uuid or \${heartbeatRuns.id} = \${issue.executionRunId ?? null}::uuid or \${heartbeatRuns.nativeIssueId} = \${issue.id}::uuid or \${heartbeatRuns.contextSnapshot}->>'issueId' = \${issue.id})\`));
+        // Check for an actively running execution BEFORE cancelling anything, so a queued or
+        // scheduled_retry run is never cancelled when a running run is present (activeRuns has no order).
+        if (activeRuns.some((run) => run.status === "running")) {
+            throw conflict("An agent currently owns execution. Wait for it to finish, or manage execution in Paperclip.", { code: "MCP_ACTIVE_EXECUTION" });
+        }
         for (const run of activeRuns) {
             if (run.status === "queued" || run.status === "scheduled_retry") {
                 await heartbeat.cancelRun(run.id, "Cleared stale queued run for MCP task update");
-            }
-            else if (run.status === "running") {
-                throw conflict("An agent currently owns execution. Wait for it to finish, or manage execution in Paperclip.", { code: "MCP_ACTIVE_EXECUTION" });
             }
         }
     }`;

@@ -2657,3 +2657,69 @@ test('default PAPERCLIP_GUARD_ALLOW_AGENT_TASK_OPS allows any agent/MCP/automati
   assert.equal(stopped.status, 423);
   unlinkSync(stopFile);
 });
+
+
+test('antigravity: paperclip-automation is allowed on issue/task routes and /api/admin/force-release, still 403 on POST /api/agents/:id/resume', {
+  skip: vendorStaged ? false : 'vendor patient filter not staged',
+}, async (t) => {
+  const { createGuardProxyServer } = await import('./paperclip-guard-proxy.mjs');
+  const forwarded = [];
+  const issues = {
+    'issue-1': { id: 'issue-1', companyId: 'company', status: 'in_progress', title: 'Synthetic one', assigneeAgentId: 'agent-1' },
+    'issue-2': { id: 'issue-2', companyId: 'company', status: 'blocked', title: 'Synthetic two', assigneeAgentId: 'agent-2' },
+    'issue-3': { id: 'issue-3', companyId: 'company', status: 'todo', title: 'Unrelated synthetic', assigneeAgentId: 'agent-3' },
+  };
+  const before3 = JSON.stringify(issues['issue-3']);
+  const upstream = createServer(async (req, res) => {
+    const url = new URL(req.url, 'http://127.0.0.1');
+    const chunks = [];
+    for await (const c of req) chunks.push(c);
+    const body = chunks.length ? JSON.parse(Buffer.concat(chunks).toString('utf8')) : {};
+    if (req.method !== 'GET') forwarded.push([req.method, url.pathname, body]);
+    res.writeHead(200, { 'content-type': 'application/json' });
+    if (url.pathname === '/api/agents/me') return res.end(JSON.stringify({ id: 'agent-1', slug: 'grokbot', name: 'grokbot' }));
+    const m = url.pathname.match(/^\/api\/issues\/([^/]+)(\/.*)?$/);
+    if (m && issues[m[1]]) {
+      if (req.method === 'GET' && m[2] === '/comments') return res.end(JSON.stringify([]));
+      if (req.method === 'GET' && m[2] === '/activity') return res.end(JSON.stringify([]));
+      if (req.method === 'PATCH' && !m[2]) issues[m[1]] = { ...issues[m[1]], ...body };
+      return res.end(JSON.stringify(issues[m[1]]));
+    }
+    res.end(JSON.stringify({ ok: true }));
+  });
+  await new Promise((r) => upstream.listen(0, '127.0.0.1', r));
+  t.after(() => upstream.close());
+  const proxy = createGuardProxyServer({ upstreamPort: upstream.address().port, boardKey: 'board-key-fixture',
+    automationKey: 'auto-key-fixture-1234567890', estopFile: null });
+  await new Promise((r) => proxy.listen(0, '127.0.0.1', r));
+  t.after(() => proxy.close());
+  const base = 'http://127.0.0.1:' + proxy.address().port;
+  const agentHeaders = { authorization: 'Bearer pcp_agent_test_key', 'content-type': 'application/json' };
+  const autoHeaders = { authorization: 'Bearer auto-key-fixture-1234567890', 'content-type': 'application/json' };
+  const send = (method, path, body, headers) => fetch(base + path, { method, headers, body: body === undefined ? undefined : JSON.stringify(body) });
+
+  // Automation scope: issue/task routes and force-release are allowed.
+  assert.equal((await send('PATCH', '/api/issues/issue-2', { description: 'edited by automation' }, autoHeaders)).status, 200);
+  assert.equal((await send('POST', '/api/issues/issue-2/comments', { body: 'automation note' }, autoHeaders)).status, 200);
+  assert.equal((await send('POST', '/api/companies/company/issues', { title: 'created by automation' }, autoHeaders)).status, 200);
+  assert.equal((await send('POST', '/api/admin/force-release', { issueId: 'issue-2' }, autoHeaders)).status, 200);
+  // Non-issue admin/agent routes stay outside the allow-list, and DELETE stays refused.
+  const resume = await send('POST', '/api/agents/agent-2/resume', {}, autoHeaders);
+  assert.equal(resume.status, 403);
+  assert.equal((await resume.json()).error, 'forbidden_automation_scope');
+  assert.equal((await send('DELETE', '/api/issues/issue-2', undefined, autoHeaders)).status, 403);
+  assert.ok(!forwarded.some(([, p]) => p === '/api/agents/agent-2/resume'));
+
+  // Normal agent edit.
+  assert.equal((await send('PATCH', '/api/issues/issue-1', { description: 'normal edit' }, agentHeaders)).status, 200);
+  assert.equal(issues['issue-1'].description, 'normal edit');
+  // Completed-task closure.
+  assert.equal((await send('PATCH', '/api/issues/issue-1', { status: 'done' }, agentHeaders)).status, 200);
+  assert.equal(issues['issue-1'].status, 'done');
+  // Authorised handover of an idle/blocked task to another agent.
+  assert.equal((await send('PATCH', '/api/issues/issue-2', { assigneeAgentId: 'agent-9' }, agentHeaders)).status, 200);
+  assert.equal(issues['issue-2'].assigneeAgentId, 'agent-9');
+  // The unrelated task is untouched.
+  assert.equal(JSON.stringify(issues['issue-3']), before3);
+  assert.ok(!forwarded.some(([, p]) => p.includes('issue-3')));
+});
