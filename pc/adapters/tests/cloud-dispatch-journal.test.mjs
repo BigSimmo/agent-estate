@@ -622,3 +622,68 @@ test("waiting_for_approval monitor delay is capped at 120 seconds", { skip: proc
     if (prevAgent === undefined) delete process.env.PAPERCLIP_AGENT_ID; else process.env.PAPERCLIP_AGENT_ID = prevAgent;
   }
 });
+
+test("atomic journal locking prevents an older settlement or stale release from removing a newer reservation", async t => {
+  const f = await fixture(t);
+  const { cloudDispatchJournal } = await import("../cloud-dispatch-journal.mjs");
+  const prevHome = process.env.HOME;
+  const prevProfile = process.env.USERPROFILE;
+  process.env.HOME = f.home;
+  process.env.USERPROFILE = f.home;
+  try {
+    const issue = { id: "issue-conc-1", companyId: "company-conc-1", statusVersion: 1 };
+    const j = cloudDispatchJournal(issue, false);
+    const oldRun = "run_11111111111111111111111111111111";
+    const newRun = "run_22222222222222222222222222222222";
+
+    // 1. Create reservation #1, persist oldRun, then settle it cleanly.
+    const releaseOld = j.reserve("dispatch-cloud.mjs", "plan-old");
+    assert.equal(typeof releaseOld, "function");
+    assert.equal(j.recordAccepted(oldRun, "plan-old"), true);
+    assert.equal(j.releaseAccepted(oldRun), true);
+    assert.equal(j.occupied(), false);
+
+    // 2. Create reservation #2 with newRun.
+    const releaseNew = j.reserve("dispatch-cloud.mjs", "plan-new");
+    assert.equal(typeof releaseNew, "function");
+    assert.equal(j.recordAccepted(newRun, "plan-new"), true);
+
+    // 3. Stale settlement for oldRun and stale releaseOld() callback must BOTH fail and keep newRun intact.
+    assert.equal(j.releaseAccepted(oldRun), false);
+    assert.equal(releaseOld(), false);
+    assert.equal(j.recordAccepted(oldRun, "plan-old"), false);
+    assert.equal(j.occupied(), true);
+    assert.equal(j.read()?.runId, newRun);
+
+    // 4. Concurrent child process racing to release oldRun while another child holds/validates newRun never removes newRun.
+    const helper = `
+      import { cloudDispatchJournal } from ${JSON.stringify(new URL("../cloud-dispatch-journal.mjs", import.meta.url).href)};
+      const j = cloudDispatchJournal({ id: "issue-conc-1", companyId: "company-conc-1", statusVersion: 1 }, false);
+      const ok = j.releaseAccepted(${JSON.stringify(oldRun)});
+      process.stdout.write(JSON.stringify({ ok }));
+    `;
+    const workers = Array.from({ length: 4 }, () => new Promise((resolve, reject) => {
+      const child = spawn(process.execPath, ["--input-type=module", "-e", helper], {
+        env: { ...process.env, HOME: f.home, USERPROFILE: f.home },
+      });
+      let out = "";
+      child.stdout.on("data", c => { out += c; });
+      child.on("error", reject);
+      child.on("close", code => resolve({ code, out }));
+    }));
+    const results = await Promise.all(workers);
+    for (const r of results) {
+      assert.equal(r.code, 0);
+      assert.equal(JSON.parse(r.out).ok, false);
+    }
+    assert.equal(j.occupied(), true);
+    assert.equal(j.read()?.runId, newRun);
+
+    // 5. Only matching newRun settlement removes reservation #2.
+    assert.equal(j.releaseAccepted(newRun), true);
+    assert.equal(j.occupied(), false);
+  } finally {
+    if (prevHome === undefined) delete process.env.HOME; else process.env.HOME = prevHome;
+    if (prevProfile === undefined) delete process.env.USERPROFILE; else process.env.USERPROFILE = prevProfile;
+  }
+});
