@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { closeSync, fsyncSync, lstatSync, mkdirSync, openSync, readFileSync, renameSync, rmdirSync, unlinkSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
@@ -59,7 +59,8 @@ export function cloudDispatchJournal(issue, reviewWake) {
       const runId = typeof parsed.runId === "string" && VALID_RUN_ID_RE.test(parsed.runId) ? parsed.runId : null;
       const planId = typeof parsed.planId === "string" && VALID_PLAN_ID_RE.test(parsed.planId) ? parsed.planId : null;
       const issueVersion = Number.isSafeInteger(parsed.issueVersion) ? parsed.issueVersion : null;
-      return { ...parsed, runId, planId, issueVersion };
+      const reservationId = typeof parsed.reservationId === "string" && parsed.reservationId.length > 0 ? parsed.reservationId : null;
+      return { ...parsed, runId, planId, issueVersion, reservationId };
     } catch {
       return null;
     }
@@ -78,15 +79,18 @@ export function cloudDispatchJournal(issue, reviewWake) {
     },
     reserve(transport, planId) {
       const planHash = createHash("sha256").update(planId).digest("hex");
-      const reservedAt = new Date().toISOString();
+      const reservationId = randomUUID();
+      let reservedAt = null;
       const acquired = withLock(() => {
         let fd;
         try { fd = openSync(file, "wx", 0o600); }
         catch (error) { if (error.code === "EEXIST") return false; throw error; }
+        reservedAt = new Date().toISOString();
         try {
           // No prompt, credentials, output, receipt body, or raw override values.
           writeFileSync(fd, JSON.stringify({ role, transport,
             planHash,
+            reservationId,
             issueVersion: Number.isSafeInteger(issue.statusVersion) ? issue.statusVersion : null,
             reservedAt,
           }) + "\n");
@@ -99,11 +103,11 @@ export function cloudDispatchJournal(issue, reviewWake) {
       });
       if (!acquired.locked || !acquired.value) return null;
       // Only the process that created the reservation may release it; revalidate exact ownership inside the lock
-      // so an older settlement can never unlink a newer reservation.
+      // so an older settlement can never unlink a newer reservation (even within the same millisecond).
       const release = () => {
         const res = withLock(() => {
           const current = readRecord();
-          if (!current || current.planHash !== planHash || current.reservedAt !== reservedAt) return false;
+          if (!current || current.reservationId !== reservationId || current.planHash !== planHash || current.reservedAt !== reservedAt) return false;
           try { unlinkSync(file); } catch (error) { if (error.code === "ENOENT") return false; throw error; }
           syncDirectory(dir);
           return true;
@@ -112,31 +116,34 @@ export function cloudDispatchJournal(issue, reviewWake) {
       };
       release.planHash = planHash;
       release.reservedAt = reservedAt;
+      release.reservationId = reservationId;
       return release;
     },
     // Persist the accepted Hermes Cloud run_id atomically under the per-target lock so concurrent reconciliation
     // cannot overwrite or clobber a newer reservation. Never stores prompt text, credentials, or reply content.
-    recordAccepted(runId, planId = null, expectedPlanHash = null, expectedReservedAt = null) {
+    recordAccepted(runId, planId = null, expectedPlanHash = null, expectedReservedAt = null, expectedReservationId = null) {
       if (typeof runId !== "string" || !VALID_RUN_ID_RE.test(runId)) return false;
       const cleanPlanId = typeof planId === "string" && VALID_PLAN_ID_RE.test(planId) ? planId : null;
       const res = withLock(() => {
         const current = readRecord();
         if (!current) return false;
-        if (expectedPlanHash && current.planHash !== expectedPlanHash) return false;
-        if (expectedReservedAt && current.reservedAt !== expectedReservedAt) return false;
+        if (expectedPlanHash !== null && expectedPlanHash !== undefined && current.planHash !== expectedPlanHash) return false;
+        if (expectedReservedAt !== null && expectedReservedAt !== undefined && current.reservedAt !== expectedReservedAt) return false;
+        if (expectedReservationId !== null && expectedReservationId !== undefined && current.reservationId !== expectedReservationId) return false;
         if (current.runId && current.runId !== runId) return false;
         if (current.runId === runId && current.planId === cleanPlanId) return true;
         const next = {
           role: current.role,
           transport: current.transport,
           planHash: current.planHash,
+          ...(current.reservationId ? { reservationId: current.reservationId } : {}),
           issueVersion: current.issueVersion,
           reservedAt: current.reservedAt,
           runId,
           ...(cleanPlanId ? { planId: cleanPlanId } : {}),
           acceptedAt: new Date().toISOString(),
         };
-        const tmp = join(dir, `.${key}.${process.pid}.${Date.now()}.tmp`);
+        const tmp = join(dir, `.${key}.${process.pid}.${Date.now()}.${randomUUID().slice(0, 8)}.tmp`);
         let fd;
         try {
           fd = openSync(tmp, "wx", 0o600);

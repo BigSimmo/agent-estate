@@ -1138,6 +1138,7 @@ export async function runHermesCloud() {
     await reserve("api", planId);
     const expectedPlanHash = releaseReservation?.planHash ?? null;
     const expectedReservedAt = releaseReservation?.reservedAt ?? null;
+    const expectedReservationId = releaseReservation?.reservationId ?? null;
     const taskDir = mkdtempSync(join(tmpdir(), "paperclip-cloud-"));
     try {
       const taskFile = join(taskDir, "prompt.txt");
@@ -1146,12 +1147,12 @@ export async function runHermesCloud() {
       const budget = cloudWaitBudget(startedAt + wrapperTimeoutMs - Date.now());
       let recordedRunId = null;
       const syncReceiptToJournal = () => {
-        if (!journal || !expectedPlanHash || !existsSync(receiptFile)) return;
+        if (!journal || !expectedPlanHash || !expectedReservationId || !existsSync(receiptFile)) return;
         try {
           const early = JSON.parse(readFileSync(receiptFile, "utf8"));
           const earlyRunId = recheckableCloudRunId(early);
           if (earlyRunId && earlyRunId !== recordedRunId &&
-              journal.recordAccepted(earlyRunId, planId, expectedPlanHash, expectedReservedAt)) {
+              journal.recordAccepted(earlyRunId, planId, expectedPlanHash, expectedReservedAt, expectedReservationId)) {
             recordedRunId = earlyRunId;
           }
         } catch { /* partial write; retried on next tick or after exit */ }
@@ -1178,9 +1179,11 @@ export async function runHermesCloud() {
           receipt = null;
         }
       }
-      if (journal && expectedPlanHash && !successfulReceipt(receipt)) {
+      if (journal && expectedPlanHash && expectedReservationId && !successfulReceipt(receipt)) {
         const acceptedEarly = recheckableCloudRunId(receipt);
-        if (acceptedEarly) journal.recordAccepted(acceptedEarly, planId, expectedPlanHash, expectedReservedAt);
+        if (acceptedEarly) {
+          journal.recordAccepted(acceptedEarly, planId, expectedPlanHash, expectedReservedAt, expectedReservationId);
+        }
       }
     } finally {
       rmSync(taskDir, { recursive: true, force: true });

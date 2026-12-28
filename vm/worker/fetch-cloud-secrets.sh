@@ -21,6 +21,7 @@ NOTIFY_API="${CLOUD_SECRETS_NOTIFY_API:-https://api.telegram.org}"
 [ -r "$MAP" ] || { echo "fetch-cloud-secrets: missing $MAP" >&2; exit 1; }
 [ -r "$OP_TOKEN_FILE" ] || { echo "fetch-cloud-secrets: missing 1Password service account token file" >&2; exit 1; }
 command -v op >/dev/null || { echo "fetch-cloud-secrets: op CLI not installed" >&2; exit 1; }
+command -v sha256sum >/dev/null || { echo "fetch-cloud-secrets: sha256sum not installed" >&2; exit 1; }
 
 install -d -m 0750 -o root -g "$GROUP" "$DEST"
 OP_SERVICE_ACCOUNT_TOKEN="$(cat "$OP_TOKEN_FILE")"
@@ -40,6 +41,14 @@ alert_cache_reuse() {
   printf 'url = "%s/bot%s/sendMessage"\n' "$NOTIFY_API" "$token" |
     curl --config - --ipv4 --silent --fail --max-time 10 --output /dev/null \
       --data-urlencode "chat_id=$chat" --data-urlencode "text=$text" || true
+}
+
+# Non-secret SHA-256 fingerprint of the op:// reference string (never hashes or stores the secret value).
+ref_fingerprint() {
+  local digest _
+  read -r digest _ < <(printf '%s' "$1" | sha256sum)
+  [[ "$digest" =~ ^[0-9a-f]{64}$ ]] || return 1
+  printf '%s' "$digest"
 }
 
 # Returns a transient error class only when stderr/rc explicitly indicate a temporary rate-limit or network outage.
@@ -66,8 +75,9 @@ classify_transient_op_error() {
 }
 
 cache_is_reusable() {
-  local path="$1" mode mtime now age
+  local path="$1" meta="$2" expected_fp="$3" mode mtime now age meta_mode meta_uid stored_fp
   [ "$MAX_CACHE_AGE_SEC" -gt 0 ] || return 1
+  [[ "$expected_fp" =~ ^[0-9a-f]{64}$ ]] || return 1
   [ -f "$path" ] && [ ! -L "$path" ] && [ -s "$path" ] || return 1
   mode="$(stat -c '%a' -- "$path" 2>/dev/null || true)"
   [ "$mode" = "400" ] || return 1
@@ -76,6 +86,14 @@ cache_is_reusable() {
   now="$(date +%s)"
   age=$((now - mtime))
   [ "$age" -ge 0 ] && [ "$age" -le "$MAX_CACHE_AGE_SEC" ] || return 1
+  [ -f "$meta" ] && [ ! -L "$meta" ] && [ -r "$meta" ] && [ -s "$meta" ] || return 1
+  meta_mode="$(stat -c '%a' -- "$meta" 2>/dev/null || true)"
+  [ "$meta_mode" = "600" ] || [ "$meta_mode" = "400" ] || return 1
+  meta_uid="$(stat -c '%u' -- "$meta" 2>/dev/null || true)"
+  [ "$meta_uid" = "$(id -u)" ] || return 1
+  stored_fp="$(tr -d '\r' < "$meta" 2>/dev/null || true)"
+  [[ "$stored_fp" =~ ^[0-9a-f]{64}$ ]] || return 1
+  [ "$stored_fp" = "$expected_fp" ] || return 1
   CACHE_AGE="$age"
   return 0
 }
@@ -87,29 +105,37 @@ while read -r name ref _ || [ -n "${name:-}" ]; do
   case "${name:-}" in ''|'#'*) continue ;; esac
   case "$name" in */*|..*) echo "fetch-cloud-secrets: bad file name in map" >&2; exit 1 ;; esac
   case "${ref:-}" in op://*) ;; *) echo "fetch-cloud-secrets: $name: reference must start with op://" >&2; exit 1 ;; esac
+  fp="$(ref_fingerprint "$ref")"
   tmp="$DEST/.$name.tmp"
+  meta="$DEST/.$name.ref.sha256"
+  meta_tmp="$DEST/.$name.ref.sha256.tmp"
   errf="$DEST/.$name.err"
-  rm -f "$tmp" "$errf"
+  rm -f "$tmp" "$meta_tmp" "$errf"
   op_rc=0
   timeout "$OP_TIMEOUT_SEC" op read --no-newline "$ref" > "$tmp" 2> "$errf" || op_rc=$?
   if [ "$op_rc" -eq 0 ] && [ -s "$tmp" ]; then
     rm -f "$errf"
+    printf '%s\n' "$fp" > "$meta_tmp"
+    chmod 0600 "$meta_tmp"
     chown "$OWNER:$GROUP" "$tmp"; chmod 0400 "$tmp"
+    # Remove any prior reference fingerprint before swapping the secret so an interruption fails closed.
+    rm -f "$meta"
     mv -f "$tmp" "$DEST/$name"
+    mv -f "$meta_tmp" "$meta"
     n=$((n+1))
     continue
   fi
-  rm -f "$tmp"
+  rm -f "$tmp" "$meta_tmp"
   cls=""
   if [ "$op_rc" -ne 0 ] && cls="$(classify_transient_op_error "$op_rc" "$errf")"; then
     rm -f "$errf"
     CACHE_AGE=0
-    if cache_is_reusable "$DEST/$name"; then
+    if cache_is_reusable "$DEST/$name" "$meta" "$fp"; then
       echo "fetch-cloud-secrets: WARNING: reusing cached $name (age=${CACHE_AGE}s/${MAX_CACHE_AGE_SEC}s) after $cls" >&2
       reused+=("$name($cls,${CACHE_AGE}s)")
       continue
     fi
-    echo "fetch-cloud-secrets: could not read $name ($cls; cached secret missing, invalid, or expired)" >&2
+    echo "fetch-cloud-secrets: could not read $name ($cls; cached secret missing, invalid, expired, or reference changed)" >&2
     exit 1
   fi
   rm -f "$errf"

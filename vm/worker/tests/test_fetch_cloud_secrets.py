@@ -1,6 +1,7 @@
 """Exercise fetch-cloud-secrets.sh with a stub op CLI and fake Telegram server. No network."""
 
 from http.server import BaseHTTPRequestHandler, HTTPServer
+import hashlib
 import os
 from pathlib import Path
 import subprocess
@@ -90,7 +91,16 @@ class FetchCloudSecretsTests(unittest.TestCase):
             timeout=15,
         )
 
-    def write_cached(self, name="alpha.key", value="cached-secret", mode=0o400, age_sec=60):
+    def write_cached(
+        self,
+        name="alpha.key",
+        value="cached-secret",
+        mode=0o400,
+        age_sec=60,
+        ref="op://vault/item/field",
+        write_meta=True,
+        meta_mode=0o600,
+    ):
         path = self.dest / name
         if path.exists() or path.is_symlink():
             path.unlink()
@@ -98,6 +108,13 @@ class FetchCloudSecretsTests(unittest.TestCase):
         path.chmod(mode)
         ts = time.time() - age_sec
         os.utime(path, (ts, ts))
+        meta = self.dest / f".{name}.ref.sha256"
+        if meta.exists() or meta.is_symlink():
+            meta.unlink()
+        if write_meta:
+            digest = hashlib.sha256(ref.encode("utf-8")).hexdigest()
+            meta.write_text(f"{digest}\n")
+            meta.chmod(meta_mode)
         return path, path.stat().st_mtime
 
     def test_reads_final_line_without_trailing_newline(self):
@@ -106,6 +123,13 @@ class FetchCloudSecretsTests(unittest.TestCase):
         self.assertEqual(res.returncode, 0, res.stderr)
         self.assertEqual((self.dest / "alpha.key").read_text(), "fresh-val")
         self.assertEqual((self.dest / "alpha.key").stat().st_mode & 0o777, 0o400)
+        meta = self.dest / ".alpha.key.ref.sha256"
+        self.assertTrue(meta.is_file() and not meta.is_symlink())
+        self.assertEqual(meta.stat().st_mode & 0o777, 0o600)
+        expected_fp = hashlib.sha256(b"op://vault/item/field").hexdigest()
+        self.assertEqual(meta.read_text().strip(), expected_fp)
+        self.assertNotIn("fresh-val", meta.read_text())
+        self.assertNotIn("op://", meta.read_text())
         self.assertIn("wrote 1 secret file(s)", res.stdout)
 
     def test_refuses_cache_reuse_on_auth_not_found_and_unknown_errors(self):
@@ -190,6 +214,57 @@ class FetchCloudSecretsTests(unittest.TestCase):
         cached.symlink_to(target)
         res = self.run_fetch(OP_EXIT="1", OP_STDERR="HTTP 429 rate limit")
         self.assertNotEqual(res.returncode, 0)
+
+    def test_refuses_cache_reuse_after_map_ref_rotation_or_fingerprint_tampering(self):
+        # 1. Populate cache cleanly via real fetch for old ref; same ref reuses cache on transient 429.
+        self.map_file.write_text("alpha.key op://vault/item/old-field\n")
+        ok = self.run_fetch(OP_STDOUT="old-credential")
+        self.assertEqual(ok.returncode, 0, ok.stderr)
+        same_ref = self.run_fetch(OP_EXIT="1", OP_STDERR="HTTP 429 Too Many Requests: rate limit")
+        self.assertEqual(same_ref.returncode, 0, same_ref.stderr)
+        self.assertEqual((self.dest / "alpha.key").read_text(), "old-credential")
+
+        # 2. Rotate map entry to a new 1Password ref; transient failures MUST refuse stale credential.
+        self.alerts.clear()
+        self.map_file.write_text("alpha.key op://vault/item/new-field\n")
+        for label, rc, stderr in [
+            ("429", "1", "HTTP 429 Too Many Requests: rate limit"),
+            ("network", "1", "dial tcp: connection reset by peer"),
+            ("timeout", "124", ""),
+        ]:
+            with self.subTest(rotation_error=label):
+                res = self.run_fetch(OP_EXIT=rc, OP_STDERR=stderr)
+                self.assertNotEqual(res.returncode, 0)
+                self.assertIn("reference changed", res.stderr)
+                self.assertEqual(len(self.alerts), 0)
+
+        # 3. Missing fingerprint file refuses reuse even when secret file is fresh & 0400.
+        self.map_file.write_text("alpha.key op://vault/item/new-field\n")
+        self.write_cached(ref="op://vault/item/new-field", write_meta=False)
+        res_missing = self.run_fetch(OP_EXIT="1", OP_STDERR="HTTP 429 rate limit")
+        self.assertNotEqual(res_missing.returncode, 0)
+
+        # 4. Tampered fingerprint content refuses reuse.
+        self.write_cached(ref="op://vault/item/new-field")
+        meta = self.dest / ".alpha.key.ref.sha256"
+        meta.write_text("0" * 64 + "\n")
+        meta.chmod(0o600)
+        res_tampered = self.run_fetch(OP_EXIT="1", OP_STDERR="HTTP 429 rate limit")
+        self.assertNotEqual(res_tampered.returncode, 0)
+
+        # 5. Unsafe permissions on fingerprint file refuse reuse.
+        self.write_cached(ref="op://vault/item/new-field", meta_mode=0o644)
+        res_bad_mode = self.run_fetch(OP_EXIT="1", OP_STDERR="HTTP 429 rate limit")
+        self.assertNotEqual(res_bad_mode.returncode, 0)
+
+        # 6. Symlinked fingerprint file pointing to a valid hash refuses reuse.
+        self.write_cached(ref="op://vault/item/new-field", write_meta=False)
+        fp_target = self.root / "real.sha256"
+        fp_target.write_text(hashlib.sha256(b"op://vault/item/new-field").hexdigest() + "\n")
+        fp_target.chmod(0o600)
+        meta.symlink_to(fp_target)
+        res_symlink = self.run_fetch(OP_EXIT="1", OP_STDERR="HTTP 429 rate limit")
+        self.assertNotEqual(res_symlink.returncode, 0)
 
     def test_refuses_empty_secret_without_reusing_cache(self):
         self.map_file.write_text("alpha.key op://vault/item/field\n")

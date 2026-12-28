@@ -150,11 +150,12 @@ for (const kind of ["submit", "fallback"]) {
     assert.deepEqual(others, []);
     assert.match(reservation, /^[0-9a-f]{64}\.json$/);
     const metadata = JSON.parse(readFileSync(join(f.journal, reservation), "utf8"));
-    assert.deepEqual(Object.keys(metadata).sort(), ["issueVersion", "planHash", "reservedAt", "role", "transport"]);
+    assert.deepEqual(Object.keys(metadata).sort(), ["issueVersion", "planHash", "reservationId", "reservedAt", "role", "transport"]);
     assert.equal(metadata.role, "execution");
     assert.equal(metadata.transport, kind === "submit" ? "api" : "inbox");
     assert.equal(metadata.issueVersion, 9);
     assert.match(metadata.planHash, /^[0-9a-f]{64}$/);
+    assert.match(metadata.reservationId, /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i);
     const overlap = await f.start().result;
     assert.equal(overlap.code, 1);
     assert.match(overlap.stderr, /parked/);
@@ -642,26 +643,29 @@ test("atomic journal locking prevents an older settlement or stale release from 
     assert.equal(typeof releaseOld, "function");
     assert.match(releaseOld.planHash, /^[0-9a-f]{64}$/);
     assert.equal(typeof releaseOld.reservedAt, "string");
-    assert.equal(j.recordAccepted(oldRun, "plan-old", releaseOld.planHash, releaseOld.reservedAt), true);
+    assert.match(releaseOld.reservationId, /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i);
+    assert.equal(j.recordAccepted(oldRun, "plan-old", releaseOld.planHash, releaseOld.reservedAt, releaseOld.reservationId), true);
+    assert.equal(j.read()?.reservationId, releaseOld.reservationId);
     assert.equal(j.releaseAccepted(oldRun), true);
     assert.equal(j.occupied(), false);
 
     // 2. Create reservation #2 WITHOUT recording newRun yet; stale dispatcher must not attach oldRun to it.
     const releaseNew = j.reserve("dispatch-cloud.mjs", "plan-new");
     assert.equal(typeof releaseNew, "function");
+    assert.notEqual(releaseNew.reservationId, releaseOld.reservationId);
     assert.equal(j.read()?.runId, null);
-    assert.equal(j.recordAccepted(oldRun, "plan-old", releaseOld.planHash, releaseOld.reservedAt), false);
+    assert.equal(j.recordAccepted(oldRun, "plan-old", releaseOld.planHash, releaseOld.reservedAt, releaseOld.reservationId), false);
     assert.equal(j.read()?.runId, null);
 
     // 3. Record newRun under reservation #2's own ownership; verify journal file lives under shared temp home.
-    assert.equal(j.recordAccepted(newRun, "plan-new", releaseNew.planHash, releaseNew.reservedAt), true);
+    assert.equal(j.recordAccepted(newRun, "plan-new", releaseNew.planHash, releaseNew.reservedAt, releaseNew.reservationId), true);
     const journalFiles = readdirSync(join(home, ".paperclip", "cloud-dispatch-journal")).filter(n => n.endsWith(".json"));
     assert.equal(journalFiles.length, 1);
 
     // 4. Stale settlement for oldRun and stale releaseOld() callback must BOTH fail and keep newRun intact.
     assert.equal(j.releaseAccepted(oldRun), false);
     assert.equal(releaseOld(), false);
-    assert.equal(j.recordAccepted(oldRun, "plan-old", releaseOld.planHash, releaseOld.reservedAt), false);
+    assert.equal(j.recordAccepted(oldRun, "plan-old", releaseOld.planHash, releaseOld.reservedAt, releaseOld.reservationId), false);
     assert.equal(j.occupied(), true);
     assert.equal(j.read()?.runId, newRun);
 
@@ -671,7 +675,7 @@ test("atomic journal locking prevents an older settlement or stale release from 
       const j = cloudDispatchJournal({ id: "issue-conc-1", companyId: "company-conc-1", statusVersion: 1 }, false);
       const sawRunId = j.read()?.runId ?? null;
       const releaseOk = j.releaseAccepted(${JSON.stringify(oldRun)});
-      const recordOk = j.recordAccepted(${JSON.stringify(oldRun)}, "plan-old", ${JSON.stringify(releaseOld.planHash)}, ${JSON.stringify(releaseOld.reservedAt)});
+      const recordOk = j.recordAccepted(${JSON.stringify(oldRun)}, "plan-old", ${JSON.stringify(releaseOld.planHash)}, ${JSON.stringify(releaseOld.reservedAt)}, ${JSON.stringify(releaseOld.reservationId)});
       process.stdout.write(JSON.stringify({ sawRunId, releaseOk, recordOk }));
     `;
     const workers = Array.from({ length: 4 }, () => new Promise((resolve, reject) => {
@@ -692,6 +696,115 @@ test("atomic journal locking prevents an older settlement or stale release from 
     assert.equal(j.read()?.runId, newRun);
 
     // 6. Only matching newRun settlement removes reservation #2.
+    assert.equal(j.releaseAccepted(newRun), true);
+    assert.equal(j.occupied(), false);
+  } finally {
+    if (prevHome === undefined) delete process.env.HOME; else process.env.HOME = prevHome;
+    if (prevProfile === undefined) delete process.env.USERPROFILE; else process.env.USERPROFILE = prevProfile;
+  }
+});
+
+test("same-millisecond lock contention and identical reservedAt cannot hijack recordAccepted or unlink a newer reservation", async t => {
+  const home = mkdtempSync(join(tmpdir(), "cloud-journal-samems-"));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const { Worker } = await import("node:worker_threads");
+  const { cloudDispatchJournal } = await import("../cloud-dispatch-journal.mjs");
+  const prevHome = process.env.HOME;
+  const prevProfile = process.env.USERPROFILE;
+  process.env.HOME = home;
+  process.env.USERPROFILE = home;
+  try {
+    const issue = { id: "issue-samems-1", companyId: "company-samems-1", statusVersion: 1 };
+    const j = cloudDispatchJournal(issue, false);
+    const oldRun = "run_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const newRun = "run_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+    // Part A: deterministic identical-millisecond collision (same planId, identical reservedAt timestamp).
+    const fixedIso = "2026-12-28T15:00:00.000Z";
+    const origToIso = Date.prototype.toISOString;
+    Date.prototype.toISOString = function () { return fixedIso; };
+    let relA;
+    let relB;
+    try {
+      relA = j.reserve("dispatch-cloud.mjs", "plan-SAME");
+      assert.equal(typeof relA, "function");
+      assert.equal(relA.reservedAt, fixedIso);
+      assert.equal(relA(), true);
+      assert.equal(j.occupied(), false);
+
+      relB = j.reserve("dispatch-cloud.mjs", "plan-SAME");
+      assert.equal(typeof relB, "function");
+      assert.equal(relB.planHash, relA.planHash);
+      assert.equal(relB.reservedAt, relA.reservedAt);
+      assert.notEqual(relB.reservationId, relA.reservationId);
+    } finally {
+      Date.prototype.toISOString = origToIso;
+    }
+
+    // Stale Dispatcher A must NOT hijack B's runId:null reservation or unlink it via relA().
+    assert.equal(j.recordAccepted(oldRun, "plan-SAME", relA.planHash, relA.reservedAt, relA.reservationId), false);
+    assert.equal(j.read()?.runId, null);
+    assert.equal(relA(), false);
+    assert.equal(j.occupied(), true);
+
+    // After Dispatcher B records newRun, stale relA() and stale recordAccepted() must STILL fail; B's relB() succeeds.
+    assert.equal(j.recordAccepted(newRun, "plan-SAME", relB.planHash, relB.reservedAt, relB.reservationId), true);
+    assert.equal(relA(), false);
+    assert.equal(j.recordAccepted(oldRun, "plan-SAME", relA.planHash, relA.reservedAt, relA.reservationId), false);
+    assert.equal(j.occupied(), true);
+    assert.equal(j.read()?.runId, newRun);
+    assert.equal(relB(), true);
+    assert.equal(j.occupied(), false);
+
+    // Part B: real concurrent Worker thread lock-contention race with same planId.
+    const journalUrl = new URL("../cloud-dispatch-journal.mjs", import.meta.url).href;
+    const sab = new SharedArrayBuffer(16);
+    const sync = new Int32Array(sab);
+    const workerCode = `
+      import { parentPort, workerData } from "node:worker_threads";
+      import { cloudDispatchJournal } from ${JSON.stringify(journalUrl)};
+      const sync = new Int32Array(workerData.sab);
+      const j = cloudDispatchJournal(workerData.issue, false);
+      Atomics.store(sync, 0, 1);
+      Atomics.notify(sync, 0, 1);
+      Atomics.wait(sync, 1, 0);
+      let rel = null;
+      const deadline = Date.now() + 2000;
+      while (!rel && Date.now() < deadline) {
+        rel = j.reserve("dispatch-cloud.mjs", "plan-SAME");
+      }
+      const okRec = rel ? j.recordAccepted(workerData.newRun, "plan-SAME", rel.planHash, rel.reservedAt, rel.reservationId) : false;
+      parentPort.postMessage({
+        acquired: Boolean(rel),
+        reservationId: rel?.reservationId ?? null,
+        reservedAt: rel?.reservedAt ?? null,
+        okRec,
+      });
+    `;
+    const worker = new Worker(workerCode, {
+      eval: true,
+      workerData: { sab, issue, newRun },
+      env: { ...process.env, HOME: home, USERPROFILE: home },
+    });
+    const workerDone = new Promise((resolve, reject) => {
+      worker.once("message", resolve);
+      worker.once("error", reject);
+    });
+    Atomics.wait(sync, 0, 0);
+    const relMain = j.reserve("dispatch-cloud.mjs", "plan-SAME");
+    assert.equal(typeof relMain, "function");
+    Atomics.store(sync, 1, 1);
+    Atomics.notify(sync, 1, 1);
+    assert.equal(relMain(), true);
+    const bInfo = await workerDone;
+    await worker.terminate();
+    assert.equal(bInfo.acquired, true);
+    assert.equal(bInfo.okRec, true);
+    assert.notEqual(bInfo.reservationId, relMain.reservationId);
+    assert.equal(j.recordAccepted(oldRun, "plan-SAME", relMain.planHash, relMain.reservedAt, relMain.reservationId), false);
+    assert.equal(relMain(), false);
+    assert.equal(j.occupied(), true);
+    assert.equal(j.read()?.runId, newRun);
     assert.equal(j.releaseAccepted(newRun), true);
     assert.equal(j.occupied(), false);
   } finally {
