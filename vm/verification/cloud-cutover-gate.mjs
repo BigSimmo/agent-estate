@@ -484,7 +484,7 @@ export function proofLines(report) {
 async function main() {
   let flags;
   try { flags = parseArgs(process.argv.slice(2), process.env); }
-  catch (e) { console.error(`input error: ${e.message}`); process.exit(2); }
+  catch (e) { console.error(`input error: ${e.message}`); process.exitCode = 2; return; }
   const redact = makeRedactor([flags.apiKey, flags.workerToken, flags.pcCheckinToken]);
   if (flags.dryRun) {
     console.log(JSON.stringify({ dryRun: true, apiUrl: flags.apiUrl, companyId: flags.companyId, seats: flags.seats,
@@ -498,22 +498,28 @@ async function main() {
   // Fail fast on an unwritable --out, rather than after a 4-hour pass (which would look like a failure).
   if (flags.out) {
     try { writeFileSync(flags.out, ""); }
-    catch (e) { console.error(`cannot write --out: ${redact(e.message)}`); process.exit(2); }
+    catch (e) { console.error(`cannot write --out: ${redact(e.message)}`); process.exitCode = 2; return; }
   }
   // A stop signal (e.g. the wrapper's systemctl stop) must not leave the gate looking like a pass.
   let partial = null;
-  for (const sig of ["SIGTERM", "SIGINT"]) process.once(sig, () => {
-    console.error(`gate stopped by ${sig}`);
-    if (flags.out && partial) {
-      const probes = partial.seats.filter((e) => e.issueId && e.status !== "done").map((e) => e.issueId);
-      const out = { ...partial, pass: false, abortReason: `stopped by ${sig}`, liveProbeIssues: probes };
-      try { writeFileSync(flags.out, redact(JSON.stringify(out, null, 2)) + "\n"); } catch { /* best effort */ }
-    }
-    process.exit(1);
-  });
+  const signalHandlers = [];
+  for (const sig of ["SIGTERM", "SIGINT"]) {
+    const onSignal = () => {
+      console.error(`gate stopped by ${sig}`);
+      if (flags.out && partial) {
+        const probes = partial.seats.filter((e) => e.issueId && e.status !== "done").map((e) => e.issueId);
+        const out = { ...partial, pass: false, abortReason: `stopped by ${sig}`, liveProbeIssues: probes };
+        try { writeFileSync(flags.out, redact(JSON.stringify(out, null, 2)) + "\n"); } catch { /* best effort */ }
+      }
+      process.exit(1);
+    };
+    signalHandlers.push([sig, onSignal]);
+    process.once(sig, onSignal);
+  }
   let report;
   try { report = await runGate(flags, { onReport: (r) => { partial = r; } }); }
   catch (e) { report = { gate: "cloud_cutover_gate", pass: false, seats: [], error: redact(e.message) }; }
+  finally { for (const [sig, fn] of signalHandlers) process.off(sig, fn); }
   const out = redact(JSON.stringify(report, null, 2));
   console.log(out);
   for (const l of proofLines(report)) console.log(redact(l));
@@ -521,7 +527,7 @@ async function main() {
     try { writeFileSync(flags.out, out + "\n"); }
     catch (e) { console.error(`could not write --out (verdict unchanged): ${redact(e.message)}`); }
   }
-  process.exit(report.pass ? 0 : 1);
+  process.exitCode = report.pass ? 0 : 1;
 }
 
 if (import.meta.url === pathToFileURL(process.argv[1] || "").href) main();
