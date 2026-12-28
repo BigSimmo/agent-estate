@@ -10,8 +10,25 @@ import {
   readEstop, estopFile, isWeakSecret, requireStrongSecret, textHasValidProof, findStoredAssigneeProof, commentsSinceCheckout, hasStalledClosure,
   storedAssigneeProofRefusal, isCompletionProof, terminalStatusRefusal, latestHumanStatusChange, TERMINAL_ISSUE_STATUSES, ownerClosesOnly, ownerMarks, takenFromOwner,
 } from './paperclip-ops-common.mjs';
-import { redactObjectPatientData } from './vendor/patient-filter.mjs';
-import { applyItem8RoutePolicy, checkPaperclipPhi, checkSecrets, classifyItem8Caller, paperclipSwitchOn } from './paperclip-phi.mjs';
+let redactObjectPatientData;
+try {
+  ({ redactObjectPatientData } = await import('./vendor/patient-filter.mjs'));
+} catch (err) {
+  const detail = err?.code === 'ERR_MODULE_NOT_FOUND'
+    ? 'Missing required ./vendor/patient-filter.mjs (stage from pc/worker/vendor/patient-filter.mjs per docs/guard-proxy-install.md).'
+    : `Failed to load ./vendor/patient-filter.mjs: ${err?.message || err}`;
+  const fatal = new Error(`[paperclip-guard-proxy] FATAL (fail-closed): ${detail}`, { cause: err });
+  console.error(fatal.message);
+  throw fatal;
+}
+if (typeof redactObjectPatientData !== 'function') {
+  const fatal = new Error('[paperclip-guard-proxy] FATAL (fail-closed): ./vendor/patient-filter.mjs does not export redactObjectPatientData');
+  console.error(fatal.message);
+  throw fatal;
+}
+const {
+  applyItem8RoutePolicy, checkPaperclipPhi, checkSecrets, classifyItem8Caller, paperclipSwitchOn,
+} = await import('./paperclip-phi.mjs');
 import { createMeCache } from './paperclip-me-cache.mjs';
 import { scanUploadBody } from './paperclip-upload-scan.mjs';
 
@@ -1432,8 +1449,10 @@ export function createGuardProxyServer(userOptions = {}) {
       // 2b. Attachment upload: scan the extractable text with the shared secret and patient filters, refuse if it
       // cannot be scanned or holds patient details (a binary cannot be masked), otherwise forward the bytes untouched.
       if (isUpload) {
-        // paperclip_upload_scan (Josh #12, 23 Dec 2026, Paperclip has no filter; off by default) skips the scan only for a
-        // verified own agent. Any other caller keeps the full scan whatever the switch file says.
+        // paperclip_upload_scan (Josh #12, 23 Dec 2026, Paperclip has no filter; off by default) skips ONLY this
+        // attachment upload scan for a verified allowlisted own agent. Non-own/unverified callers stay scanned, and
+        // logTextIsSensitive (always on) plus applyItem8RoutePolicy (MCP/REST bodies, separate switches) stay enforced.
+        // See the scope table in docs/guard-proxy-install.md.
         const ownAgent = classifyItem8Caller(toItem8CallerAuth(caller), item8OptionsFor(caller)).ownAgent;
         if (ownAgent && !paperclipSwitchOn('paperclip_upload_scan')) {
           res.setHeader('x-paperclip-upload-scanned', 'disabled');

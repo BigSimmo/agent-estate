@@ -1,4 +1,4 @@
-import { completionProof } from "./paperclip-run-helper.mjs";
+import { completionProof, isAckOnlyIssue, parseStatedEnding } from "./paperclip-run-helper.mjs";
 
 export function codexTaskDisposition({ stdout, exitCode, timedOut }, issue) {
   if (exitCode !== 0 || timedOut) return undefined;
@@ -11,4 +11,14 @@ export function codexTaskDisposition({ stdout, exitCode, timedOut }, issue) {
   }
   if (status === "done" && !completionProof(stdout, issue)) return undefined;
   return status;
+}
+
+export function adapterTaskDisposition({ stdout, exitCode, timedOut }, issue) {
+  if (exitCode !== 0 || timedOut) return undefined;
+  if (isAckOnlyIssue(issue)) return "done";
+
+  const { ending, conflict } = parseStatedEnding(stdout);
+  if (conflict) return undefined;
+  if (!ending) return "done";
+  return ending.status === "in_progress" ? undefined : ending.status;
 }

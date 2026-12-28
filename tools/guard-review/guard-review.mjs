@@ -44,13 +44,48 @@ const spokenAt = ([, , day, month, year, hour, minute]) => {
   const at = Date.UTC(Number(year), MONTHS.indexOf(month), Number(day), Number(hour) - 8, Number(minute));
   return new Date(at + 8 * 3_600_000).getUTCDate() === Number(day) ? at : NaN;
 };
-// His words must be a plain instruction to override, naming the PR, and nothing else: "Yes, override and merge PR 7" or
-// "override the review on PRs 7 and 9". A question, a refusal, a condition or any other wording doesn't count.
-const GRANT_RE = new RegExp('^(?:(?:yes|ok|okay)[,.!:]? )?(?:please |i )?override '
-  + '(?:(?:the|my|agent|guard|outside|independent|reviews?|checks?|and|merge|on|for|of|prs?|pull requests?) )*'
-  + '(#?\\d+(?:(?:, and|,| and)(?: prs?| pull requests?)? #?\\d+)*)(?: and merge(?: it| them| both)?)?(?:,? (?:please|now))?[.!]?$', 'i');
-const grantsOverride = (words, number) => (GRANT_RE.exec(words.trim().replace(/\s+/g, ' '))?.[1].match(/\d+/g) || [])
-  .some((n) => Number(n) === Number(number));
+// His words must be an affirmative grant naming this PR: "Yes, override and merge PR 7", "approve PR 7",
+// "I approve merging PR 7", or "I give explicit permission to merge PR 7". The wording need not say
+// "override" or "approve". A question, a refusal, a condition, a discussion of permission, a bare number,
+// or forwarded/quoted/relayed text doesn't count.
+const GRANT_APOSTROPHE_RE = /[\u2018\u2019\u201b\u02bc\u2032\uff07`\u00b4]/g;
+const GRANT_REFUSAL_RE = /\?|n't\b|\b(?:no|not|nope|dont|wont|cant|cannot|never|stop|wait|hold|holding|held|reject|rejected|refuse|refused|decline|declined|deny|denied|cancel|cancelled|canceled|revoke|revoked|leave|worries|worry|except|skip|close|ignore|abandon|instead|but|only|without|disagree|withdraw|abort)\b/i;
+const GRANT_CONDITION_RE = /\b(?:if|when|after|unless|until|once|tomorrow|later|before|first)\b/i;
+const GRANT_RELAY_RE = /(?:^|\n)\s*>|["“”]|'(?:[^']*)'|\b(?:forwarded|fwd|relayed|quoted|i decided for josh|as an agent|(?:josh|he|she|they)\s+(?:said|wrote|approved))\b/i;
+const PR_REF = String.raw`(?:(?:pull\s+requests?|prs?)\s*#?\s*|#)\d+`;
+const PR_LIST = String.raw`${PR_REF}(?:\s*(?:,\s*(?:and\s+)?|and\s+|&\s*)(?:(?:pull\s+requests?|prs?)\s*)?(?:#\s*)?\d+)*`;
+const GRANT_FULL_RE = new RegExp(String.raw`^(?:(?:yes|yep|yeah|ok|okay)[,.]?\s+)?(?:please\s+)?(?:`
+  + String.raw`(?:i\s+)?(?:give|grant)\s+(?:you\s+)?(?:(?:explicit|full)\s+)?permission(?:\s+to\s+(?:override|approve|merge)(?:\s+and\s+merge)?)?`
+  + String.raw`|you have my(?:\s+(?:explicit|full))?\s+permission(?:\s+to\s+(?:override|approve|merge))?`
+  + String.raw`|permission granted`
+  + String.raw`|(?:i\s+)?approve(?:d)?(?:\s+merging)?`
+  + String.raw`|(?:i\s+)?override(?:\s+(?:the\s+)?(?:(?:agent|guard|outside|independent)\s+)?(?:reviews?|checks?))?`
+  + String.raw`|(?:yes,?\s+)?merge`
+  + String.raw`|go ahead(?:\s+with)?`
+  + String.raw`)(?:\s+(?:and\s+merge|the\s+review|reviews?|on|for|of))*\s+`
+  + PR_LIST
+  + String.raw`(?:\s+and\s+merge(?:\s+(?:it|them|both))?)?(?:\s*,?\s*(?:please|now))?[.!]?$`, 'i');
+const PR_MARKER_RE = /(?:\b(?:pull\s+requests?|prs?)\b|#|\/pull\/)/gi;
+export function explicitPrNumbers(text) {
+  const found = new Set();
+  const src = String(text || '');
+  PR_MARKER_RE.lastIndex = 0;
+  let m;
+  while ((m = PR_MARKER_RE.exec(src))) {
+    const rest = src.slice(m.index + m[0].length);
+    const list = /^\s*#?\s*(\d+)((?:\s*(?:,|and|&)\s*(?:(?:pull\s+requests?|prs?)\b\s*)?#?\s*\d+)*)/i.exec(rest);
+    if (!list) continue;
+    for (const n of list[0].match(/\d+/g) || []) found.add(Number(n));
+  }
+  return found;
+}
+export function grantsOverride(words, number) {
+  const text = String(words || '').replace(GRANT_APOSTROPHE_RE, "'").trim().replace(/\s+/g, ' ');
+  if (!text || !Number(number)) return false;
+  if (GRANT_REFUSAL_RE.test(text) || GRANT_CONDITION_RE.test(text) || GRANT_RELAY_RE.test(text)) return false;
+  if (!GRANT_FULL_RE.test(text)) return false;
+  return explicitPrNumbers(text).has(Number(number));
+}
 // Two rounds at most (Josh, 22 Dec 2026 22:36 AWST). Once two commits have had an independent verdict and the last one
 // was CHANGES, the author fixes each must-fix, proves it with a test, and posts these column-0 lines in one comment:
 //   MUST-FIX-CLOSED: <full head sha>
@@ -428,7 +463,7 @@ export function mustFixClosed(comments, head, author, authorAgent, cutoff) {
   });
 }
 
-// Josh's quoted words must be a plain instruction to override this PR by number, at a stated time after the last verdict of any kind. The
+// Josh's quoted words must be typed permission naming this PR by number, at a stated time after the last verdict of any kind. The
 // note itself must also have been first posted after that verdict: editing an old note never makes it newer.
 export function ownerOverride(comments, head, author, after = '', number = 0) {
   if (!head || !author || !number) return false;

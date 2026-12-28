@@ -83,7 +83,7 @@ function buildAgentSpecs(ceoId) {
         command: "C:\\Program Files\\nodejs\\node.exe",
         args: ["C:\\Users\\joshs\\.paperclip\\adapters\\run-hermes-cloud.mjs"],
         cwd: "C:\\Users\\joshs\\.paperclip",
-        timeoutSec: 600,
+        timeoutSec: 1800, // aligned with sidecar maxExecutionMs (30m; docs/money-and-limits.md)
       },
       runtimeConfig: ON_DEMAND_ONLY,
     },
@@ -103,7 +103,7 @@ function buildAgentSpecs(ceoId) {
         env: {
           HERMES_HOME: "C:\\Users\\joshs\\AppData\\Local\\hermes",
         },
-        timeoutSec: 600,
+        timeoutSec: 1800, // aligned with sidecar maxExecutionMs (30m)
       },
       runtimeConfig: ON_DEMAND_ONLY,
     },
@@ -166,7 +166,7 @@ function buildAgentSpecs(ceoId) {
         command: "C:\\Program Files\\nodejs\\node.exe",
         args: ["C:\\Users\\joshs\\.paperclip\\adapters\\run-agy.mjs"],
         cwd: "C:\\Users\\joshs\\.paperclip",
-        timeoutSec: 600,
+        timeoutSec: 1800, // aligned with sidecar maxExecutionMs (30m)
       },
       runtimeConfig: ON_DEMAND_ONLY,
     },
@@ -200,7 +200,7 @@ function buildAgentSpecs(ceoId) {
           "local",
         ],
         cwd: "C:\\Users\\joshs\\.paperclip",
-        timeoutSec: 900,
+        timeoutSec: 1800, // aligned with sidecar maxExecutionMs (30m); run-openclaw still caps --wait at 780s (840s < 900s)
       },
       runtimeConfig: ON_DEMAND_ONLY,
     },
@@ -220,7 +220,7 @@ function buildAgentSpecs(ceoId) {
           "cloud",
         ],
         cwd: "C:\\Users\\joshs\\.paperclip",
-        timeoutSec: 900,
+        timeoutSec: 1800, // aligned with sidecar maxExecutionMs (30m); run-openclaw still caps --wait at 780s (840s < 900s)
       },
       runtimeConfig: ON_DEMAND_ONLY,
     },

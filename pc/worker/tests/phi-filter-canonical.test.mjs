@@ -340,3 +340,21 @@ test("Josh #12: only a verified own-agent route may bypass patient masking", asy
     fs.rmSync(offDir, { recursive: true, force: true });
   }
 });
+
+test("XPAR-07: vendored canonical patient-filter includes ai-rules 4902e80 and 038ed1f", async () => {
+  const vendor = await import("../vendor/patient-filter.mjs");
+  assert.equal(typeof vendor.knownSpellingsSpec, "function");
+  const syntheticGsk = ["gsk", "_AbCdEfGhIjKlMnOpQrStUvWxYz0123456789abcdef12"].join("");
+  const resKey = vendor.checkPatientData(`key=${syntheticGsk}`, { tier: "store_send" });
+  assert.equal(resKey.blocked, true);
+  assert.ok(resKey.reasons.includes("secret"));
+  const hdr = ["CF-Access-Client-Secret", ": 9f8e7d6c5b4a39281726354453627180"].join("");
+  const resHdr = vendor.checkPatientData(hdr, { tier: "store_send" });
+  assert.equal(resHdr.blocked, true);
+  assert.ok(resHdr.reasons.includes("secret"));
+  // 038ed1f: long text full of numbers must stay fast (no backward lastIndexOf('\f') scan per hit).
+  const longNumeric = `${"1234567890 ".repeat(8000)}UMRN: A1234567`;
+  const t0 = performance.now();
+  vendor.checkPatientData(longNumeric, { tier: "store_send" });
+  assert.ok(performance.now() - t0 < 500, "long numeric scan took too long");
+});

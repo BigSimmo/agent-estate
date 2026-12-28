@@ -7,6 +7,7 @@
 // write, and it is read on every call, so emptying or removing it switches the tools off at once:
 //   <connection id>            list and cancel runs, cancel a busy task, pause agents, clear an agent's error, read service status and logs
 //   <connection id> resume     the same, and resume agents
+//   <connection id> resume-limited  list and cancel runs, pause or resume agents, clear an agent's error
 //   <connection id> read       worker state, runs and service status
 //   <connection id> action     read plus submission of a host-approved worker job
 // `admitted` runs in the patched executor before any stored result is looked up, and hides the tools elsewhere.
@@ -58,7 +59,7 @@ export function operatorLevel(connectionId) {
             const words = line.replace(/#.*/, "").trim().split(/\s+/);
             if (words[0] === "" || words[0] !== connectionId)
                 continue;
-            return words.length === 1 ? "basic" : words.length === 2 && ["resume", "read", "action"].includes(words[1]) ? words[1] : "";
+            return words.length === 1 ? "basic" : words.length === 2 && ["resume", "resume-limited", "read", "action"].includes(words[1]) ? words[1] : "";
         }
         return "";
     }
@@ -72,7 +73,9 @@ export function operatorLevel(connectionId) {
 }
 
 const listed = (principal) => principal.actor?.type === "board" && ["basic", "resume"].includes(operatorLevel(principal.grant.id));
-const mayResume = (principal) => principal.actor?.type === "board" && operatorLevel(principal.grant.id) === "resume";
+const mayManageRunsAndAgents = (principal) => principal.actor?.type === "board"
+    && ["basic", "resume", "resume-limited"].includes(operatorLevel(principal.grant.id));
+const mayResume = (principal) => principal.actor?.type === "board" && ["resume", "resume-limited"].includes(operatorLevel(principal.grant.id));
 
 // The one form the relay writes: a full UTC time. Date.parse alone also accepts loose dates such as "2020".
 const UTC_TIME = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,3})?Z$/;
@@ -399,7 +402,7 @@ export const operatorMcpCapabilities = [
         run: runWorkerJob,
     },
     {
-        name: "paperclip_list_runs", admitted: readable,
+        name: "paperclip_list_runs", admitted: (p) => mayManageRunsAndAgents(p) || workerReader(p),
         description: "List recent agent runs, newest first, to find a stuck run before cancelling it. Read only.",
         schema: z.object({ ...company, agentId: z.uuid().optional(), limit: boundedLimit }).strict(),
         run: async (p, a, api) => {
@@ -446,7 +449,7 @@ export const operatorMcpCapabilities = [
         },
     },
     {
-        name: "paperclip_cancel_run", admitted: listed, configure: true, destructive: true,
+        name: "paperclip_cancel_run", admitted: mayManageRunsAndAgents, configure: true, destructive: true,
         description: "Cancel one queued or running agent run. Unsaved work in that run is lost. Then set the task's status separately.",
         schema: z.object({ ...company, runId: z.uuid(), requestId, recordTaskId }).strict(),
         run: async (p, a, api) => {
@@ -455,7 +458,7 @@ export const operatorMcpCapabilities = [
                 refuse("Run is not in the authorized company.");
             if (!ACTIVE_RUN.includes(found.status))
                 refuse("That run has already ended.");
-            return { run: pick(await change(p, a, api, "cancel_run", a.runId, `/heartbeat-runs/${pathId(a.runId)}/cancel`, listed), runFields) };
+            return { run: pick(await change(p, a, api, "cancel_run", a.runId, `/heartbeat-runs/${pathId(a.runId)}/cancel`, mayManageRunsAndAgents), runFields) };
         },
     },
     {
@@ -465,14 +468,14 @@ export const operatorMcpCapabilities = [
         run: cancelTask,
     },
     {
-        name: "paperclip_pause_agent", admitted: listed, configure: true, destructive: true,
+        name: "paperclip_pause_agent", admitted: mayManageRunsAndAgents, configure: true, destructive: true,
         description: "Pause one agent. This also cancels its queued and running work. Undo with paperclip_resume_agent.",
         schema: z.object({ ...agent, requestId, recordTaskId }).strict(),
         run: async (p, a, api) => {
             const found = await readAgent(p, a, api);
             if (found.status === "paused")
                 refuse("That agent is already paused.");
-            return { agent: pick(await change(p, a, api, "pause_agent", a.agentId, `/agents/${pathId(a.agentId)}/pause`, listed), agentFields) };
+            return { agent: pick(await change(p, a, api, "pause_agent", a.agentId, `/agents/${pathId(a.agentId)}/pause`, mayManageRunsAndAgents), agentFields) };
         },
     },
     {
@@ -491,14 +494,14 @@ export const operatorMcpCapabilities = [
         },
     },
     {
-        name: "paperclip_clear_agent_error", admitted: listed, configure: true, destructive: true,
+        name: "paperclip_clear_agent_error", admitted: mayManageRunsAndAgents, configure: true, destructive: true,
         description: "Clear one agent's error state so it can take work again. Fix the cause first.",
         schema: z.object({ ...agent, requestId, recordTaskId }).strict(),
         run: async (p, a, api) => {
             const found = await readAgent(p, a, api);
             if (found.status !== "error")
                 refuse("That agent is not in an error state.");
-            return { agent: pick(await change(p, a, api, "clear_agent_error", a.agentId, `/agents/${pathId(a.agentId)}/clear-error`, listed), agentFields) };
+            return { agent: pick(await change(p, a, api, "clear_agent_error", a.agentId, `/agents/${pathId(a.agentId)}/clear-error`, mayManageRunsAndAgents), agentFields) };
         },
     },
 ];

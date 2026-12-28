@@ -6,5 +6,7 @@
   "expiresOn": null,
   "clients": [],
   "renewOn": "2027-01-04",
-  "replacementPath": "identify"
+  "replacementPath": "identify",
+  "place": "Cloud",
+  "monitoring": "passive"
 }

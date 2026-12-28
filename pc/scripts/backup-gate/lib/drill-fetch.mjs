@@ -11,11 +11,14 @@ import { pipeline } from 'node:stream/promises';
 export const NAME_PATTERNS = {
   paperclip: /^paperclip-cloud-(\d{8}-\d{6})\.tar\.gz\.age$/,
   hermes: /^hermes-daily-(\d{8}T\d{6}Z)\.enc$/,
+  'hermes-full': /^hermes-full-(\d{8}T\d{6}Z)\.enc$/,
   openclaw: /^openclaw-cloud-(\d{8}T\d{6}Z)\.enc$/,
   browsernode: /^OpenClaw-BrowserNode-(\d{8}-\d{6})\.ocbackup$/,
   wardflow: /^ward-flow-dedicated-(\d{4}-\d{2}-\d{2}(?:T\d{6}Z)?)(?:-[A-Za-z0-9_-]{8})?\.bundle$/,
 };
-export const DRILL_KINDS = Object.keys(NAME_PATTERNS);
+// Fetch-only kinds stay in NAME_PATTERNS for filename discovery until real-drill.mjs and KEY_VAR wire restoration.
+const FETCH_ONLY_KINDS = new Set(['hermes-full']);
+export const DRILL_KINDS = Object.keys(NAME_PATTERNS).filter((k) => !FETCH_ONLY_KINDS.has(k));
 
 // Sortable 14-digit stamp, or undefined if the name is not a backup of this kind. Date-only names sort first in their day.
 export function stampOf(kind, name) {

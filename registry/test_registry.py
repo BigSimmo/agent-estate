@@ -48,6 +48,54 @@ class RegistryTests(unittest.TestCase):
         self.assertTrue(all("signInMethod" in item and "expiresOn" in item for item in dashboard["connections"]))
         self.assertTrue(all(item["testCadence"] == "daily" for item in dashboard["browser-routes"]))
         self.assertNotIn("wa-health", {item["id"] for item in dashboard["mailboxes"]})
+        for kind in build.SYSTEM_MAP_KINDS:
+            for item in dashboard[kind]:
+                self.assertIn(item.get("place"), build.PLACES, f"{kind}/{item['id']} missing/invalid place")
+                self.assertIn(item.get("monitoring"), build.MONITORING_MODES, f"{kind}/{item['id']} missing/invalid monitoring")
+
+    def test_place_and_monitoring_validation(self):
+        base = {"name": "Synthetic", "source": "test"}
+        with tempfile.TemporaryDirectory() as tmp:
+            cat = Path(tmp)
+            good = {**base, "place": "PC", "monitoring": "on-demand"}
+            (cat / "synthetic-agent.json").write_text(json.dumps(good), encoding="utf-8")
+            loaded = build.load_category("agents", cat)[0]
+            emitted = build.dashboard_item("agents", loaded)
+            self.assertEqual(emitted["place"], "PC")
+            self.assertEqual(emitted["monitoring"], "on-demand")
+            for bad_place in ("Unplaced", "pc", "", 5, None):
+                (cat / "synthetic-agent.json").write_text(json.dumps({**good, "place": bad_place}), encoding="utf-8")
+                with self.assertRaises(ValueError):
+                    build.load_category("agents", cat)
+            for bad_mon in ("unknown", "LIVE", "", 5, None):
+                (cat / "synthetic-agent.json").write_text(json.dumps({**good, "monitoring": bad_mon}), encoding="utf-8")
+                with self.assertRaises(ValueError):
+                    build.load_category("agents", cat)
+
+    def test_system_map_registry_hygiene(self):
+        registry = build.load_registry()
+        for kind in build.SYSTEM_MAP_KINDS:
+            for item in registry[kind]:
+                self.assertIn(item.get("place"), build.PLACES, f"{kind}/{item['id']}")
+                self.assertIn(item.get("monitoring"), build.MONITORING_MODES, f"{kind}/{item['id']}")
+        agents = {item["id"]: item for item in registry["agents"]}
+        conns = {item["id"]: item for item in registry["connections"]}
+        routes = {item["id"]: item for item in registry["browser-routes"]}
+        self.assertEqual((agents["gemini-cli"]["place"], agents["gemini-cli"]["monitoring"]), ("PC", "on-demand"))
+        self.assertEqual((agents["joshmail"]["place"], agents["joshmail"]["monitoring"]), ("PC", "live"))
+        self.assertEqual(agents["grokbot"]["monitoring"], "paused")
+        self.assertEqual((agents["summarizer"]["place"], agents["summarizer"]["monitoring"], agents["summarizer"]["status"]), ("PC", "paused", "paused"))
+        self.assertEqual(conns["hermes"]["place"], "PC")
+        self.assertEqual(conns["external-agents"]["place"], "PC")
+        self.assertEqual(conns["search-everywhere"]["place"], "PC")
+        self.assertEqual(routes["tool-door"]["place"], "Cloud")
+        self.assertNotIn("colab-mcp", conns)
+        self.assertTrue((build.REGISTRY / "retired-connections" / "colab-mcp.json").is_file())
+        self.assertNotIn("hermes-cloud", conns)
+        for paid_id in ("composio", "parallel-search"):
+            self.assertEqual(conns[paid_id]["monitoring"], "paid-unprobed")
+        self.assertEqual(routes["cloud-browser"]["monitoring"], "paid-unprobed")
+        self.assertEqual(conns["onepassword"]["monitoring"], "sensitive")
 
     def test_fingerprints_are_independent_of_checkout_line_endings(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -164,6 +212,49 @@ class RegistryTests(unittest.TestCase):
         self.assertNotIn("secret-name", json.dumps(status))
         self.assertNotIn("credentials", json.dumps(status["items"]))
         self.assertEqual(build.build("status", registry, as_of=date(2026, 12, 20)), status)
+
+    def test_status_view_counts_renew_on_without_leaking_credentials(self):
+        base = {"name": "Example", "source": "test", "owner": "own", "expiresOn": None}
+        registry = {
+            "connections": [
+                {"id": "c-overdue", **base, "renewOn": "2026-12-19"},
+                {"id": "c-today", **base, "renewOn": "2026-12-20"},
+                {"id": "c-day14", **base, "renewOn": "2027-01-03"},
+                {"id": "c-day15", **base, "renewOn": "2027-01-04"},
+                {"id": "c-day30", **base, "renewOn": "2027-01-19"},
+                {"id": "c-day31", **base, "renewOn": "2027-01-20"},
+                {"id": "c-none", **base, "renewOn": None},
+                {"id": "c-absent", **base},
+            ],
+            "credentials": [
+                {"id": "cred-overdue-id", "name": "Secret Overdue Token", "source": "test", "owner": "own", "expiresOn": None, "renewOn": "2026-12-01"},
+                {"id": "cred-today-id", "name": "Secret Today Key", "source": "test", "owner": "own", "expiresOn": None, "renewOn": "2026-12-20"},
+                {"id": "cred-day14-id", "name": "Secret Day 14 Key", "source": "test", "owner": "own", "expiresOn": None, "renewOn": "2027-01-03"},
+                {"id": "cred-day30-id", "name": "Secret Day 30 Key", "source": "test", "owner": "own", "expiresOn": None, "renewOn": "2027-01-19"},
+                {"id": "cred-day31-id", "name": "Secret Day 31 Key", "source": "test", "owner": "own", "expiresOn": None, "renewOn": "2027-01-20"},
+            ],
+            "renewals": [{"id": "r-ignored", "name": "Card", "source": "test", "owner": "own", "expiresOn": None, "renewOn": "2026-12-01"}],
+            "agents": [{"id": "a-ignored", "name": "Agent", "source": "test", "renewOn": "2026-12-01"}],
+        }
+        status = build.build("status", registry, as_of=date(2026, 12, 20))
+        self.assertEqual(status["counts"]["renewOverdue"], 2)
+        self.assertEqual(status["counts"]["renewDue14"], 4)
+        self.assertEqual(status["counts"]["renewDue30"], 7)
+        dumped = json.dumps(status)
+        for cred in registry["credentials"]:
+            self.assertNotIn(cred["id"], dumped)
+            self.assertNotIn(cred["name"], dumped)
+        self.assertTrue(all(item["kind"] != "credentials" for item in status["items"]))
+        self.assertNotIn("credentials", json.dumps(status["items"]))
+
+    def test_committed_status_view_leaks_no_credentials(self):
+        path = build.REGISTRY / "views" / "status.json"
+        raw = path.read_text(encoding="utf-8")
+        stored = json.loads(raw)
+        self.assertTrue(all(item["kind"] != "credentials" for item in stored["items"]))
+        for cred in build.load_registry()["credentials"]:
+            self.assertNotIn(cred["id"], raw)
+            self.assertNotIn(cred["name"], raw)
 
     def test_checked_on_is_allowed_in_every_category(self):
         for kind in build.KINDS:

@@ -14,7 +14,7 @@ import os from 'node:os';
 import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
-export const SCRIPT_VERSION = '1.1.0';
+export const SCRIPT_VERSION = '1.2.0';
 export const DEFAULT_URL = 'https://edge.joshsimpson.me/api/checkin';
 export const DEFAULT_AGENT = 'pc-health-metrics';
 export const DEFAULT_HOST = 'paperclip-pc'; // the hub places a check-in on the PC tile when the host text names a PC
@@ -22,19 +22,55 @@ export const INTERVAL_MIN = 15;
 export const HELPERS = [['node', 'node'], ['git', 'git'], ['claude', 'claude'], ['codex', 'codex'], ['gh', 'gh']];
 const VERSION_TIMEOUT_MS = 5000;
 const POWERCFG_TIMEOUT_MS = 10000;
+const SEND_TIMEOUT_MS = 20000;
+const SEND_RETRIES = 1;
+const SEND_RETRY_BACKOFF_MS = 1500;
+const SAFE_CMD_RE = /^[A-Za-z0-9._-]+$/;
+const SAFE_ARG_RE = /^[A-Za-z0-9._/-]+$/;
 
 const round1 = (n) => Math.round(n * 10) / 10;
 const clamp = (n, lo, hi) => Math.min(hi, Math.max(lo, n));
 
-/** Real command runner: argv only, no shell string building from input. Returns { ok, stdout }. */
+/** Builds safe execFileSync invocation without `shell: true` (avoids Node DEP0190 warning). */
+export function buildExecSpec(cmd, args, platform = process.platform, env = process.env) {
+  if (cmd === 'node' && Array.isArray(args) && args.length === 1 && args[0] === '--version') {
+    return { file: process.execPath, args: ['--version'], options: {} };
+  }
+  if (platform === 'win32' && (cmd === 'claude' || cmd === 'codex')) {
+    if (!SAFE_CMD_RE.test(cmd) || !args.every((a) => SAFE_ARG_RE.test(a))) {
+      throw new Error(`unsafe command spec: ${cmd}`);
+    }
+    const comspec = String(env.ComSpec || env.COMSPEC || 'cmd.exe').trim() || 'cmd.exe';
+    const commandLine = [cmd, ...args].join(' ');
+    return {
+      file: comspec,
+      args: ['/d', '/s', '/c', `"${commandLine}"`],
+      options: { windowsVerbatimArguments: true },
+    };
+  }
+  return { file: cmd, args, options: {} };
+}
+
+/** Real command runner: argv only, never uses `shell: true` (zero DEP0190 warnings). Returns { ok, stdout }. */
 export function realRun(cmd, args, timeoutMs) {
+  const tryExec = (file, fileArgs, extra = {}) => execFileSync(file, fileArgs, {
+    encoding: 'utf8', timeout: timeoutMs, windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'],
+    shell: false, ...extra,
+  });
   try {
-    const stdout = execFileSync(cmd, args, {
-      encoding: 'utf8', timeout: timeoutMs, windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'],
-      shell: process.platform === 'win32' && cmd !== 'powercfg', // claude/codex are .cmd shims on Windows; arguments are constants
-    });
-    return { ok: true, stdout: String(stdout) };
+    const spec = buildExecSpec(cmd, args);
+    return { ok: true, stdout: String(tryExec(spec.file, spec.args, spec.options)) };
   } catch (err) {
+    // Fallback for unexpected .cmd shims on Windows without triggering DEP0190.
+    if (process.platform === 'win32' && err?.code === 'ENOENT' && cmd !== 'powercfg' && SAFE_CMD_RE.test(cmd) && args.every((a) => SAFE_ARG_RE.test(a))) {
+      try {
+        const comspec = String(process.env.ComSpec || process.env.COMSPEC || 'cmd.exe').trim() || 'cmd.exe';
+        const stdout = tryExec(comspec, ['/d', '/s', '/c', `"${[cmd, ...args].join(' ')}"`], { windowsVerbatimArguments: true });
+        return { ok: true, stdout: String(stdout) };
+      } catch (err2) {
+        return { ok: false, stdout: typeof err2?.stdout === 'string' ? err2.stdout : '' };
+      }
+    }
     // powercfg prints its "must be administrator" notice and exits non-zero; the text is still returned for parsing.
     return { ok: false, stdout: typeof err?.stdout === 'string' ? err.stdout : '' };
   }
@@ -166,18 +202,36 @@ export function readToken(env = process.env, read = readFileSync) {
 
 export const isSendUrl = (u) => /^https:\/\//.test(u) || /^http:\/\/(127\.0\.0\.1|localhost)(:\d+)?(\/|$)/.test(u);
 
-/** POSTs the body. Returns { ok, status, error? }; the token and response body are never returned. */
-export async function sendBody(url, body, token, fetchImpl = fetch) {
+const isRetryableError = (name) => name === 'TimeoutError' || name === 'AbortError' || name === 'TypeError';
+const isRetryableStatus = (status) => status === 429 || (status >= 500 && status <= 599);
+
+/** POSTs the body with bounded timeout + retry on transient faults. Returns { ok, status, error?, attempts }; token and response body are never returned. */
+export async function sendBody(url, body, token, fetchImpl = fetch, opts = {}) {
   if (!token) return { ok: false, status: 0, error: 'token not set' };
   if (!isSendUrl(url)) return { ok: false, status: 0, error: 'url must be https' };
-  try {
-    const r = await fetchImpl(url, {
-      method: 'POST', redirect: 'error', signal: AbortSignal.timeout(15000),
-      headers: { 'content-type': 'application/json', authorization: ['Bearer', token].join(' ') }, body: JSON.stringify(body),
-    });
-    await r.body?.cancel?.();
-    return { ok: r.ok, status: r.status };
-  } catch (err) { return { ok: false, status: 0, error: err?.name ?? 'error' }; }
+  const timeoutMs = Number.isFinite(opts.timeoutMs) && opts.timeoutMs > 0 ? opts.timeoutMs : SEND_TIMEOUT_MS;
+  const retries = Number.isInteger(opts.retries) && opts.retries >= 0 ? opts.retries : SEND_RETRIES;
+  const backoffMs = Number.isFinite(opts.backoffMs) && opts.backoffMs >= 0 ? opts.backoffMs : SEND_RETRY_BACKOFF_MS;
+  const wait = typeof opts.wait === 'function' ? opts.wait : sleep;
+
+  let last = { ok: false, status: 0, error: 'error' };
+  for (let attempt = 0; attempt <= retries; attempt += 1) {
+    try {
+      const r = await fetchImpl(url, {
+        method: 'POST', redirect: 'error', signal: AbortSignal.timeout(timeoutMs),
+        headers: { 'content-type': 'application/json', authorization: ['Bearer', token].join(' ') }, body: JSON.stringify(body),
+      });
+      await r.body?.cancel?.();
+      last = { ok: r.ok, status: r.status };
+      if (r.ok || !isRetryableStatus(r.status) || attempt === retries) return last;
+    } catch (err) {
+      const errName = err?.name ?? 'error';
+      last = { ok: false, status: 0, error: errName };
+      if (!isRetryableError(errName) || attempt === retries) return last;
+    }
+    if (backoffMs > 0) await wait(backoffMs);
+  }
+  return last;
 }
 
 export function parseArgs(argv) {

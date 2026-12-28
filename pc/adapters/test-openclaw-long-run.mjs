@@ -26,6 +26,12 @@ script = json.loads(os.environ.get("STUB_SCRIPT", "[]"))
 turn = sum(1 for _ in open(os.environ["STUB_LOG"])) - 1
 if turn < len(script) and script[turn] == "CRASH":
     sys.exit(1)
+if turn < len(script) and script[turn] == "NOT_SENT":
+    print(json.dumps({"ok": False, "notSent": True, "sessionKey": key, "error": "gateway connect failed: down"}))
+    sys.exit(1)
+if turn < len(script) and str(script[turn]).startswith("GW_ERROR "):
+    print(json.dumps({"ok": False, "gatewayError": True, "status": "blocked", "runToken": token, "sessionKey": key, "error": script[turn][9:]}))
+    sys.exit(1)
 if turn < len(script) and str(script[turn]).startswith("ESTOP "):
     os.makedirs(os.environ["HERMES_FREEZE_DIR"], exist_ok=True)
     open(os.path.join(os.environ["HERMES_FREEZE_DIR"], "ESTOP"), "w").write("stop")
@@ -102,7 +108,7 @@ async function setup(t) {
     await new Promise((r) => child.on("close", r));
     return out;
   };
-  return { issue, patches, posts, calls, wake };
+  return { dir, issue, patches, posts, calls, wake };
 }
 
 const opts = { skip: process.platform === "win32" ? "the Windows adapter uses fixed PC paths" : false };
@@ -260,4 +266,59 @@ test("an unfinished reply is reported as blocked when a later wake collects it, 
     assert.equal(s.calls().filter((c) => c.mode === "send").length, 1, `${name}: ${out}`);
     assert.match(JSON.stringify(s.patches.at(-1) ?? {}), /"status":"blocked"/, `${name}: ${out}`);
   }
+});
+
+test("a definite pre-send failure releases the reservation and allows a retry without parking", opts, async (t) => {
+  const s = await setup(t);
+  const out1 = await s.wake("run-1", { script: ["NOT_SENT"] });
+  assert.doesNotMatch(out1, /"pending":true/);
+  const said = JSON.stringify([s.patches, s.posts]);
+  assert.match(said, /Nothing was sent/);
+  assert.match(said, /"status":"blocked"/);
+  assert.equal(s.patches.some((p) => p.executionPolicy?.monitor), false);
+  const telemetry = readFileSync(path.join(s.dir, "telemetry.jsonl"), "utf8");
+  assert.match(telemetry, /"outcome":"send_not_sent"/);
+
+  // Move back to todo -> in_progress so the retry wake owns the task, and confirm it sends cleanly.
+  s.issue.status = "in_progress";
+  const out2 = await s.wake("run-2", { script: [null, FINISHED] });
+  assert.equal(s.calls().filter((c) => c.mode === "send").length, 2, out2);
+  assert.ok(s.patches.some((p) => String(p.comment).includes("Used the mirror")), out2);
+});
+
+test("gatewayError surfaces screened error detail in reconciliation comments", opts, async (t) => {
+  const s1 = await setup(t);
+  await s1.wake("run-1", { script: ["GW_ERROR insufficient_balance: add credits"] });
+  assert.match(JSON.stringify([s1.patches, s1.posts]), /insufficient_balance: add credits/);
+
+  const s2 = await setup(t);
+  await s2.wake("run-1", { script: ["GW_ERROR leaked sk-1234567890abcdefghijklmnop"] });
+  const said2 = JSON.stringify([s2.patches, s2.posts]);
+  assert.match(said2, /redacted by safety guard/);
+  assert.doesNotMatch(said2, /sk-1234567890abcdefghijklmnop/);
+});
+
+test("stopForReconciliation records dispatch_needs_reconciliation telemetry", opts, async (t) => {
+  const s = await setup(t);
+  await s.wake("run-1");
+  const out = await s.wake("run-2", { change: (issue) => { issue.statusVersion += 2; } });
+  assert.match(out, /dispatch_needs_reconciliation/);
+  const telemetry = readFileSync(path.join(s.dir, "telemetry.jsonl"), "utf8");
+  assert.match(telemetry, /"outcome":"dispatch_needs_reconciliation"/);
+});
+
+test("a follow-up that fails pre-send restores the prior reservation, and gatewayError reconciles", opts, async (t) => {
+  const { createHash } = await import("node:crypto");
+  const s1 = await allowed(t);
+  await s1.wake("run-1", { script: [BLOCKED, "NOT_SENT"] });
+  assert.equal(s1.calls().length, 2);
+  const key = createHash("sha256").update(JSON.stringify(["co", "issue-1"])).digest("hex");
+  const saved = JSON.parse(readFileSync(path.join(s1.dir, "pending", "dispatch", `${key}.json`), "utf8"));
+  assert.equal(saved.token, s1.calls()[0].token, "reservation rolled back to original token");
+
+  const s2 = await allowed(t);
+  await s2.wake("run-1", { script: [BLOCKED, "GW_ERROR credit_limit_exceeded"] });
+  const said2 = JSON.stringify([s2.patches, s2.posts]);
+  assert.match(said2, /credit_limit_exceeded/);
+  assert.match(said2, /"status":"blocked"/);
 });

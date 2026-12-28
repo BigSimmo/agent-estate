@@ -18,6 +18,7 @@ import {
   isOwnReviewWake,
   reviewerPreamble,
   parseWrapperArgs,
+  registerActiveRun,
   reportRunResult,
   recordBridgeTelemetry,
   resolvePaperclipMcpBypass,
@@ -234,21 +235,27 @@ if (!isPaperclipMode) {
     defaultTimeoutMs: DEFAULT_WRAPPER_TIMEOUT_MS,
     runStartedAtMs: brief.runStartedAtMs,
   });
-  const res = timeoutBudget.preExpired
-    ? {
-        exitCode: 124,
-        stdout: "",
-        stderr: `[run-codex] Run queued ${Math.round(timeoutBudget.elapsedQueueMs / 1000)}s before PC lease; remaining server budget (${Math.round(timeoutBudget.remainingServerMs / 1000)}s) below safety margin.`,
-        timedOut: true,
-      }
-    : await execChecked({
-        executable: NODE_EXE,
-        args: buildCodexArgs(brief.issue?.id ? resultPrompt + deadlineNote(timeoutBudget.timeoutMs) : resultPrompt, [...(githubJob?.args ?? []), ...forwardedArgs]),
-        env: runEnv,
-        cwd: runCwd,
-        defaultTimeoutMs: timeoutBudget.timeoutMs,
-        allowEnvTimeoutOverride: false,
-      });
+  const activeRun = registerActiveRun({ issue: brief.issue });
+  let res;
+  try {
+    res = timeoutBudget.preExpired
+      ? {
+          exitCode: 124,
+          stdout: "",
+          stderr: `[run-codex] Run queued ${Math.round(timeoutBudget.elapsedQueueMs / 1000)}s before PC lease; remaining server budget (${Math.round(timeoutBudget.remainingServerMs / 1000)}s) below safety margin.`,
+          timedOut: true,
+        }
+      : await execChecked({
+          executable: NODE_EXE,
+          args: buildCodexArgs(brief.issue?.id ? resultPrompt + deadlineNote(timeoutBudget.timeoutMs) : resultPrompt, [...(githubJob?.args ?? []), ...forwardedArgs]),
+          env: runEnv,
+          cwd: runCwd,
+          defaultTimeoutMs: timeoutBudget.timeoutMs,
+          allowEnvTimeoutOverride: false,
+        });
+  } finally {
+    activeRun.cleanup();
+  }
 
   // B12: report the launched session's token use, with a 5 s timeout on posting.
   await reportRunUsage({ kind: "codex", startedAtMs: startedAt, post: paperclipFetch, env: runEnv, apiLane: lane.active,

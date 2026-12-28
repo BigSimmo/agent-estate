@@ -116,15 +116,49 @@ try {
   Say "Step 2 of 3: get your backup files."
   Write-Host "  Open Edge in this window, download your newest backup files, and save them in:"
   Write-Host "    $Drop" -ForegroundColor Green
-  Write-Host "  Kinds: Paperclip .age, Hermes/OpenClaw .enc, BrowserNode .ocbackup, Ward Flow .bundle"
+  Write-Host "  Kinds: Paperclip .age, Hermes/OpenClaw .enc (in hermes\ and openclaw\ subfolders or hermes-*/openclaw-* prefixes), BrowserNode .ocbackup, Ward Flow .bundle"
   Read-Host '  Press Enter when the files are there' | Out-Null
   $found = @{}
-  foreach ($k in $KeyExt.Keys) { $found[$k] = [bool](Get-ChildItem -LiteralPath $Drop -Filter $KeyExt[$k] -File -ErrorAction SilentlyContinue) }
+  foreach ($k in 'paperclip', 'browsernode') {
+    $found[$k] = [bool](Get-ChildItem -LiteralPath $Drop -Filter $KeyExt[$k] -File -ErrorAction SilentlyContinue)
+  }
   $hasBundle = [bool](Get-ChildItem -LiteralPath $Drop -Filter '*.bundle' -File -ErrorAction SilentlyContinue)
   # Configure only the kinds that have a file, so absent kinds are skipped rather than failed.
   $cfg = @{}
-  foreach ($k in $KeyExt.Keys) { if ($found[$k]) { $cfg[$k] = $Drop } }
+  foreach ($k in 'paperclip', 'browsernode') { if ($found[$k]) { $cfg[$k] = $Drop } }
   if ($hasBundle) { $cfg['wardflow'] = $Drop }
+
+  # Split *.enc by hermes/openclaw subfolder or filename prefix so real-drill.mjs restores each separately.
+  $topEnc = @(Get-ChildItem -LiteralPath $Drop -Filter '*.enc' -File -ErrorAction SilentlyContinue)
+  foreach ($sub in 'hermes', 'openclaw') {
+    $subDir = Join-Path $Drop $sub
+    $subFiles = @(if (Test-Path -LiteralPath $subDir -PathType Container) { Get-ChildItem -LiteralPath $subDir -Filter '*.enc' -File -ErrorAction SilentlyContinue })
+    $prefixed = @($topEnc | Where-Object { $_.Name -match "(?i)^${sub}-" })
+    if ($prefixed.Count -gt 0) {
+      $stage = Join-Path $Work "staged-$sub"
+      New-Item -ItemType Directory -Force -Path $stage | Out-Null
+      foreach ($f in @($subFiles + $prefixed)) {
+        Copy-Item -LiteralPath $f.FullName -Destination (Join-Path $stage $f.Name) -Force
+        $shaFile = $f.FullName + '.sha256'
+        if (Test-Path -LiteralPath $shaFile -PathType Leaf) { Copy-Item -LiteralPath $shaFile -Destination (Join-Path $stage ($f.Name + '.sha256')) -Force }
+      }
+      $cfg[$sub] = $stage
+    } elseif ($subFiles.Count -gt 0) {
+      $cfg[$sub] = $subDir
+    }
+  }
+  $otherEnc = @($topEnc | Where-Object { $_.Name -notmatch '(?i)^(hermes|openclaw)-' })
+  if ($otherEnc.Count -gt 0) {
+    $stageOther = Join-Path $Work 'staged-ocenc'
+    New-Item -ItemType Directory -Force -Path $stageOther | Out-Null
+    foreach ($f in $otherEnc) {
+      Copy-Item -LiteralPath $f.FullName -Destination (Join-Path $stageOther $f.Name) -Force
+      $shaFile = $f.FullName + '.sha256'
+      if (Test-Path -LiteralPath $shaFile -PathType Leaf) { Copy-Item -LiteralPath $shaFile -Destination (Join-Path $stageOther ($f.Name + '.sha256')) -Force }
+    }
+    $cfg['ocenc'] = $stageOther
+  }
+  $found['ocenc'] = [bool]($cfg.ContainsKey('hermes') -or $cfg.ContainsKey('openclaw') -or $cfg.ContainsKey('ocenc'))
   if ($cfg.Count -eq 0) { throw "No backup files found in $Drop." }
   $cfgPath = Join-Path $env:TEMP 'drill.json'
   ($cfg | ConvertTo-Json) | Set-Content -LiteralPath $cfgPath -Encoding ASCII

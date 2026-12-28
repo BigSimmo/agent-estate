@@ -37,6 +37,7 @@ const TRANSIENT_FETCH_CODES = new Set([
 ]);
 
 const COUNT_KEYS = ['total', 'expiring30', 'expiring14', 'expired', 'retired', 'stale'];
+const OPTIONAL_COUNT_KEYS = ['renewOverdue', 'renewDue14', 'renewDue30'];
 const ID_RE = /^[a-z0-9][a-z0-9._:-]{0,99}$/i;
 const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -226,6 +227,12 @@ export function buildPayload(view, { repoCommit = null } = {}) {
     if (typeof n !== 'number' || !Number.isInteger(n) || n < 0) throw new Error(`invalid_counts_${k}`);
     counts[k] = n;
   }
+  for (const k of OPTIONAL_COUNT_KEYS) {
+    if (!Object.hasOwn(view.counts, k) || view.counts[k] === undefined) continue;
+    const n = view.counts[k];
+    if (typeof n !== 'number' || !Number.isInteger(n) || n < 0) throw new Error(`invalid_counts_${k}`);
+    counts[k] = n;
+  }
   if (!Array.isArray(view.items)) throw new Error('invalid_items');
   const items = view.items.map(compactItem);
   const asOf = DATE_RE.test(generatedAt) ? generatedAt : generatedAt.slice(0, 10);
@@ -254,6 +261,11 @@ export function assertHubContract(body) {
   }
   if (!isObj(body.counts)) throw new Error('invalid_counts');
   for (const k of COUNT_KEYS) {
+    const n = body.counts[k];
+    if (typeof n !== 'number' || !Number.isInteger(n) || n < 0) throw new Error(`invalid_counts_${k}`);
+  }
+  for (const k of OPTIONAL_COUNT_KEYS) {
+    if (!Object.hasOwn(body.counts, k) || body.counts[k] === undefined) continue;
     const n = body.counts[k];
     if (typeof n !== 'number' || !Number.isInteger(n) || n < 0) throw new Error(`invalid_counts_${k}`);
   }

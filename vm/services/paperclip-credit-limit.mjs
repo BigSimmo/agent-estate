@@ -96,10 +96,50 @@ export async function runOnce({ env = process.env, fetcher = fetch, nowMs = Date
   const today = state.day === perthDay(nowMs);
   Object.assign(out, { day: state.day, used: state.used, balance: state.balance });
 
-  const wantPause = cfg.mode !== 'release' && today && state.used >= cfg.pauseAt;
-  const wantResume = cfg.mode === 'release' || (today && state.used < cfg.pauseAt);
+  const depleted = today && Number.isFinite(state.balance) && state.balance <= 0;
+  const wantPause = cfg.mode !== 'release' && today && (state.used >= cfg.pauseAt || depleted);
+  const wantResume = cfg.mode === 'release' || (today && state.used < cfg.pauseAt && !depleted);
   const write = cfg.mode === 'on' || cfg.mode === 'release';
   const stopped = () => estop().active !== false;
+
+  const hasLiveRecentRun = async (agentId) => {
+    const pageLimit = 200;
+    const maxPages = 5;
+    const seenIds = new Set();
+    const seenCursors = new Set();
+    let cursor = null;
+    for (let page = 0; page < maxPages; page++) {
+      const qs = new URLSearchParams({ agentId, limit: String(pageLimit) });
+      if (cursor) qs.set('cursor', cursor);
+      else if (page > 0) qs.set('offset', String(page * pageLimit));
+      let payload;
+      try {
+        payload = await call('GET', `${companyPath}/heartbeat-runs?${qs}`);
+      } catch (err) {
+        // Page 0 errors still surface; ignore optional pagination parameter rejections on later pages.
+        if (page === 0) throw err;
+        break;
+      }
+      const list = rows(payload);
+      if (!Array.isArray(list)) return page === 0 ? null : false;
+      if (list.some((r) => r.agentId === agentId && LIVE.has(r.status))) return true;
+      if (list.length < pageLimit) break;
+      let added = 0;
+      for (const r of list) {
+        if (r?.id != null && !seenIds.has(r.id)) { seenIds.add(r.id); added++; }
+      }
+      const nextCursor = typeof payload?.nextCursor === 'string' && payload.nextCursor ? payload.nextCursor : null;
+      // Stop cleanly if the server ignored offset/cursor (repeated cursor/page or no IDs); never fail closed on history length.
+      if (nextCursor) {
+        if (seenCursors.has(nextCursor)) break;
+        seenCursors.add(nextCursor);
+        cursor = nextCursor;
+        continue;
+      }
+      if (added === 0) break;
+    }
+    return false;
+  };
 
   const confirmed = () => Object.values(state.paused).filter((p) => p.pausedAt).length;
   const raise = async (title, description) => {
@@ -148,9 +188,11 @@ export async function runOnce({ env = process.env, fetcher = fetch, nowMs = Date
           if (stopped()) { note('estop_hold'); continue; }
           // Two lists: the first has every live run, the second also shows a failed run waiting to be tried again, which a pause would cancel.
           const live = rows(await call('GET', `${companyPath}/live-runs?limit=200`));
-          const recent = rows(await call('GET', `${companyPath}/heartbeat-runs?agentId=${encodeURIComponent(agent.id)}&limit=200`));
-          if (!Array.isArray(live) || !Array.isArray(recent) || live.length >= 200) { note('runs_unreadable'); continue; }
-          if ([...live, ...recent].some((r) => r.agentId === agent.id && LIVE.has(r.status))) { note('waiting_for_its_job'); continue; }
+          if (!Array.isArray(live) || live.length >= 200) { note('runs_unreadable'); continue; }
+          if (live.some((r) => r.agentId === agent.id && LIVE.has(r.status))) { note('waiting_for_its_job'); continue; }
+          const recentLive = await hasLiveRecentRun(agent.id);
+          if (recentLive === null) { note('runs_unreadable'); continue; }
+          if (recentLive) { note('waiting_for_its_job'); continue; }
           // Recorded first: if the reply is lost, the next pass still knows this pause is ours.
           state.paused[agent.id] = { at: new Date(nowMs).toISOString() };
           saveState(stateFile, state);
@@ -167,8 +209,11 @@ export async function runOnce({ env = process.env, fetcher = fetch, nowMs = Date
     }
   }
 
-  if (today && state.used >= cfg.limit && state.alertedDay !== state.day) {
-    out.alert = await raise(`ChatGPT credits: over the daily limit of ${cfg.limit} on ${state.day}`,
+  if (today && (state.used >= cfg.limit || depleted) && state.alertedDay !== state.day) {
+    const title = depleted && state.used < cfg.limit
+      ? `ChatGPT credits: balance reached ${Math.round(state.balance)} on ${state.day}`
+      : `ChatGPT credits: over the daily limit of ${cfg.limit} on ${state.day}`;
+    out.alert = await raise(title,
       `The account has used about ${Math.round(state.used)} credits today and has about ${Math.round(state.balance)} left. ${confirmed()} Paperclip agents are paused until midnight. The rest is being used by jobs still finishing or by work outside Paperclip. This job never buys credits.`);
     if (out.alert === 'sent') state.alertedDay = state.day;
   }
