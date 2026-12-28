@@ -293,6 +293,44 @@ async function steady(read, pause) {
   }
 }
 
+const TEAM_STYLE = {
+  'team: reviewing': ['007f86', 'Review in progress. See TEAM comments for participants. No approval implied.'],
+  'team: testing': ['006b75', 'Testing in progress. See TEAM comments for participants. No result implied.'],
+};
+const TEAM = new RegExp(`^TEAM: (reviewing|testing) ${NAME}( done)?$`);
+
+export function teamChanges(comments, current, now, hours) {
+  const active = new Map();
+  for (const c of comments) {
+    if (!trusted(c)) continue;
+    const match = TEAM.exec((c.body || '').trim());
+    if (!match) continue;
+    const [, role, agent, done] = match;
+    const key = role + '/' + agent.toLowerCase();
+    const at = Date.parse(c.updated_at || c.created_at);
+    if (at >= (active.get(key)?.at ?? 0)) active.set(key, { at, role, done });
+  }
+  const wanted = new Set();
+  for (const { at, role, done } of active.values()) {
+    if (!done && at + hours * 3600e3 > now) wanted.add('team: ' + role);
+  }
+  return {
+    add: [...wanted].filter(n => !current.includes(n)),
+    remove: current.filter(n => Object.hasOwn(TEAM_STYLE, n) && !wanted.has(n)),
+  };
+}
+
+async function applyLabels(api, repo, number, token, change) {
+  for (const name of change.add) {
+    const [color, description] = TEAM_STYLE[name] || STYLE[name] || (name.startsWith(OWNER) ? OWNER_STYLE : name.startsWith(HELD_BY) ? HELD_BY_STYLE : WORKING_STYLE);
+    await api.call('POST', `/repos/${repo}/labels`, token, { name, color, description }).catch((e) => { if (e.status !== 422) throw e; }); // 422: it already exists
+  }
+  if (change.add.length) await api.call('POST', `/repos/${repo}/issues/${number}/labels`, token, { labels: change.add });
+  for (const name of change.remove) {
+    await api.call('DELETE', `/repos/${repo}/issues/${number}/labels/${encodeURIComponent(name)}`, token).catch((e) => { if (e.status !== 404) throw e; });
+  }
+}
+
 export async function processPr({ repo, number, token, api, config, reviewConfig, mode, now = Date.now(), pause = 3000 }) {
   const post = (sha, s) => api.call('POST', `/repos/${repo}/statuses/${sha}`, token, { ...s, context: CONTEXT });
   let head;
@@ -315,13 +353,13 @@ export async function processPr({ repo, number, token, api, config, reviewConfig
     // Status first: if a label call fails, the merge is still blocked or allowed correctly.
     const current = facts.statuses.find((s) => s.context === CONTEXT);
     if (current?.state !== result.status.state || current?.description !== result.status.description) await post(head, result.status);
-    for (const name of change.add) {
-      const [color, description] = STYLE[name] || (name.startsWith(OWNER) ? OWNER_STYLE : name.startsWith(HELD_BY) ? HELD_BY_STYLE : WORKING_STYLE);
-      await api.call('POST', `/repos/${repo}/labels`, token, { name, color, description }).catch((e) => { if (e.status !== 422) throw e; }); // 422: it already exists
-    }
-    if (change.add.length) await api.call('POST', `/repos/${repo}/issues/${number}/labels`, token, { labels: change.add });
-    for (const name of change.remove) {
-      await api.call('DELETE', `/repos/${repo}/issues/${number}/labels/${encodeURIComponent(name)}`, token).catch((e) => { if (e.status !== 404) throw e; });
+    await applyLabels(api, repo, number, token, change);
+    // Advisory tags are independent of the required labels and commit status.
+    try {
+      const team = teamChanges(facts.comments, pr.labels.map(l => l.name), now, config.claimHours);
+      await applyLabels(api, repo, number, token, team);
+    } catch {
+      console.warn('Team tags unavailable for #' + number + ', retry on next scan');
     }
     return { ...result, change, line };
   } catch (e) {
