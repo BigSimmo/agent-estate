@@ -803,18 +803,46 @@ def check_rung4_phone_fallback(
     }
 
 
-def check_network_policy(*, auth_path=None, api_base=API_BASE, timeout=10.0):
-    """Verify that the networkPolicyId every start sends exists and still blocks."""
+def check_network_policy(*, cache_path=None, auth_path=None, api_base=API_BASE, timeout=10.0):
+    """Verify enforced sensitive-site-block networkPolicyId on Browser Use Cloud."""
     from bu_session import DEFAULT_NETWORK_POLICY_ID
 
-    policy_id = DEFAULT_NETWORK_POLICY_ID.lower()
+    enforced_id = DEFAULT_NETWORK_POLICY_ID.strip().lower()
+    if cache_path is not None:
+        cp = pathlib.Path(cache_path)
+    else:
+        env_c = (os.environ.get("BU_NETWORK_POLICY_CACHE") or "").strip()
+        cp = pathlib.Path(env_c) if env_c else (pathlib.Path.home() / ".config" / "browser-harness" / "bu-network-policy.json")
+
+    cached_id = ""
+    if cp.is_file():
+        try:
+            cached = json.loads(cp.read_text(encoding="utf-8"))
+            cached_id = (cached.get("id") or "").strip().lower() if isinstance(cached, dict) else ""
+        except Exception as exc:
+            return {
+                "status": "fail",
+                "summary": f"network policy cache unreadable: {exc}",
+                "cache_path": str(cp),
+                "cached": False,
+            }
+    elif cache_path is not None:
+        return {
+            "status": "warn",
+            "summary": "no local network policy cache (run bu-session network-policy-ensure)",
+            "cache_path": str(cp),
+            "cached": False,
+        }
+    target_id = cached_id if (cache_path is not None and cached_id) else enforced_id
 
     api_key, _src = _load_api_key(auth_path)
     if not api_key:
         return {
             "status": "warn",
-            "summary": f"policy {policy_id}; skipped live verification (API key missing)",
-            "id": policy_id,
+            "summary": f"enforced policy {target_id}; skipped live verification (API key missing)",
+            "cache_path": str(cp),
+            "cached": bool(cached_id),
+            "id": target_id,
         }
     try:
         res = _api_get_json("/api/v4/network-policies?pageSize=100", api_key, api_base=api_base, timeout=timeout)
@@ -822,16 +850,20 @@ def check_network_policy(*, auth_path=None, api_base=API_BASE, timeout=10.0):
         return {
             "status": "fail",
             "summary": _safe_http_err(exc, "/api/v4/network-policies"),
-            "id": policy_id,
+            "cache_path": str(cp),
+            "cached": bool(cached_id),
+            "id": target_id,
         }
 
     items = res.get("items", []) if isinstance(res, dict) else []
-    hit = next((x for x in items if isinstance(x, dict) and (x.get("id") or "").lower() == policy_id), None)
+    hit = next((x for x in items if isinstance(x, dict) and (x.get("id") or "").lower() == target_id), None)
     if not hit:
         return {
             "status": "fail",
-            "summary": f"enforced networkPolicyId {policy_id} not found on Browser Use Cloud",
-            "id": policy_id,
+            "summary": f"enforced networkPolicyId {target_id} not found on Browser Use Cloud",
+            "cache_path": str(cp),
+            "cached": bool(cached_id),
+            "id": target_id,
         }
     blocked = ((hit.get("block") or {}).get("domains") or [])
     if hit.get("defaultAction") != "allow" or len(blocked) < 20:
@@ -840,6 +872,19 @@ def check_network_policy(*, auth_path=None, api_base=API_BASE, timeout=10.0):
         return {
             "status": "fail" if weaker else "warn",
             "summary": f"policy {hit.get('name')} {'not enforced' if weaker else 'drift'} (defaultAction={hit.get('defaultAction')}, blocked={len(blocked)})",
+            "cache_path": str(cp),
+            "cached": bool(cached_id),
+            "id": hit.get("id"),
+            "name": hit.get("name"),
+            "blocked_domains_count": len(blocked),
+            "version": hit.get("version"),
+        }
+    if cache_path is None and cached_id and cached_id != enforced_id:
+        return {
+            "status": "warn",
+            "summary": f"{hit.get('name')} active (blocked={len(blocked)}, v{hit.get('version')}); stale local cache points to {cached_id}",
+            "cache_path": str(cp),
+            "cached": True,
             "id": hit.get("id"),
             "name": hit.get("name"),
             "blocked_domains_count": len(blocked),
@@ -848,6 +893,8 @@ def check_network_policy(*, auth_path=None, api_base=API_BASE, timeout=10.0):
     return {
         "status": "pass",
         "summary": f"{hit.get('name')} active (blocked={len(blocked)}, v{hit.get('version')})",
+        "cache_path": str(cp),
+        "cached": bool(cached_id),
         "id": hit.get("id"),
         "name": hit.get("name"),
         "blocked_domains_count": len(blocked),
@@ -856,17 +903,22 @@ def check_network_policy(*, auth_path=None, api_base=API_BASE, timeout=10.0):
 
 
 def run_all_checks():
-    """Run all read-only health checks and return the aggregate report dict."""
-    checks = {
-        "cloud_account": check_cloud_account(),
-        "browser_use_cli_mcp": check_browser_use_cli_mcp(),
-        "client_configs": check_client_configs(),
-        "skills_parity": check_skills_parity(),
-        "agentvault_status": check_agentvault_status(),
-        "network_policy": check_network_policy(),
-        "rung4_phone_fallback": check_rung4_phone_fallback(),
+    """Run all read-only health checks in parallel and return the aggregate report dict."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    tasks = (
+        ("cloud_account", check_cloud_account),
+        ("browser_use_cli_mcp", check_browser_use_cli_mcp),
+        ("client_configs", check_client_configs),
+        ("skills_parity", check_skills_parity),
+        ("agentvault_status", check_agentvault_status),
+        ("network_policy", check_network_policy),
+        ("rung4_phone_fallback", check_rung4_phone_fallback),
         # spend_hold removed 9 Dec 2026: Browser Use Cloud has no weekly cap or hold
-    }
+    )
+    with ThreadPoolExecutor(max_workers=len(tasks)) as pool:
+        futures = {name: pool.submit(fn) for name, fn in tasks}
+        checks = {name: futures[name].result() for name, _fn in tasks}
     counts = {"pass": 0, "warn": 0, "fail": 0}
     for item in checks.values():
         st = item.get("status", "fail")
