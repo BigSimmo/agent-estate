@@ -3,6 +3,7 @@ import os
 import itertools
 import queue
 import threading
+import time
 import unittest
 from unittest import mock
 
@@ -26,6 +27,7 @@ class BrowserLifecycleTests(unittest.TestCase):
         self.w.execution_uncertain = False
         self.w.session_receipt = None
         self.w.late_receipt = None
+        self.w.receipt_wire_ids = set()
         self.w.patched = False
         self.w.state_lock = threading.Lock()
         self.w.wlock = threading.RLock()
@@ -462,6 +464,327 @@ class BrowserLifecycleTests(unittest.TestCase):
             self.w.call_child.assert_not_called()
             self.registered({"code":"stop_remote_daemon()"})
             self.w.call_child.assert_called_once()
+
+    def test_stale_unrelated_receipt_is_ignored_and_real_receipt_still_succeeds(self):
+        real = wrapper.Wrapper.call_child
+        sent = []
+        self.w.send_child = sent.append
+        self.w.call_child = lambda *a, **k: real(self.w, *a, **{**k, "timeout": 0})
+        # (a) Unrelated non-start call times out first.
+        self.w.handle_call({"id": 10, "params": {"name": "browser_login", "arguments": {}}})
+        login_wire = sent[0]["id"]
+        # (b) Valid standalone start times out on a distinct wire ID.
+        self.w.handle_call({"id": 11, "params": {"name": "browser_exec", "arguments": {"code": "start_remote_daemon()"}}})
+        start_wire = sent[1]["id"]
+        self.assertNotEqual(login_wire, start_wire)
+        self.assertTrue(self.w.start_unresolved())
+        # (c) Late receipts on the unrelated wire ID and an orphan ID are consumed and ignored.
+        self.assertTrue(self.w.route_child_response({"id": login_wire, **reply('BU-START-RECEIPT {"id":"stale-login"}')}))
+        self.assertTrue(self.w.route_child_response({"id": self.w.wire_prefix + "orphan", **reply('BU-START-RECEIPT {"id":"orphan"}')}))
+        self.assertIsNone(self.w.late_receipt)
+        self.assertTrue(self.w.start_unresolved())
+        self.w.handle_call({"id": 12, "params": {"name": "browser_exec", "arguments": {"code": "start_remote_daemon()"}}})
+        self.assertEqual(len(sent), 2)
+        self.assertIn("Allocation ID unknown", self.response()["content"][0]["text"])
+        self.assertIsNone(self.w.session_receipt)
+        # (d) Late receipt on the real start wire ID still succeeds and clears retained IDs.
+        self.assertTrue(self.w.route_child_response({"id": start_wire, **reply('BU-START-RECEIPT {"id":"real-start"}')}))
+        self.w.handle_call({"id": 13, "params": {"name": "browser_exec", "arguments": {"code": "start_remote_daemon()"}}})
+        self.assertEqual(len(sent), 2)
+        self.assertEqual(self.w.owned_session_id(), "real-start")
+        self.assertTrue(self.w.cloud_active)
+        self.assertTrue(self.w.execution_uncertain)
+        self.assertFalse(self.w.session_uncertain)
+        self.assertIsNone(self.w.late_receipt)
+        self.assertEqual(self.w.receipt_wire_ids, set())
+
+    def test_late_receipt_on_empty_collect_wire_id_succeeds_while_unrelated_stays_ignored(self):
+        real = wrapper.Wrapper.call_child
+        sent = []
+        self.w.send_child = sent.append
+        self.w.call_child = lambda *a, **k: real(self.w, *a, **{**k, "timeout": 0})
+        self.w.handle_call({"id": 20, "params": {"name": "browser_login", "arguments": {}}})
+        self.w.handle_call({"id": 21, "params": {"name": "browser_exec", "arguments": {"code": "start_remote_daemon()"}}})
+        self.w.handle_call({"id": 22, "params": {"name": "browser_exec", "arguments": {"code": ""}}})
+        login_wire, start_wire, empty_wire = (m["id"] for m in sent)
+        self.assertEqual(len({login_wire, start_wire, empty_wire}), 3)
+        self.assertEqual(self.w.receipt_wire_ids, {start_wire, empty_wire})
+        self.assertTrue(self.w.route_child_response({"id": login_wire, **reply('BU-START-RECEIPT {"id":"stale-login"}')}))
+        self.assertIsNone(self.w.late_receipt)
+        self.assertTrue(self.w.route_child_response({"id": empty_wire, **reply('BU-START-RECEIPT {"id":"real-empty"}')}))
+        self.w.handle_call({"id": 23, "params": {"name": "browser_exec", "arguments": {"code": "start_remote_daemon()"}}})
+        self.assertEqual(self.w.owned_session_id(), "real-empty")
+        self.assertEqual(self.w.receipt_wire_ids, set())
+        self.assertIsNone(self.w.late_receipt)
+        self.assertEqual(len(sent), 3)
+
+    def test_login_hint_clears_prior_start_wire_id(self):
+        real = wrapper.Wrapper.call_child
+        sent = []
+        def fake_send(msg):
+            sent.append(msg)
+            if len(sent) == 1:
+                self.w.route_child_response({"id": msg["id"], **reply(wrapper.LOGIN_HINT, True)})
+        self.w.send_child = fake_send
+        self.w.call_child = lambda *a, **k: real(self.w, *a, **{**k, "timeout": 1 if len(sent) == 0 else 0})
+        self.w.handle_call({"id": 30, "params": {"name": "browser_exec", "arguments": {"code": "start_remote_daemon()"}}})
+        self.assertFalse(self.w.session_uncertain)
+        self.assertEqual(self.w.receipt_wire_ids, set())
+        self.w.handle_call({"id": 31, "params": {"name": "browser_exec", "arguments": {"code": "start_remote_daemon()"}}})
+        first_wire, second_wire = sent[0]["id"], sent[1]["id"]
+        self.assertTrue(self.w.route_child_response({"id": first_wire, **reply('BU-START-RECEIPT {"id":"stale-first"}')}))
+        self.assertIsNone(self.w.late_receipt)
+        self.assertTrue(self.w.route_child_response({"id": second_wire, **reply('BU-START-RECEIPT {"id":"real-second"}')}))
+        self.w.handle_call({"id": 32, "params": {"name": "browser_exec", "arguments": {"code": "start_remote_daemon()"}}})
+        self.assertEqual(self.w.owned_session_id(), "real-second")
+
+    def test_long_unresolved_empty_collects_keep_receipt_wire_ids_bounded(self):
+        real = wrapper.Wrapper.call_child
+        sent = []
+        complete_empty = False
+        reply_text = ""
+
+        def fake_send(msg):
+            sent.append(msg)
+            if complete_empty:
+                self.w.route_child_response({"id": msg["id"], **reply(reply_text)})
+
+        self.w.send_child = fake_send
+        self.w.call_child = lambda *a, **k: real(self.w, *a, **{**k, "timeout": 1 if complete_empty else 0})
+
+        # Start call times out and stays tracked.
+        self.w.handle_call({"id": 40, "params": {"name": "browser_exec", "arguments": {"code": "start_remote_daemon()"}}})
+        start_wire = sent[0]["id"]
+        self.assertEqual(self.w.receipt_wire_ids, {start_wire})
+        self.assertTrue(self.w.start_unresolved())
+
+        # Many completed empty checks with no receipt must not grow retained wire-ID state.
+        complete_empty = True
+        empty_wires = []
+        for i in range(250):
+            self.w.handle_call({"id": 100 + i, "params": {"name": "browser_exec", "arguments": {"code": ""}}})
+            empty_wires.append(sent[-1]["id"])
+            self.assertEqual(self.w.receipt_wire_ids, {start_wire})
+        self.assertTrue(self.w.start_unresolved())
+
+        # Replaying a receipt on completed empty wire IDs is ignored.
+        for stale_wire in (empty_wires[0], empty_wires[-1]):
+            self.assertTrue(self.w.route_child_response({"id": stale_wire, **reply('BU-START-RECEIPT {"id":"stale-empty"}')}))
+        self.assertIsNone(self.w.late_receipt)
+
+        # A timed-out empty collect stays tracked until its late reply arrives, then retires.
+        complete_empty = False
+        self.w.handle_call({"id": 400, "params": {"name": "browser_exec", "arguments": {"code": ""}}})
+        timed_out_empty_wire = sent[-1]["id"]
+        self.assertEqual(self.w.receipt_wire_ids, {start_wire, timed_out_empty_wire})
+        self.assertTrue(self.w.route_child_response({"id": timed_out_empty_wire, **reply("")}))
+        self.assertEqual(self.w.receipt_wire_ids, {start_wire})
+        self.assertTrue(self.w.route_child_response({"id": timed_out_empty_wire, **reply('BU-START-RECEIPT {"id":"dup-empty"}')}))
+        self.assertIsNone(self.w.late_receipt)
+
+        # Legitimate late receipt on the timed-out start call still succeeds and clears state.
+        self.assertTrue(self.w.route_child_response({"id": start_wire, **reply('BU-START-RECEIPT {"id":"real-after-250"}')}))
+        self.w.handle_call({"id": 401, "params": {"name": "browser_exec", "arguments": {"code": "start_remote_daemon()"}}})
+        self.assertEqual(self.w.owned_session_id(), "real-after-250")
+        self.assertTrue(self.w.cloud_active)
+        self.assertTrue(self.w.execution_uncertain)
+        self.assertFalse(self.w.session_uncertain)
+        self.assertIsNone(self.w.late_receipt)
+        self.assertEqual(self.w.receipt_wire_ids, set())
+
+    def test_cancelled_empty_collect_retains_wire_id_for_late_receipt_and_in_time_receipt_adopts(self):
+        real = wrapper.Wrapper.call_child
+        sent = []
+        mode = "timeout"
+
+        def fake_send(msg):
+            sent.append(msg)
+            if mode == "empty":
+                self.w.route_child_response({"id": msg["id"], **reply("")})
+            elif mode == "receipt":
+                self.w.route_child_response({"id": msg["id"], **reply('BU-START-RECEIPT {"id":"in-time-empty"}')})
+
+        self.w.send_child = fake_send
+        self.w.call_child = lambda *a, **k: real(self.w, *a, **{**k, "timeout": 1 if mode in ("empty", "receipt", "cancel") else 0})
+
+        self.w.handle_call({"id": 50, "params": {"name": "browser_exec", "arguments": {"code": "start_remote_daemon()"}}})
+        start_wire = sent[0]["id"]
+
+        # Cancel an in-flight empty collect on another thread; its wire ID must remain tracked.
+        mode = "cancel"
+        req = self.w.reserve_client_request(51)
+        t = threading.Thread(target=self.w.handle_call, args=({"id": 51, "params": {"name": "browser_exec", "arguments": {"code": ""}}}, req))
+        t.start()
+        deadline = time.monotonic() + 2
+        while len(sent) < 2 and time.monotonic() < deadline:
+            time.sleep(0.005)
+        self.assertEqual(len(sent), 2)
+        cancelled_empty_wire = sent[1]["id"]
+        self.w.handle_cancel({"method": "notifications/cancelled", "params": {"requestId": 51}})
+        t.join(timeout=2)
+        self.assertFalse(t.is_alive())
+        self.assertEqual(self.w.receipt_wire_ids, {start_wire, cancelled_empty_wire})
+
+        # A subsequent completed empty collect retires only its own wire ID.
+        mode = "empty"
+        self.w.handle_call({"id": 52, "params": {"name": "browser_exec", "arguments": {"code": ""}}})
+        self.assertEqual(self.w.receipt_wire_ids, {start_wire, cancelled_empty_wire})
+
+        # Late receipt on the cancelled empty collect still succeeds.
+        self.assertTrue(self.w.route_child_response({"id": cancelled_empty_wire, **reply('BU-START-RECEIPT {"id":"real-cancelled-empty"}')}))
+        self.w.handle_call({"id": 53, "params": {"name": "browser_exec", "arguments": {"code": "start_remote_daemon()"}}})
+        self.assertEqual(self.w.owned_session_id(), "real-cancelled-empty")
+        self.assertTrue(self.w.cloud_active)
+        self.assertTrue(self.w.execution_uncertain)
+        self.assertFalse(self.w.session_uncertain)
+        self.assertEqual(self.w.receipt_wire_ids, set())
+        self.assertIsNone(self.w.late_receipt)
+
+        # Also verify an in-time receipt returned directly on an empty collect still adopts and clears state.
+        self.w.session_receipt = None
+        self.w.cloud_active = False
+        self.w.execution_uncertain = False
+        self.w.session_uncertain = False
+        mode = "timeout"
+        self.w.handle_call({"id": 54, "params": {"name": "browser_exec", "arguments": {"code": "start_remote_daemon()"}}})
+        self.assertEqual(len(self.w.receipt_wire_ids), 1)
+        mode = "receipt"
+        self.w.handle_call({"id": 55, "params": {"name": "browser_exec", "arguments": {"code": ""}}})
+        self.assertEqual(self.w.owned_session_id(), "in-time-empty")
+        self.assertTrue(self.w.cloud_active)
+        self.assertTrue(self.w.execution_uncertain)
+        self.assertFalse(self.w.session_uncertain)
+        self.assertEqual(self.w.receipt_wire_ids, set())
+        self.assertIsNone(self.w.late_receipt)
+
+    def test_malformed_error_and_incomplete_receipt_replies_retain_wire_id_until_valid_late_receipt(self):
+        real = wrapper.Wrapper.call_child
+        cases = (
+            ("content_none", {"result": {"content": None}}),
+            ("content_missing", {"result": {}}),
+            ("content_str", {"result": {"content": "oops"}}),
+            ("content_dict", {"result": {"content": {"type": "text", "text": ""}}}),
+            ("content_int_item", {"result": {"content": [123]}}),
+            ("result_none", {"result": None}),
+            ("result_str", {"result": "oops"}),
+            ("text_none", {"result": {"content": [{"type": "text", "text": None}]}}),
+            ("text_missing", {"result": {"content": [{"type": "text"}]}}),
+            ("text_int", {"result": {"content": [{"type": "text", "text": 42}]}}),
+            ("block_missing_type", {"result": {"content": [{"text": ""}]}}),
+            ("block_unknown_type", {"result": {"content": [{"type": "unknown", "text": ""}]}}),
+            ("block_incomplete_image", {"result": {"content": [{"type": "image"}]}}),
+            ("block_incomplete_resource_link", {"result": {"content": [{"type": "resource_link", "uri": "https://example.test/item"}]}}),
+            ("block_incomplete_resource", {"result": {"content": [{"type": "resource", "resource": {"uri": "https://example.test/res"}}]}}),
+            ("block_missing_resource_uri", {"result": {"content": [{"type": "resource", "resource": {"text": "data"}}]}}),
+            ("error_with_receipt", reply('BU-START-RECEIPT {"id":"failed"}', error=True)),
+            ("jsonrpc_error_with_receipt", {"error": {"code": -32603, "message": "boom"}, **reply('BU-START-RECEIPT {"id":"failed"}')}),
+            ("jsonrpc_error", {"error": {"code": -32603, "message": "boom"}}),
+            ("jsonrpc_error_none", {"error": None, "result": {"content": [{"type": "text", "text": ""}]}}),
+            ("is_error_true", {"result": {"content": [{"type": "text", "text": "err"}], "isError": True}}),
+            ("is_error_non_bool", {"result": {"content": [{"type": "text", "text": ""}], "isError": "false"}}),
+            ("malformed_receipt_json", reply("BU-START-RECEIPT {truncated")),
+            ("empty_receipt_id", reply('BU-START-RECEIPT {"id":""}')),
+            ("bare_receipt_marker", reply("BU-START-RECEIPT")),
+            ("split_receipt_marker", {"result": {"content": [{"type": "text", "text": "BU-START-"}, {"type": "text", "text": 'RECEIPT {"id":""}'}]}}),
+            ("image_block_with_receipt_marker", {"result": {"content": [{"type": "image", "data": "AA==", "mimeType": "image/png", "text": "BU-START-RECEIPT {truncated"}]}}),
+        )
+        for target in ("start", "empty"):
+            for phase in ("pending", "late"):
+                for label, body in cases:
+                    with self.subTest(target=target, phase=phase, case=label):
+                        self.w.cloud_active = False
+                        self.w.session_uncertain = False
+                        self.w.execution_uncertain = False
+                        self.w.session_receipt = None
+                        self.w.late_receipt = None
+                        self.w.receipt_wire_ids = set()
+                        self.w.waiters = {}
+                        self.w.client_requests = {}
+                        self.w.seq = itertools.count(1)
+                        sent = []
+                        respond_inline = False
+
+                        def fake_send(msg):
+                            sent.append(msg)
+                            if respond_inline:
+                                self.w.route_child_response({"id": msg["id"], **body})
+
+                        self.w.send_child = fake_send
+                        self.w.call_child = lambda *a, **k: real(self.w, *a, **{**k, "timeout": 1 if respond_inline else 0})
+
+                        if target == "start":
+                            respond_inline = phase == "pending"
+                            self.assertIn("CLOUD_SESSION_UNCERTAIN", self.registered({"code": "start_remote_daemon()"}))
+                            bad_wire = sent[0]["id"]
+                            expected_wires = {bad_wire}
+                        else:
+                            respond_inline = False
+                            self.assertIn("CLOUD_SESSION_UNCERTAIN", self.registered({"code": "start_remote_daemon()"}))
+                            start_wire = sent[0]["id"]
+                            respond_inline = phase == "pending"
+                            self.assertIn("CLOUD_SESSION_UNCERTAIN", self.registered({"code": ""}))
+                            bad_wire = sent[1]["id"]
+                            expected_wires = {start_wire, bad_wire}
+
+                        if phase == "late":
+                            self.assertEqual(self.w.receipt_wire_ids, expected_wires)
+                            self.assertTrue(self.w.route_child_response({"id": bad_wire, **body}))
+                            self.assertIsNone(self.w.late_receipt)
+
+                        self.assertTrue(self.w.start_unresolved())
+                        self.assertEqual(self.w.receipt_wire_ids, expected_wires)
+
+                        recovered_id = f"recovered-{target}-{phase}-{label}"
+                        self.assertTrue(self.w.route_child_response({"id": bad_wire, **reply(f'BU-START-RECEIPT {{"id":"{recovered_id}"}}')}))
+                        self.log.reset_mock()
+                        self.w.call_child = mock.Mock(return_value=reply())
+                        self.assertIn(recovered_id, self.registered({"code": "start_remote_daemon()"}))
+                        self.w.call_child.assert_not_called()
+                        self.assertEqual(self.w.owned_session_id(), recovered_id)
+                        self.assertTrue(self.w.cloud_active)
+                        self.assertTrue(self.w.execution_uncertain)
+                        self.assertFalse(self.w.session_uncertain)
+                        self.assertIsNone(self.w.late_receipt)
+                        self.assertEqual(self.w.receipt_wire_ids, set())
+
+    def test_clean_empty_and_non_text_mcp_replies_retire_wire_ids(self):
+        real = wrapper.Wrapper.call_child
+        clean_bodies = (
+            {"result": {"content": []}},
+            {"result": {"content": [{"type": "text", "text": ""}], "isError": False}},
+            {"result": {"content": [{"type": "text", "text": "[earlier browser_exec still running (60 s)]"}]}},
+            {"result": {"content": [{"type": "image", "data": "AA==", "mimeType": "image/png"}]}},
+            {"result": {"content": [{"type": "audio", "data": "AA==", "mimeType": "audio/wav"}]}},
+            {"result": {"content": [{"type": "resource_link", "uri": "https://example.test/item", "name": "item"}]}},
+            {"result": {"content": [{"type": "resource", "resource": {"uri": "https://example.test/res", "text": "data"}}]}},
+        )
+        sent = []
+        inline_body = None
+
+        def fake_send(msg):
+            sent.append(msg)
+            if inline_body is not None:
+                self.w.route_child_response({"id": msg["id"], **inline_body})
+
+        self.w.send_child = fake_send
+        self.w.call_child = lambda *a, **k: real(self.w, *a, **{**k, "timeout": 1 if inline_body is not None else 0})
+
+        self.w.handle_call({"id": 60, "params": {"name": "browser_exec", "arguments": {"code": "start_remote_daemon()"}}})
+        start_wire = sent[0]["id"]
+        self.assertEqual(self.w.receipt_wire_ids, {start_wire})
+
+        for idx, body in enumerate(clean_bodies):
+            with self.subTest(phase="pending", idx=idx):
+                inline_body = body
+                self.w.handle_call({"id": 70 + idx, "params": {"name": "browser_exec", "arguments": {"code": ""}}})
+                self.assertEqual(self.w.receipt_wire_ids, {start_wire})
+            with self.subTest(phase="late", idx=idx):
+                inline_body = None
+                self.w.handle_call({"id": 90 + idx, "params": {"name": "browser_exec", "arguments": {"code": ""}}})
+                empty_wire = sent[-1]["id"]
+                self.assertEqual(self.w.receipt_wire_ids, {start_wire, empty_wire})
+                self.assertTrue(self.w.route_child_response({"id": empty_wire, **body}))
+                self.assertEqual(self.w.receipt_wire_ids, {start_wire})
 
     def test_stop_with_a_name_says_no_arguments(self):
         self.active()
