@@ -46,13 +46,21 @@ export function issueVersion(issue) {
   return String(issue?.updatedAt ?? "");
 }
 
-function versionToken(version) {
-  return createHash("sha256").update(String(version)).digest("hex").slice(0, 16);
+// The v2 verifier checks the entire step. Keep the approved contents out of
+// the step itself, while binding the full snapshot and single submission.
+export function boundStep({ action, change, issue, executor, requestId }) {
+  const { companyId, id: issueId, updatedAt, statusVersion, title, description, status, executionState } = issue ?? {};
+  if (![companyId, issueId, updatedAt, status, requestId].every((value) => typeof value === "string" && value.length > 0)
+      || !Number.isSafeInteger(statusVersion) || statusVersion < 0
+      || typeof title !== "string" || (description !== null && typeof description !== "string")) {
+    throw new ChangeError("incomplete-snapshot", "A complete Paperclip issue snapshot and request id are required.");
+  }
+  const snapshot = { companyId, issueId, updatedAt, statusVersion, title, description, status, executionState: executionState ?? null };
+  return `paperclip-change.${action}.${executor}.${changeDigest({ requestId, snapshot, change })}`;
 }
 
-// Bound into the existing v2 scope.steps field so the current verifier checks it.
-export function boundStep({ action, change, issueVersion: version, executor }) {
-  return `paperclip-change.${action}.${versionToken(version)}.${executor}.${changeDigest(change)}`;
+export function ownerChangeReceiptArgs({ issueId, action, change, issueVersion, executor, record }) {
+  return { issueId, action, change, issueVersion, executor, recordId: record?.id ?? null, recordDigest: changeDigest(record) };
 }
 
 export function reviewPending(issue) {
@@ -76,7 +84,10 @@ export function reviewRequired(issue) {
 }
 
 export function askForOwnerChange(issue, request) {
-  const step = boundStep(request);
+  if (issueVersion(issue) !== request.issueVersion) {
+    throw new ChangeError("issue-version-changed", "Refresh the issue before asking for approval.");
+  }
+  const step = boundStep({ ...request, issue });
   const lines = [
     "Approve this exact Paperclip change?",
     `Issue: ${issue.identifier} (${issue.title})`,
@@ -85,6 +96,7 @@ export function askForOwnerChange(issue, request) {
     `Action: ${request.action}`,
     `Proposed change: ${stable(request.change)}`,
     `Authorised executor: ${request.executor}`,
+    `Request id: ${request.requestId}`,
     `Expires: ${request.expiresAt}`,
     request.action === "close-done"
       ? "This accepts an already completed independent review. It does not invent missing review evidence, rerun the failed execution, or deploy anything."
@@ -110,7 +122,7 @@ export function createIsolatedBoard(seed = {}) {
   };
 
   const put = (issue) => {
-    board.issues.set(issue.id, clone(issue));
+    board.issues.set(issue.id, clone({ companyId: "c", statusVersion: 0, ...issue }));
     board.issues.set(issue.identifier, board.issues.get(issue.id));
   };
 
@@ -313,7 +325,7 @@ export function applyVerifiedOwnerChange(board, input) {
 
   if (!requestId) throw new ChangeError("missing-request-id", "A request id is required.");
   const receiptKey = String(requestId);
-  const receiptArgs = { issueId, action, change, issueVersion: expectedVersion, executor, recordId: record?.id ?? null };
+  const receiptArgs = ownerChangeReceiptArgs(input);
 
   if (board.receipts.has(receiptKey)) {
     const stored = board.receipts.get(receiptKey);
@@ -341,7 +353,7 @@ export function applyVerifiedOwnerChange(board, input) {
 
   const request = {
     target: issue.identifier,
-    step: boundStep({ action, change, issueVersion: expectedVersion, executor }),
+    step: boundStep({ action, change, issue, executor, requestId }),
   };
   const keys = publicKeys instanceof Map ? publicKeys : loadOwnerPublicKeys({ path: publicKeys });
   const verified = verifyOwnerApprovalV2(record, request, {

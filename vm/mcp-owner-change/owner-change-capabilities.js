@@ -10,6 +10,7 @@ import {
   SUPPORTED_EXECUTORS,
   applyVerifiedOwnerChange,
   loadOwnerPublicKeys,
+  ownerChangeReceiptArgs,
   reviewRequired,
   stable,
 } from "./verified-change.mjs";
@@ -59,14 +60,7 @@ function receiptKey(id) {
 }
 
 function receiptArgs(args) {
-  return {
-    issueId: args.taskId,
-    action: args.action,
-    change: args.change,
-    issueVersion: args.issueVersion,
-    executor: args.executor,
-    recordId: args.record?.id ?? null,
-  };
+  return ownerChangeReceiptArgs({ ...args, issueId: args.taskId });
 }
 
 // Agent principals carry a Paperclip agent id, not the chat-channel slug.

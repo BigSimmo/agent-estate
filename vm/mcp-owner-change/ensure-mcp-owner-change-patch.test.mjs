@@ -241,7 +241,7 @@ test("patched connector exposes one operation that calls applyVerifiedOwnerChang
     expires_at: "2026-12-27T23:50:00+08:00",
     scope: {
       targets: [issue.identifier],
-      steps: [boundStep({ action: "edit", change, issueVersion: issueVersion(issue), executor: "grok-bot" })],
+      steps: [boundStep({ action: "edit", change, issue, executor: "grok-bot", requestId: "11111111-1111-4111-8111-111111111111" })],
     },
     risk: "low",
     key_id: "test-k1",
@@ -297,7 +297,8 @@ test("patched connector exposes one operation that calls applyVerifiedOwnerChang
         steps: [boundStep({
           action: "edit",
           change,
-          issueVersion: issueVersion(board.issues.get("JOSA-EDIT")),
+          issue: board.issues.get("JOSA-EDIT"),
+          requestId: "44444444-4444-4444-8444-444444444444",
           executor: "grok-bot",
         })],
       },
@@ -333,7 +334,8 @@ test("patched connector exposes one operation that calls applyVerifiedOwnerChang
           steps: [boundStep({
             action: "close-done",
             change: { status: "done", acceptCompletedReview: true },
-            issueVersion: issueVersion(review),
+            issue: review,
+            requestId: "55555555-5555-4555-8555-555555555555",
             executor: "codex",
           })],
         },
@@ -489,7 +491,7 @@ function closeInput(state, requestId, executor = "codex") {
       expires_at: expires,
       scope: {
         targets: [state.issue.identifier],
-        steps: [boundStep({ action: "close-done", change, issueVersion: issueVersion(state.issue), executor })],
+        steps: [boundStep({ action: "close-done", change, issue: state.issue, executor, requestId })],
       },
       risk: "low",
       key_id: "test-k1",
@@ -683,7 +685,7 @@ test("a title-only live edit does not overwrite a concurrent description change"
       expires_at: new Date(Date.now() + 60 * 60 * 1000).toISOString(),
       scope: {
         targets: [state.issue.identifier],
-        steps: [boundStep({ action: "edit", change, issueVersion: issueVersion(state.issue), executor: "codex" })],
+        steps: [boundStep({ action: "edit", change, issue: state.issue, executor: "codex", requestId: "bbbbbbb5-bbbb-4bbb-8bbb-bbbbbbbbbbb5" })],
       },
       risk: "low",
       key_id: "test-k1",
