@@ -5029,53 +5029,106 @@ test('proof reopen (P2): agent proof-free done closures persist when agent task 
   assert.deepEqual(nb28.doneWithoutProofCandidates([done, other], {}, nowMs, { allowAgentTaskOps: false }, {}), [done]);
   assert.equal(other.status, 'todo');
 });
-test('close request: default allowAgentTaskOps closes CLOSE-REQUEST: done without proof_missing', async (t) => {
+test('close request: default allowAgentTaskOps closes CLOSE-REQUEST: done without proof_missing or synthetic [PROOF]', async (t) => {
   const m = await closeSweep(t, { comments: [crNote('CLOSE-REQUEST: done')] });
   const res = await sweepOnce(m.options);
   assert.deepEqual(res.closeRequests.held, []);
   assert.equal(res.closeRequests.closed.length, 1);
-  assert.ok(m.crWrites().some(([method, , body]) => method === 'PATCH' && body?.status === 'done'));
+  const patch = m.crWrites().find(([method, , body]) => method === 'PATCH' && body?.status === 'done');
+  assert.ok(patch);
+  assert.equal(patch[2].comment.includes('[PROOF]'), false);
 });
 
 // --- antigravity review on PR #566: fence/checkout scoping, per-run cap, report-mode candidates ---
 const nb28Done = '[PROOF] command=npm-test exit_code=0 scope=assignment';
-async function nb28Retry(issues, commentsById, { activity = [], options = {} } = {}) {
+async function nb28Retry(issues, commentsById, { activity = [], options = {}, rereadOverride = null } = {}) {
   const patches = [];
+  const activityReads = [];
   const list = Array.isArray(issues) ? issues : [issues];
+  let listServed = false;
   const call = async (method, route, body) => {
     const id = decodeURIComponent(route.split('/')[3] ?? '');
     const issue = list.find((i) => i.id === id);
     if (method === 'PATCH') { patches.push({ id, ...body }); return { statusCode: 200, json: { ...issue, status: body.status } }; }
-    if (route.endsWith('/comments')) return { statusCode: 200, json: commentsById[id] ?? commentsById };
-    if (route.endsWith('/activity')) return { statusCode: 200, json: activity };
+    if (route.endsWith('/comments')) { listServed = true; return { statusCode: 200, json: commentsById[id] ?? commentsById }; }
+    if (route.endsWith('/activity')) { activityReads.push(id); return { statusCode: 200, json: activity }; }
+    if (listServed && rereadOverride) return { statusCode: 200, json: rereadOverride(issue) };
     return { statusCode: 200, json: issue };
   };
   const report = {};
   await nb28.runRetryCapPass({ report, issues: list, call, dryRun: false, writerKey: 'synthetic', estopFile: '/nonexistent-nb28',
     nowMs: at('05:20:00'), options: { retryCap: 'apply', allowAgentTaskOps: true, ...options } });
-  return { report, patches };
+  return { report, patches, activityReads };
 }
 test('retry cap (antigravity): completion proof inside a fenced code block or before the latest checkout never auto-closes', async () => {
   const fenced = [...rcRecent, nb28Proof('Example of the expected line:\n' + '```' + '\n' + nb28Done + '\n' + '```')];
   const a = await nb28Retry(rcIssue, fenced);
   assert.deepEqual(a.patches.map((b) => b.status), ['blocked']);
+  assert.deepEqual(a.activityReads, [], 'no /activity fetch when no unfenced completion proof exists');
 
   const tilde = [...rcRecent, nb28Proof('~~~\n' + nb28Done + '\n~~~')];
   assert.deepEqual((await nb28Retry(rcIssue, tilde)).patches.map((b) => b.status), ['blocked']);
+
+  // Indented tilde fence.
+  const indentedTilde = [...rcRecent, nb28Proof('  ~~~\n  ' + nb28Done + '\n  ~~~')];
+  assert.deepEqual((await nb28Retry(rcIssue, indentedTilde)).patches.map((b) => b.status), ['blocked']);
+
+  // Four-backtick fence containing an inner three-backtick fence.
+  const fourTick = [...rcRecent, nb28Proof('````markdown\n```\n' + nb28Done + '\n````')];
+  assert.deepEqual((await nb28Retry(rcIssue, fourTick)).patches.map((b) => b.status), ['blocked']);
+
+  // Closing fence with trailing text must not close the fence and expose quoted proof.
+  const trailingClose = [...rcRecent, nb28Proof('```\nexample\n```end\n' + nb28Done + '\n```')];
+  assert.deepEqual((await nb28Retry(rcIssue, trailingClose)).patches.map((b) => b.status), ['blocked']);
+
+  // Inline backtick span at line start (CommonMark forbids backticks in backtick info strings) must not swallow real proof below.
+  const inlineSpan = [...rcRecent, nb28Proof('```note```\n' + nb28Done)];
+  assert.deepEqual((await nb28Retry(rcIssue, inlineSpan)).patches.map((b) => b.status), ['done']);
 
   // Proof posted before a later checkout belongs to the earlier assignment.
   const stale = [...rcRecent, { ...nb28Proof(nb28Done), createdAt: '2026-12-12T04:30:00Z' }];
   const b = await nb28Retry(rcIssue, stale, { activity: [{ action: 'issue.checked_out', createdAt: '2026-12-12T05:00:00Z' }] });
   assert.deepEqual(b.patches.map((p) => p.status), ['blocked']);
 
-  // The same proof after that checkout is current and closes the task.
+  // Proof posted before an assigneeAgentId change event belongs to the prior assignee.
+  const reassigned = [{ action: 'issue.updated', createdAt: '2026-12-12T05:00:00Z',
+    details: { changes: { assigneeAgentId: { from: 'a0', to: 'a1' } } } }];
+  const rBefore = await nb28Retry(rcIssue, stale, { activity: reassigned });
+  assert.deepEqual(rBefore.patches.map((p) => p.status), ['blocked']);
+
+  // The same proof after that checkout or reassignment is current and closes the task.
   const fresh = [...rcRecent, { ...nb28Proof(nb28Done), createdAt: '2026-12-12T05:15:00Z' }];
   const c = await nb28Retry(rcIssue, fresh, { activity: [{ action: 'issue.checked_out', createdAt: '2026-12-12T05:00:00Z' }] });
   assert.deepEqual(c.patches.map((p) => p.status), ['done']);
+  const rAfter = await nb28Retry(rcIssue, fresh, { activity: reassigned });
+  assert.deepEqual(rAfter.patches.map((p) => p.status), ['done']);
+
+  // An automation close note after (or at the same ms as) a proof line invalidates it.
+  const closeAfterProof = [
+    ...fresh,
+    { id: 'auto-1', authorType: 'system', createdAt: '2026-12-12T05:16:00Z',
+      body: 'Closed as done by the sweeper.' },
+  ];
+  const closedAfter = await nb28Retry(rcIssue, closeAfterProof, { activity: [{ action: 'issue.checked_out', createdAt: '2026-12-12T05:00:00Z' }] });
+  assert.deepEqual(closedAfter.patches.map((p) => p.status), ['blocked']);
 
   // Without a readable activity feed, stale proof cannot be ruled out.
   const d = await nb28Retry(rcIssue, fresh, { activity: null });
   assert.deepEqual(d.patches.map((p) => p.status), ['blocked']);
+
+  // Re-read drift in executionLockedAt or updatedAt holds issue_changed without patching.
+  const driftLock = await nb28Retry(rcIssue, fresh, { rereadOverride: (i) => ({ ...i, executionLockedAt: '2026-12-12T05:19:00Z' }) });
+  assert.deepEqual(driftLock.patches, []);
+  assert.deepEqual(driftLock.report.retryCap.held, [{ issueId: rcIssue.id, reason: 'issue_changed' }]);
+  const driftUpdated = await nb28Retry(rcIssue, fresh, { rereadOverride: (i) => ({ ...i, updatedAt: '2026-12-12T05:19:30Z' }) });
+  assert.deepEqual(driftUpdated.patches, []);
+  assert.deepEqual(driftUpdated.report.retryCap.held, [{ issueId: rcIssue.id, reason: 'issue_changed' }]);
+});
+test('close request (legacy): proof inside a fenced code block is held as proof_missing', async (t) => {
+  const m = await closeSweep(t, { comments: [crNote('CLOSE-REQUEST: done\n```\n' + PROOF + '\n```')] });
+  const res = await sweepOnce({ ...m.options, allowAgentTaskOps: false });
+  assert.deepEqual(res.closeRequests.held, [{ issueId: 'C1', reason: 'proof_missing' }]);
+  assert.deepEqual(m.crWrites(), []);
 });
 test('retry cap (antigravity): completedWork auto-closes respect cfg.maxPerRun and are listed in rc.candidates in report mode', async () => {
   const issues = ['R1', 'R2', 'R3'].map((id) => ({ ...rcIssue, id, identifier: 'JOSA-' + id }));

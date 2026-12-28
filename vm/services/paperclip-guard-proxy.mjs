@@ -422,36 +422,47 @@ function isRestrictedNonBoardRoute(method, rawPath) {
   return removesMarks(method, pathname) || RESTRICTED_NON_BOARD_PATTERNS.some((re) => re.test(pathname));
 }
 
-function isAutomationAllowedRoute(method, pathname, parsedBody, allowTaskOps = false) {
+const AUTOMATION_TASK_POST_RE =
+  /^\/(?:api\/)?issues\/[^/]+\/(?:checkout|release|force-release|admin\/force-release|comments|close|reopen|cancel|handoff|title|kv-labels|tree-holds|stalled-review-decision|claim\/(?:release|complete)|recovery-actions(?:\/[^/]+)?\/resolve)\/?$/i;
+const AUTOMATION_COMPANY_ISSUE_CREATE_RE = /^\/(?:api\/)?companies\/[^/]+\/issues\/?$/i;
+const AUTOMATION_LEGACY_POST_RE =
+  /^\/(?:api\/)?issues\/[^/]+\/(?:checkout|release|force-release|admin\/force-release)(?:\/|$)/i;
+const AUTOMATION_FORCE_RELEASE_RE = /^\/(?:api\/)?admin\/force-release(?:\/|$)/i;
+const AUTOMATION_ISSUE_PATCH_RE = /^\/(?:api\/)?issues\/[^/]+(?:\/(?:title|kv-labels))?\/?$/i;
+const AUTOMATION_LEGACY_ISSUE_PATCH_RE = /^\/(?:api\/)?issues\/[^/]+$/i;
+
+function hasPathTraversal(rawPath) {
+  const raw = String(rawPath || '');
+  if (/%(?:2e|2f|5c|25)/i.test(raw) || raw.includes('\\')) return true;
+  const p = normalisePath(raw);
+  return /(?:^|\/)\.\.?(?:\/|$)|%(?:2f|5c|25)/i.test(p) || p.includes('\\');
+}
+
+function stripQuery(rawPath) {
+  return String(rawPath || '').split(/[?#]/, 1)[0];
+}
+
+export function isAutomationAllowedRoute(method, rawPath, parsedBody, allowTaskOps = false) {
+  const raw = String(rawPath || '');
+  if (hasPathTraversal(raw)) return false;
+  const p = normalisePath(raw);
   if (method === 'GET' || method === 'HEAD') return true;
-  if (allowTaskOps) {
-    // Agent task ops widen the automation scope ONLY to issue/task routes and /api/admin/force-release.
-    // Non-issue admin/agent routes (e.g. POST /api/agents/:id/resume) stay outside the allow-list.
-    const p = normalisePath(pathname);
-    if (/^\/(?:api\/)?admin\/force-release(?:\/|$)/i.test(p)) return method === 'POST';
-    if (method === 'DELETE') return false;
-    if (/^\/(?:api\/)?issues(?:\/|$)/i.test(p)) return true;
-    if (/^\/(?:api\/)?companies\/[^/]+\/issues(?:\/|$)/i.test(p)) return true;
-  }
   if (method === 'POST') {
-    if (
-      /^\/(?:api\/)?issues\/[^/]+\/(?:checkout|release|force-release|admin\/force-release)(?:\/|$)/i.test(
-        pathname,
-      )
-    ) {
-      return true;
+    if (AUTOMATION_FORCE_RELEASE_RE.test(p)) return true;
+    if (allowTaskOps) {
+      // Agent task ops widen the automation scope ONLY to explicit issue/task routes,
+      // exact-path company issue create (preserved from ece18d08 pending grokbot/Josh review),
+      // and force-release. Non-issue admin/agent routes stay refused.
+      return AUTOMATION_TASK_POST_RE.test(p) || AUTOMATION_COMPANY_ISSUE_CREATE_RE.test(p);
     }
-    if (/^\/(?:api\/)?admin\/force-release(?:\/|$)/i.test(pathname)) {
-      return true;
-    }
-    return false;
+    return AUTOMATION_LEGACY_POST_RE.test(raw);
   }
   if (method === 'PATCH') {
-    if (/^\/(?:api\/)?issues\/[^/]+$/i.test(pathname) && parsedBody && typeof parsedBody === 'object') {
-      const keys = Object.keys(parsedBody);
-      return keys.length > 0 && keys.every((k) => AUTOMATION_ALLOWED_FIELDS.has(k));
-    }
-    return false;
+    if (!isObject(parsedBody)) return false;
+    if (allowTaskOps) return AUTOMATION_ISSUE_PATCH_RE.test(p);
+    if (!AUTOMATION_LEGACY_ISSUE_PATCH_RE.test(raw)) return false;
+    const keys = Object.keys(parsedBody);
+    return keys.length > 0 && keys.every((k) => AUTOMATION_ALLOWED_FIELDS.has(k));
   }
   return false;
 }
@@ -1456,10 +1467,14 @@ export function createGuardProxyServer(userOptions = {}) {
 
       // 2. Scoped paperclip-automation allow-list (403)
       if (caller.role === 'paperclip-automation') {
-        if (!isAutomationAllowedRoute(method, pathname, parsedBody, opts.allowAgentTaskOps)) {
+        const rawReqPath = stripQuery(req.url || '/');
+        if (!isAutomationAllowedRoute(method, rawReqPath, parsedBody, opts.allowAgentTaskOps) ||
+            !isAutomationAllowedRoute(method, pathname, parsedBody, opts.allowAgentTaskOps)) {
           return sendRefusal(res, 403, {
             error: 'forbidden_automation_scope',
-            message: 'paperclip-automation is restricted to checkout, release, force-release, assign, and status only',
+            message: opts.allowAgentTaskOps
+              ? 'paperclip-automation is restricted to issue/task operations and force-release only'
+              : 'paperclip-automation is restricted to checkout, release, force-release, assign, and status only',
           }, { method, pathname, caller, req });
         }
       }
@@ -1505,7 +1520,9 @@ export function createGuardProxyServer(userOptions = {}) {
           // Inspect paperclipApiRequest / API-wrapping MCP tools
           if (toolName === 'paperclipApiRequest' && typeof args.path === 'string') {
             const subMethod = String(args.method || 'GET').toUpperCase();
-            const subPath = new URL(args.path.trim().replace(/^[\\/]+/, '/'), 'http://127.0.0.1').pathname;
+            const rawSub = args.path.trim().replace(/^[\\/]+/, '/');
+            const rawSubPath = stripQuery(rawSub.startsWith('/') ? rawSub : `/${rawSub}`);
+            const subPath = new URL(rawSub, 'http://127.0.0.1').pathname;
             if (args.body != null && (typeof args.body !== 'object' || Array.isArray(args.body))) {
               return sendJson(res, 400, { error: 'json_object_required' });
             }
@@ -1519,7 +1536,9 @@ export function createGuardProxyServer(userOptions = {}) {
                 message: `MCP ${toolName} cannot access ${subMethod} ${subPath}`,
               }, { method, pathname, caller, req, tool: toolName, subMethod, subPath });
             }
-            if (caller.role === 'paperclip-automation' && !isAutomationAllowedRoute(subMethod, subPath, subBody, opts.allowAgentTaskOps)) {
+            if (caller.role === 'paperclip-automation' &&
+                (!isAutomationAllowedRoute(subMethod, rawSubPath, subBody, opts.allowAgentTaskOps) ||
+                 !isAutomationAllowedRoute(subMethod, subPath, subBody, opts.allowAgentTaskOps))) {
               return sendRefusal(res, 403, {
                 error: 'forbidden_automation_scope',
                 message: `MCP ${toolName} exceeds paperclip-automation allow-list`,
@@ -1581,9 +1600,17 @@ export function createGuardProxyServer(userOptions = {}) {
           // The connector's own task tools, and any tool that wraps one.
           const call = toolIssueCall(toolName, args);
           if (call) {
+            const rawCall = String(call[1] ?? '').trim().replace(/^[\\/]+/, '/');
+            const rawCallPath = stripQuery(rawCall.startsWith('/') ? rawCall : `/${rawCall}`);
             const callPath = new URL(call[1].replace(/^[\\/]+/, '/'), 'http://127.0.0.1').pathname;
             if (caller.role !== 'board' ? isRestrictedNonBoardRoute(call[0], callPath) : removesMarks(call[0], callPath)) {
               return sendRefusal(res, 403, { error: 'forbidden_non_board_route', message: `MCP ${toolName} cannot access ${call[0]} ${callPath}` },
+                { method, pathname, caller, req, tool: toolName, subMethod: call[0], subPath: callPath });
+            }
+            if (caller.role === 'paperclip-automation' &&
+                (!isAutomationAllowedRoute(call[0], rawCallPath, call[2], opts.allowAgentTaskOps) ||
+                 !isAutomationAllowedRoute(call[0], callPath, call[2], opts.allowAgentTaskOps))) {
+              return sendRefusal(res, 403, { error: 'forbidden_automation_scope', message: `MCP ${toolName} exceeds paperclip-automation allow-list` },
                 { method, pathname, caller, req, tool: toolName, subMethod: call[0], subPath: callPath });
             }
             const callErr = await inspectIssueMutation(call[0], callPath, call[2], { ...connector, taskTool: true }, req.headers);

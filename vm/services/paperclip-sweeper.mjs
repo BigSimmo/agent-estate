@@ -1218,36 +1218,43 @@ const AUTOMATION_NOTE = /^\s*(?:Closed (?:as (?:done|cancelled) )?by the (?:swee
 const PROOF_START = /^[ \t]*(?:\[[\w-]+\][ \t]+)?\[PROOF\]/;
 
 // A real [PROOF] line written by someone else since the automation last closed this task.
-function hasProofForClose(rows, accept = (line) => textHasValidProof(line).valid) {
-  const live = rows.filter((c) => !c?.deletedAt && typeof c?.body === 'string');
-  const lastClose = Math.max(-Infinity, ...live.filter((c) => AUTOMATION_NOTE.test(c.body) && /^\s*Closed /.test(c.body))
-    .map((c) => Date.parse(c.createdAt)).filter(Number.isFinite));
-  return live.some((c) => !AUTOMATION_NOTE.test(c.body) && Date.parse(c.createdAt) > lastClose &&
-    c.body.split(/\r?\n/).some((line) => PROOF_START.test(line) && accept(line)));
-}
-// Retry-cap auto-closure has no explicit finish request, so it needs assignment-scoped completion proof
-// (a preflight, dry-run or diagnostic [PROOF] line keeps the unfinished task visible instead).
-// Only comments since the latest checkout or reassignment count (commentsSinceCheckout), and a [PROOF] line
-// quoted inside a fenced code block is an example, not proof.
+// A [PROOF] line quoted inside a fenced code block is an example, not proof.
 function unfencedLines(body) {
   const out = [];
-  let fence;
+  let fence = null;
   for (const line of String(body).split(/\r?\n/)) {
-    const marker = line.match(/^\s*(`{3,}|~{3,})/);
+    const marker = /^\s*(`{3,}|~{3,})(.*)$/.exec(line);
     if (marker) {
-      if (!fence) fence = marker[1];
-      else if (marker[1][0] === fence[0] && marker[1].length >= fence.length) fence = undefined;
+      const [, ticks, rest] = marker;
+      if (!fence) {
+        // CommonMark: backtick info strings cannot contain backticks (skips inline ```note``` at line start).
+        if (ticks[0] === '`' && rest.includes('`')) { out.push(line); continue; }
+        fence = ticks;
+        continue;
+      }
+      if (ticks[0] === fence[0] && ticks.length >= fence.length && !rest.trim()) {
+        fence = null;
+        continue;
+      }
       continue;
     }
     if (!fence) out.push(line);
   }
   return out;
 }
-function hasCompletionProofForClose(issue, comments, activity) {
-  if (!Array.isArray(comments) || !Array.isArray(activity)) return false;
-  const current = commentsSinceCheckout(issue, activity, comments)
-    .map((c) => (c && typeof c.body === 'string' ? { ...c, body: unfencedLines(c.body).join('\n') } : c));
-  return hasProofForClose(current, (line) => textHasValidProof(line).valid && isCompletionProof(line.replace(/^[ \t]*\[[\w-]+\][ \t]+(?=\[PROOF\])/, '').trim()));
+function hasProofForClose(rows, accept = (line) => textHasValidProof(line).valid, allRows = rows) {
+  const liveAll = allRows.filter((c) => !c?.deletedAt && typeof c?.body === 'string');
+  const lastClose = Math.max(-Infinity, ...liveAll.filter((c) => AUTOMATION_NOTE.test(c.body) && /^\s*Closed /.test(c.body))
+    .map((c) => Date.parse(c.createdAt)).filter(Number.isFinite));
+  return rows.filter((c) => !c?.deletedAt && typeof c?.body === 'string')
+    .some((c) => !AUTOMATION_NOTE.test(c.body) && Date.parse(c.createdAt) > lastClose &&
+      unfencedLines(c.body).some((line) => PROOF_START.test(line) && accept(line)));
+}
+// Retry-cap auto-closure has no explicit finish request, so it needs assignment-scoped completion proof
+// (a preflight, dry-run or diagnostic [PROOF] line keeps the unfinished task visible instead).
+function hasCompletionProofForClose(rows, allRows = rows) {
+  if (!Array.isArray(rows) || !Array.isArray(allRows)) return false;
+  return hasProofForClose(rows, (line) => textHasValidProof(line).valid && isCompletionProof(line.replace(/^[ \t]*\[[\w-]+\][ \t]+(?=\[PROOF\])/, '').trim()), allRows);
 }
 
 export async function runCloseRequestPass({ report, issues, call, dryRun, writerKey, estopFile, nowMs, options = {}, commentCache = null }) {
@@ -1302,13 +1309,14 @@ export async function runCloseRequestPass({ report, issues, call, dryRun, writer
       if (ownerHold) { held(issue, ownerHold); continue; }
       // The sweeper's own proof line below passes the board's check, so a real one must already be on the task.
       // With agent task ops allowed, a proof-free close is accepted (as the guard proxy accepts it).
-      if (request.status === 'done' && !allowAgentTaskOps(options) && !hasProofForClose(rows)) { held(issue, 'proof_missing'); continue; }
+      const hasProof = hasProofForClose(rows);
+      if (request.status === 'done' && !allowAgentTaskOps(options) && !hasProof) { held(issue, 'proof_missing'); continue; }
       if (readEstop(estopFile).active) { fail(issue, 'estop_active'); stopped = true; continue; }
       attempted += 1;
       const baseNote = `Closed as ${request.status} by the sweeper on a close request ` +
         `(comment ${request.commentId ?? 'unknown'}, ${request.createdAt}). Any run still active on this task was stopped.`;
       const safeCommentId = String(request.commentId ?? 'unknown').replace(/\s+/g, '_') || 'unknown';
-      const proofLine = request.status === 'done' && request.board
+      const proofLine = request.status === 'done' && request.board && hasProof
         ? `\n\n[PROOF] command=paperclip-sweeper-close-request comment=${safeCommentId} verified_at=${new Date(nowMs).toISOString()}`
         : '';
       const note = redactForStoreSend(baseNote + proofLine);
@@ -1460,11 +1468,13 @@ export async function runRetryCapPass({ report, issues, call, dryRun, writerKey,
       const locked = (i) => Boolean(i?.executionLockedAt || i?.checkoutRunId || i?.executionRunId);
       if (locked(issue)) { rc.held.push({ issueId: issue.id, reason: 'execution_locked' }); continue; }
       let completedWork = false;
-      if (allowAgentTaskOps(options)) {
+      if (allowAgentTaskOps(options) && hasCompletionProofForClose(comments)) {
         // Reassignment is recorded in the activity feed; without it, stale proof cannot be ruled out.
         const activity = completeProofList(
           await call('GET', `/api/issues/${encodeURIComponent(issue.id)}/activity`).catch(() => null), 'activity');
-        completedWork = Boolean(activity) && hasCompletionProofForClose(issue, comments, activity);
+        if (activity) {
+          completedWork = hasCompletionProofForClose(commentsSinceCheckout(issue, activity, comments), comments);
+        }
       }
       const latest = events.reduce((a, b) => (Date.parse(b.createdAt) > Date.parse(a.createdAt) ? b : a));
       // Report mode lists auto-close candidates too, so it shows everything apply mode will act on.
@@ -1484,7 +1494,10 @@ export async function runRetryCapPass({ report, issues, call, dryRun, writerKey,
       const fresh = await call('GET', route).catch(() => null);
       const current = fresh?.json?.issue ?? fresh?.json;
       if (fresh?.statusCode !== 200 || current?.id !== issue.id) { fail('issue_state_unavailable'); continue; }
-      if (!RETRY_CAP_ELIGIBLE_STATUSES.includes(current.status) || (current.assigneeAgentId ?? null) !== (issue.assigneeAgentId ?? null)) {
+      if (!RETRY_CAP_ELIGIBLE_STATUSES.includes(current.status) ||
+          (current.assigneeAgentId ?? null) !== (issue.assigneeAgentId ?? null) ||
+          (current.executionLockedAt ?? null) !== (issue.executionLockedAt ?? null) ||
+          (current.updatedAt ?? null) !== (issue.updatedAt ?? null)) {
         rc.held.push({ issueId: issue.id, reason: 'issue_changed' }); continue;
       }
       if (locked(current)) { rc.held.push({ issueId: issue.id, reason: 'execution_locked' }); continue; }

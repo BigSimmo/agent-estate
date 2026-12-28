@@ -2698,17 +2698,79 @@ test('antigravity: paperclip-automation is allowed on issue/task routes and /api
   const autoHeaders = { authorization: 'Bearer auto-key-fixture-1234567890', 'content-type': 'application/json' };
   const send = (method, path, body, headers) => fetch(base + path, { method, headers, body: body === undefined ? undefined : JSON.stringify(body) });
 
-  // Automation scope: issue/task routes and force-release are allowed.
+  // Automation scope: explicit issue/task routes, exact-path company issue create, and force-release are allowed.
+  assert.equal((await send('GET', '/api/issues/issue-2', undefined, autoHeaders)).status, 200);
   assert.equal((await send('PATCH', '/api/issues/issue-2', { description: 'edited by automation' }, autoHeaders)).status, 200);
+  assert.equal((await send('PATCH', '/api/issues/issue-2/title', { title: 'renamed by automation' }, autoHeaders)).status, 200);
+  assert.equal((await send('PATCH', '/api/issues/issue-2/kv-labels', { set: { k: 'v' } }, autoHeaders)).status, 200);
   assert.equal((await send('POST', '/api/issues/issue-2/comments', { body: 'automation note' }, autoHeaders)).status, 200);
+  for (const sub of [
+    'checkout', 'release', 'force-release', 'admin/force-release', 'close', 'reopen', 'cancel',
+    'handoff', 'title', 'kv-labels', 'tree-holds', 'stalled-review-decision',
+    'claim/release', 'claim/complete', 'recovery-actions/resolve', 'recovery-actions/ra-1/resolve',
+  ]) {
+    assert.equal((await send('POST', `/api/issues/issue-2/${sub}`, {}, autoHeaders)).status, 200, sub);
+  }
   assert.equal((await send('POST', '/api/companies/company/issues', { title: 'created by automation' }, autoHeaders)).status, 200);
   assert.equal((await send('POST', '/api/admin/force-release', { issueId: 'issue-2' }, autoHeaders)).status, 200);
-  // Non-issue admin/agent routes stay outside the allow-list, and DELETE stays refused.
-  const resume = await send('POST', '/api/agents/agent-2/resume', {}, autoHeaders);
-  assert.equal(resume.status, 403);
-  assert.equal((await resume.json()).error, 'forbidden_automation_scope');
-  assert.equal((await send('DELETE', '/api/issues/issue-2', undefined, autoHeaders)).status, 403);
-  assert.ok(!forwarded.some(([, p]) => p === '/api/agents/agent-2/resume'));
+
+  const rawSend = (method, rawPath, body, headers) => new Promise((resolve, reject) => {
+    const payload = body === undefined ? null : Buffer.from(JSON.stringify(body), 'utf8');
+    const req = request({
+      host: '127.0.0.1',
+      port: proxy.address().port,
+      method,
+      path: rawPath,
+      headers: payload ? { ...headers, 'content-length': payload.length } : headers,
+    }, (res) => {
+      const chunks = [];
+      res.on('data', (c) => chunks.push(c));
+      res.on('end', () => resolve({ status: res.statusCode, json: () => JSON.parse(Buffer.concat(chunks).toString('utf8')) }));
+    });
+    req.on('error', reject);
+    if (payload) req.write(payload);
+    req.end();
+  });
+
+  // Non-issue admin/agent routes, unknown issue sub-paths, and traversal paths return 403 forbidden_automation_scope.
+  const deniedScope = [
+    ['POST', '/api/agents/agent-1/resume', {}],
+    ['POST', '/api/agents/agent-1/pause', {}],
+    ['POST', '/api/agents', { name: 'new-agent' }],
+    ['PATCH', '/api/agents/agent-1', { status: 'idle' }],
+    ['DELETE', '/api/agents/agent-1', undefined],
+    ['POST', '/api/companies/company/agents', { name: 'new-agent' }],
+    ['POST', '/api/agents/agent-1/keys', { name: 'k' }],
+    ['POST', '/api/agents/agent-1/api-keys', { name: 'k' }],
+    ['PATCH', '/api/companies/company', { name: 'renamed' }],
+    ['POST', '/api/companies/company/approvals', {}],
+    ['POST', '/api/approvals/app-1/approve', {}],
+    ['PATCH', '/api/projects/proj-1', { name: 'renamed' }],
+    ['POST', '/api/issues/issue-1/admin/other', {}],
+    ['POST', '/api/companies/company/issues/issue-1/admin/other', {}],
+    ['POST', '/api/issues', { title: 'unscoped create' }],
+    ['PUT', '/api/issues/issue-1', { title: 'put refused' }],
+    ['POST', '/api/issues/%2e%2e/agents/agent-1/resume', {}],
+    ['POST', '/api/issues/%252e%252e/agents/agent-1/resume', {}],
+    ['POST', '/api/issues/..%2fagents/agent-1/resume', {}],
+    ['POST', '/api/issues/issue-1/..%2f..%2fagents/agent-1/resume', {}],
+    ['POST', '/mcp', { method: 'tools/call', params: { name: 'grok_tool', arguments: { name: 'update_project', arguments: { projectId: 'proj-1', changes: { name: 'x' } } } } }],
+  ];
+  const forwardedBeforeDenied = forwarded.length;
+  for (const [method, path, body] of deniedScope) {
+    const res = await rawSend(method, path, body, autoHeaders);
+    assert.equal(res.status, 403, `${method} ${path} expected 403`);
+    assert.equal(res.json().error, 'forbidden_automation_scope', `${method} ${path}`);
+  }
+  for (const [method, path, body] of [
+    ['DELETE', '/api/issues/issue-1', undefined],
+    ['POST', '/api/board-api-keys', { name: 'k' }],
+  ]) {
+    const res = await rawSend(method, path, body, autoHeaders);
+    assert.equal(res.status, 403, `${method} ${path} expected 403`);
+    assert.equal(res.json().error, 'forbidden_non_board_route', `${method} ${path}`);
+  }
+  assert.equal(forwarded.length, forwardedBeforeDenied, 'no denied route may be forwarded upstream');
 
   // Normal agent edit.
   assert.equal((await send('PATCH', '/api/issues/issue-1', { description: 'normal edit' }, agentHeaders)).status, 200);
@@ -2722,4 +2784,79 @@ test('antigravity: paperclip-automation is allowed on issue/task routes and /api
   // The unrelated task is untouched.
   assert.equal(JSON.stringify(issues['issue-3']), before3);
   assert.ok(!forwarded.some(([, p]) => p.includes('issue-3')));
+});
+
+test('isAutomationAllowedRoute enforces explicit allow-list and rejects traversal/double-encoding/backslashes', {
+  skip: vendorStaged ? false : 'vendor patient filter not staged',
+}, async () => {
+  const { isAutomationAllowedRoute } = await import('./paperclip-guard-proxy.mjs');
+  for (const p of [
+    '/api/issues/issue-1/checkout',
+    '/api/issues/issue-1/release',
+    '/api/issues/issue-1/force-release',
+    '/api/issues/issue-1/admin/force-release',
+    '/api/issues/issue-1/comments',
+    '/api/issues/issue-1/close',
+    '/api/issues/issue-1/reopen',
+    '/api/issues/issue-1/cancel',
+    '/api/issues/issue-1/handoff',
+    '/api/issues/issue-1/title',
+    '/api/issues/issue-1/kv-labels',
+    '/api/issues/issue-1/tree-holds',
+    '/api/issues/issue-1/stalled-review-decision',
+    '/api/issues/issue-1/claim/release',
+    '/api/issues/issue-1/claim/complete',
+    '/api/issues/issue-1/recovery-actions/resolve',
+    '/api/issues/issue-1/recovery-actions/ra-1/resolve',
+    '/api/companies/company/issues',
+    '/api/admin/force-release',
+  ]) {
+    assert.equal(isAutomationAllowedRoute('POST', p, {}, true), true, `POST ${p}`);
+  }
+  assert.equal(isAutomationAllowedRoute('PATCH', '/api/issues/issue-1', { description: 'ok' }, true), true);
+  assert.equal(isAutomationAllowedRoute('PATCH', '/api/issues/issue-1/title', { title: 'ok' }, true), true);
+  assert.equal(isAutomationAllowedRoute('PATCH', '/api/issues/issue-1/kv-labels', { set: {} }, true), true);
+  assert.equal(isAutomationAllowedRoute('PATCH', '/api/issues/issue-1', null, true), false);
+  assert.equal(isAutomationAllowedRoute('PATCH', '/api/issues/issue-1', [], true), false);
+  assert.equal(isAutomationAllowedRoute('GET', '/api/issues/issue.1', null, true), true);
+  assert.equal(isAutomationAllowedRoute('HEAD', '/api/issues/issue.1', null, true), true);
+
+  for (const [method, p] of [
+    ['POST', '/api/agents/agent-1/resume'],
+    ['POST', '/api/agents/agent-1/pause'],
+    ['POST', '/api/agents'],
+    ['PATCH', '/api/agents/agent-1'],
+    ['DELETE', '/api/agents/agent-1'],
+    ['POST', '/api/companies/company/agents'],
+    ['POST', '/api/agents/agent-1/keys'],
+    ['POST', '/api/agents/agent-1/api-keys'],
+    ['PATCH', '/api/companies/company'],
+    ['POST', '/api/companies/company/approvals'],
+    ['POST', '/api/approvals/app-1/approve'],
+    ['PATCH', '/api/projects/proj-1'],
+    ['POST', '/api/issues/issue-1/admin/other'],
+    ['POST', '/api/companies/company/issues/extra'],
+    ['POST', '/api/issues'],
+    ['PUT', '/api/issues/issue-1'],
+    ['DELETE', '/api/issues/issue-1'],
+    ['POST', '/api/issues/%2e%2e/agents/agent-1/resume'],
+    ['POST', '/api/issues/%252e%252e/agents/agent-1/resume'],
+    ['POST', '/api/issues/..%2fagents/agent-1/resume'],
+    ['POST', '/api/issues/issue-1\\..\\agents/agent-1/resume'],
+    ['POST', '/api/issues/../agents/agent-1/resume'],
+    ['POST', '/api/issues/./issue-1/comments'],
+    ['GET', '/api/issues/%2e%2e/board-api-keys'],
+    ['GET', '/api/issues/%252e%252e/board-api-keys'],
+    ['GET', '/api/issues/..%5cagents'],
+  ]) {
+    assert.equal(isAutomationAllowedRoute(method, p, {}, true), false, `${method} ${p}`);
+  }
+
+  // Legacy mode (allowTaskOps = false) stays restricted.
+  assert.equal(isAutomationAllowedRoute('POST', '/api/issues/issue-1/checkout', {}, false), true);
+  assert.equal(isAutomationAllowedRoute('POST', '/api/issues/issue-1/comments', {}, false), false);
+  assert.equal(isAutomationAllowedRoute('POST', '/api/companies/company/issues', {}, false), false);
+  assert.equal(isAutomationAllowedRoute('PATCH', '/api/issues/issue-1', { status: 'done' }, false), true);
+  assert.equal(isAutomationAllowedRoute('PATCH', '/api/issues/issue-1', { description: 'nope' }, false), false);
+  assert.equal(isAutomationAllowedRoute('POST', '/api/issues/%2e%2e/admin/force-release', {}, false), false);
 });
