@@ -32,6 +32,9 @@ TASK_JS = r"C:\Users\joshs\Tools\OpenClaw\Integrations\gateway\openclaw_task.mjs
 STATE = Path(os.environ.get("LOCALAPPDATA", r"C:\Users\joshs\AppData\Local")) / "hermes" / "pc-control" / "alerts" / "openclaw-health-probe-state.json"
 ALERTS_NEW = Path(os.environ.get("HERMES_ALERTS_DIR", r"C:\Users\joshs\hermes-cloud-inbox\alerts")) / "new"
 ISSUE_TITLE = "[health] OpenClaw cannot answer (hosted gateway)"
+# Josh, 2026-12-29 00:26 AWST: assign automated non-clinical health alerts to hermes-local instead of Josh's personal
+# user account so this probe can cancel its own alert on recovery without hitting 422 owner_closes_only.
+OPS_AGENT_ID = "7925acbe-2fc4-487d-928c-372b7aa2f3e4"  # hermes-local
 JOSH_USER_ID = "Bz13YzVIwy32v5jwK1R7dI8jqDj3b06q"
 
 
@@ -116,7 +119,7 @@ def board_status(failing: bool, detail: str, dry: bool) -> str:
         return f"dry-run (open health issues: {[i.get('identifier') for i in open_ones]})"
     if failing and not open_ones:
         r = sync.paperclip_request(u, k, "POST", f"/companies/{c}/issues", {
-            "title": ISSUE_TITLE, "status": "backlog", "assigneeUserId": JOSH_USER_ID,
+            "title": ISSUE_TITLE, "status": "backlog", "assigneeAgentId": OPS_AGENT_ID,
             "description": f"Hosted OpenClaw is not answering prompts, so tasks for openclaw-cloud/openclaw-local will fail.\n\nCause: {detail}\n\nThis issue is opened and cancelled automatically by openclaw-health-probe.py (hourly; it asks a real question while this is open). Do not assign OpenClaw work until it clears."})
         return f"opened {r.get('identifier')}"
     if not failing and open_ones:
