@@ -1136,6 +1136,8 @@ export async function runHermesCloud() {
     if (res.exitCode === 0 && !res.timedOut && matchesCloudDispatch(observed, pendingDispatch.runId, planId)) receipt = observed;
   } else if (useApi) {
     await reserve("api", planId);
+    const expectedPlanHash = releaseReservation?.planHash ?? null;
+    const expectedReservedAt = releaseReservation?.reservedAt ?? null;
     const taskDir = mkdtempSync(join(tmpdir(), "paperclip-cloud-"));
     try {
       const taskFile = join(taskDir, "prompt.txt");
@@ -1144,11 +1146,12 @@ export async function runHermesCloud() {
       const budget = cloudWaitBudget(startedAt + wrapperTimeoutMs - Date.now());
       let recordedRunId = null;
       const syncReceiptToJournal = () => {
-        if (!journal || !existsSync(receiptFile)) return;
+        if (!journal || !expectedPlanHash || !existsSync(receiptFile)) return;
         try {
           const early = JSON.parse(readFileSync(receiptFile, "utf8"));
           const earlyRunId = recheckableCloudRunId(early);
-          if (earlyRunId && earlyRunId !== recordedRunId && journal.recordAccepted(earlyRunId, planId)) {
+          if (earlyRunId && earlyRunId !== recordedRunId &&
+              journal.recordAccepted(earlyRunId, planId, expectedPlanHash, expectedReservedAt)) {
             recordedRunId = earlyRunId;
           }
         } catch { /* partial write; retried on next tick or after exit */ }
@@ -1175,9 +1178,9 @@ export async function runHermesCloud() {
           receipt = null;
         }
       }
-      if (journal && !successfulReceipt(receipt)) {
+      if (journal && expectedPlanHash && !successfulReceipt(receipt)) {
         const acceptedEarly = recheckableCloudRunId(receipt);
-        if (acceptedEarly) journal.recordAccepted(acceptedEarly, planId);
+        if (acceptedEarly) journal.recordAccepted(acceptedEarly, planId, expectedPlanHash, expectedReservedAt);
       }
     } finally {
       rmSync(taskDir, { recursive: true, force: true });

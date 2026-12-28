@@ -100,7 +100,7 @@ export function cloudDispatchJournal(issue, reviewWake) {
       if (!acquired.locked || !acquired.value) return null;
       // Only the process that created the reservation may release it; revalidate exact ownership inside the lock
       // so an older settlement can never unlink a newer reservation.
-      return () => {
+      const release = () => {
         const res = withLock(() => {
           const current = readRecord();
           if (!current || current.planHash !== planHash || current.reservedAt !== reservedAt) return false;
@@ -110,16 +110,20 @@ export function cloudDispatchJournal(issue, reviewWake) {
         });
         return res.locked && res.value;
       };
+      release.planHash = planHash;
+      release.reservedAt = reservedAt;
+      return release;
     },
     // Persist the accepted Hermes Cloud run_id atomically under the per-target lock so concurrent reconciliation
     // cannot overwrite or clobber a newer reservation. Never stores prompt text, credentials, or reply content.
-    recordAccepted(runId, planId = null, expectedPlanHash = null) {
+    recordAccepted(runId, planId = null, expectedPlanHash = null, expectedReservedAt = null) {
       if (typeof runId !== "string" || !VALID_RUN_ID_RE.test(runId)) return false;
       const cleanPlanId = typeof planId === "string" && VALID_PLAN_ID_RE.test(planId) ? planId : null;
       const res = withLock(() => {
         const current = readRecord();
         if (!current) return false;
         if (expectedPlanHash && current.planHash !== expectedPlanHash) return false;
+        if (expectedReservedAt && current.reservedAt !== expectedReservedAt) return false;
         if (current.runId && current.runId !== runId) return false;
         if (current.runId === runId && current.planId === cleanPlanId) return true;
         const next = {

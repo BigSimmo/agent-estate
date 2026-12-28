@@ -624,47 +624,59 @@ test("waiting_for_approval monitor delay is capped at 120 seconds", { skip: proc
 });
 
 test("atomic journal locking prevents an older settlement or stale release from removing a newer reservation", async t => {
-  const f = await fixture(t);
+  const home = mkdtempSync(join(tmpdir(), "cloud-journal-conc-"));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
   const { cloudDispatchJournal } = await import("../cloud-dispatch-journal.mjs");
   const prevHome = process.env.HOME;
   const prevProfile = process.env.USERPROFILE;
-  process.env.HOME = f.home;
-  process.env.USERPROFILE = f.home;
+  process.env.HOME = home;
+  process.env.USERPROFILE = home;
   try {
     const issue = { id: "issue-conc-1", companyId: "company-conc-1", statusVersion: 1 };
     const j = cloudDispatchJournal(issue, false);
     const oldRun = "run_11111111111111111111111111111111";
     const newRun = "run_22222222222222222222222222222222";
 
-    // 1. Create reservation #1, persist oldRun, then settle it cleanly.
+    // 1. Create reservation #1, persist oldRun with ownership binding, then settle it cleanly.
     const releaseOld = j.reserve("dispatch-cloud.mjs", "plan-old");
     assert.equal(typeof releaseOld, "function");
-    assert.equal(j.recordAccepted(oldRun, "plan-old"), true);
+    assert.match(releaseOld.planHash, /^[0-9a-f]{64}$/);
+    assert.equal(typeof releaseOld.reservedAt, "string");
+    assert.equal(j.recordAccepted(oldRun, "plan-old", releaseOld.planHash, releaseOld.reservedAt), true);
     assert.equal(j.releaseAccepted(oldRun), true);
     assert.equal(j.occupied(), false);
 
-    // 2. Create reservation #2 with newRun.
+    // 2. Create reservation #2 WITHOUT recording newRun yet; stale dispatcher must not attach oldRun to it.
     const releaseNew = j.reserve("dispatch-cloud.mjs", "plan-new");
     assert.equal(typeof releaseNew, "function");
-    assert.equal(j.recordAccepted(newRun, "plan-new"), true);
+    assert.equal(j.read()?.runId, null);
+    assert.equal(j.recordAccepted(oldRun, "plan-old", releaseOld.planHash, releaseOld.reservedAt), false);
+    assert.equal(j.read()?.runId, null);
 
-    // 3. Stale settlement for oldRun and stale releaseOld() callback must BOTH fail and keep newRun intact.
+    // 3. Record newRun under reservation #2's own ownership; verify journal file lives under shared temp home.
+    assert.equal(j.recordAccepted(newRun, "plan-new", releaseNew.planHash, releaseNew.reservedAt), true);
+    const journalFiles = readdirSync(join(home, ".paperclip", "cloud-dispatch-journal")).filter(n => n.endsWith(".json"));
+    assert.equal(journalFiles.length, 1);
+
+    // 4. Stale settlement for oldRun and stale releaseOld() callback must BOTH fail and keep newRun intact.
     assert.equal(j.releaseAccepted(oldRun), false);
     assert.equal(releaseOld(), false);
-    assert.equal(j.recordAccepted(oldRun, "plan-old"), false);
+    assert.equal(j.recordAccepted(oldRun, "plan-old", releaseOld.planHash, releaseOld.reservedAt), false);
     assert.equal(j.occupied(), true);
     assert.equal(j.read()?.runId, newRun);
 
-    // 4. Concurrent child process racing to release oldRun while another child holds/validates newRun never removes newRun.
+    // 5. Concurrent child processes sharing the exact same temp HOME observe newRun and cannot clobber/release it.
     const helper = `
       import { cloudDispatchJournal } from ${JSON.stringify(new URL("../cloud-dispatch-journal.mjs", import.meta.url).href)};
       const j = cloudDispatchJournal({ id: "issue-conc-1", companyId: "company-conc-1", statusVersion: 1 }, false);
-      const ok = j.releaseAccepted(${JSON.stringify(oldRun)});
-      process.stdout.write(JSON.stringify({ ok }));
+      const sawRunId = j.read()?.runId ?? null;
+      const releaseOk = j.releaseAccepted(${JSON.stringify(oldRun)});
+      const recordOk = j.recordAccepted(${JSON.stringify(oldRun)}, "plan-old", ${JSON.stringify(releaseOld.planHash)}, ${JSON.stringify(releaseOld.reservedAt)});
+      process.stdout.write(JSON.stringify({ sawRunId, releaseOk, recordOk }));
     `;
     const workers = Array.from({ length: 4 }, () => new Promise((resolve, reject) => {
       const child = spawn(process.execPath, ["--input-type=module", "-e", helper], {
-        env: { ...process.env, HOME: f.home, USERPROFILE: f.home },
+        env: { ...process.env, HOME: home, USERPROFILE: home },
       });
       let out = "";
       child.stdout.on("data", c => { out += c; });
@@ -674,12 +686,12 @@ test("atomic journal locking prevents an older settlement or stale release from 
     const results = await Promise.all(workers);
     for (const r of results) {
       assert.equal(r.code, 0);
-      assert.equal(JSON.parse(r.out).ok, false);
+      assert.deepEqual(JSON.parse(r.out), { sawRunId: newRun, releaseOk: false, recordOk: false });
     }
     assert.equal(j.occupied(), true);
     assert.equal(j.read()?.runId, newRun);
 
-    // 5. Only matching newRun settlement removes reservation #2.
+    // 6. Only matching newRun settlement removes reservation #2.
     assert.equal(j.releaseAccepted(newRun), true);
     assert.equal(j.occupied(), false);
   } finally {
