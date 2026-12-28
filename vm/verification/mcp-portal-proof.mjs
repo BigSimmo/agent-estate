@@ -611,13 +611,14 @@ export async function runProof(config, env = process.env, { log = console.log } 
       httpStatus: initCall.httpStatus,
       latencyMs: initCall.latencyMs,
       authRefused: initCall.authRefused,
+      sessionIdPresent: Boolean(initCall.sessionId),
       error: initCall.error
     };
 
     log(
       redact(
         `[PROOF] session_init ok=${initCall.ok} http_status=${initCall.httpStatus ?? "ERR"} ` +
-          `latency_ms=${initCall.latencyMs}` +
+          `latency_ms=${initCall.latencyMs} session_id_present=${Boolean(initCall.sessionId)}` +
           (initCall.error ? ` error=${JSON.stringify(initCall.error)}` : "")
       )
     );
@@ -1016,10 +1017,14 @@ export function evaluateRun({
     failureReasons.push(`p95 latency ${p95Ms ?? "N/A"}ms is not under ${config.maxP95Ms}ms`);
   }
   if (!expectedServersPassed && config.expectServers.length > 0) {
-    const missingSummary = missingByRound
-      .map((m) => `round ${m.round}: ${m.missingServers.join(",") || "tools/list failed"}`)
-      .join("; ");
-    failureReasons.push(`expected upstream server(s) missing (${missingSummary})`);
+    if (missingByRound.length > 0) {
+      const missingSummary = missingByRound
+        .map((m) => `round ${m.round}: ${m.missingServers.join(",") || "tools/list failed"}`)
+        .join("; ");
+      failureReasons.push(`expected upstream server(s) missing (${missingSummary})`);
+    } else {
+      failureReasons.push(`expected upstream server(s) not verified (completed ${completed}/${planned} rounds)`);
+    }
   }
 
   const passed =
