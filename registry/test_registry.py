@@ -145,6 +145,30 @@ class RegistryTests(unittest.TestCase):
             ],
         })
 
+    def test_hub_checks_allowlists_page_fetch_and_excludes_category_d_browser_routes(self):
+        item = {"id": "example", "name": "Example", "owner": "example", "expiresOn": "2027-01-02"}
+        actual = build.hub_checks({
+            "agents": [],
+            "credentials": [],
+            "connections": [item],
+            "renewals": [],
+            "browser-routes": [
+                {"id": "tool-door", "order": 1, "testCadence": "daily", "monitoring": "live"},
+                {"id": "page-fetch", "order": 2, "testCadence": "daily", "monitoring": "live"},
+                {"id": "cloud-browser", "order": 3, "testCadence": "daily", "monitoring": "paid-unprobed"},
+                {"id": "pc-agent-browser", "order": 4, "testCadence": "daily", "monitoring": "live"},
+                {"id": "screen-control", "order": 5, "testCadence": "daily", "monitoring": "passive"},
+            ],
+        })
+        self.assertEqual(actual["connections"], ["example", "page-fetch"])
+        self.assertNotIn("cloud-browser", actual["connections"])
+        self.assertNotIn("screen-control", actual["connections"])
+
+        live_checks = build.hub_checks(build.load_registry())
+        self.assertIn("page-fetch", live_checks["connections"])
+        self.assertNotIn("cloud-browser", live_checks["connections"])
+        self.assertNotIn("screen-control", live_checks["connections"])
+
     def test_lifecycle(self):
         records = build.load_registry()
         report = build.lifecycle(records)

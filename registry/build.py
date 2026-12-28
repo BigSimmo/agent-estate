@@ -380,14 +380,24 @@ def credential_alerts(records, as_of):
     return alerts
 
 
+HUB_CHECK_BROWSER_ROUTES = frozenset({"page-fetch"})
+
+
 def hub_checks(registry):
     # Only metadata needed by the Hub scheduler crosses the repository boundary.
+    connections = [connection["id"] for connection in registry["connections"]]
+    seen_connections = set(connections)
+    for route_item in registry.get("browser-routes", ()):
+        route_id = route_item["id"]
+        if route_id in HUB_CHECK_BROWSER_ROUTES and route_id not in seen_connections:
+            connections.append(route_id)
+            seen_connections.add(route_id)
     return {
         "agents": [
             {"id": agent["id"], "expectedVersion": agent["expectedVersion"]}
             for agent in registry["agents"] if "expectedVersion" in agent
         ],
-        "connections": [connection["id"] for connection in registry["connections"]],
+        "connections": connections,
         "expiries": [
             {"id": f"{category}:{item['id']}", "expiresOn": item["expiresOn"]}
             for category in ("credentials", "connections", "renewals")
