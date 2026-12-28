@@ -100,11 +100,15 @@ test('monthly failure alert is opt-in, generic and preserves task exit status', 
   const wrapper = path.join(dir, 'monthly-drill-wrapper.ps1');
   fs.copyFileSync(path.join(HERE, 'monthly-drill-wrapper.ps1'), wrapper);
   const note = path.join(root, 'note.txt');
-  fs.writeFileSync(path.join(dir, '..', 'notify-josh.ps1'), 'param([string]$Note)\n[IO.File]::AppendAllText($env:TEST_NOTE,$Note)\nexit 1');
+  // Only the installed notifier knows the current ward, clinic or off mode. The checkout's own copy must not be used.
+  const local = path.join(root, 'local'), installed = path.join(local, 'hermes', 'pc-control');
+  fs.mkdirSync(installed, { recursive: true });
+  fs.writeFileSync(path.join(installed, 'notify-josh.ps1'), 'param([string]$Note)\n[IO.File]::AppendAllText($env:TEST_NOTE,$Note)\nexit 1');
+  fs.writeFileSync(path.join(dir, '..', 'notify-josh.ps1'), '[IO.File]::AppendAllText($env:TEST_NOTE,"checkout copy")');
   for (const [code, enabled] of [[127, true], [0, true], [1, false], [1, true], [2, true], [3, true]]) {
     if (code !== 127) fs.writeFileSync(path.join(dir, 'drill-via-agentvault.mjs'), 'process.exit(' + code + ')');
     const result = spawnSync(shell, ['-NoProfile', '-File', wrapper, '-RepoPath', root, '-ConfigPath', 'private', '-ReceiptDir', root,
-      ...(enabled ? ['-AlertOnFailure'] : [])], { env: { ...process.env, TEST_NOTE: note }, encoding: 'utf8' });
+      ...(enabled ? ['-AlertOnFailure'] : [])], { env: { ...process.env, LOCALAPPDATA: local, TEST_NOTE: note }, encoding: 'utf8' });
     assert.equal(result.status, code, result.stderr);
     if (code && enabled) {
       assert.equal(fs.readFileSync(note, 'utf8'), 'RED Monthly real restore drill failed (exit ' + code + '). Check the task and local receipt.');
@@ -113,10 +117,10 @@ test('monthly failure alert is opt-in, generic and preserves task exit status', 
     } else assert.equal(fs.existsSync(note), false);
   }
   // A notifier that succeeds: the alert is sent and no failure is reported.
-  fs.writeFileSync(path.join(dir, '..', 'notify-josh.ps1'), 'param([string]$Note)\n[IO.File]::AppendAllText($env:TEST_NOTE,$Note)\nexit 0');
+  fs.writeFileSync(path.join(installed, 'notify-josh.ps1'), 'param([string]$Note)\n[IO.File]::AppendAllText($env:TEST_NOTE,$Note)\nexit 0');
   fs.writeFileSync(path.join(dir, 'drill-via-agentvault.mjs'), 'process.exit(1)');
   const ok = spawnSync(shell, ['-NoProfile', '-File', wrapper, '-RepoPath', root, '-ConfigPath', 'private', '-ReceiptDir', root, '-AlertOnFailure'],
-    { env: { ...process.env, TEST_NOTE: note }, encoding: 'utf8' });
+    { env: { ...process.env, LOCALAPPDATA: local, TEST_NOTE: note }, encoding: 'utf8' });
   assert.equal(ok.status, 1, ok.stderr);
   assert.equal(fs.existsSync(note), true);
   assert.doesNotMatch(ok.stderr, /alert failed/);
