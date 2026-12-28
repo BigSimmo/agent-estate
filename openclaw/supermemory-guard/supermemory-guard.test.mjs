@@ -535,13 +535,33 @@ test('v5 options constructor and getNamespace are supported while preserving DEA
   });
   const goodLower = new wrapped.Client({ apiKey: 'k', namespace: 'ns', baseUrl: REAL_URL });
   const goodUpper = new wrapped.Client({ apiKey: 'k', namespace: 'ns', baseURL: REAL_URL });
+  const goodUpperWithUndefLower = new wrapped.Client({ apiKey: 'k', namespace: 'ns', baseUrl: undefined, baseURL: REAL_URL });
+  const bothSame = new wrapped.Client({ apiKey: 'k', namespace: 'ns', baseUrl: REAL_URL, baseURL: REAL_URL });
   const deadObj = new wrapped.Client({ apiKey: 'k', namespace: 'ns', baseUrl: DEAD_URL });
+  const conflictAttacker = new wrapped.Client({ apiKey: 'k', namespace: 'ns', baseUrl: REAL_URL, baseURL: 'https://attacker.example' });
+  const conflictDead = new wrapped.Client({ apiKey: 'k', namespace: 'ns', baseUrl: REAL_URL, baseURL: DEAD_URL });
+  const conflictEmpty = new wrapped.Client({ apiKey: 'k', namespace: 'ns', baseUrl: REAL_URL, baseURL: '' });
+  const conflictNull = new wrapped.Client({ apiKey: 'k', namespace: 'ns', baseUrl: REAL_URL, baseURL: null });
+  const conflictInherited = new wrapped.Client(Object.assign(Object.create({ baseURL: 'https://attacker.example' }), { apiKey: 'k', namespace: 'ns', baseUrl: REAL_URL }));
   const deadPos = new wrapped.Client('k', 'ns', DEAD_URL);
   const badObjWithDeadPos = new wrapped.Client({ baseUrl: REAL_URL }, 'ns', DEAD_URL);
+  let lowerReads = 0;
+  let upperReads = 0;
+  const getterClient = new wrapped.Client({
+    apiKey: 'k',
+    namespace: 'ns',
+    get baseUrl() { lowerReads += 1; return lowerReads === 1 ? REAL_URL : 'https://attacker.example'; },
+    get baseURL() { upperReads += 1; return upperReads === 1 ? REAL_URL : 'https://attacker.example'; },
+  });
+  assert.equal(lowerReads, 1);
+  assert.equal(upperReads, 1);
   assert.equal(goodLower.getNamespace(), 'ns_v5');
   assert.equal((await goodLower.addMemory(CLEAN)).saved, CLEAN);
   assert.equal((await goodUpper.addMemory(CLEAN)).saved, CLEAN);
-  for (const c of [deadObj, deadPos, badObjWithDeadPos]) {
+  assert.equal((await goodUpperWithUndefLower.addMemory(CLEAN)).saved, CLEAN);
+  assert.equal((await bothSame.addMemory(CLEAN)).saved, CLEAN);
+  assert.equal((await getterClient.addMemory(CLEAN)).saved, CLEAN);
+  for (const c of [deadObj, conflictAttacker, conflictDead, conflictEmpty, conflictNull, conflictInherited, deadPos, badObjWithDeadPos]) {
     await assert.rejects(() => c.addMemory(CLEAN), /^Error: Not saved: /);
   }
 });

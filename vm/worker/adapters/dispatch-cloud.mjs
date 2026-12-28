@@ -62,7 +62,7 @@ export const SENSITIVE_PATTERNS = [
   ["pem_private_key", /-----BEGIN [A-Z ]*PRIVATE KEY-----/],
   ["wa_health_domain", /\bhealth\.wa\.gov\.au\b/i],
   ["patient_umrn", /\bumrn\b/i],
-  ["patient_identifier_medicare", /\bmedicare\s*(?:card|number|no\.?|id|#|:)?\s*(?:#|:)?\s*(?!\d{4}-\d{2}-\d{2}(?!\d))(?:\d[\s-]?){9,10}\d\b/i],
+  ["patient_identifier_medicare", /\bmedicare(?:\s*(?:card|no\.?|num(?:ber)?|#|id))*\s*(?:is\s+)?(?:[:#-]\s*)?[2-6]\d{3}[ -]?\d{5}[ -]?\d(?:[ /-]?\d)?\b/i],
   ["patient_ihi", /\bihi\s*(?:number|id|#|:)/i],
 ];
 

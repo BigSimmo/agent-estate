@@ -345,8 +345,13 @@ function extractBaseUrl(args) {
   // Legacy plugin constructor passes (apiKey, containerTag, baseUrl); v5 may pass a single options object.
   if (args.length >= 3 && args[2] !== undefined) return args[2];
   if (args.length === 1 && args[0] && typeof args[0] === 'object' && !Array.isArray(args[0])) {
-    if (Object.hasOwn(args[0], 'baseUrl')) return args[0].baseUrl;
-    if (Object.hasOwn(args[0], 'baseURL')) return args[0].baseURL;
+    const lower = args[0].baseUrl;
+    const upper = args[0].baseURL;
+    const hasLower = lower !== undefined;
+    const hasUpper = upper !== undefined;
+    if (hasLower && hasUpper && lower !== upper) return undefined;
+    if (hasLower) return lower;
+    if (hasUpper) return upper;
   }
   return undefined;
 }
