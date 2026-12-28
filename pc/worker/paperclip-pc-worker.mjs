@@ -1076,6 +1076,8 @@ export class PaperclipPcWorker {
       return { status: "idle" };
     }
     if (!res.ok) {
+      const pollLane = laneParam ? lane : "default";
+      this.logFn(`[pc-worker] Poll returned HTTP ${res.status} (lane ${pollLane})`);
       return { status: "poll_error", statusCode: res.status };
     }
 
