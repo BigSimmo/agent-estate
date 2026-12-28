@@ -14,7 +14,7 @@ import https from 'node:https';
 import fs from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { allowAgentTaskOps, commentsSinceCheckout, findStoredAssigneeProof, hasStalledClosure, latestHumanStatusChange, ownerClosesOnly, ownerMarks, readEstop, storedAssigneeProofRefusal, takenFromOwner, textHasValidProof, WorkerKeyStore } from './paperclip-ops-common.mjs';
+import { allowAgentTaskOps, commentsSinceCheckout, isCompletionProof, findStoredAssigneeProof, hasStalledClosure, latestHumanStatusChange, ownerClosesOnly, ownerMarks, readEstop, storedAssigneeProofRefusal, takenFromOwner, textHasValidProof, WorkerKeyStore } from './paperclip-ops-common.mjs';
 import { redactForStoreSend } from './paperclip-phi.mjs';
 import { reconcileShadow } from './paperclip-shadow.mjs';
 import { completeCheckOverdue, DEFAULT_CHECK_INTERVAL_MS, DEFAULT_REGISTER_PATH, ensureHubOpen, loadRegister, parseDocKeys, resolveRegister, runAutomationCheck, STALE_TITLE_PREFIX } from './paperclip-automation-checker.mjs';
@@ -1218,12 +1218,17 @@ const AUTOMATION_NOTE = /^\s*(?:Closed (?:as (?:done|cancelled) )?by the (?:swee
 const PROOF_START = /^[ \t]*(?:\[[\w-]+\][ \t]+)?\[PROOF\]/;
 
 // A real [PROOF] line written by someone else since the automation last closed this task.
-function hasProofForClose(rows) {
+function hasProofForClose(rows, accept = (line) => textHasValidProof(line).valid) {
   const live = rows.filter((c) => !c?.deletedAt && typeof c?.body === 'string');
   const lastClose = Math.max(-Infinity, ...live.filter((c) => AUTOMATION_NOTE.test(c.body) && /^\s*Closed /.test(c.body))
     .map((c) => Date.parse(c.createdAt)).filter(Number.isFinite));
   return live.some((c) => !AUTOMATION_NOTE.test(c.body) && Date.parse(c.createdAt) > lastClose &&
-    c.body.split(/\r?\n/).some((line) => PROOF_START.test(line) && textHasValidProof(line).valid));
+    c.body.split(/\r?\n/).some((line) => PROOF_START.test(line) && accept(line)));
+}
+// Retry-cap auto-closure has no explicit finish request, so it needs assignment-scoped completion proof
+// (a preflight, dry-run or diagnostic [PROOF] line keeps the unfinished task visible instead).
+function hasCompletionProofForClose(rows) {
+  return hasProofForClose(rows, (line) => textHasValidProof(line).valid && isCompletionProof(line.replace(/^[ \t]*\[[\w-]+\][ \t]+(?=\[PROOF\])/, '').trim()));
 }
 
 export async function runCloseRequestPass({ report, issues, call, dryRun, writerKey, estopFile, nowMs, options = {}, commentCache = null }) {
@@ -1434,7 +1439,7 @@ export async function runRetryCapPass({ report, issues, call, dryRun, writerKey,
       if (retryCapHasMarker(comments)) continue;
       const locked = (i) => Boolean(i?.executionLockedAt || i?.checkoutRunId || i?.executionRunId);
       if (locked(issue)) { rc.held.push({ issueId: issue.id, reason: 'execution_locked' }); continue; }
-      const completedWork = allowAgentTaskOps(options) && hasProofForClose(comments);
+      const completedWork = allowAgentTaskOps(options) && hasCompletionProofForClose(comments);
       const latest = events.reduce((a, b) => (Date.parse(b.createdAt) > Date.parse(a.createdAt) ? b : a));
       if (!completedWork) {
         rc.candidates.push({ issueId: issue.id, identifier: label, status: issue.status, count: events.length });
@@ -2189,7 +2194,10 @@ export const NO_PROOF_ONCE_KEEP_MS = 60 * DAY_MS;
 export const NO_PROOF_MAX_REOPENS_PER_SWEEP = 5;
 export const NO_PROOF_MARKER = '[sweeper:no-proof-reopen]';
 // PAPERCLIP_PROOF_REOPEN: off|0|false|no disables the pass; report|dry only lists candidates; anything else reopens.
-export function proofReopenMode(env = process.env) {
+// When agent task ops are allowed (the default), an agent's proof-free done is accepted by the guard, so the sweeper
+// must not undo it; PAPERCLIP_GUARD_ALLOW_AGENT_TASK_OPS=0 restores the legacy reopen.
+export function proofReopenMode(env = process.env, options = {}) {
+  if (allowAgentTaskOps(options, env)) return 'off';
   const v = String(env?.PAPERCLIP_PROOF_REOPEN ?? '').trim().toLowerCase();
   if (/^(off|0|false|no)$/.test(v)) return 'off';
   if (/^(report|dry|dry-run)$/.test(v)) return 'report';
@@ -2202,7 +2210,8 @@ export function completedByPerson(activity) {
 export function hasPriorNoProofReopen(comments = []) {
   return comments.some((c) => !c.deletedAt && String(c.body || '').includes(NO_PROOF_MARKER));
 }
-export function doneWithoutProofCandidates(doneIssues, state, nowMs) {
+export function doneWithoutProofCandidates(doneIssues, state, nowMs, options = {}, env = process.env) {
+  if (allowAgentTaskOps(options, env)) return [];
   const seen = state?.noProofReopened ?? {};
   return doneIssues.filter((issue) => {
     const completed = Date.parse(issue.completedAt);
@@ -2977,7 +2986,7 @@ export async function sweepOnce(options = {}) {
   for (const [id, at] of Object.entries(state.noProofReopenedOnce)) {
     if (nowMs - Number(at) > NO_PROOF_ONCE_KEEP_MS) delete state.noProofReopenedOnce[id];
   }
-  const proofMode = proofReopenMode(process.env);
+  const proofMode = proofReopenMode(process.env, options);
   report.doneWithoutProofSkipped = [];
   let proofReopens = 0;
   for (const [id, completedAt] of Object.entries(state.noProofReopened)) {
@@ -2985,7 +2994,7 @@ export async function sweepOnce(options = {}) {
   }
   if (writerKey && proofMode !== 'off') {
     try {
-      for (const issue of doneWithoutProofCandidates(await readIssues('done'), state, nowMs)) {
+      for (const issue of doneWithoutProofCandidates(await readIssues('done'), state, nowMs, options)) {
         if (trackingOnly(issue)) continue;
         const comments = await call('GET', `/api/issues/${encodeURIComponent(issue.id)}/comments`);
         // Fail closed: an unreadable comment list never reopens anything.

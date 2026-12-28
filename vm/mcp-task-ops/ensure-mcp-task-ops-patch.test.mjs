@@ -152,3 +152,11 @@ test("patched assertMcpTaskParticipation allows in_review, clears queued/schedul
     fs.rmSync(tmpFile, { force: true });
   }
 });
+
+test('patch removes 403 MCP_REVIEW_REQUIRED but preserves the 409 MCP_ACTIVE_EXECUTION guard for running executions', async () => {
+  const mod = await import('./ensure-mcp-task-ops-patch.mjs');
+  assert.ok(mod.OLD_ASSERT_MCP.includes('MCP_REVIEW_REQUIRED'));
+  assert.ok(!mod.NEW_ASSERT_MCP.includes('MCP_REVIEW_REQUIRED'));
+  assert.ok(!mod.NEW_ASSERT_MCP.includes('forbidden('));
+  assert.match(mod.NEW_ASSERT_MCP, /run\.status === "running"\) \{\s*throw conflict\([^)]*\{ code: "MCP_ACTIVE_EXECUTION" \}\)/);
+});

@@ -2,8 +2,9 @@
 // Allows Public MCP task tools (paperclip_update_task / paperclip_finish_task) to:
 //   1. Edit, update, reassign, reopen, resolve, and close tasks in `in_review` or with a pending
 //      review stage (resolving/clearing the review stage instead of rejecting with 403 MCP_REVIEW_REQUIRED).
-//   2. Clear stale queued / scheduled_retry runs (e.g. agent_at_capacity) via heartbeat.cancelRun
-//      instead of rejecting with 409 MCP_ACTIVE_EXECUTION.
+//   2. Clear stale queued / scheduled_retry runs (e.g. agent_at_capacity) via heartbeat.cancelRun.
+//      A RUNNING execution still gets 409 MCP_ACTIVE_EXECUTION: active task ownership is preserved so
+//      MCP writes never conflict with an agent that is actively working the task.
 //   3. Cancel active runs when setting a task to `cancelled` via MCP.
 //
 // Usage:

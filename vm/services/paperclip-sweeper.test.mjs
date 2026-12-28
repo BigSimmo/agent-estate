@@ -1114,7 +1114,7 @@ test('publishes one 07:00 Perth document with ranked asks, due dates, safe proof
     '/api/issues/17/comments': [{ authorAgentId: 'agent', createdAt: '2026-12-12T21:00:00Z', body: 'finished, no proof line' }],
     [route]: ({ method }) => method === 'GET' ? { statusCode: 404 } : { statusCode: 200 },
   });
-  const input = { ...options, nowMs, writerKey: 'synthetic', agentOpsProjectId: projectId,
+  const input = { ...options, allowAgentTaskOps: false, nowMs, writerKey: 'synthetic', agentOpsProjectId: projectId,
     notify: () => ({ sent: true }), joshUserId: 'josh', vmCost: { month: '2026-12', aud: 45, complete: true, asOf: '2026-12-12T22:00:00Z' } };
   await sweepOnce({ ...input, nowMs: nowMs - 1 });
   // JOSA-999 I88: JOSA-17 is done without proof, so the first sweep reopens it (once); the brief itself writes nothing early.
@@ -1920,7 +1920,7 @@ test('JOSA-999 I88: a recently done agent task with no [PROOF] comment is reopen
     ...comments,
     '/api/issues/nop': { ...done, status: 'todo' },
   });
-  const input = { ...options, writerKey: 'synthetic' };
+  const input = { ...options, allowAgentTaskOps: false, writerKey: 'synthetic' };
   const dry = await sweepOnce({ ...input, dryRun: true });
   assert.deepEqual(dry.doneWithoutProof, ['nop']);
   assert.deepEqual(writes(), []);
@@ -1938,10 +1938,10 @@ test('JOSA-999 I88: unreadable comments or no writer credential never reopen any
     '/api/companies/company/issues': ({ url }) => url.includes('status=done') ? [done] : [],
     '/api/issues/nop/comments': { statusCode: 500 },
   });
-  const failed = await sweepOnce({ ...options, writerKey: 'synthetic' });
+  const failed = await sweepOnce({ ...options, allowAgentTaskOps: false, writerKey: 'synthetic' });
   assert.deepEqual(failed.doneWithoutProof, []);
   assert.equal(failed.doneWithoutProofFailures[0].id, 'nop');
-  await sweepOnce(options);
+  await sweepOnce({ ...options, allowAgentTaskOps: false });
   assert.deepEqual(writes(), []);
 });
 
@@ -1960,7 +1960,7 @@ test('JOSA-999 guards: kill switch, per-sweep cap, once-ever, and person-closed 
   for (const i of [...ids, 'human']) routes[`/api/issues/${i}/comments`] = routes[`/api/issues/${i}/comments`] || [];
   for (const i of ids) routes[`/api/issues/${i}`] = mk(i, { status: 'todo' });
   const { options, writes } = await mockSweep(t, routes);
-  const input = { ...options, writerKey: 'synthetic' };
+  const input = { ...options, allowAgentTaskOps: false, writerKey: 'synthetic' };
   const prev = process.env.PAPERCLIP_PROOF_REOPEN;
   try {
     process.env.PAPERCLIP_PROOF_REOPEN = 'off';
@@ -3079,7 +3079,7 @@ test('a done issue reopened by the no-proof pass leaves the cached done list for
   };
   for (const issue of ok) routes[`/api/issues/${issue.id}/comments`] = [{ id: "11111111-2222-3333-4444-555555555555", authorAgentId: 'agent', createdAt: '2026-12-12T05:09:00Z', body: '[PROOF] command=node --test x.mjs exit_code=0' }];
   const { options, writes } = await mockSweep(t, routes);
-  const report = await sweepOnce({ ...options, writerKey: 'synthetic', automationCheck: false, forceSpotAudit: true });
+  const report = await sweepOnce({ ...options, allowAgentTaskOps: false, writerKey: 'synthetic', automationCheck: false, forceSpotAudit: true });
   assert.deepEqual(report.doneWithoutProof, ['nop']);
   assert.equal(writes().length, 1);
   assert.ok(!report.spotAuditIds.includes('nop'), 'reopened issue must not be spot-audited');
@@ -4966,11 +4966,64 @@ test('default allowAgentTaskOps: close request closes clinical/Josh tasks and re
   assert.equal(res.closeRequests.closed.length, 1);
 
   const m = await retryCapSweep(t, {
-    comments: [...rcRecent, { id: 'p1', authorType: 'agent', authorAgentId: 'a1', createdAt: '2026-12-12T04:05:00Z', body: PROOF }],
+    comments: [...rcRecent, { id: 'p1', authorType: 'agent', authorAgentId: 'a1', createdAt: '2026-12-12T04:05:00Z', body: '[PROOF] command=npm-test exit_code=0 scope=assignment' }],
   });
   const r2 = await sweepOnce(m.options);
   assert.deepEqual(r2.retryCapped, []);
   assert.equal(r2.retryCap.closed?.length, 1);
   assert.ok(m.capWrites().some(([method, , body]) => method === 'PATCH' && body?.status === 'done'));
   assert.ok(!m.capWrites().some(([method, , body]) => method === 'PATCH' && body?.status === 'blocked'));
+});
+
+// --- Codex P1/P2 on PR #566: completion evidence and proof-free closures under allowAgentTaskOps ---
+const nb28 = await import('./paperclip-sweeper.mjs');
+function nb28RetryCall(issue, comments) {
+  const patches = [];
+  const call = async (method, route, body) => {
+    if (method === 'PATCH') { patches.push(body); return { statusCode: 200, json: { ...issue, status: body.status } }; }
+    if (route.endsWith('/comments')) return { statusCode: 200, json: comments };
+    return { statusCode: 200, json: issue };
+  };
+  return { call, patches };
+}
+const nb28Proof = (line) => ({ id: 'p1', authorType: 'agent', authorAgentId: 'a1', createdAt: '2026-12-12T05:15:00Z', body: line });
+test('retry cap (P1): a scope=preflight [PROOF] never auto-closes unfinished work; it stays visible as blocked', async () => {
+  const comments = [...rcRecent, nb28Proof('[PROOF] command=preflight exit_code=0 scope=preflight')];
+  const { call, patches } = nb28RetryCall(rcIssue, comments);
+  const report = {};
+  await nb28.runRetryCapPass({ report, issues: [rcIssue], call, dryRun: false, writerKey: 'synthetic', estopFile: '/nonexistent-nb28', nowMs: at('05:20:00'), options: { retryCap: 'apply', allowAgentTaskOps: true } });
+  assert.ok(!patches.some((b) => b.status === 'done'));
+  assert.deepEqual(patches.map((b) => b.status), ['blocked']);
+  assert.equal(report.retryCap.closed, undefined);
+});
+test('retry cap (P1): assignment-scoped completion proof closes the task as done', async () => {
+  const comments = [...rcRecent, nb28Proof('[PROOF] command=npm-test exit_code=0 scope=assignment')];
+  const { call, patches } = nb28RetryCall(rcIssue, comments);
+  const report = {};
+  await nb28.runRetryCapPass({ report, issues: [rcIssue], call, dryRun: false, writerKey: 'synthetic', estopFile: '/nonexistent-nb28', nowMs: at('05:20:00'), options: { retryCap: 'apply', allowAgentTaskOps: true } });
+  assert.deepEqual(patches.map((b) => b.status), ['done']);
+  assert.equal(report.retryCap.closed.length, 1);
+});
+test('retry cap: an actively running task is held, never written', async () => {
+  const locked = { ...rcIssue, executionRunId: 'run-live' };
+  const comments = [...rcRecent, nb28Proof('[PROOF] command=npm-test exit_code=0 scope=assignment')];
+  const { call, patches } = nb28RetryCall(locked, comments);
+  const report = {};
+  await nb28.runRetryCapPass({ report, issues: [locked], call, dryRun: false, writerKey: 'synthetic', estopFile: '/nonexistent-nb28', nowMs: at('05:20:00'), options: { retryCap: 'apply', allowAgentTaskOps: true } });
+  assert.deepEqual(patches, []);
+  assert.deepEqual(report.retryCap.held, [{ issueId: locked.id, reason: 'execution_locked' }]);
+});
+test('proof reopen (P2): agent proof-free done closures persist when agent task ops are allowed, legacy reopen when =0', () => {
+  const nowMs = Date.parse('2026-12-12T05:20:00Z');
+  const done = { id: 'D1', status: 'done', assigneeAgentId: 'a1', completedAt: '2026-12-12T05:00:00Z' };
+  const other = { id: 'D2', status: 'todo', assigneeAgentId: 'a1' };
+  assert.equal(nb28.proofReopenMode({}), 'off');
+  assert.equal(nb28.proofReopenMode({ PAPERCLIP_GUARD_ALLOW_AGENT_TASK_OPS: '1' }), 'off');
+  assert.equal(nb28.proofReopenMode({ PAPERCLIP_GUARD_ALLOW_AGENT_TASK_OPS: '0' }), 'on');
+  assert.equal(nb28.proofReopenMode({ PAPERCLIP_GUARD_ALLOW_AGENT_TASK_OPS: 'false', PAPERCLIP_PROOF_REOPEN: 'report' }), 'report');
+  assert.equal(nb28.proofReopenMode({}, { allowAgentTaskOps: false }), 'on');
+  assert.deepEqual(nb28.doneWithoutProofCandidates([done, other], {}, nowMs, {}, {}), []);
+  assert.deepEqual(nb28.doneWithoutProofCandidates([done, other], {}, nowMs, {}, { PAPERCLIP_GUARD_ALLOW_AGENT_TASK_OPS: '0' }), [done]);
+  assert.deepEqual(nb28.doneWithoutProofCandidates([done, other], {}, nowMs, { allowAgentTaskOps: false }, {}), [done]);
+  assert.equal(other.status, 'todo');
 });
