@@ -41,7 +41,7 @@ function sign(record) {
   return rec;
 }
 
-function typedRecord({ identifier, action, change, version, executor, words, expiresAt = EXPIRES, saidAt = SAID, id = "rec-1" }) {
+function typedRecord({ issue, requestId, identifier = issue.identifier, action, change, executor, words, expiresAt = EXPIRES, saidAt = SAID, id = "rec-1" }) {
   return sign({
     v: 1,
     id,
@@ -53,7 +53,7 @@ function typedRecord({ identifier, action, change, version, executor, words, exp
     expires_at: expiresAt,
     scope: {
       targets: [identifier],
-      steps: [boundStep({ action, change, issueVersion: version, executor })],
+      steps: [boundStep({ action, change, issue, executor, requestId })],
     },
     risk: "low",
     key_id: "test-k1",
@@ -63,18 +63,19 @@ function typedRecord({ identifier, action, change, version, executor, words, exp
 function editRequest(board, executor, over = {}) {
   const issue = board.issues.get("JOSA-EDIT");
   const change = over.change ?? { title: "Ordinary fixture edit, approved" };
+  const requestId = over.requestId ?? `edit-${executor}`;
   return {
-    requestId: over.requestId ?? `edit-${executor}`,
+    requestId,
     issueId: issue.id,
     action: "edit",
     change,
     issueVersion: over.issueVersion ?? issueVersion(issue),
     executor,
     record: over.record ?? typedRecord({
-      identifier: issue.identifier,
+      issue,
       action: "edit",
       change,
-      version: issueVersion(issue),
+      requestId,
       executor,
       words: `yes, change the title of ${issue.identifier}`,
       id: over.recordId ?? `edit-${executor}`,
@@ -88,18 +89,19 @@ function editRequest(board, executor, over = {}) {
 function closeRequest(board, executor, over = {}) {
   const issue = board.issues.get("JOSA-2090");
   const change = over.change ?? { status: "done", acceptCompletedReview: true };
+  const requestId = over.requestId ?? `close-${executor}`;
   return {
-    requestId: over.requestId ?? `close-${executor}`,
+    requestId,
     issueId: issue.id,
     action: "close-done",
     change,
     issueVersion: over.issueVersion ?? issueVersion(issue),
     executor,
     record: over.record ?? typedRecord({
-      identifier: issue.identifier,
+      issue,
       action: "close-done",
       change,
-      version: issueVersion(issue),
+      requestId,
       executor,
       words: `yes, close ${issue.identifier} using the completed review`,
       id: over.recordId ?? `close-${executor}`,
@@ -142,12 +144,14 @@ test("the ask shows the exact change, version, executor and expiry", () => {
     change,
     issueVersion: issueVersion(issue),
     executor: "grok-bot",
+    requestId: "ask-2090",
     expiresAt: EXPIRES,
   });
   assert.match(ask.text, /Issue: JOSA-2090/);
   assert.match(ask.text, /Proposed change: \{"acceptCompletedReview":true,"status":"done"\}/);
   assert.match(ask.text, /Issue version: 2026-12-27T09:22:18.701Z/);
   assert.match(ask.text, /Authorised executor: grok-bot/);
+  assert.match(ask.text, /Request id: ask-2090/);
   assert.match(ask.text, /Expires: 2026-12-27T23:50:00\+08:00/);
   assert.match(ask.text, /Approval ref: target=JOSA-2090 step=paperclip-change\.close-done\./);
 });
@@ -190,10 +194,10 @@ test("expired approval is refused and the issue is unchanged", () => {
   const board = createIsolatedBoard();
   const req = editRequest(board, "grok-bot", {
     record: typedRecord({
-      identifier: "JOSA-EDIT",
+      issue: board.issues.get("JOSA-EDIT"),
+      requestId: "edit-grok-bot",
       action: "edit",
       change: { title: "Ordinary fixture edit, approved" },
-      version: board.issues.get("JOSA-EDIT").updatedAt,
       executor: "grok-bot",
       words: "yes, change the title of JOSA-EDIT",
       expiresAt: "2026-12-27T14:00:00+00:00",
@@ -217,15 +221,50 @@ test("wrong-scope approval is refused", () => {
   const board = createIsolatedBoard();
   const req = editRequest(board, "grok-bot");
   req.record = typedRecord({
+    issue: board.issues.get("JOSA-EDIT"),
+    requestId: req.requestId,
     identifier: "JOSA-OTHER",
     action: "edit",
     change: req.change,
-    version: req.issueVersion,
     executor: "grok-bot",
     words: "yes, change the title of JOSA-OTHER",
   });
   assert.throws(() => applyVerifiedOwnerChange(board, req), (err) => err.code === "wrong-scope");
   assert.equal(board.mutations, 0);
+});
+
+test("the approval rejects a different request id", () => {
+  const board = createIsolatedBoard();
+  const approved = editRequest(board, "codex");
+  const reused = { ...approved, requestId: "second-submission" };
+  assert.throws(() => applyVerifiedOwnerChange(board, reused), (error) => error.code === "wrong-scope");
+  assert.equal(board.mutations, 0);
+  assert.equal(applyVerifiedOwnerChange(board, approved).ok, true);
+});
+
+for (const [field, next] of Object.entries({
+  companyId: "other-company",
+  id: "another-issue",
+  description: "A concurrent edit at the same timestamp",
+  statusVersion: 1,
+})) {
+  test(`the approval rejects a different ${field} at the same timestamp`, () => {
+    const board = createIsolatedBoard();
+    const approved = editRequest(board, "codex");
+    const current = board.issues.get(approved.issueId);
+    current[field] = next;
+    assert.throws(() => applyVerifiedOwnerChange(board, approved), (error) => error.code === "wrong-scope");
+    assert.equal(board.mutations, 0);
+  });
+}
+
+test("a receipt requires the identical signed record", () => {
+  const board = createIsolatedBoard();
+  const approved = editRequest(board, "codex");
+  applyVerifiedOwnerChange(board, approved);
+  const reply = { ...approved, record: { ...approved.record, words: "different words" } };
+  assert.throws(() => applyVerifiedOwnerChange(board, reply), (error) => error.code === "idempotency-conflict");
+  assert.equal(board.mutations, 1);
 });
 
 test("missing review evidence is refused even with a valid owner approval", () => {
@@ -305,10 +344,10 @@ test("card consent, ESTOP, and in_progress are refused", () => {
     requestId: "progress",
     change: { status: "in_progress" },
     record: typedRecord({
-      identifier: "JOSA-EDIT",
+      issue: board.issues.get("JOSA-EDIT"),
+      requestId: "progress",
       action: "edit",
       change: { status: "in_progress" },
-      version: board.issues.get("JOSA-EDIT").updatedAt,
       executor: "grok-bot",
       words: "yes, start JOSA-EDIT",
     }),
@@ -334,10 +373,10 @@ test("an edit that sets done on a pending review uses the same close checks and 
     issueVersion: issueVersion(issue),
     executor: "grok-bot",
     record: typedRecord({
-      identifier: issue.identifier,
+      issue,
       action: "edit",
       change,
-      version: issueVersion(issue),
+      requestId: "edit-close-2090",
       executor: "grok-bot",
       words: "yes, mark JOSA-2090 done using the completed review",
       id: "edit-close-2090",
@@ -370,10 +409,10 @@ test("an edit that sets done without review evidence is refused and leaves the i
     issueVersion: issueVersion(issue),
     executor: "codex",
     record: typedRecord({
-      identifier: issue.identifier,
+      issue,
       action: "edit",
       change,
-      version: issueVersion(issue),
+      requestId: "edit-close-missing",
       executor: "codex",
       words: "yes, mark JOSA-2090 done",
       id: "edit-close-missing",
@@ -428,10 +467,10 @@ test("an edit that sets done while review is required but not pending still need
     issueVersion: issueVersion(issue),
     executor: "codex",
     record: typedRecord({
-      identifier: issue.identifier,
+      issue,
       action: "edit",
       change,
-      version: issueVersion(issue),
+      requestId: "edit-required-review",
       executor: "codex",
       words: "yes, mark JOSA-REVREQ done",
       id: "edit-required-review",
@@ -460,10 +499,10 @@ test("an edit that mixes a title change with in_progress is refused before any m
     issueVersion: issueVersion(issue),
     executor: "grok-bot",
     record: typedRecord({
-      identifier: issue.identifier,
+      issue,
       action: "edit",
       change,
-      version: issueVersion(issue),
+      requestId: "mixed-progress",
       executor: "grok-bot",
       words: "yes, start JOSA-EDIT and rename it",
       id: "mixed-progress",

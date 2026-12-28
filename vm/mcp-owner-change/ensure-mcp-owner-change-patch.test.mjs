@@ -18,7 +18,7 @@ import { loadOwnerPublicKeys } from "../../pc/adapters/owner-approval.mjs";
 const here = path.dirname(fileURLToPath(import.meta.url));
 const script = path.join(here, "ensure-mcp-owner-change-patch.mjs");
 const ORIGINAL = `import { expandedMcpCapabilities } from "./expanded-capabilities.js";
-import { McpApiError, McpCapabilityError } from "./contracts.js";
+import { McpApiError, McpCapabilityError, stable } from "./contracts.js";
 export { McpApiError, McpCapabilityError };
 const fileTransferCapabilities = [];
 export const publicMcpCapabilities = [
@@ -37,10 +37,13 @@ export function createPublicMcpExecutor(receipts, principal, api) {
         const capability = publicMcpCapabilities.find((c) => c.name === name);
         if (!capability)
             throw new McpCapabilityError("Unknown Paperclip operation.");
-        if (receipts.has(input.requestId))
-            return receipts.get(input.requestId);
+        const previous = receipts.get(input.requestId);
+        if (previous) {
+            if (previous.args !== stable(input)) throw new McpCapabilityError("requestId was already used with different arguments.");
+            return previous.result;
+        }
         const result = await capability.run(principal, input, api);
-        receipts.set(input.requestId, result);
+        receipts.set(input.requestId, { args: stable(input), result });
         return result;
     };
 }
@@ -57,6 +60,12 @@ const ZOD = `const s = () => new Proxy(function () {}, { get: (_t, k) => k === "
 const CONTRACTS = `import { z } from "zod";
 export class McpCapabilityError extends Error {}
 export class McpApiError extends Error { constructor(status, details = {}) { super("api"); this.status = status; this.details = details; } }
+export function stable(value) {
+    return JSON.stringify(value, (_key, item) => {
+        if (!item || typeof item !== "object" || Array.isArray(item)) return item;
+        return Object.fromEntries(Object.keys(item).sort().map((key) => [key, item[key]]));
+    });
+}
 export const company = { companyId: z.uuid() }; export const requestId = z.uuid();`;
 
 const NOW = Date.parse("2026-12-27T15:00:00.000Z");
@@ -241,7 +250,7 @@ test("patched connector exposes one operation that calls applyVerifiedOwnerChang
     expires_at: "2026-12-27T23:50:00+08:00",
     scope: {
       targets: [issue.identifier],
-      steps: [boundStep({ action: "edit", change, issueVersion: issueVersion(issue), executor: "grok-bot" })],
+      steps: [boundStep({ action: "edit", change, issue, executor: "grok-bot", requestId: "11111111-1111-4111-8111-111111111111" })],
     },
     risk: "low",
     key_id: "test-k1",
@@ -297,7 +306,8 @@ test("patched connector exposes one operation that calls applyVerifiedOwnerChang
         steps: [boundStep({
           action: "edit",
           change,
-          issueVersion: issueVersion(board.issues.get("JOSA-EDIT")),
+          issue: board.issues.get("JOSA-EDIT"),
+          requestId: "44444444-4444-4444-8444-444444444444",
           executor: "grok-bot",
         })],
       },
@@ -333,7 +343,8 @@ test("patched connector exposes one operation that calls applyVerifiedOwnerChang
           steps: [boundStep({
             action: "close-done",
             change: { status: "done", acceptCompletedReview: true },
-            issueVersion: issueVersion(review),
+            issue: review,
+            requestId: "55555555-5555-4555-8555-555555555555",
             executor: "codex",
           })],
         },
@@ -489,7 +500,7 @@ function closeInput(state, requestId, executor = "codex") {
       expires_at: expires,
       scope: {
         targets: [state.issue.identifier],
-        steps: [boundStep({ action: "close-done", change, issueVersion: issueVersion(state.issue), executor })],
+        steps: [boundStep({ action: "close-done", change, issue: state.issue, executor, requestId })],
       },
       risk: "low",
       key_id: "test-k1",
@@ -512,6 +523,7 @@ test("live path persists the review decision, audit comment and receipt", async 
   await execute("paperclip_apply_verified_owner_change", input);
   const patch = state.calls.find((call) => call.method === "PATCH");
   assert.equal(patch.body.status, "done");
+  assert.equal(patch.body.expectedStatusVersion, 3);
   assert.match(patch.body.comment, /approved_by=josh executed_by=codex/);
   assert.match(patch.body.comment, /Accepted completed review evidence for head d6fcf633b209c11503efea2d3c3081c612410e54/);
   assert.doesNotMatch(patch.body.comment, /REVIEW: APPROVE/);
@@ -536,6 +548,16 @@ test("durable receipt survives a restart and does not apply the change twice", a
   assert.equal(replay.issue.status, first.issue.status);
   assert.equal(state.patches, 1);
   assert.equal(state.issue.status, "done");
+});
+
+test("durable receipt requires the original company and exact request id", async (t) => {
+  const { state, execute, principal, api, createPublicMcpExecutor } = await liveHarness(t);
+  const input = closeInput(state, "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee");
+  await execute("paperclip_apply_verified_owner_change", input);
+  const restarted = createPublicMcpExecutor(new Map(), principal, api);
+  await assert.rejects(restarted("paperclip_apply_verified_owner_change", { ...input, companyId: "other" }), /idempotency-conflict/);
+  await assert.rejects(restarted("paperclip_apply_verified_owner_change", { ...input, requestId: input.requestId.toUpperCase() }), /idempotency-conflict/);
+  assert.equal(state.patches, 1);
 });
 
 test("live close is refused when review evidence cannot be found", async (t) => {
@@ -652,7 +674,7 @@ test("an owner-change audit comment is not treated as independent review evidenc
   assert.equal(state.patches, 0);
 });
 
-test("a title-only live edit does not overwrite a concurrent description change", async (t) => {
+test("a title-only live edit refuses concurrent description and status revision drift at the same timestamp", async (t) => {
   const harness = await liveHarness(t, {
     comments: [],
     issue: {
@@ -683,7 +705,7 @@ test("a title-only live edit does not overwrite a concurrent description change"
       expires_at: new Date(Date.now() + 60 * 60 * 1000).toISOString(),
       scope: {
         targets: [state.issue.identifier],
-        steps: [boundStep({ action: "edit", change, issueVersion: issueVersion(state.issue), executor: "codex" })],
+        steps: [boundStep({ action: "edit", change, issue: state.issue, executor: "codex", requestId: "bbbbbbb5-bbbb-4bbb-8bbb-bbbbbbbbbbb5" })],
       },
       risk: "low",
       key_id: "test-k1",
@@ -696,7 +718,6 @@ test("a title-only live edit does not overwrite a concurrent description change"
       reads += 1;
       if (reads === 1) {
         state.issue.description = "Concurrent description";
-        state.issue.updatedAt = "2026-12-27T16:30:00.000Z";
         state.issue.statusVersion += 1;
       }
     }
