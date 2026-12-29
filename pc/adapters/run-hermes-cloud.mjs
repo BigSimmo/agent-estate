@@ -125,13 +125,15 @@ const LOCAL_CODING_HINT_RE =
 const CEO_COORDINATION_MARKER_RE =
   /\[(?:notion-agent-dispatch|ceo-plan|ceo-coordination|ceo-dispatch|hermes-cloud-only|keep-on-hermes-cloud)\]|Coding\s*&\s*Estate\s+Controller\s+Task\s+for\s+Hermes\s+Cloud|Authorization\s*&\s*Full\s+Coding\s+Control\s+Scope\s*:/i;
 
-function buildPlanId(slug, issue) {
+function buildPlanId(slug, issue, mentionWake = false) {
   const explicit = process.env.PAPERCLIP_CLOUD_PLAN_ID?.trim();
   if (explicit && /^[A-Za-z0-9-]+$/.test(explicit)) {
     return explicit;
   }
   if (issue?.id && Number.isInteger(issue.statusVersion)) {
-    return `PAPERCLIP-${issue.id}-${issue.statusVersion}`;
+    return mentionWake
+      ? `PAPERCLIP-MENTION-${issue.id}-${issue.statusVersion}`
+      : `PAPERCLIP-${issue.id}-${issue.statusVersion}`;
   }
   const cleanSlug =
     String(slug || "dispatch")
@@ -922,20 +924,39 @@ export async function runHermesCloud() {
               process.stderr.write("[run-hermes-cloud] Cloud dispatch parked; reconcile the prior Cloud seat's run before retrying.\n");
               process.exit(1);
             }
-            const alreadyReturned = recentComments.some(c => {
-              if (c?.deletedAt || c?.authorAgentId !== seat) return false;
-              const lines = String(c?.body ?? "").trimStart().split(/\r?\n/);
-              if (/^(?:\[HERMES_ROUTE |\[route\] )/.test(lines[0])) lines.shift();
-              return lines[0]?.startsWith(`[hermes-cloud] Cloud run ${saved.runId} returned `);
-            });
-            if (alreadyReturned) await parkOccupied();
+            const returnedLine = recentComments
+              .map(c => {
+                if (c?.deletedAt || c?.authorAgentId !== seat) return null;
+                const lines = String(c?.body ?? "").trimStart().split(/\r?\n/);
+                if (/^(?:\[HERMES_ROUTE |\[route\] )/.test(lines[0])) lines.shift();
+                return lines[0]?.startsWith(`[hermes-cloud] Cloud run ${saved.runId} returned `) ? lines[0] : null;
+              })
+              .find(Boolean) ?? null;
+            if (returnedLine) {
+              const settledCompleted =
+                Boolean(saved.mentionWake) ||
+                returnedLine.startsWith(`[hermes-cloud] Cloud run ${saved.runId} returned work evidence `);
+              if (settledCompleted) {
+                if (!journal.releaseAccepted(saved.runId)) await parkOccupied();
+              } else {
+                await parkOccupied();
+              }
+            } else {
+              journalPending = {
+                runId: saved.runId,
+                planId: saved.planId,
+                statusVersion: saved.issueVersion,
+                fromJournal: true,
+              };
+            }
+          } else {
+            journalPending = {
+              runId: saved.runId,
+              planId: saved.planId,
+              statusVersion: saved.issueVersion,
+              fromJournal: true,
+            };
           }
-          journalPending = {
-            runId: saved.runId,
-            planId: saved.planId,
-            statusVersion: saved.issueVersion,
-            fromJournal: true,
-          };
         } else {
           await parkOccupied();
         }
@@ -995,7 +1016,9 @@ export async function runHermesCloud() {
     HERMES_ROUTE_MODE: _rMode,
     ...cloudEnv
   } = process.env;
-  const executionPlan = pendingDispatch ? pendingDispatch.planId : buildPlanId(brief.sessionSlug, brief.issue);
+  const executionPlan = pendingDispatch
+    ? pendingDispatch.planId
+    : buildPlanId(brief.sessionSlug, brief.issue, isMentionWakeReason(brief.wakeReason));
   if (brief.issue && !pendingDispatch && !reviewWake && !isMentionWakeReason(brief.wakeReason) &&
       !admittedCloudRunFromComments(recentComments, executionPlan)) {
     const content = await readHermesEvidence(brief.issue.identifier, { env: cloudEnv });
@@ -1346,10 +1369,15 @@ export async function runHermesCloud() {
         observed.statusVersion === brief.issue.statusVersion;
     }
     if (provedReceipt || handedOff) {
+      let released = false;
       try {
-        if (releaseReservation) releaseReservation();
-        else journal.releaseAccepted(pendingDispatch.runId);
-      } catch { park(); }
+        released = releaseReservation
+          ? Boolean(releaseReservation())
+          : Boolean(journal.releaseAccepted(pendingDispatch.runId));
+      } catch {
+        released = false;
+      }
+      if (!released) park();
     }
   }
   const receivedPending = useApi && matchesCloudDispatch(receipt, acceptedRunId, planId) &&

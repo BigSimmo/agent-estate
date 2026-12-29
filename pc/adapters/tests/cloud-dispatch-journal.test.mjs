@@ -772,6 +772,23 @@ const fs = require("node:fs");
   assert.deepEqual(f.writes.map(({ method, body }) => [method, body.status]), [["PATCH", "blocked"]]);
 });
 
+test("mention wake uses distinct planId and settled work-evidence reservation unblocks cleanly on next wake", { skip: process.platform === "win32", timeout: 45_000 }, async t => {
+  const f = await fixture(t);
+  // First run is a mention wake that completes cleanly.
+  const mentionRes = await f.start("issue_comment_mentioned").result;
+  assert.equal(mentionRes.code, 0, mentionRes.stderr);
+  const mentionPlan = f.cloud.find(({ kind }) => kind === "submit")?.plan;
+  assert.match(mentionPlan, /^PAPERCLIP-MENTION-/);
+
+  // Subsequent assignment wake at the same unchanged issue statusVersion gets a distinct assignment planId (not MENTION).
+  const assignRes = await f.start("issue_assigned").result;
+  assert.equal(assignRes.code, 0, assignRes.stderr);
+  const assignPlan = f.cloud.filter(({ kind }) => kind === "submit").at(-1)?.plan;
+  assert.match(assignPlan, /^PAPERCLIP-/);
+  assert.doesNotMatch(assignPlan, /^PAPERCLIP-MENTION-/);
+  assert.notEqual(assignPlan, mentionPlan);
+});
+
 test("bad recorded evidence refuses once with sanitized failure class and blocks the task", { skip: process.platform === "win32" }, async t => {
   const f = await fixture(t);
   const sshBin = join(f.cwd, "ssh");
