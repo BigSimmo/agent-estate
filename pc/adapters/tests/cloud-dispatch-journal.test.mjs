@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
@@ -1194,6 +1194,72 @@ test("tryRecoverStaleLock claims owner.json exclusively before deleting stalled 
     assert.equal(delayedCleanerB.reserve("dispatch-cloud.mjs", "plan-delayed-b-blocked"), null);
     assert.equal(monotonicHookRan, true);
     assert.equal(JSON.parse(readFileSync(join(lockDir, ".reclaim.1"), "utf8")).token, "live-seq1-a-tok");
+    rmSync(lockDir, { recursive: true, force: true });
+
+    // Cross-generation higher .done marker cannot mask an earlier unfinished live .reclaim marker:
+    // if delayed gen-0 left .reclaim.1 + .reclaim.1.done while gen-1 has live .reclaim (seq=0),
+    // a third reclaimer must see active .reclaim and back off instead of creating .reclaim.2.
+    mkdirSync(lockDir, { recursive: true, mode: 0o700 });
+    writeFileSync(join(lockDir, "owner.json"), JSON.stringify({
+      pid: 999_999,
+      hostname: "dead-host",
+      token: "dead-orig-tok-3",
+      acquiredAt: new Date(Date.now() - 120_000).toISOString(),
+    }) + "\n", { mode: 0o600 });
+    writeFileSync(join(lockDir, ".reclaim"), JSON.stringify({
+      pid: process.pid,
+      hostname: hostname(),
+      token: "live-seq0-gen1-tok",
+    }) + "\n", { mode: 0o600 });
+    writeFileSync(join(lockDir, ".reclaim.1"), JSON.stringify({
+      pid: 999_999,
+      hostname: "dead-host",
+      token: "delayed-gen0-tok",
+    }) + "\n", { mode: 0o600 });
+    writeFileSync(join(lockDir, ".reclaim.1.done"), "delayed-gen0-tok\n", { mode: 0o600 });
+    utimesSync(lockDir, past, past);
+    const crossGenCaller = cloudDispatchJournal(issue, false, { orphanGraceMs: 0, staleLockMs: 0, timeoutMs: 80 });
+    assert.equal(crossGenCaller.reserve("dispatch-cloud.mjs", "plan-must-not-supersede-seq0"), null);
+    assert.equal(existsSync(join(lockDir, ".reclaim.2")), false);
+    assert.equal(JSON.parse(readFileSync(join(lockDir, ".reclaim"), "utf8")).token, "live-seq0-gen1-tok");
+    rmSync(lockDir, { recursive: true, force: true });
+
+    // Stale acquirer abort-cleanup race: A loses check because .reclaim appeared, then pauses right
+    // before abort cleanup; B removes old lockDir and acquires a new live lockDir + owner.json;
+    // A resumes its FD-bound abort write without corrupting or unlinking B's successor owner.json.
+    let abortCleanupHookRan = false;
+    const delayedAcquirerA = cloudDispatchJournal(issue, false, {
+      orphanGraceMs: 0,
+      staleLockMs: 0,
+      timeoutMs: 80,
+      onAfterOwnerOpen: () => {
+        if (!abortCleanupHookRan) {
+          writeFileSync(join(lockDir, ".reclaim"), JSON.stringify({
+            pid: process.pid,
+            hostname: hostname(),
+            token: "live-reclaim-triggers-abort",
+          }) + "\n", { mode: 0o600 });
+        }
+      },
+      onBeforeAbortOwnerCleanup: () => {
+        if (abortCleanupHookRan) return;
+        abortCleanupHookRan = true;
+        // Replace lockDir cleanly (trash + new live owner.json) before A's abort FD write runs.
+        const trashDir = `${lockDir}.replaced.${Date.now()}`;
+        renameSync(lockDir, trashDir);
+        rmSync(trashDir, { recursive: true, force: true });
+        mkdirSync(lockDir, { recursive: true, mode: 0o700 });
+        writeFileSync(join(lockDir, "owner.json"), JSON.stringify({
+          pid: process.pid,
+          hostname: hostname(),
+          token: "live-successor-after-abort",
+          acquiredAt: new Date().toISOString(),
+        }) + "\n", { mode: 0o600 });
+      },
+    });
+    assert.equal(delayedAcquirerA.reserve("dispatch-cloud.mjs", "plan-must-not-unlink-successor-owner"), null);
+    assert.equal(abortCleanupHookRan, true);
+    assert.equal(JSON.parse(readFileSync(join(lockDir, "owner.json"), "utf8")).token, "live-successor-after-abort");
     rmSync(lockDir, { recursive: true, force: true });
   } finally {
     if (prevHome === undefined) delete process.env.HOME; else process.env.HOME = prevHome;

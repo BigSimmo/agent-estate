@@ -83,6 +83,7 @@ function readLockOwner(lockDir) {
     pidStartTime: typeof parsed.pidStartTime === "string" && /^\d+$/.test(parsed.pidStartTime) ? parsed.pidStartTime : null,
     token: parsed.token,
     acquiredAt: typeof parsed.acquiredAt === "string" ? parsed.acquiredAt : null,
+    aborted: parsed.aborted === true,
     reclaimed: parsed.reclaimed === true,
   };
 }
@@ -94,6 +95,7 @@ function isStaleLock(lockDir, st, owner, nowMs, { orphanGraceMs = ORPHAN_LOCK_GR
     // give a live acquirer a brief grace window to finish writing owner.json before reclaiming.
     return ageMs >= orphanGraceMs;
   }
+  if (owner.aborted || (owner.token && existsSync(join(lockDir, `.abort.${owner.token}`)))) return true;
   if (owner.hostname === CURRENT_HOSTNAME) {
     if (CURRENT_BOOT_ID && owner.bootId && owner.bootId !== CURRENT_BOOT_ID) return true;
     if (!isProcessAlive(owner.pid)) return true;
@@ -107,7 +109,16 @@ function isStaleLock(lockDir, st, owner, nowMs, { orphanGraceMs = ORPHAN_LOCK_GR
   return ageMs >= (owner.reclaimed ? orphanGraceMs : staleLockMs);
 }
 
-function removeLockDir(lockDir, tag) {
+function removeLockDir(lockDir, tag, expectedIno = 0) {
+  if (expectedIno !== 0) {
+    try {
+      const cur = lstatSync(lockDir);
+      if (cur.ino !== 0 && cur.ino !== expectedIno) return false;
+    } catch (err) {
+      if (err?.code === "ENOENT") return false;
+      throw err;
+    }
+  }
   const trash = `${lockDir}.${tag}.${process.pid}.${randomUUID().slice(0, 8)}`;
   try {
     renameSync(lockDir, trash);
@@ -115,6 +126,14 @@ function removeLockDir(lockDir, tag) {
     return true;
   } catch (error) {
     if (error?.code === "ENOENT") return false;
+    if (expectedIno !== 0) {
+      try {
+        const cur = lstatSync(lockDir);
+        if (cur.ino !== 0 && cur.ino !== expectedIno) return false;
+      } catch {
+        return false;
+      }
+    }
     try {
       rmSync(lockDir, { recursive: true, force: true });
       return true;
@@ -177,12 +196,14 @@ function tryRecoverStaleLock(lockDir, nowMs, lockOpts = {}) {
   let targetSeq = 0;
   let reclaimName = ".reclaim";
   if (markers.length > 0) {
-    const latest = markers[markers.length - 1];
-    if (!latest.done) {
-      const latestPath = join(lockDir, latest.name);
+    // Check EVERY unfinished marker (not only the tail) so a higher-sequence .done marker from a
+    // delayed prior-generation reclaimer can never mask an earlier, still-live reclaimer.
+    for (const marker of markers) {
+      if (marker.done) continue;
+      const markerPath = join(lockDir, marker.name);
       try {
-        const recStat = lstatSync(latestPath);
-        const recOwner = readJsonFile(latestPath);
+        const recStat = lstatSync(markerPath);
+        const recOwner = readJsonFile(markerPath);
         if (!isReclaimMarkerDead(recOwner, recStat, nowMs, recGraceMs)) {
           return false;
         }
@@ -190,7 +211,7 @@ function tryRecoverStaleLock(lockDir, nowMs, lockOpts = {}) {
         return false;
       }
     }
-    targetSeq = latest.seq + 1;
+    targetSeq = markers[markers.length - 1].seq + 1;
     reclaimName = `.reclaim.${targetSeq}`;
   }
 
@@ -317,7 +338,7 @@ function tryRecoverStaleLock(lockDir, nowMs, lockOpts = {}) {
   if (!finalLatest || finalLatest.seq !== targetSeq || finalLatest.done || readJsonFile(reclaimFile)?.token !== reclaimToken) {
     return false;
   }
-  return removeLockDir(lockDir, "stale");
+  return removeLockDir(lockDir, "stale", beforeStat.ino);
 }
 
 function syncDirectory(dir) {
@@ -398,7 +419,18 @@ export function cloudDispatchJournal(issue, reviewWake, lockOpts = {}) {
             }
             if (!sameCreatedLock() || hasActiveReclaimMarker(lockDir) || readLockOwner(lockDir)?.token !== token) {
               if (sameCreatedLock() && readLockOwner(lockDir)?.token === token) {
-                try { unlinkSync(ownerFile); } catch { /* ignore */ }
+                if (typeof lockOpts.onBeforeAbortOwnerCleanup === "function") {
+                  lockOpts.onBeforeAbortOwnerCleanup({ lockDir, ownerFile, token });
+                }
+                // Publish an immutable token-scoped abort marker (never unlinkSync(ownerFile) by path)
+                // so a delayed acquirer whose lockDir was replaced can never unlink a successor's owner.json.
+                if (sameCreatedLock()) {
+                  try {
+                    const afd = openSync(join(lockDir, `.abort.${token}`), "wx", 0o600);
+                    try { writeFileSync(afd, "1\n"); }
+                    finally { try { closeSync(afd); } catch { /* ignore */ } }
+                  } catch { /* ignore */ }
+                }
               }
               lostLock = true;
             } else {
@@ -421,7 +453,7 @@ export function cloudDispatchJournal(issue, reviewWake, lockOpts = {}) {
           }
           const currentOwner = readLockOwner(lockDir);
           if (sameCreatedLock() && (!currentOwner || currentOwner.token === token)) {
-            removeLockDir(lockDir, "abort");
+            removeLockDir(lockDir, "abort", createdIno);
           }
           throw error;
         }
@@ -436,7 +468,7 @@ export function cloudDispatchJournal(issue, reviewWake, lockOpts = {}) {
     } finally {
       const currentOwner = readLockOwner(lockDir);
       if (sameCreatedLock() && (ownerWritten ? currentOwner?.token === token : !currentOwner)) {
-        removeLockDir(lockDir, "rel");
+        removeLockDir(lockDir, "rel", createdIno);
       }
     }
   };
