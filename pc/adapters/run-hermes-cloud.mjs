@@ -544,7 +544,7 @@ function findPendingCloudDispatch(comments, includeAuthor) {
     const lines = String(c?.body ?? "").trimStart().split(/\r?\n/);
     if (/^(?:\[HERMES_ROUTE |\[route\] )/.test(lines[0])) lines.shift();
     const header = lines.shift();
-    const result = header?.match(/^\[hermes-cloud\] Cloud run (run_[a-f0-9]{32}) returned (?:a result|work evidence|a diagnostic receipt(?: \(not task completion\))?) via ssh-api-8642(?: for plan [A-Za-z0-9-]+)?(?: \([^\r\n]*\))?:$/i);
+    const result = header?.match(/^\[hermes-cloud\] Cloud run (run_[a-f0-9]{32}) returned (?:a result|work evidence|a diagnostic receipt(?: \(not task completion\))?) via ssh-api-8642(?: for plan [A-Za-z0-9-]+)?(?: \([^\r\n]*\))?(?: \[wake=mention\])?:$/i);
     if (result && lines[0] !== "The receipt could not be correlated to this dispatch.") closed.add(JSON.stringify([author, result[1]]));
     const marker = header?.match(/^\[hermes-cloud\] Cloud run (run_[a-f0-9]{32}) (?:is (?:still running|waiting for approval|pending reconciliation)(?:[ .]|$)|did not return a verified result via ssh-api-8642 \(waiting for approval\))/i);
     const unread = header?.match(/^\[hermes-cloud\] Could not read the status of Cloud run (run_[a-f0-9]{32}) \(/i);

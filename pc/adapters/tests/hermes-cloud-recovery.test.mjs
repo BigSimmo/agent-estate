@@ -1,7 +1,7 @@
 // JOSA-306 follow-up: the plan-key run lookup and the wait budget of run-hermes-cloud.mjs.
 import test from "node:test";
 import assert from "node:assert/strict";
-import { admittedCloudRunFromComments, cloudWaitBudget, cloudWrapperTimeoutMs } from "../run-hermes-cloud.mjs";
+import { admittedCloudRunFromComments, cloudWaitBudget, cloudWrapperTimeoutMs, pendingCloudDispatchFromComments } from "../run-hermes-cloud.mjs";
 
 const RUN = "run_" + "a".repeat(32);
 const OTHER = "run_" + "b".repeat(32);
@@ -63,6 +63,8 @@ test("completed or pending mention comments stay isolated from assignment 409 re
   // Assignment notes must not leak onto a mention 409 recovery either.
   const assignResult = c(`[hermes-cloud] Cloud run ${RUN} returned work evidence via ssh-api-8642 for plan ${PLAN}:\nok`);
   assert.equal(admittedCloudRunFromComments([assignResult], PLAN, ME, true), null);
+  // A terminal [wake=mention] result clears an earlier mention pending marker so subsequent assignment wakes do not park forever.
+  assert.equal(pendingCloudDispatchFromComments([mentionResult, mentionMarker], ME), null);
 });
 
 test("only the first line is read: a marker quoted inside a reply does not count", () => {
