@@ -7,10 +7,17 @@
 //      A RUNNING execution still gets 409 MCP_ACTIVE_EXECUTION: active task ownership is preserved so
 //      MCP writes never conflict with an agent that is actively working the task.
 //   3. Cancel active runs when setting a task to `cancelled` via MCP.
-//   4. Allow authenticated interactive `agent_key` callers without a background `runId` to edit,
-//      comment, and cancel tasks under their own agent identity (opt-out via
-//      PAPERCLIP_ALLOW_RUNLESS_AGENT_KEY_WRITES=0|false|off|no), while keeping `agent_jwt`,
-//      explicit/spoofed `runId`, missing `agentId`, and active `in_progress` locks enforced.
+//   4. Allow authenticated interactive `agent_key` callers without a background `runId` (excluding
+//      non-interactive `task_bridge` and `skill_test` scoped keys) to edit, comment on, and cancel
+//      non-`in_progress` tasks under their own agent identity, logging `issue.runless_agent_key_write_allowed`
+//      in activityLog. Default on; unset/"" or 1|true|on|yes enables, any other value (including
+//      0|false|off|no or typos) fails closed to strict 403. Still keeps `agent_jwt`, explicit/spoofed
+//      `runId`, missing `agentId`, and active `in_progress` locks enforced.
+//      Routes still requiring a run ID by design: `in_progress` mutation/checkout locks (401),
+//      `checkout`/`release`/create-interaction (401), `recovery-actions/resolve` (401), and
+//      interaction resolution/withdrawal (422).
+//      Note: V1-patched files must be reverted with `--undo` before applying V2 in `runPatchCli` so
+//      `active-install.json` always points to the original unpatched backup.
 //
 // Usage:
 //   node ensure-mcp-task-ops-patch.mjs [--runtime-dir <dir>] [--backup-dir <dir>] [--apply|--check|--undo]
@@ -67,9 +74,31 @@ export const NEW_RUN_CAP_GUARD = `    async function assertCrossIssueInfluenceWi
         if (!req.actor.agentId)
             throw crossIssueInfluenceRunContextError();
         if (!req.actor.runId) {
-            const allowRunless = !/^(0|false|off|no)$/i.test(String(process.env.PAPERCLIP_ALLOW_RUNLESS_AGENT_KEY_WRITES ?? "").trim());
-            if (allowRunless && req.actor.source === "agent_key")
+            const rawAllowRunless = String(process.env.PAPERCLIP_ALLOW_RUNLESS_AGENT_KEY_WRITES ?? "").trim();
+            const allowRunless = rawAllowRunless === "" || /^(1|true|on|yes)$/i.test(rawAllowRunless);
+            const keyScopeKind = req.actor.keyScope?.kind ?? null;
+            const isScopedNonInteractive = keyScopeKind === "task_bridge" || keyScopeKind === "skill_test";
+            if (allowRunless && req.actor.source === "agent_key" && !isScopedNonInteractive) {
+                await logActivity(db, {
+                    companyId: issue.companyId,
+                    actorType: "agent",
+                    actorId: req.actor.agentId,
+                    agentId: req.actor.agentId,
+                    agentApiKeyId: req.actor.keyId ?? null,
+                    responsibleUserId: req.actor.onBehalfOfUserId ?? null,
+                    action: "issue.runless_agent_key_write_allowed",
+                    entityType: "issue",
+                    entityId: issue.id,
+                    issueId: issue.id,
+                    details: {
+                        kind,
+                        targetIssueId: issue.id,
+                        targetIssueIdentifier: issue.identifier ?? null,
+                        keyScopeKind,
+                    },
+                });
                 return true;
+            }
             throw crossIssueInfluenceRunContextError();
         }`;
 
@@ -203,6 +232,9 @@ export function runPatchCli(argv = process.argv.slice(2), env = process.env) {
   // mode === "apply"
   if (isPatchedText(src)) {
     return { status: "already_applied", mode, target, sha256: currentSha };
+  }
+  if (src.includes(MARKER) && !src.includes(MARKER_RUNLESS) && isV1PatchedText(src)) {
+    throw new Error("existing V1 patch detected; run --undo first, then --apply to preserve original backup");
   }
   if (!allowUnverifiedSha && currentSha !== KNOWN_LIVE_SHA256) {
     throw new Error(`unexpected SHA-256 for ${TARGET_REL}: ${currentSha} (expected ${KNOWN_LIVE_SHA256}; pass --allow-unverified-sha for non-live fixtures)`);

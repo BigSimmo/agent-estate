@@ -30,6 +30,7 @@ export function makeIssueHandlers({
   forbidden,
   conflict,
   db,
+  logActivity,
   observeCrossIssueInfluence,
   crossIssueInfluenceRunContextError,
   issueWriteDenialLabels,
@@ -250,6 +251,21 @@ test("upgrades cleanly from V1-only patched file to V2 patched file and rejects 
   // Corrupted/partial runless marker must fail closed
   const corruptedV2 = makeFixtureIssuesJs().replace(OLD_RUN_CAP_GUARD, NEW_RUN_CAP_GUARD);
   assert.throws(() => applyPatchText(corruptedV2), /partial or corrupted patch marker/);
+
+  // runPatchCli must refuse in-place V1 -> V2 upgrade so active-install.json keeps the original backup
+  const { root, runtimeDir, backupDir } = createTempRuntime(v1Only);
+  try {
+    const sentinel = JSON.stringify({ backupFile: "orig.bak", originalSha256: "deadbeef" });
+    fs.mkdirSync(backupDir, { recursive: true });
+    fs.writeFileSync(path.join(backupDir, "active-install.json"), sentinel, "utf8");
+    assert.throws(
+      () => runPatchCli(["--runtime-dir", runtimeDir, "--backup-dir", backupDir, "--apply", "--allow-unverified-sha"]),
+      /existing V1 patch detected; run --undo first/,
+    );
+    assert.equal(fs.readFileSync(path.join(backupDir, "active-install.json"), "utf8"), sentinel);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
 });
 
 test("patched assertCrossIssueInfluenceWithinRunCap allows runless agent_key only and keeps all other guards", async () => {
@@ -260,6 +276,7 @@ test("patched assertCrossIssueInfluenceWithinRunCap allows runless agent_key onl
   try {
     const mod = await import(`file://${tmpFile}`);
     const observed = [];
+    const auditLogs = [];
     let observeResult = { allowed: true };
     const handlers = mod.makeIssueHandlers({
       heartbeat: { cancelRun: async () => {} },
@@ -271,9 +288,10 @@ test("patched assertCrossIssueInfluenceWithinRunCap allows runless agent_key onl
       forbidden: (msg, details) => Object.assign(new Error(msg), { status: 403, details }),
       conflict: (msg, details) => Object.assign(new Error(msg), { status: 409, details }),
       db: {},
+      logActivity: async (_db, entry) => { auditLogs.push(entry); },
       observeCrossIssueInfluence: async (_db, input) => {
         observed.push(input);
-        if (input.runId === "not-a-uuid") {
+        if (input.runId === "not-a-uuid" || String(input.runId).trim() === "") {
           throw Object.assign(new Error("run context required"), {
             status: 403,
             code: "cross_issue_influence_run_context_required",
@@ -298,26 +316,85 @@ test("patched assertCrossIssueInfluenceWithinRunCap allows runless agent_key onl
       json(body) { this.payload = body; return this; },
     });
 
-    // 1. Default: authenticated interactive agent_key with agentId and runId: null is allowed without observeCrossIssueInfluence
-    delete process.env.PAPERCLIP_ALLOW_RUNLESS_AGENT_KEY_WRITES;
-    observed.length = 0;
-    assert.equal(
-      await handlers.assertCrossIssueInfluenceWithinRunCap(
-        { actor: { type: "agent", source: "agent_key", agentId: "ag-1", runId: null } },
-        makeRes(),
-        issue,
-        "update",
-      ),
-      true,
-    );
-    assert.equal(observed.length, 0);
+    // 1. Default (unset, "", "1", "true", "on", "yes"): allows runless agent_key and writes audit log
+    for (const onVal of [undefined, "", "   ", "1", "true", "on", "yes", "TRUE"]) {
+      if (onVal === undefined) {
+        delete process.env.PAPERCLIP_ALLOW_RUNLESS_AGENT_KEY_WRITES;
+      } else {
+        process.env.PAPERCLIP_ALLOW_RUNLESS_AGENT_KEY_WRITES = onVal;
+      }
+      observed.length = 0;
+      auditLogs.length = 0;
+      assert.equal(
+        await handlers.assertCrossIssueInfluenceWithinRunCap(
+          { actor: { type: "agent", source: "agent_key", agentId: "ag-1", keyId: "key-1", onBehalfOfUserId: "u-1", runId: undefined } },
+          makeRes(),
+          issue,
+          "update",
+        ),
+        true,
+      );
+      assert.equal(observed.length, 0);
+      assert.equal(auditLogs.length, 1);
+      assert.equal(auditLogs[0].action, "issue.runless_agent_key_write_allowed");
+      assert.equal(auditLogs[0].agentApiKeyId, "key-1");
+      assert.equal(auditLogs[0].responsibleUserId, "u-1");
+      assert.equal(auditLogs[0].issueId, "issue-uuid-1");
+    }
 
-    // 2. Opt-out values (0, false, off, no) restore strict 403
-    for (const offVal of ["0", "false", "off", "no", "FALSE"]) {
+    // 1b. Falsy runId variants (null, "", 0, false) also allow interactive agent_key
+    delete process.env.PAPERCLIP_ALLOW_RUNLESS_AGENT_KEY_WRITES;
+    for (const falsyRunId of [null, "", 0, false]) {
+      auditLogs.length = 0;
+      assert.equal(
+        await handlers.assertCrossIssueInfluenceWithinRunCap(
+          { actor: { type: "agent", source: "agent_key", agentId: "ag-1", keyId: "key-1", runId: falsyRunId } },
+          makeRes(),
+          issue,
+          "comment",
+        ),
+        true,
+      );
+      assert.equal(auditLogs.length, 1);
+    }
+
+    // 2. Opt-out values AND unrecognized typos fail closed to strict 403
+    for (const offVal of ["0", "false", " false ", "off", "no", "FALSE", "disabled", "falsee", "n"]) {
       process.env.PAPERCLIP_ALLOW_RUNLESS_AGENT_KEY_WRITES = offVal;
+      auditLogs.length = 0;
       await assert.rejects(
         () => handlers.assertCrossIssueInfluenceWithinRunCap(
-          { actor: { type: "agent", source: "agent_key", agentId: "ag-1", runId: null } },
+          { actor: { type: "agent", source: "agent_key", agentId: "ag-1", runId: undefined } },
+          makeRes(),
+          issue,
+          "update",
+        ),
+        (err) => err.status === 403 && err.code === "cross_issue_influence_run_context_required",
+      );
+      assert.equal(auditLogs.length, 0);
+    }
+    delete process.env.PAPERCLIP_ALLOW_RUNLESS_AGENT_KEY_WRITES;
+
+    // 2b. Scoped non-interactive agent_key kinds (task_bridge, skill_test) still throw 403
+    for (const kind of ["task_bridge", "skill_test"]) {
+      auditLogs.length = 0;
+      await assert.rejects(
+        () => handlers.assertCrossIssueInfluenceWithinRunCap(
+          { actor: { type: "agent", source: "agent_key", agentId: "ag-1", keyScope: { kind }, runId: undefined } },
+          makeRes(),
+          issue,
+          "update",
+        ),
+        (err) => err.status === 403 && err.code === "cross_issue_influence_run_context_required",
+      );
+      assert.equal(auditLogs.length, 0);
+    }
+
+    // 3. agent_jwt, undefined source, and mcp_oauth (as agent type) with runId: null still throw 403
+    for (const badSource of ["agent_jwt", undefined, "mcp_oauth"]) {
+      await assert.rejects(
+        () => handlers.assertCrossIssueInfluenceWithinRunCap(
+          { actor: { type: "agent", source: badSource, agentId: "ag-1", runId: null } },
           makeRes(),
           issue,
           "update",
@@ -325,42 +402,34 @@ test("patched assertCrossIssueInfluenceWithinRunCap allows runless agent_key onl
         (err) => err.status === 403 && err.code === "cross_issue_influence_run_context_required",
       );
     }
-    delete process.env.PAPERCLIP_ALLOW_RUNLESS_AGENT_KEY_WRITES;
 
-    // 3. agent_jwt with runId: null still throws 403
-    await assert.rejects(
-      () => handlers.assertCrossIssueInfluenceWithinRunCap(
-        { actor: { type: "agent", source: "agent_jwt", agentId: "ag-1", runId: null } },
-        makeRes(),
-        issue,
-        "update",
-      ),
-      (err) => err.status === 403 && err.code === "cross_issue_influence_run_context_required",
-    );
+    // 4. agent_key with missing agentId (null, "", undefined) still throws 403
+    for (const badAgentId of [null, "", undefined]) {
+      await assert.rejects(
+        () => handlers.assertCrossIssueInfluenceWithinRunCap(
+          { actor: { type: "agent", source: "agent_key", agentId: badAgentId, runId: null } },
+          makeRes(),
+          issue,
+          "update",
+        ),
+        (err) => err.status === 403 && err.code === "cross_issue_influence_run_context_required",
+      );
+    }
 
-    // 4. agent_key with missing agentId still throws 403
-    await assert.rejects(
-      () => handlers.assertCrossIssueInfluenceWithinRunCap(
-        { actor: { type: "agent", source: "agent_key", agentId: null, runId: null } },
-        makeRes(),
-        issue,
-        "update",
-      ),
-      (err) => err.status === 403 && err.code === "cross_issue_influence_run_context_required",
-    );
-
-    // 5a. agent_key with spoofed/malformed runId still enters observeCrossIssueInfluence and gets 403
-    observed.length = 0;
-    await assert.rejects(
-      () => handlers.assertCrossIssueInfluenceWithinRunCap(
-        { actor: { type: "agent", source: "agent_key", agentId: "ag-1", runId: "not-a-uuid" } },
-        makeRes(),
-        issue,
-        "update",
-      ),
-      (err) => err.status === 403 && err.code === "cross_issue_influence_run_context_required",
-    );
-    assert.equal(observed.length, 1);
+    // 5a. agent_key with spoofed/malformed or whitespace runId still enters observeCrossIssueInfluence and gets 403
+    for (const badRunId of ["not-a-uuid", "   "]) {
+      observed.length = 0;
+      await assert.rejects(
+        () => handlers.assertCrossIssueInfluenceWithinRunCap(
+          { actor: { type: "agent", source: "agent_key", agentId: "ag-1", runId: badRunId } },
+          makeRes(),
+          issue,
+          "update",
+        ),
+        (err) => err.status === 403 && err.code === "cross_issue_influence_run_context_required",
+      );
+      assert.equal(observed.length, 1);
+    }
 
     // 5b. agent_key with explicit runId still enforces the 20-write cross-issue cap (429)
     observed.length = 0;
@@ -376,8 +445,9 @@ test("patched assertCrossIssueInfluenceWithinRunCap allows runless agent_key onl
     assert.equal(res429.statusCode, 429);
     assert.equal(observed.length, 1);
 
-    // 6. board actor returns true without calling observeCrossIssueInfluence
+    // 6. board actor returns true without calling observeCrossIssueInfluence or logActivity
     observed.length = 0;
+    auditLogs.length = 0;
     assert.equal(
       await handlers.assertCrossIssueInfluenceWithinRunCap(
         { actor: { type: "board", source: "session" } },
@@ -388,6 +458,7 @@ test("patched assertCrossIssueInfluenceWithinRunCap allows runless agent_key onl
       true,
     );
     assert.equal(observed.length, 0);
+    assert.equal(auditLogs.length, 0);
   } finally {
     if (prevEnv === undefined) {
       delete process.env.PAPERCLIP_ALLOW_RUNLESS_AGENT_KEY_WRITES;
