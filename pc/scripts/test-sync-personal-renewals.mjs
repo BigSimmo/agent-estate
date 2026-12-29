@@ -15,12 +15,15 @@ test('deduplicates Todoist tasks by marker and distinguishes Claude Duet Pro vs 
   assert.equal(todoistHasMatch({ id: 'claude-ultra-apple-plan', name: 'Claude Ultra (Apple)' }, openTasks), false);
 });
 
-test('deduplicates Calendar events by marker or exact summary + date', () => {
+test('deduplicates Calendar events by marker, summary, or existing token match within 1 day', () => {
   const events = [
-    { summary: 'Renews: Telegram Premium (Apple)', start: { date: '2026-12-28' }, description: '' },
+    { summary: 'Review · Telegram Premium (Apple)', start: { dateTime: '2026-12-28T09:00:00+08:00' }, description: '' },
+    { summary: 'Check plan overlap · Claude Ultra (Apple)', start: { dateTime: '2027-01-13T09:00:00+08:00' }, description: '' },
     { summary: 'Custom label', start: { date: '2027-01-10' }, description: 'note [renewal:onepassword-individual-plan]' },
   ];
   assert.equal(calendarHasMatch({ id: 'telegram-premium-apple-plan', name: 'Telegram Premium (Apple)', expiresOn: '2026-12-28' }, events), true);
+  assert.equal(calendarHasMatch({ id: 'claude-ultra-apple-plan', name: 'Claude Ultra (Apple)', expiresOn: '2027-01-12' }, events), true);
+  assert.equal(calendarHasMatch({ id: 'claude-pro-apple-plan', name: 'Claude Pro (Apple)', expiresOn: '2027-01-12' }, events), false);
   assert.equal(calendarHasMatch({ id: 'onepassword-individual-plan', name: '1Password Individual', expiresOn: '2027-01-10' }, events), true);
   assert.equal(calendarHasMatch({ id: 'onepassword-individual-plan', name: '1Password Individual', expiresOn: '2027-12-10' }, events), false);
 });

@@ -156,12 +156,26 @@ export function todoistHasMatch(item, openTasks) {
 export function calendarHasMatch(item, events) {
   const marker = `[renewal:${item.id}]`.toLowerCase();
   const wantTitle = norm(`Renews: ${item.name}`);
+  const toks = matchTokens(item);
+  const isClaudePro = item.id === 'claude-pro-apple-plan';
+  const isClaudeUltra = item.id === 'claude-ultra-apple-plan';
   for (const e of events) {
     const start = e.start?.date || (typeof e.start?.dateTime === 'string' ? e.start.dateTime.slice(0, 10) : '');
-    if (start !== item.expiresOn) continue;
+    if (!start || Math.abs(daysUntil(start, item.expiresOn)) > 1) continue;
     const desc = String(e.description || '').toLowerCase();
     const summary = norm(e.summary || '');
     if (desc.includes(marker) || summary === wantTitle) return true;
+    if (isClaudePro) {
+      if (summary.includes('claude') && (summary.includes('pro') || summary.includes('duet'))) return true;
+      continue;
+    }
+    if (isClaudeUltra) {
+      if (summary.includes('claude') && summary.includes('ultra')) return true;
+      continue;
+    }
+    const hits = toks.filter((w) => summary.includes(w));
+    const needed = toks.length >= 2 ? 2 : 1;
+    if (toks.length > 0 && hits.length >= needed) return true;
   }
   return false;
 }
@@ -229,7 +243,7 @@ function defaultGcalList(asOf) {
   const start = `${addDays(asOf, -14)}T00:00:00+08:00`;
   const end = `${addDays(asOf, 420)}T00:00:00+08:00`;
   const out = execFileSync('gcalendar', [
-    'readonly', 'events', GCAL_SUBSCRIPTIONS_ID,
+    'readonly', 'events', '--cal', GCAL_SUBSCRIPTIONS_ID,
     '--start', start, '--end', end, '--max', '250', '--json',
   ], { encoding: 'utf8', timeout: 45_000, windowsHide: true });
   const parsed = JSON.parse(out);
