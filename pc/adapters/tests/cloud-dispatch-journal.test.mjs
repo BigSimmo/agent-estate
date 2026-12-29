@@ -1860,4 +1860,16 @@ const fs = require("node:fs");
     assert.doesNotMatch(String(fTerm.writes.at(-1)?.body?.comment || ""), /\[hermes-cloud-dispatch\]/);
     assert.deepEqual(readdirSync(fTerm.journal).filter(name => !name.startsWith(".")), []);
   }
+
+  // 6) Running assignment whose retry polling loop gets exitCode 1 + correlated failed/cancelled status settles cleanly.
+  const fPollTerm = await fixture(t);
+  const pollTermRun = "run_" + "9".repeat(32);
+  fPollTerm.send = ({ plan }) => ({ exitCode: 1, ok: false, status: "running", run_id: pollTermRun, plan_id: plan });
+  fPollTerm.status = () => ({ exitCode: 1, ok: false, status: "failed", run_id: pollTermRun });
+  const pollSettled = await fPollTerm.start("issue_assigned").result;
+  assert.equal(pollSettled.code, 1);
+  assert.equal(fPollTerm.writes.at(-1)?.body?.status, "blocked");
+  assert.match(String(fPollTerm.writes.at(-1)?.body?.comment || ""), new RegExp(`Cloud run ${pollTermRun} returned a diagnostic receipt`));
+  assert.doesNotMatch(String(fPollTerm.writes.at(-1)?.body?.comment || ""), /\[hermes-cloud-dispatch\]/);
+  assert.deepEqual(readdirSync(fPollTerm.journal).filter(name => !name.startsWith(".")), []);
 });

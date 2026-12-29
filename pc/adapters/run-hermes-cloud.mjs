@@ -1525,7 +1525,11 @@ export async function runHermesCloud() {
       if (remaining <= 0) break;
       const observed = await readCloudStatus(acceptedRunId, Math.min(15_000, remaining));
       const reconciled = parseReceipt(observed.stdout);
-      if (observed.exitCode !== 0 || observed.timedOut || !matchesCloudDispatch(reconciled, acceptedRunId, planId)) continue;
+      const loopTerminalFail = isTerminalFailureReceipt(reconciled);
+      if (observed.timedOut || !matchesCloudDispatch(reconciled, acceptedRunId, planId) ||
+          (observed.exitCode !== 0 && !successfulReceipt(reconciled) && !loopTerminalFail)) {
+        continue;
+      }
       receipt = reconciled;
       if (successfulReceipt(receipt)) {
         res = observed;
