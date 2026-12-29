@@ -3409,3 +3409,121 @@ test('interactive chat close-door, strict runless guards, and runaway write limi
   assert.equal(rEstop.status, 423);
   assert.equal(events.length, 0);
 });
+
+test('interactive chat close-door consumes single-use signed owner approvals before operator-key mutations', {
+  skip: vendorStaged ? false : 'vendor patient filter not staged',
+}, async (t) => {
+  const { generateKeyPairSync, sign } = await import('node:crypto');
+  const { createGuardProxyServer } = await import('./paperclip-guard-proxy.mjs');
+  const { canonicalV2 } = await import('../../pc/adapters/owner-approval.mjs');
+  const { publicKey, privateKey } = generateKeyPairSync('ed25519');
+  const rawPubB64 = publicKey.export({ type: 'spki', format: 'der' }).subarray(-32).toString('base64');
+  const dir = mkdtempSync(join(tmpdir(), 'guard-chat-appr-'));
+  const pubkeysPath = join(dir, 'owner-pubkeys.json');
+  const ledgerPath = join(dir, 'owner-ledger.jsonl');
+  const estopPath = join(dir, 'ESTOP');
+  writeFileSync(pubkeysPath, JSON.stringify({ 'josh-test-k1': rawPubB64 }), 'utf8');
+
+  const operatorKey = 'w'.repeat(32);
+  const allowedAgentId = 'agent-allowed-1';
+  const issue = {
+    id: 'iss-owner-inprog',
+    identifier: 'JOSA-9999',
+    companyId: 'c1',
+    status: 'in_progress',
+    assigneeUserId: 'josh',
+    projectId: 'p-ops',
+    project: { id: 'p-ops', name: 'Agent Ops' },
+    labels: [],
+    kvLabels: {},
+    checkoutRunId: 'run-owner-live',
+  };
+  const events = [];
+  const upstream = createServer(async (req, res) => {
+    const url = new URL(req.url, 'http://127.0.0.1');
+    const auth = req.headers.authorization || '';
+    const chunks = [];
+    for await (const c of req) chunks.push(c);
+    res.setHeader('content-type', 'application/json');
+    if (req.method === 'GET' && url.pathname === '/api/auth/get-session') { res.writeHead(401); return res.end('{}'); }
+    if (req.method === 'GET' && url.pathname === '/api/agents/me') {
+      if (auth === 'Bearer allowed-tok') return res.end(JSON.stringify({ id: allowedAgentId, slug: 'antigravity', name: 'antigravity' }));
+      res.writeHead(401); return res.end('{}');
+    }
+    if (req.method === 'GET' && url.pathname === `/api/issues/${issue.id}`) return res.end(JSON.stringify(issue));
+    if (req.method === 'GET' && url.pathname === `/api/issues/${issue.id}/comments`) return res.end('[]');
+    if (req.method === 'GET' && url.pathname === `/api/issues/${issue.id}/activity`) return res.end('[]');
+    if (req.method === 'GET' && url.pathname === `/api/companies/${issue.companyId}/issues`) return res.end('[]');
+    if (req.method === 'GET' && url.pathname === `/api/issues/${issue.id}/runs`) {
+      events.push({ method: 'GET', url: url.pathname, auth });
+      return res.end(JSON.stringify([{ id: 'run-owner-live', status: 'running' }]));
+    }
+    if (req.method === 'POST' && url.pathname === '/api/heartbeat-runs/run-owner-live/cancel') {
+      events.push({ method: 'POST', url: url.pathname, auth });
+      return res.end('{"ok":true}');
+    }
+    if (req.method === 'PATCH' && url.pathname === `/api/issues/${issue.id}`) {
+      events.push({ method: 'PATCH', url: url.pathname, auth });
+      return res.end(JSON.stringify({ ok: true, id: issue.id, status: 'done' }));
+    }
+    res.writeHead(404); return res.end('{}');
+  });
+  await new Promise((r) => upstream.listen(0, '127.0.0.1', r));
+  const proxy = createGuardProxyServer({
+    upstreamPort: upstream.address().port,
+    estopFile: estopPath,
+    automationKey: 'a'.repeat(32),
+    boardUserId: 'josh',
+    operatorKey,
+    operatorAgentIds: allowedAgentId,
+    allowAgentTaskOps: false,
+    ownerApprovalPubkeysPath: pubkeysPath,
+    ownerApprovalLedgerPath: ledgerPath,
+  });
+  await new Promise((r) => proxy.listen(0, '127.0.0.1', r));
+  t.after(() => {
+    proxy.close();
+    upstream.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+  t.mock.method(console, 'log', () => {});
+  t.mock.method(console, 'warn', () => {});
+
+  const now = Date.now();
+  const rec = {
+    v: 1,
+    id: 'appr-chat-door-once',
+    kind: 'typed',
+    claude_msg_id: 'msg-chat-door-1',
+    said_at: new Date(now - 5_000).toISOString(),
+    expires_at: new Date(now + 30 * 60_000).toISOString(),
+    scope: { targets: ['JOSA-9999'], steps: ['done'] },
+    risk: 'low',
+    key_id: 'josh-test-k1',
+    words: 'yes, go ahead',
+  };
+  const approval = Buffer.from(JSON.stringify({ ...rec, sig: sign(null, canonicalV2(rec), privateKey).toString('base64') }), 'utf8').toString('base64');
+  const send = () => fetch(`http://127.0.0.1:${proxy.address().port}/api/issues/${issue.id}`, {
+    method: 'PATCH',
+    headers: {
+      'content-type': 'application/json',
+      authorization: 'Bearer allowed-tok',
+      'x-paperclip-owner-approval': approval,
+    },
+    body: JSON.stringify({ status: 'done', comment: '[PROOF] command=verify exit_code=0' }),
+  });
+
+  const first = await send();
+  assert.equal(first.status, 200);
+  assert.equal(first.headers.get('x-paperclip-chat-close-door'), '1');
+  const cancelIdx = events.findIndex((e) => e.method === 'POST' && e.url === '/api/heartbeat-runs/run-owner-live/cancel');
+  const patchIdx = events.findIndex((e) => e.method === 'PATCH' && e.url === `/api/issues/${issue.id}`);
+  assert.ok(cancelIdx !== -1 && patchIdx !== -1 && cancelIdx < patchIdx, 'cancel precedes close PATCH');
+  assert.ok(readFileSync(ledgerPath, 'utf8').includes('appr-chat-door-once'), 'approval claimed in persistent ledger');
+
+  events.length = 0;
+  const replay = await send();
+  assert.equal(replay.status, 422);
+  assert.equal((await replay.json()).error, 'owner_closes_only');
+  assert.equal(events.length, 0, 'replayed approval never triggers operatorKey calls');
+});

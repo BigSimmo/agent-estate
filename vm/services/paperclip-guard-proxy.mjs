@@ -1867,6 +1867,29 @@ export function createGuardProxyServer(userOptions = {}) {
         }
       }
 
+      // Phase 2 of signed owner-approval consumption: claim atomically in the persistent ledger
+      // ONLY after every inspection, proof, open-children, PHI, secret, and rate-limit check has passed,
+      // and BEFORE the interactive chat close-door can issue any operator-key mutation.
+      if (pendingApprovals.size > 0) {
+        const claims = [...pendingApprovals.values()];
+        for (const c of claims) {
+          if (inFlightOwnerApprovals.has(c.key)) {
+            releaseInFlight();
+            return sendRefusal(res, 422, OWNER_CLOSES_REFUSAL.payload, { method, pathname, caller, req });
+          }
+          inFlightOwnerApprovals.add(c.key);
+          reservedInFlight.push(c.key);
+        }
+        const claimed = claimOwnerApprovalKeys(opts.ownerApprovalLedgerPath, claims);
+        if (!claimed.ok) {
+          releaseInFlight();
+          return sendRefusal(res, 422, OWNER_CLOSES_REFUSAL.payload, { method, pathname, caller, req });
+        }
+        for (const c of claims) {
+          console.log(`[paperclip-guard-proxy] owner_close_approved via signed record ${c.id} for ${c.issueId} (${c.step})`);
+        }
+      }
+
       // 5c. Interactive chat close-door: when an allowlisted agent closes (done/cancelled) a stuck/in_progress
       // task from a runless chat (where upstream requireAgentRunId refuses with 401), cancel its live runs
       // and apply the close via operatorKey with stamped [via <agent> chat-door] attribution and audit logs.
@@ -1978,28 +2001,6 @@ export function createGuardProxyServer(userOptions = {}) {
             'x-paperclip-chat-close-door': '1',
           });
           return res.end(up.text);
-        }
-      }
-
-      // Phase 2 of signed owner-approval consumption: claim atomically in the persistent ledger
-      // ONLY after every inspection, proof, open-children, PHI, and secret check has passed.
-      if (pendingApprovals.size > 0) {
-        const claims = [...pendingApprovals.values()];
-        for (const c of claims) {
-          if (inFlightOwnerApprovals.has(c.key)) {
-            releaseInFlight();
-            return sendRefusal(res, 422, OWNER_CLOSES_REFUSAL.payload, { method, pathname, caller, req });
-          }
-          inFlightOwnerApprovals.add(c.key);
-          reservedInFlight.push(c.key);
-        }
-        const claimed = claimOwnerApprovalKeys(opts.ownerApprovalLedgerPath, claims);
-        if (!claimed.ok) {
-          releaseInFlight();
-          return sendRefusal(res, 422, OWNER_CLOSES_REFUSAL.payload, { method, pathname, caller, req });
-        }
-        for (const c of claims) {
-          console.log(`[paperclip-guard-proxy] owner_close_approved via signed record ${c.id} for ${c.issueId} (${c.step})`);
         }
       }
 
