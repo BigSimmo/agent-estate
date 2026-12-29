@@ -1,11 +1,16 @@
 #!/usr/bin/env node
-// Allows Public MCP task tools (paperclip_update_task / paperclip_finish_task) to:
+// Allows Public MCP task tools (paperclip_update_task / paperclip_finish_task) and interactive
+// agent_key callers to:
 //   1. Edit, update, reassign, reopen, resolve, and close tasks in `in_review` or with a pending
 //      review stage (resolving/clearing the review stage instead of rejecting with 403 MCP_REVIEW_REQUIRED).
 //   2. Clear stale queued / scheduled_retry runs (e.g. agent_at_capacity) via heartbeat.cancelRun.
 //      A RUNNING execution still gets 409 MCP_ACTIVE_EXECUTION: active task ownership is preserved so
 //      MCP writes never conflict with an agent that is actively working the task.
 //   3. Cancel active runs when setting a task to `cancelled` via MCP.
+//   4. Allow authenticated interactive `agent_key` callers without a background `runId` to edit,
+//      comment, and cancel tasks under their own agent identity (opt-out via
+//      PAPERCLIP_ALLOW_RUNLESS_AGENT_KEY_WRITES=0|false|off|no), while keeping `agent_jwt`,
+//      explicit/spoofed `runId`, missing `agentId`, and active `in_progress` locks enforced.
 //
 // Usage:
 //   node ensure-mcp-task-ops-patch.mjs [--runtime-dir <dir>] [--backup-dir <dir>] [--apply|--check|--undo]
@@ -17,6 +22,7 @@ import { execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 
 export const MARKER = "/* PAPERCLIP_MCP_TASK_OPS_PATCH_V1 */";
+export const MARKER_RUNLESS = "/* PAPERCLIP_RUNLESS_AGENT_KEY_PATCH_V1 */";
 export const TARGET_REL = path.join("routes", "issues.js");
 export const KNOWN_LIVE_SHA256 = "504bcee0a60a2dab4e3f992b0069b7daaf667256b938369779493918e2338726";
 
@@ -49,6 +55,24 @@ export const NEW_BOARD_OVERRIDE = `allowBoardOverride: req.actor.type === "board
 export const OLD_CANCEL_ACTIVE = 'const shouldCancelActiveRunForCancelledStatus = req.actor.source !== "mcp_oauth" && existing.status !== "cancelled" && updateFields.status === "cancelled";';
 export const NEW_CANCEL_ACTIVE = `const shouldCancelActiveRunForCancelledStatus = existing.status !== "cancelled" && updateFields.status === "cancelled"; ${MARKER}`;
 
+export const OLD_RUN_CAP_GUARD = `    async function assertCrossIssueInfluenceWithinRunCap(req, res, issue, kind) {
+        if (req.actor.type !== "agent")
+            return true;
+        if (!req.actor.agentId || !req.actor.runId)
+            throw crossIssueInfluenceRunContextError();`;
+
+export const NEW_RUN_CAP_GUARD = `    async function assertCrossIssueInfluenceWithinRunCap(req, res, issue, kind) { ${MARKER_RUNLESS}
+        if (req.actor.type !== "agent")
+            return true;
+        if (!req.actor.agentId)
+            throw crossIssueInfluenceRunContextError();
+        if (!req.actor.runId) {
+            const allowRunless = !/^(0|false|off|no)$/i.test(String(process.env.PAPERCLIP_ALLOW_RUNLESS_AGENT_KEY_WRITES ?? "").trim());
+            if (allowRunless && req.actor.source === "agent_key")
+                return true;
+            throw crossIssueInfluenceRunContextError();
+        }`;
+
 function sha256(text) {
   return crypto.createHash("sha256").update(text, "utf8").digest("hex");
 }
@@ -61,12 +85,36 @@ function parseArg(argv, flag, fallback) {
   return hit ? hit.slice(prefix.length) : fallback;
 }
 
+function isV1PatchedText(src) {
+  return (
+    src.includes(NEW_ASSERT_MCP) &&
+    !src.includes(OLD_ASSERT_MCP) &&
+    !src.includes(OLD_BOARD_OVERRIDE) &&
+    src.includes(NEW_BOARD_OVERRIDE) &&
+    !src.includes(OLD_CANCEL_ACTIVE) &&
+    src.includes(NEW_CANCEL_ACTIVE)
+  );
+}
+
 export function applyPatchText(src) {
-  if (src.includes(MARKER)) {
-    if (!isPatchedText(src)) {
+  if (isPatchedText(src)) {
+    return { changed: false, text: src };
+  }
+  const hasV1Marker = src.includes(MARKER);
+  const hasRunlessMarker = src.includes(MARKER_RUNLESS);
+  if (hasRunlessMarker) {
+    throw new Error("partial or corrupted patch marker detected");
+  }
+  const runCapCount = src.split(OLD_RUN_CAP_GUARD).length - 1;
+  if (hasV1Marker) {
+    // Clean upgrade path from V1-only patched file.
+    if (!isV1PatchedText(src) || runCapCount !== 1) {
       throw new Error("partial or corrupted patch marker detected");
     }
-    return { changed: false, text: src };
+    return {
+      changed: true,
+      text: src.replace(OLD_RUN_CAP_GUARD, NEW_RUN_CAP_GUARD),
+    };
   }
   const assertCount = src.split(OLD_ASSERT_MCP).length - 1;
   if (assertCount !== 1) {
@@ -80,21 +128,22 @@ export function applyPatchText(src) {
   if (cancelCount !== 1) {
     throw new Error(`shouldCancelActiveRunForCancelledStatus anchor found ${cancelCount} times (expected 1)`);
   }
+  if (runCapCount !== 1) {
+    throw new Error(`assertCrossIssueInfluenceWithinRunCap anchor found ${runCapCount} times (expected 1)`);
+  }
   const text = src
     .replace(OLD_ASSERT_MCP, NEW_ASSERT_MCP)
     .replaceAll(OLD_BOARD_OVERRIDE, NEW_BOARD_OVERRIDE)
-    .replace(OLD_CANCEL_ACTIVE, NEW_CANCEL_ACTIVE);
+    .replace(OLD_CANCEL_ACTIVE, NEW_CANCEL_ACTIVE)
+    .replace(OLD_RUN_CAP_GUARD, NEW_RUN_CAP_GUARD);
   return { changed: true, text };
 }
 
 export function isPatchedText(src) {
   return (
-    src.includes(NEW_ASSERT_MCP) &&
-    !src.includes(OLD_ASSERT_MCP) &&
-    !src.includes(OLD_BOARD_OVERRIDE) &&
-    src.includes(NEW_BOARD_OVERRIDE) &&
-    !src.includes(OLD_CANCEL_ACTIVE) &&
-    src.includes(NEW_CANCEL_ACTIVE)
+    isV1PatchedText(src) &&
+    !src.includes(OLD_RUN_CAP_GUARD) &&
+    src.includes(NEW_RUN_CAP_GUARD)
   );
 }
 
