@@ -54,7 +54,7 @@ ref_fingerprint() {
 # Auth/token-level failures mean the 1Password service account or vault access itself was rejected/revoked.
 has_http_status() {
   local text="$1" codes="$2"
-  [[ "$text" =~ (^|[^a-z0-9])(http([[:space:]]*status)?|status([[:space:]]*code)?|error|response)[[:space:]:=/#-]*($codes)([^0-9]|$) ]] \
+  [[ "$text" =~ (^|[^a-z0-9])(http([[:space:]]*status|/[0-9.]+)?|status([[:space:]]*code)?|error|response)[[:space:]:=/#-]+($codes)([^a-z0-9]|$) ]] \
     || [[ "$text" =~ (^|[^a-z0-9])($codes)[[:space:]]+(unauthorized|forbidden|not[[:space:]]+found|too[[:space:]]+many[[:space:]]+requests|bad[[:space:]]+gateway|service[[:space:]]+unavailable|gateway[[:space:]]+timeout|could[[:space:]]+not|rate[[:space:]]+limit)([^a-z0-9]|$) ]]
 }
 

@@ -340,19 +340,22 @@ class FetchCloudSecretsTests(unittest.TestCase):
                 self.assertNotEqual(after.returncode, 0)
                 self.assertEqual(len(self.alerts), 0)
 
-        # 3. Regression: bare numeric request IDs containing 401/403/404/429/502/503/504 are not misclassified,
+        # 3. Regression: bare numeric request IDs and alphanumeric tokens containing 401/403/404/429/502/503/504 are not misclassified,
         # and an invalid non-op:// reference invalidates any existing cache for that target before exiting.
-        self.alerts.clear()
-        ok = self.run_fetch(OP_STDOUT="live-secret")
-        self.assertEqual(ok.returncode, 0, ok.stderr)
-        non_transient_req_id = self.run_fetch(
-            OP_EXIT="1",
-            OP_STDERR="unknown upstream failure request id 15032 trace 503-abc",
-        )
-        self.assertNotEqual(non_transient_req_id.returncode, 0)
-        self.assertFalse((self.dest / "alpha.key").exists())
-        self.assertFalse((self.dest / ".alpha.key.ref.sha256").exists())
-        self.assertEqual(len(self.alerts), 0)
+        for bad_err in [
+            "unknown upstream failure request id 15032 trace 503-abc",
+            "unknown failure error 503abc",
+            "response503xyz",
+        ]:
+            with self.subTest(non_transient_err=bad_err):
+                self.alerts.clear()
+                ok = self.run_fetch(OP_STDOUT="live-secret")
+                self.assertEqual(ok.returncode, 0, ok.stderr)
+                non_transient_req_id = self.run_fetch(OP_EXIT="1", OP_STDERR=bad_err)
+                self.assertNotEqual(non_transient_req_id.returncode, 0)
+                self.assertFalse((self.dest / "alpha.key").exists())
+                self.assertFalse((self.dest / ".alpha.key.ref.sha256").exists())
+                self.assertEqual(len(self.alerts), 0)
 
         ok = self.run_fetch(OP_STDOUT="live-secret")
         self.assertEqual(ok.returncode, 0, ok.stderr)

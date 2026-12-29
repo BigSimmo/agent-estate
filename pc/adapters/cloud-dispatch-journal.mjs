@@ -198,33 +198,55 @@ function tryRecoverStaleLock(lockDir, nowMs, lockOpts = {}) {
   if (!afterOwner) {
     // Claim owner.json exclusively before deleting an ownerless lock directory so an acquirer
     // that paused right after mkdirSync cannot publish owner.json and enter fn() concurrently.
-    let sentinelFd;
-    try {
-      sentinelFd = openSync(join(lockDir, "owner.json"), "wx", 0o600);
-    } catch (claimErr) {
-      if (claimErr?.code === "EEXIST") {
+    // If an empty/corrupt owner.json already exists on disk (crash between openSync and writeFileSync),
+    // only treat it as abandoned after orphanGraceMs has elapsed.
+    const ownerFile = join(lockDir, "owner.json");
+    let existingOwnerStat = null;
+    try { existingOwnerStat = lstatSync(ownerFile); }
+    catch (statErr) {
+      if (statErr?.code !== "ENOENT") {
+        if (statErr?.code === "ENOTDIR") return false;
+        throw statErr;
+      }
+    }
+    if (existingOwnerStat) {
+      const graceMs = lockOpts.orphanGraceMs ?? ORPHAN_LOCK_GRACE_MS;
+      if ((Date.now() - existingOwnerStat.mtimeMs) < graceMs) {
         const rec = readJsonFile(reclaimFile);
         if (rec?.token === reclaimToken) {
           try { unlinkSync(reclaimFile); } catch { /* ignore */ }
         }
         return false;
       }
-      if (claimErr?.code === "ENOENT" || claimErr?.code === "ENOTDIR") {
-        return false;
+    } else {
+      let sentinelFd;
+      try {
+        sentinelFd = openSync(ownerFile, "wx", 0o600);
+      } catch (claimErr) {
+        if (claimErr?.code === "EEXIST") {
+          const rec = readJsonFile(reclaimFile);
+          if (rec?.token === reclaimToken) {
+            try { unlinkSync(reclaimFile); } catch { /* ignore */ }
+          }
+          return false;
+        }
+        if (claimErr?.code === "ENOENT" || claimErr?.code === "ENOTDIR") {
+          return false;
+        }
+        throw claimErr;
       }
-      throw claimErr;
-    }
-    try {
-      // Use pid: 0 so if this recoverer crashes before removeLockDir, the sentinel is immediately stale.
-      writeFileSync(sentinelFd, JSON.stringify({
-        pid: 0,
-        hostname: CURRENT_HOSTNAME,
-        bootId: CURRENT_BOOT_ID,
-        token: reclaimToken,
-        reclaimed: true,
-      }) + "\n");
-    } finally {
-      try { closeSync(sentinelFd); } catch { /* ignore */ }
+      try {
+        // Use pid: 0 so if this recoverer crashes before removeLockDir, the sentinel is immediately stale.
+        writeFileSync(sentinelFd, JSON.stringify({
+          pid: 0,
+          hostname: CURRENT_HOSTNAME,
+          bootId: CURRENT_BOOT_ID,
+          token: reclaimToken,
+          reclaimed: true,
+        }) + "\n");
+      } finally {
+        try { closeSync(sentinelFd); } catch { /* ignore */ }
+      }
     }
   }
   return removeLockDir(lockDir, "stale");

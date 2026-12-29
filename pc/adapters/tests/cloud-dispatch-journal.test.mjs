@@ -1085,6 +1085,20 @@ test("tryRecoverStaleLock claims owner.json exclusively before deleting stalled 
     assert.equal(typeof rel3, "function");
     assert.equal(rel3(), true);
     assert.equal(existsSync(lockDir), false);
+
+    // Empty or truncated owner.json left after a crash between openSync("wx") and writeFileSync recovers once orphanGraceMs passes.
+    for (const [label, payload] of [["empty", ""], ["truncated", '{"pid":']]) {
+      mkdirSync(lockDir, { recursive: true, mode: 0o700 });
+      const ownerPath = join(lockDir, "owner.json");
+      writeFileSync(ownerPath, payload, { mode: 0o600 });
+      utimesSync(lockDir, past, past);
+      utimesSync(ownerPath, past, past);
+      const orphanJournal = cloudDispatchJournal(issue, false, { orphanGraceMs: 50, timeoutMs: 500 });
+      const relOrphan = orphanJournal.reserve("dispatch-cloud.mjs", `plan-after-${label}-owner`);
+      assert.equal(typeof relOrphan, "function", label);
+      assert.equal(relOrphan(), true, label);
+      assert.equal(existsSync(lockDir), false, label);
+    }
   } finally {
     if (prevHome === undefined) delete process.env.HOME; else process.env.HOME = prevHome;
     if (prevProfile === undefined) delete process.env.USERPROFILE; else process.env.USERPROFILE = prevProfile;
