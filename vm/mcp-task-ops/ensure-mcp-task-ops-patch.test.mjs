@@ -6,22 +6,45 @@ import os from "node:os";
 import path from "node:path";
 import {
   MARKER,
+  MARKER_V2,
   NEW_ASSERT_MCP,
   NEW_BOARD_OVERRIDE,
   NEW_CANCEL_ACTIVE,
+  NEW_RUN_CAP_GUARD,
+  NEW_UNBLOCK_OWNER,
   OLD_ASSERT_MCP,
   OLD_BOARD_OVERRIDE,
   OLD_CANCEL_ACTIVE,
+  OLD_RUN_CAP_GUARD,
   OLD_UNBLOCK_OWNER,
   applyPatchText,
   isPatchedText,
   isV1PatchedText,
+  isV2PatchedText,
   runPatchCli,
 } from "./ensure-mcp-task-ops-patch.mjs";
 
 function makeFixtureIssuesJs() {
   return `// Fixture routes/issues.js
-export function makeIssueHandlers({ heartbeat, heartbeatRuns, and, eq, inArray, sql, forbidden, conflict, unprocessable, db, agents, companyMemberships }) {
+export function makeIssueHandlers({
+  heartbeat,
+  heartbeatRuns,
+  and,
+  eq,
+  inArray,
+  sql,
+  forbidden,
+  conflict,
+  unprocessable,
+  db,
+  agents,
+  companyMemberships,
+  logActivity,
+  observeCrossIssueInfluence,
+  crossIssueInfluenceRunContextError,
+  issueWriteDenialLabels,
+  crossIssueInfluenceLimitError,
+}) {
 ${OLD_ASSERT_MCP}
 
   function makeTransitionOpts(req) {
@@ -50,7 +73,37 @@ ${OLD_UNBLOCK_OWNER}
     return updateFields.unblockDescriptor ?? null;
   }
 
-  return { assertMcpTaskParticipation, makeTransitionOpts, makeSecondTransitionOpts, checkCancel, checkUnblockOwner };
+${OLD_RUN_CAP_GUARD}
+        const decision = await observeCrossIssueInfluence(db, {
+            companyId: issue.companyId,
+            runId: req.actor.runId,
+            agentId: req.actor.agentId,
+            responsibleUserId: req.actor.onBehalfOfUserId ?? null,
+            targetIssueId: issue.id,
+            targetIssueIdentifier: issue.identifier ?? null,
+            kind,
+        });
+        if (!decision || decision.allowed)
+            return true;
+        const labels = await issueWriteDenialLabels(req, {
+            identifier: issue.identifier ?? null,
+            assigneeAgentId: null,
+        });
+        res.status(429).json(crossIssueInfluenceLimitError(decision, {
+            actorLabel: labels.actorLabel,
+            issueIdentifier: labels.issueIdentifier,
+        }));
+        return false;
+    }
+
+  return {
+    assertMcpTaskParticipation,
+    makeTransitionOpts,
+    makeSecondTransitionOpts,
+    checkCancel,
+    checkUnblockOwner,
+    assertCrossIssueInfluenceWithinRunCap,
+  };
 }
 `;
 }
@@ -60,6 +113,10 @@ function makeV1PatchedFixture() {
     .replace(OLD_ASSERT_MCP, NEW_ASSERT_MCP)
     .replaceAll(OLD_BOARD_OVERRIDE, NEW_BOARD_OVERRIDE)
     .replace(OLD_CANCEL_ACTIVE, NEW_CANCEL_ACTIVE);
+}
+
+function makeV2PatchedFixture() {
+  return makeV1PatchedFixture().replace(OLD_UNBLOCK_OWNER, NEW_UNBLOCK_OWNER);
 }
 
 function createTempRuntime(content) {
@@ -220,12 +277,21 @@ test("patched assertMcpTaskParticipation allows in_review, clears queued/schedul
   }
 });
 
-test("V1-patched servers upgrade in place and keep the original backup for undo", () => {
+test("V1- and V2-patched servers upgrade in place, keep original backup, and refuse missing backup or partial markers", () => {
   const original = makeFixtureIssuesJs();
+  const originalSha = crypto.createHash("sha256").update(original, "utf8").digest("hex");
   const v1 = makeV1PatchedFixture();
+  const v2 = makeV2PatchedFixture();
   assert.equal(isV1PatchedText(v1), true);
+  assert.equal(isV2PatchedText(v1), false);
   assert.equal(isPatchedText(v1), false);
   assert.ok(v1.includes(MARKER));
+  assert.equal(isV1PatchedText(v2), true);
+  assert.equal(isV2PatchedText(v2), true);
+  assert.equal(isPatchedText(v2), false);
+  assert.ok(v2.includes(MARKER_V2));
+
+  // V1 without prior active-install.json upgrades in place and --undo restores v1
   const { root, runtimeDir, backupDir, target } = createTempRuntime(v1);
   try {
     const upgraded = runPatchCli(["--runtime-dir", runtimeDir, "--backup-dir", backupDir, "--apply", "--allow-unverified-sha"]);
@@ -238,26 +304,60 @@ test("V1-patched servers upgrade in place and keep the original backup for undo"
     fs.rmSync(root, { recursive: true, force: true });
   }
 
-  const recorded = createTempRuntime(v1);
-  try {
-    fs.mkdirSync(recorded.backupDir, { recursive: true });
-    fs.writeFileSync(path.join(recorded.backupDir, "issues.js.v1.bak"), original, "utf8");
-    fs.writeFileSync(path.join(recorded.backupDir, "active-install.json"), JSON.stringify({
-      target: "routes/issues.js",
-      backupFile: "issues.js.v1.bak",
-      originalSha256: crypto.createHash("sha256").update(original, "utf8").digest("hex"),
-    }), "utf8");
-    const upgraded = runPatchCli(["--runtime-dir", recorded.runtimeDir, "--backup-dir", recorded.backupDir, "--apply", "--allow-unverified-sha"]);
-    assert.equal(upgraded.status, "upgraded");
-    const undone = runPatchCli(["--runtime-dir", recorded.runtimeDir, "--backup-dir", recorded.backupDir, "--undo"]);
-    assert.equal(undone.status, "restored");
-    assert.equal(fs.readFileSync(recorded.target, "utf8"), original);
-  } finally {
-    fs.rmSync(recorded.root, { recursive: true, force: true });
+  // V1 and V2 with active-install.json preserve original unpatched backup for --undo
+  for (const [label, priorSrc] of [["v1", v1], ["v2", v2]]) {
+    const recorded = createTempRuntime(priorSrc);
+    try {
+      fs.mkdirSync(recorded.backupDir, { recursive: true });
+      fs.writeFileSync(path.join(recorded.backupDir, `issues.js.${label}.bak`), original, "utf8");
+      fs.writeFileSync(path.join(recorded.backupDir, "active-install.json"), JSON.stringify({
+        target: "routes/issues.js",
+        backupFile: `issues.js.${label}.bak`,
+        originalSha256: originalSha,
+      }), "utf8");
+      const upgraded = runPatchCli(["--runtime-dir", recorded.runtimeDir, "--backup-dir", recorded.backupDir, "--apply", "--allow-unverified-sha"]);
+      assert.equal(upgraded.status, "upgraded");
+      assert.equal(upgraded.originalSha256, originalSha);
+      assert.ok(isPatchedText(fs.readFileSync(recorded.target, "utf8")));
+      const undone = runPatchCli(["--runtime-dir", recorded.runtimeDir, "--backup-dir", recorded.backupDir, "--undo"]);
+      assert.equal(undone.status, "restored");
+      assert.equal(fs.readFileSync(recorded.target, "utf8"), original);
+    } finally {
+      fs.rmSync(recorded.root, { recursive: true, force: true });
+    }
   }
+
+  // Missing backup referenced by active-install.json must fail closed without overwriting record
+  const missingBak = createTempRuntime(v2);
+  try {
+    const sentinel = JSON.stringify({ backupFile: "missing.bak", originalSha256: originalSha });
+    fs.mkdirSync(missingBak.backupDir, { recursive: true });
+    fs.writeFileSync(path.join(missingBak.backupDir, "active-install.json"), sentinel, "utf8");
+    assert.throws(
+      () => runPatchCli(["--runtime-dir", missingBak.runtimeDir, "--backup-dir", missingBak.backupDir, "--apply", "--allow-unverified-sha"]),
+      /Prior install record is missing its backup/,
+    );
+    assert.equal(fs.readFileSync(path.join(missingBak.backupDir, "active-install.json"), "utf8"), sentinel);
+    assert.equal(fs.readFileSync(missingBak.target, "utf8"), v2);
+  } finally {
+    fs.rmSync(missingBak.root, { recursive: true, force: true });
+  }
+
+  // Partial/corrupted V1, V2, and runless markers must all fail closed
+  const corruptedV1 = makeFixtureIssuesJs().replace(OLD_ASSERT_MCP, NEW_ASSERT_MCP);
+  assert.throws(() => applyPatchText(corruptedV1), /partial or corrupted patch marker/);
+  const corruptedV2 = makeV1PatchedFixture().replace(OLD_UNBLOCK_OWNER, `${OLD_UNBLOCK_OWNER} ${MARKER_V2}`);
+  assert.throws(() => applyPatchText(corruptedV2), /partial or corrupted patch marker/);
+  const corruptedRunless = makeFixtureIssuesJs().replace(OLD_RUN_CAP_GUARD, NEW_RUN_CAP_GUARD);
+  assert.throws(() => applyPatchText(corruptedRunless), /partial or corrupted patch marker/);
+
+  // Re-applying on upgraded text is a no-op
   const fresh = applyPatchText(original);
   assert.equal(fresh.changed, true);
   assert.ok(isPatchedText(fresh.text));
+  const second = applyPatchText(fresh.text);
+  assert.equal(second.changed, false);
+  assert.equal(second.text, fresh.text);
 });
 
 test('patch removes 403 MCP_REVIEW_REQUIRED but preserves the 409 MCP_ACTIVE_EXECUTION guard for running executions', async () => {
@@ -274,4 +374,210 @@ test('patch removes 403 MCP_REVIEW_REQUIRED but preserves the 409 MCP_ACTIVE_EXE
   const throwAt = mod.NEW_ASSERT_MCP.indexOf('MCP_ACTIVE_EXECUTION');
   const cancelAt = mod.NEW_ASSERT_MCP.indexOf('heartbeat.cancelRun');
   assert.ok(runningAt > 0 && throwAt > runningAt && cancelAt > throwAt, 'running check must precede cancellation');
+});
+
+test("patched assertCrossIssueInfluenceWithinRunCap allows runless agent_key only and keeps all other guards", async () => {
+  const { text } = applyPatchText(makeFixtureIssuesJs());
+  const tmpFile = path.join(os.tmpdir(), `mcp-task-ops-runless-${process.pid}-${Date.now()}.mjs`);
+  fs.writeFileSync(tmpFile, text, "utf8");
+  const prevEnv = process.env.PAPERCLIP_ALLOW_RUNLESS_AGENT_KEY_WRITES;
+  try {
+    const mod = await import(`file://${tmpFile}`);
+    const observed = [];
+    const auditLogs = [];
+    let observeResult = { allowed: true };
+    const handlers = mod.makeIssueHandlers({
+      heartbeat: { cancelRun: async () => {} },
+      heartbeatRuns: {},
+      and: (...a) => a,
+      eq: (...a) => a,
+      inArray: (...a) => a,
+      sql: (s, ...v) => ({ s, v }),
+      forbidden: (msg, details) => Object.assign(new Error(msg), { status: 403, details }),
+      conflict: (msg, details) => Object.assign(new Error(msg), { status: 409, details }),
+      unprocessable: (msg) => Object.assign(new Error(msg), { status: 422 }),
+      db: {},
+      agents: {},
+      companyMemberships: {},
+      logActivity: async (_db, entry) => { auditLogs.push(entry); },
+      observeCrossIssueInfluence: async (_db, input) => {
+        observed.push(input);
+        if (input.runId === "not-a-uuid" || String(input.runId).trim() === "") {
+          throw Object.assign(new Error("run context required"), {
+            status: 403,
+            code: "cross_issue_influence_run_context_required",
+          });
+        }
+        return observeResult;
+      },
+      crossIssueInfluenceRunContextError: () =>
+        Object.assign(new Error("run context required"), {
+          status: 403,
+          code: "cross_issue_influence_run_context_required",
+        }),
+      issueWriteDenialLabels: async () => ({ actorLabel: "agent", issueIdentifier: "JOSA-1" }),
+      crossIssueInfluenceLimitError: (decision) => ({ error: "cap exceeded", decision }),
+    });
+
+    const issue = { id: "issue-uuid-1", companyId: "co-1", identifier: "JOSA-1" };
+    const makeRes = () => ({
+      statusCode: 200,
+      payload: null,
+      status(code) { this.statusCode = code; return this; },
+      json(body) { this.payload = body; return this; },
+    });
+
+    // 1. Default (unset, "", "1", "true", "on", "yes"): allows runless agent_key and writes audit log
+    for (const onVal of [undefined, "", "   ", "1", "true", "on", "yes", "TRUE"]) {
+      if (onVal === undefined) {
+        delete process.env.PAPERCLIP_ALLOW_RUNLESS_AGENT_KEY_WRITES;
+      } else {
+        process.env.PAPERCLIP_ALLOW_RUNLESS_AGENT_KEY_WRITES = onVal;
+      }
+      observed.length = 0;
+      auditLogs.length = 0;
+      assert.equal(
+        await handlers.assertCrossIssueInfluenceWithinRunCap(
+          { actor: { type: "agent", source: "agent_key", agentId: "ag-1", keyId: "key-1", onBehalfOfUserId: "u-1", runId: undefined } },
+          makeRes(),
+          issue,
+          "update",
+        ),
+        true,
+      );
+      assert.equal(observed.length, 0);
+      assert.equal(auditLogs.length, 1);
+      assert.equal(auditLogs[0].action, "issue.runless_agent_key_write_allowed");
+      assert.equal(auditLogs[0].agentApiKeyId, "key-1");
+      assert.equal(auditLogs[0].details.agentApiKeyId, "key-1");
+      assert.equal(auditLogs[0].responsibleUserIdOverride, "u-1");
+      assert.equal("responsibleUserId" in auditLogs[0], false);
+      assert.equal(auditLogs[0].issueId, "issue-uuid-1");
+    }
+
+    // 1b. Falsy runId variants (null, "", 0, false) also allow interactive agent_key
+    delete process.env.PAPERCLIP_ALLOW_RUNLESS_AGENT_KEY_WRITES;
+    for (const falsyRunId of [null, "", 0, false]) {
+      auditLogs.length = 0;
+      assert.equal(
+        await handlers.assertCrossIssueInfluenceWithinRunCap(
+          { actor: { type: "agent", source: "agent_key", agentId: "ag-1", keyId: "key-1", runId: falsyRunId } },
+          makeRes(),
+          issue,
+          "comment",
+        ),
+        true,
+      );
+      assert.equal(auditLogs.length, 1);
+    }
+
+    // 2. Opt-out values AND unrecognized typos fail closed to strict 403
+    for (const offVal of ["0", "false", " false ", "off", "no", "FALSE", "disabled", "falsee", "n"]) {
+      process.env.PAPERCLIP_ALLOW_RUNLESS_AGENT_KEY_WRITES = offVal;
+      auditLogs.length = 0;
+      await assert.rejects(
+        () => handlers.assertCrossIssueInfluenceWithinRunCap(
+          { actor: { type: "agent", source: "agent_key", agentId: "ag-1", runId: undefined } },
+          makeRes(),
+          issue,
+          "update",
+        ),
+        (err) => err.status === 403 && err.code === "cross_issue_influence_run_context_required",
+      );
+      assert.equal(auditLogs.length, 0);
+    }
+    delete process.env.PAPERCLIP_ALLOW_RUNLESS_AGENT_KEY_WRITES;
+
+    // 2b. Scoped non-interactive agent_key kinds (task_bridge, skill_test) still throw 403
+    for (const kind of ["task_bridge", "skill_test"]) {
+      auditLogs.length = 0;
+      await assert.rejects(
+        () => handlers.assertCrossIssueInfluenceWithinRunCap(
+          { actor: { type: "agent", source: "agent_key", agentId: "ag-1", keyScope: { kind }, runId: undefined } },
+          makeRes(),
+          issue,
+          "update",
+        ),
+        (err) => err.status === 403 && err.code === "cross_issue_influence_run_context_required",
+      );
+      assert.equal(auditLogs.length, 0);
+    }
+
+    // 3. agent_jwt, undefined source, and mcp_oauth (as agent type) with runId: null still throw 403
+    for (const badSource of ["agent_jwt", undefined, "mcp_oauth"]) {
+      await assert.rejects(
+        () => handlers.assertCrossIssueInfluenceWithinRunCap(
+          { actor: { type: "agent", source: badSource, agentId: "ag-1", runId: null } },
+          makeRes(),
+          issue,
+          "update",
+        ),
+        (err) => err.status === 403 && err.code === "cross_issue_influence_run_context_required",
+      );
+    }
+
+    // 4. agent_key with missing agentId (null, "", undefined) still throws 403
+    for (const badAgentId of [null, "", undefined]) {
+      await assert.rejects(
+        () => handlers.assertCrossIssueInfluenceWithinRunCap(
+          { actor: { type: "agent", source: "agent_key", agentId: badAgentId, runId: null } },
+          makeRes(),
+          issue,
+          "update",
+        ),
+        (err) => err.status === 403 && err.code === "cross_issue_influence_run_context_required",
+      );
+    }
+
+    // 5a. agent_key with spoofed/malformed or whitespace runId still enters observeCrossIssueInfluence and gets 403
+    for (const badRunId of ["not-a-uuid", "   "]) {
+      observed.length = 0;
+      await assert.rejects(
+        () => handlers.assertCrossIssueInfluenceWithinRunCap(
+          { actor: { type: "agent", source: "agent_key", agentId: "ag-1", runId: badRunId } },
+          makeRes(),
+          issue,
+          "update",
+        ),
+        (err) => err.status === 403 && err.code === "cross_issue_influence_run_context_required",
+      );
+      assert.equal(observed.length, 1);
+    }
+
+    // 5b. agent_key with explicit runId still enforces the 20-write cross-issue cap (429)
+    observed.length = 0;
+    observeResult = { allowed: false, cap: 20, count: 21 };
+    const res429 = makeRes();
+    const ok429 = await handlers.assertCrossIssueInfluenceWithinRunCap(
+      { actor: { type: "agent", source: "agent_key", agentId: "ag-1", runId: "11111111-1111-4111-8111-111111111111" } },
+      res429,
+      issue,
+      "update",
+    );
+    assert.equal(ok429, false);
+    assert.equal(res429.statusCode, 429);
+    assert.equal(observed.length, 1);
+
+    // 6. board actor returns true without calling observeCrossIssueInfluence or logActivity
+    observed.length = 0;
+    auditLogs.length = 0;
+    assert.equal(
+      await handlers.assertCrossIssueInfluenceWithinRunCap(
+        { actor: { type: "board", source: "session" } },
+        makeRes(),
+        issue,
+        "update",
+      ),
+      true,
+    );
+    assert.equal(observed.length, 0);
+    assert.equal(auditLogs.length, 0);
+  } finally {
+    if (prevEnv === undefined) {
+      delete process.env.PAPERCLIP_ALLOW_RUNLESS_AGENT_KEY_WRITES;
+    } else {
+      process.env.PAPERCLIP_ALLOW_RUNLESS_AGENT_KEY_WRITES = prevEnv;
+    }
+    fs.rmSync(tmpFile, { force: true });
+  }
 });

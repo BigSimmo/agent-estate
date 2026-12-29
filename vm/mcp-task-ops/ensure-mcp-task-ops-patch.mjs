@@ -1,5 +1,6 @@
 #!/usr/bin/env node
-// Allows Public MCP task tools (paperclip_update_task / paperclip_finish_task) to:
+// Allows Public MCP task tools (paperclip_update_task / paperclip_finish_task) and interactive
+// agent_key callers to:
 //   1. Edit, update, reassign, reopen, resolve, and close tasks in `in_review` or with a pending
 //      review stage (resolving/clearing the review stage instead of rejecting with 403 MCP_REVIEW_REQUIRED).
 //   2. Clear stale queued / scheduled_retry runs (e.g. agent_at_capacity) via heartbeat.cancelRun.
@@ -8,6 +9,17 @@
 //   3. Cancel active runs when setting a task to `cancelled` via MCP.
 //   4. Let an agent name another company agent, an active company user, or the board as
 //      unblockDescriptor.owner. Membership checks stay; only the self-only 403 is lifted.
+//   5. Allow authenticated interactive `agent_key` callers without a background `runId` (excluding
+//      non-interactive `task_bridge` and `skill_test` scoped keys) to edit, comment on, and cancel
+//      non-`in_progress` tasks under their own agent identity, logging `issue.runless_agent_key_write_allowed`
+//      in activityLog. Default on; unset/"" or 1|true|on|yes enables, any other value (including
+//      0|false|off|no or typos) fails closed to strict 403. Still keeps `agent_jwt`, explicit/spoofed
+//      `runId`, missing `agentId`, and active `in_progress` locks enforced.
+//      Routes still requiring a run ID by design: `in_progress` mutation/checkout locks (401),
+//      `checkout`/`release`/create-interaction (401), `recovery-actions/resolve` (401), and
+//      interaction resolution/withdrawal (422).
+//      In-place upgrades from V1/V2 preserve the original backup referenced by `active-install.json`
+//      (refusing to overwrite if that backup file is missing).
 //
 // Usage:
 //   node ensure-mcp-task-ops-patch.mjs [--runtime-dir <dir>] [--backup-dir <dir>] [--apply|--check|--undo]
@@ -20,6 +32,7 @@ import { fileURLToPath } from "node:url";
 
 export const MARKER = "/* PAPERCLIP_MCP_TASK_OPS_PATCH_V1 */";
 export const MARKER_V2 = "/* PAPERCLIP_MCP_TASK_OPS_PATCH_V2 */";
+export const MARKER_RUNLESS = "/* PAPERCLIP_RUNLESS_AGENT_KEY_PATCH_V1 */";
 export const TARGET_REL = path.join("routes", "issues.js");
 export const KNOWN_LIVE_SHA256 = "504bcee0a60a2dab4e3f992b0069b7daaf667256b938369779493918e2338726";
 
@@ -110,6 +123,47 @@ export const NEW_UNBLOCK_OWNER = `        const descriptor = updateFields.unbloc
             }
         }`;
 
+export const OLD_RUN_CAP_GUARD = `    async function assertCrossIssueInfluenceWithinRunCap(req, res, issue, kind) {
+        if (req.actor.type !== "agent")
+            return true;
+        if (!req.actor.agentId || !req.actor.runId)
+            throw crossIssueInfluenceRunContextError();`;
+
+export const NEW_RUN_CAP_GUARD = `    async function assertCrossIssueInfluenceWithinRunCap(req, res, issue, kind) { ${MARKER_RUNLESS}
+        if (req.actor.type !== "agent")
+            return true;
+        if (!req.actor.agentId)
+            throw crossIssueInfluenceRunContextError();
+        if (!req.actor.runId) {
+            const rawAllowRunless = String(process.env.PAPERCLIP_ALLOW_RUNLESS_AGENT_KEY_WRITES ?? "").trim();
+            const allowRunless = rawAllowRunless === "" || /^(1|true|on|yes)$/i.test(rawAllowRunless);
+            const keyScopeKind = req.actor.keyScope?.kind ?? null;
+            const isScopedNonInteractive = keyScopeKind === "task_bridge" || keyScopeKind === "skill_test";
+            if (allowRunless && req.actor.source === "agent_key" && !isScopedNonInteractive) {
+                await logActivity(db, {
+                    companyId: issue.companyId,
+                    actorType: "agent",
+                    actorId: req.actor.agentId,
+                    agentId: req.actor.agentId,
+                    agentApiKeyId: req.actor.keyId ?? null,
+                    ...(req.actor.onBehalfOfUserId ? { responsibleUserIdOverride: req.actor.onBehalfOfUserId } : {}),
+                    action: "issue.runless_agent_key_write_allowed",
+                    entityType: "issue",
+                    entityId: issue.id,
+                    issueId: issue.id,
+                    details: {
+                        kind,
+                        agentApiKeyId: req.actor.keyId ?? null,
+                        targetIssueId: issue.id,
+                        targetIssueIdentifier: issue.identifier ?? null,
+                        keyScopeKind,
+                    },
+                });
+                return true;
+            }
+            throw crossIssueInfluenceRunContextError();
+        }`;
+
 function sha256(text) {
   return crypto.createHash("sha256").update(text, "utf8").digest("hex");
 }
@@ -135,17 +189,30 @@ function applyUnblockOwnerPatch(src) {
   return src.replace(OLD_UNBLOCK_OWNER, NEW_UNBLOCK_OWNER);
 }
 
+function applyRunCapPatch(src) {
+  if (src.includes(NEW_RUN_CAP_GUARD) && !src.includes(OLD_RUN_CAP_GUARD)) return src;
+  const runCapCount = countAnchor(src, OLD_RUN_CAP_GUARD);
+  if (runCapCount !== 1) {
+    throw new Error(`assertCrossIssueInfluenceWithinRunCap anchor found ${runCapCount} times (expected 1)`);
+  }
+  return src.replace(OLD_RUN_CAP_GUARD, NEW_RUN_CAP_GUARD);
+}
+
 export function applyPatchText(src) {
   if (isPatchedText(src)) {
     return { changed: false, text: src };
   }
-  if (src.includes(MARKER) || src.includes(MARKER_V2)) {
-    if (!isV1PatchedText(src) && !src.includes(OLD_UNBLOCK_OWNER)) {
+  if (src.includes(MARKER) || src.includes(MARKER_V2) || src.includes(MARKER_RUNLESS)) {
+    if (src.includes(MARKER_RUNLESS)) {
       throw new Error("partial or corrupted patch marker detected");
     }
-    if (isV1PatchedText(src)) {
-      return { changed: true, text: applyUnblockOwnerPatch(src) };
+    if (isV2PatchedText(src)) {
+      return { changed: true, text: applyRunCapPatch(src) };
     }
+    if (isV1PatchedText(src) && !src.includes(MARKER_V2)) {
+      return { changed: true, text: applyRunCapPatch(applyUnblockOwnerPatch(src)) };
+    }
+    throw new Error("partial or corrupted patch marker detected");
   }
   const assertCount = countAnchor(src, OLD_ASSERT_MCP);
   if (assertCount !== 1) {
@@ -159,11 +226,13 @@ export function applyPatchText(src) {
   if (cancelCount !== 1) {
     throw new Error(`shouldCancelActiveRunForCancelledStatus anchor found ${cancelCount} times (expected 1)`);
   }
-  const text = applyUnblockOwnerPatch(
-    src
-      .replace(OLD_ASSERT_MCP, NEW_ASSERT_MCP)
-      .replaceAll(OLD_BOARD_OVERRIDE, NEW_BOARD_OVERRIDE)
-      .replace(OLD_CANCEL_ACTIVE, NEW_CANCEL_ACTIVE),
+  const text = applyRunCapPatch(
+    applyUnblockOwnerPatch(
+      src
+        .replace(OLD_ASSERT_MCP, NEW_ASSERT_MCP)
+        .replaceAll(OLD_BOARD_OVERRIDE, NEW_BOARD_OVERRIDE)
+        .replace(OLD_CANCEL_ACTIVE, NEW_CANCEL_ACTIVE),
+    ),
   );
   return { changed: true, text };
 }
@@ -179,12 +248,20 @@ export function isV1PatchedText(src) {
   );
 }
 
-export function isPatchedText(src) {
+export function isV2PatchedText(src) {
   return (
     isV1PatchedText(src) &&
     src.includes(NEW_UNBLOCK_OWNER) &&
     !src.includes(OLD_UNBLOCK_OWNER) &&
     !src.includes('throw forbidden("Agents may only name themselves as an unblock owner")')
+  );
+}
+
+export function isPatchedText(src) {
+  return (
+    isV2PatchedText(src) &&
+    src.includes(NEW_RUN_CAP_GUARD) &&
+    !src.includes(OLD_RUN_CAP_GUARD)
   );
 }
 
@@ -245,8 +322,8 @@ export function runPatchCli(argv = process.argv.slice(2), env = process.env) {
   if (isPatchedText(src)) {
     return { status: "already_applied", mode, target, sha256: currentSha };
   }
-  const upgradingV1 = isV1PatchedText(src);
-  if (!upgradingV1 && !allowUnverifiedSha && currentSha !== KNOWN_LIVE_SHA256) {
+  const upgradingPrior = isV1PatchedText(src) || isV2PatchedText(src);
+  if (!upgradingPrior && !allowUnverifiedSha && currentSha !== KNOWN_LIVE_SHA256) {
     throw new Error(`unexpected SHA-256 for ${TARGET_REL}: ${currentSha} (expected ${KNOWN_LIVE_SHA256}; pass --allow-unverified-sha for non-live fixtures)`);
   }
 
@@ -265,13 +342,13 @@ export function runPatchCli(argv = process.argv.slice(2), env = process.env) {
   fs.mkdirSync(backupDir, { recursive: true });
   let backupName;
   let originalSha256 = currentSha;
-  if (upgradingV1 && fs.existsSync(recordPath)) {
+  if (upgradingPrior && fs.existsSync(recordPath)) {
     const prior = JSON.parse(fs.readFileSync(recordPath, "utf8"));
     backupName = prior.backupFile;
     originalSha256 = prior.originalSha256 || currentSha;
     const backupFile = path.join(backupDir, backupName);
     if (!backupName || !fs.existsSync(backupFile)) {
-      throw new Error(`V1 install record is missing its backup; refuse to overwrite ${recordPath}`);
+      throw new Error(`Prior install record is missing its backup; refuse to overwrite ${recordPath}`);
     }
   } else {
     backupName = `issues.js.${new Date().toISOString().replace(/[:.]/g, "-")}.bak`;
@@ -290,7 +367,7 @@ export function runPatchCli(argv = process.argv.slice(2), env = process.env) {
     }, null, 2),
     "utf8",
   );
-  return { status: upgradingV1 ? "upgraded" : "applied", mode, target, originalSha256, patchedSha256: patchedSha };
+  return { status: upgradingPrior ? "upgraded" : "applied", mode, target, originalSha256, patchedSha256: patchedSha };
 }
 
 const isMain = process.argv[1] && path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url));
