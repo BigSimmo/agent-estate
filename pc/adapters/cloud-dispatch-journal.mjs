@@ -6,7 +6,7 @@ import { dirname, join } from "node:path";
 const VALID_RUN_ID_RE = /^run_[a-f0-9]{32}$/i;
 const VALID_PLAN_ID_RE = /^[A-Za-z0-9-]+$/;
 const LOCK_SLEEP_BUF = new Int32Array(new SharedArrayBuffer(4));
-const ORPHAN_LOCK_GRACE_MS = 300;
+const ORPHAN_LOCK_GRACE_MS = 5_000;
 const STALE_LOCK_MS = 30_000;
 const CURRENT_HOSTNAME = hostname();
 
@@ -139,13 +139,28 @@ function tryRecoverStaleLock(lockDir, nowMs, lockOpts = {}) {
   } catch (error) {
     if (error?.code === "EEXIST") {
       // If a previous recoverer died holding .reclaim, clean up its dead marker so the next attempt succeeds.
+      // Never unlink a confirmed-live same-host/same-boot recoverer's .reclaim solely on age.
       try {
         const recStat = lstatSync(reclaimFile);
         const recOwner = readJsonFile(reclaimFile);
-        const recDead = recOwner?.hostname === CURRENT_HOSTNAME
-          ? ((CURRENT_BOOT_ID && recOwner?.bootId && recOwner.bootId !== CURRENT_BOOT_ID) || !isProcessAlive(recOwner?.pid))
-          : (nowMs - recStat.mtimeMs) >= (lockOpts.orphanGraceMs ?? ORPHAN_LOCK_GRACE_MS);
-        if (recDead || (nowMs - recStat.mtimeMs) >= (lockOpts.orphanGraceMs ?? ORPHAN_LOCK_GRACE_MS)) {
+        const recGraceMs = lockOpts.orphanGraceMs ?? ORPHAN_LOCK_GRACE_MS;
+        let recDead;
+        if (recOwner?.hostname === CURRENT_HOSTNAME) {
+          if (CURRENT_BOOT_ID && recOwner.bootId && recOwner.bootId !== CURRENT_BOOT_ID) {
+            recDead = true;
+          } else if (!isProcessAlive(recOwner.pid)) {
+            recDead = true;
+          } else if (recOwner.pidStartTime) {
+            const currentStartTime = readProcessStartTime(recOwner.pid);
+            recDead = Boolean(currentStartTime && currentStartTime !== recOwner.pidStartTime);
+          } else {
+            recDead = false;
+          }
+        } else {
+          // Empty/corrupt .reclaim or foreign hostname: fall back to orphanGraceMs.
+          recDead = (nowMs - recStat.mtimeMs) >= recGraceMs;
+        }
+        if (recDead) {
           try { unlinkSync(reclaimFile); } catch { /* ignore */ }
         }
       } catch { /* ignore */ }
@@ -157,6 +172,7 @@ function tryRecoverStaleLock(lockDir, nowMs, lockOpts = {}) {
       pid: process.pid,
       hostname: CURRENT_HOSTNAME,
       bootId: CURRENT_BOOT_ID,
+      pidStartTime: CURRENT_PID_START_TIME,
       token: reclaimToken,
     }) + "\n");
   } finally {
@@ -204,28 +220,82 @@ export function cloudDispatchJournal(issue, reviewWake, lockOpts = {}) {
     mkdirSync(dir, { recursive: true, mode: 0o700 });
     const token = randomUUID();
     let ownerWritten = false;
+    let createdIno = 0;
     const deadline = Date.now() + timeoutMs;
+    const sameCreatedLock = () => {
+      let st;
+      try { st = lstatSync(lockDir); }
+      catch { return false; }
+      if (!st.isDirectory()) return false;
+      return createdIno === 0 || st.ino === 0 || st.ino === createdIno;
+    };
     while (true) {
+      let createdHere = false;
+      let lostLock = false;
+      createdIno = 0;
+      ownerWritten = false;
       try {
         mkdirSync(lockDir, { mode: 0o700 });
-        try {
-          const ownerTmp = join(lockDir, `.owner.${process.pid}.${token.slice(0, 8)}.tmp`);
-          writeFileSync(ownerTmp, JSON.stringify({
-            pid: process.pid,
-            hostname: CURRENT_HOSTNAME,
-            bootId: CURRENT_BOOT_ID,
-            pidStartTime: CURRENT_PID_START_TIME,
-            token,
-            acquiredAt: new Date().toISOString(),
-          }) + "\n", { mode: 0o600 });
-          renameSync(ownerTmp, ownerFile);
-          ownerWritten = true;
-        } catch (err) {
-          removeLockDir(lockDir, "abort");
-          throw err;
+        createdHere = true;
+        const createdStat = lstatSync(lockDir);
+        createdIno = createdStat.ino;
+        if (typeof lockOpts.onAfterMkdir === "function") {
+          lockOpts.onAfterMkdir({ lockDir, ownerFile, createdStat, token });
+        }
+        // Verify lockDir identity before creating owner.json so a stalled acquirer can never
+        // overwrite or delete a live contender's lockDir/owner.json.
+        if (!sameCreatedLock()) {
+          lostLock = true;
+        } else {
+          let ownerFd;
+          try {
+            ownerFd = openSync(ownerFile, "wx", 0o600);
+          } catch (openErr) {
+            if (openErr?.code === "EEXIST" || openErr?.code === "ENOENT" || openErr?.code === "ENOTDIR") {
+              lostLock = true;
+            } else {
+              throw openErr;
+            }
+          }
+          if (!lostLock) {
+            try {
+              writeFileSync(ownerFd, JSON.stringify({
+                pid: process.pid,
+                hostname: CURRENT_HOSTNAME,
+                bootId: CURRENT_BOOT_ID,
+                pidStartTime: CURRENT_PID_START_TIME,
+                token,
+                acquiredAt: new Date().toISOString(),
+              }) + "\n");
+            } finally {
+              try { closeSync(ownerFd); } catch { /* ignore */ }
+            }
+            if (!sameCreatedLock() || readLockOwner(lockDir)?.token !== token) {
+              lostLock = true;
+            } else {
+              ownerWritten = true;
+            }
+          }
+        }
+        if (lostLock) {
+          if (Date.now() >= deadline) return { locked: false, value: null };
+          sleepMs(10);
+          continue;
         }
         break;
       } catch (error) {
+        if (createdHere) {
+          if (error?.code === "ENOENT" || error?.code === "ENOTDIR") {
+            if (Date.now() >= deadline) return { locked: false, value: null };
+            sleepMs(10);
+            continue;
+          }
+          const currentOwner = readLockOwner(lockDir);
+          if (sameCreatedLock() && (!currentOwner || currentOwner.token === token)) {
+            removeLockDir(lockDir, "abort");
+          }
+          throw error;
+        }
         if (error.code !== "EEXIST") throw error;
         if (tryRecoverStaleLock(lockDir, Date.now(), lockOpts)) continue;
         if (Date.now() >= deadline) return { locked: false, value: null };
@@ -236,7 +306,7 @@ export function cloudDispatchJournal(issue, reviewWake, lockOpts = {}) {
       return { locked: true, value: fn() };
     } finally {
       const currentOwner = readLockOwner(lockDir);
-      if (ownerWritten ? currentOwner?.token === token : !currentOwner) {
+      if (sameCreatedLock() && (ownerWritten ? currentOwner?.token === token : !currentOwner)) {
         removeLockDir(lockDir, "rel");
       }
     }

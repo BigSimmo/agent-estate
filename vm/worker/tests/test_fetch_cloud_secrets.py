@@ -285,6 +285,8 @@ class FetchCloudSecretsTests(unittest.TestCase):
             ("401 unauthorized", "1", "HTTP 401 unauthorized token-marker-secret"),
             ("revoked token", "1", "service account token revoked"),
             ("invalid token", "1", "invalid token"),
+            ("access denied", "1", "[ERROR] access denied to vault"),
+            ("token expired", "1", "[ERROR] token expired: sign in again"),
         ]:
             with self.subTest(auth_case=label):
                 self.alerts.clear()
@@ -312,13 +314,18 @@ class FetchCloudSecretsTests(unittest.TestCase):
                     self.assertNotEqual(res.returncode, 0, f"{label} -> {t_label} resurrected cache")
                 self.assertEqual(len(self.alerts), 0)
 
-        # 2. Item-level definitive errors (404/not-found/403/invalid-ref/empty) invalidate that item's cache + fingerprint.
+        # 2. Item-level definitive and non-transient errors (incl. op CLI v2 wordings) invalidate cache + fingerprint.
         self.map_file.write_text("alpha.key op://vault/item/alpha\n")
         for label, rc, stdout, stderr in [
             ("404 not found", "1", "", "404 could not find item"),
             ("missing item", "1", "", "isn't an item in vault"),
+            ("op v2 isn't a vault", "1", "", '[ERROR] "AgentVault" isn\'t a vault'),
+            ("op v2 isn't a field", "1", "", '[ERROR] "api_key" isn\'t a field in item "Worker"'),
+            ("op v2 invalid secret reference", "1", "", "[ERROR] invalid secret reference: op://vault/item/alpha"),
+            ("op v2 could not resolve", "1", "", "[ERROR] could not resolve secret reference"),
             ("403 forbidden", "1", "", "HTTP 403 forbidden permission denied"),
             ("invalid ref", "1", "", "invalid reference format"),
+            ("unknown non-transient", "1", "", "[ERROR] unexpected permanent schema mismatch"),
             ("empty secret", "0", "", ""),
         ]:
             with self.subTest(item_case=label):

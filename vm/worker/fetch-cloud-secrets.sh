@@ -56,7 +56,7 @@ is_auth_op_error() {
   local errf="$1" lower
   lower="$(tr '[:upper:]' '[:lower:]' < "$errf" 2>/dev/null || true)"
   case "$lower" in
-    *unauthorized*|*"not signed in"*|*"invalid token"*|*"service account token"*|*authentication*|*revoked*|*"401"*)
+    *unauthorized*|*"not signed in"*|*"invalid token"*|*"service account token"*|*authentication*|*revoked*|*expired*|*"access denied"*|*"401"*)
       return 0
       ;;
   esac
@@ -72,7 +72,7 @@ is_definitive_op_error() {
   fi
   lower="$(tr '[:upper:]' '[:lower:]' < "$errf" 2>/dev/null || true)"
   case "$lower" in
-    *forbidden*|*"permission denied"*|*"403"*|*"not found"*|*"doesn't exist"*|*"does not exist"*|*"isn't an item"*|*"is not an item"*|*"no item"*|*"could not find"*|*"no such item"*|*"invalid reference"*|*"malformed"*|*"404"*)
+    *forbidden*|*"permission denied"*|*"403"*|*"not found"*|*"doesn't exist"*|*"does not exist"*|*"isn't an item"*|*"is not an item"*|*"isn't a vault"*|*"is not a vault"*|*"isn't a field"*|*"is not a field"*|*"no item"*|*"could not find"*|*"could not resolve"*|*"no such item"*|*"invalid reference"*|*"invalid secret reference"*|*"malformed"*|*"404"*)
       return 0
       ;;
   esac
@@ -184,8 +184,8 @@ while read -r name ref _ || [ -n "${name:-}" ]; do
     rm -f "$errf"
     echo "fetch-cloud-secrets: could not read $name (definitive op error rc=$op_rc; invalidated cached secret)" >&2
   else
-    rm -f "$errf"
-    echo "fetch-cloud-secrets: could not read $name (non-transient op error rc=$op_rc)" >&2
+    rm -f "$DEST/$name" "$meta" "$errf"
+    echo "fetch-cloud-secrets: could not read $name (non-transient op error rc=$op_rc; invalidated cached secret)" >&2
   fi
   exit 1
 done < "$MAP"

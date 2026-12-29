@@ -885,12 +885,16 @@ test("owner-aware crash recovery reclaims orphaned locks after SIGKILL without b
     assert.equal(j.releaseAccepted(runId), true);
     assert.equal(j.occupied(), false);
 
-    // Part C: process killed right after mkdirSync(lockDir) BEFORE owner.json is written -> recovered after orphan grace window.
+    // Part C: process killed right after mkdirSync(lockDir) BEFORE owner.json is written ->
+    // protected within the default 5000ms orphan grace window and recovered cleanly once past orphanGraceMs.
     const bareHolder = await spawnLocker(false);
     bareHolder.kill("SIGKILL");
     await new Promise(resolve => bareHolder.once("close", resolve));
     assert.equal(j.occupied(), false);
-    const relAfterBare = j.reserve("dispatch-cloud.mjs", "plan-after-bare");
+    const withinDefaultGrace = cloudDispatchJournal(issue, false, { timeoutMs: 250 });
+    assert.equal(withinDefaultGrace.reserve("dispatch-cloud.mjs", "plan-within-default-grace"), null);
+    const fastGraceJournal = cloudDispatchJournal(issue, false, { orphanGraceMs: 100, timeoutMs: 1000 });
+    const relAfterBare = fastGraceJournal.reserve("dispatch-cloud.mjs", "plan-after-bare");
     assert.equal(typeof relAfterBare, "function");
     assert.equal(relAfterBare(), true);
     assert.equal(j.occupied(), false);
@@ -924,6 +928,96 @@ test("owner-aware crash recovery reclaims orphaned locks after SIGKILL without b
       assert.equal(typeof relAfterRecycled, "function");
       assert.equal(relAfterRecycled(), true);
       assert.equal(j.occupied(), false);
+    }
+
+    // Part F: stalled or aborted acquirer after a contender reclaims lockDir NEVER deletes or overwrites
+    // the contender's live lockDir or owner.json (both replaced-directory and same-directory EEXIST cases).
+    const contenderToken = "contender-live-token-" + process.pid;
+    const contenderOwner = () => JSON.stringify({
+      pid: process.pid,
+      hostname: hostname(),
+      token: contenderToken,
+      acquiredAt: new Date().toISOString(),
+    }) + "\n";
+
+    // F1: Contender reclaims bare lockDir and creates a fresh live lockDir + owner.json while Acquirer A is stalled.
+    let f1Triggered = false;
+    const stalledReplaceJournal = cloudDispatchJournal(issue, false, {
+      timeoutMs: 120,
+      orphanGraceMs: 50,
+      onAfterMkdir({ lockDir: dirPath }) {
+        if (f1Triggered) return;
+        f1Triggered = true;
+        rmSync(dirPath, { recursive: true, force: true });
+        mkdirSync(dirPath, { mode: 0o700 });
+        writeFileSync(join(dirPath, "owner.json"), contenderOwner(), { mode: 0o600 });
+      },
+    });
+    assert.equal(stalledReplaceJournal.reserve("dispatch-cloud.mjs", "plan-stalled-replace"), null);
+    assert.equal(JSON.parse(readFileSync(join(lockDir, "owner.json"), "utf8")).token, contenderToken);
+    rmSync(lockDir, { recursive: true, force: true });
+
+    // F2: Same-directory EEXIST (Windows ino === 0 scenario): owner.json already belongs to contender -> never overwritten.
+    let f2Triggered = false;
+    const stalledSameDirJournal = cloudDispatchJournal(issue, false, {
+      timeoutMs: 120,
+      orphanGraceMs: 50,
+      onAfterMkdir({ ownerFile: ownerPath }) {
+        if (f2Triggered) return;
+        f2Triggered = true;
+        writeFileSync(ownerPath, contenderOwner(), { mode: 0o600 });
+      },
+    });
+    assert.equal(stalledSameDirJournal.reserve("dispatch-cloud.mjs", "plan-stalled-eexist"), null);
+    assert.equal(JSON.parse(readFileSync(join(lockDir, "owner.json"), "utf8")).token, contenderToken);
+    rmSync(lockDir, { recursive: true, force: true });
+
+    // F3: Aborted acquirer throwing after contender replaced lockDir MUST NOT abort-delete contender's live lockDir.
+    const abortAfterReplaceJournal = cloudDispatchJournal(issue, false, {
+      timeoutMs: 120,
+      orphanGraceMs: 50,
+      onAfterMkdir({ lockDir: dirPath }) {
+        rmSync(dirPath, { recursive: true, force: true });
+        mkdirSync(dirPath, { mode: 0o700 });
+        writeFileSync(join(dirPath, "owner.json"), contenderOwner(), { mode: 0o600 });
+        throw new Error("simulated write abort after contender takeover");
+      },
+    });
+    assert.throws(
+      () => abortAfterReplaceJournal.reserve("dispatch-cloud.mjs", "plan-abort-after-replace"),
+      /simulated write abort/,
+    );
+    assert.equal(JSON.parse(readFileSync(join(lockDir, "owner.json"), "utf8")).token, contenderToken);
+    rmSync(lockDir, { recursive: true, force: true });
+
+    // Part G: a confirmed-live same-boot recoverer's .reclaim marker aged beyond orphanGraceMs is NEVER stolen.
+    const liveRecoverer = await spawnLocker(false);
+    try {
+      const deadOwner = {
+        pid: 999999999,
+        hostname: hostname(),
+        token: "dead-lock-owner",
+        acquiredAt: new Date(Date.now() - 120_000).toISOString(),
+      };
+      writeFileSync(join(lockDir, "owner.json"), JSON.stringify(deadOwner) + "\n", { mode: 0o600 });
+      const reclaimPath = join(lockDir, ".reclaim");
+      const liveRecToken = "live-reclaim-tok-" + liveRecoverer.pid;
+      writeFileSync(reclaimPath, JSON.stringify({
+        pid: liveRecoverer.pid,
+        hostname: hostname(),
+        token: liveRecToken,
+      }) + "\n", { mode: 0o600 });
+      const agedReclaim = new Date(Date.now() - 10_000);
+      utimesSync(lockDir, agedReclaim, agedReclaim);
+      utimesSync(reclaimPath, agedReclaim, agedReclaim);
+
+      const contender = cloudDispatchJournal(issue, false, { orphanGraceMs: 50, timeoutMs: 200 });
+      assert.equal(contender.reserve("dispatch-cloud.mjs", "plan-must-not-steal-live-reclaim"), null);
+      assert.equal(JSON.parse(readFileSync(reclaimPath, "utf8")).token, liveRecToken);
+    } finally {
+      liveRecoverer.kill("SIGKILL");
+      await new Promise(resolve => liveRecoverer.once("close", resolve));
+      rmSync(lockDir, { recursive: true, force: true });
     }
   } finally {
     if (prevHome === undefined) delete process.env.HOME; else process.env.HOME = prevHome;
