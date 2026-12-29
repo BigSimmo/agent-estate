@@ -507,7 +507,7 @@ test('mail_notifications is excluded like Hermes while mail_notifications_read a
     assert.equal(hooks.before_tool_call({ toolName: 'supermemory_store' }, ctx), undefined, name);
     assert.equal(await handler(turn(CLEAN, 'Noted.'), ctx), 'captured', name);
   }
-  for (const name of ['mail_notifications_read', 'mail-notifications', 'mcp_josh_mail_mail_search', 'mail_read']) {
+  for (const name of ['mail_notifications_read', 'mail-notifications', 'mcp_josh_mail_mail_search', 'mail_read', 'server\noutlook_read']) {
     const ctx = { sessionId: `bad-${name}` };
     hooks.before_tool_call({ toolName: name }, ctx);
     assert.equal(hooks.before_tool_call({ toolName: 'supermemory_store' }, ctx)?.block, true, name);
