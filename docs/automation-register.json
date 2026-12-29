@@ -1403,7 +1403,7 @@
           "pc-agentsshtunnel-windows-service"
         ],
         "name": "agentsshtunnel (windows service)",
-        "expected": true,
+        "expected": false,
         "checked": false
       },
       {
@@ -1804,7 +1804,7 @@
           "pc-hermes-nightly-backup"
         ],
         "name": "hermes nightly backup",
-        "expected": true,
+        "expected": false,
         "checked": false
       },
       {

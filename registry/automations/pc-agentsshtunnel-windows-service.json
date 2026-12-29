@@ -2,5 +2,6 @@
   "name": "AgentSshTunnel (Windows service)",
   "source": "cloud/pc-route/README.md (C:\\ProgramData\\AgentSshTunnel); set to delayed start 2026-12-25 AWST (EE-20261225-233907km)",
   "host": "pc",
-  "cadence": "Windows service (delayed start)"
+  "cadence": "Windows service (delayed start)",
+  "scheduled": false
 }
