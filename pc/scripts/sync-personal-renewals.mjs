@@ -121,10 +121,10 @@ const norm = (s) => String(s || '').toLowerCase().replace(/[^a-z0-9]+/g, ' ').tr
 
 // Key tokens from a renewal name (drop filler words) for conservative substring duplicate detection.
 function matchTokens(item) {
-  const stop = new Set(['plan', 'renewal', 'individual', 'apple', 'usage', 'billing', 'org', 'and', 'the', 'for', 'check', 'confirm', 'review']);
-  const idParts = norm(item.id).split(' ').filter((w) => w.length >= 3 && !stop.has(w));
-  const nameParts = norm(item.name).split(' ').filter((w) => w.length >= 3 && !stop.has(w));
-  return [...new Set([...idParts, ...nameParts])];
+  const stop = new Set(['plan', 'renewal', 'individual', 'apple', 'usage', 'billing', 'org', 'and', 'the', 'for', 'check', 'confirm', 'review', 'via', 'annual']);
+  const nameParts = [...new Set(norm(item.name).split(' ').filter((w) => w.length >= 3 && !stop.has(w)))];
+  if (nameParts.length > 0) return nameParts;
+  return [...new Set(norm(item.id).split(' ').filter((w) => w.length >= 3 && !stop.has(w)))];
 }
 
 export function todoistHasMatch(item, openTasks) {
@@ -238,7 +238,10 @@ function defaultComposioExec(slug, payload, account = null) {
     timeout: 45_000,
     windowsHide: true,
   });
-  const parsed = JSON.parse(out);
+  let parsed = JSON.parse(out);
+  if (parsed?.storedInFile && typeof parsed?.outputFilePath === 'string' && existsSync(parsed.outputFilePath)) {
+    parsed = JSON.parse(readFileSync(parsed.outputFilePath, 'utf8'));
+  }
   if (parsed?.successful === false) throw new Error(`${slug}: ${parsed.error || 'failed'}`);
   return parsed;
 }
