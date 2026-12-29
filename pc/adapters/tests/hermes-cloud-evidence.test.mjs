@@ -84,6 +84,8 @@ test("unsafeEvidence blocks credential/auth forms and allows benign text and URL
     "https://user:pass@example.org/path",
     "https://user:pa:ss@example.org/path",
     "https://a:b:c:d@example.org",
+    "https://me@corp.example:synthetic@proxy.example/path",
+    "https://user:@synthetic@example.org/path",
     "sshpass -p synthetic ssh host",
     'curl -H "X-Test: 1" https://example.org',
     'curl --header "X-Test: 1" https://example.org',
@@ -92,6 +94,8 @@ test("unsafeEvidence blocks credential/auth forms and allows benign text and URL
     "curl --cookie sid=1 https://example.org",
     "curl foo curl -H 'X-Test: 1'",
     "safe line\ncurl -H 'X-Test: 1'",
+    "curl https://example.org \\\n-H 'X-Test: 1'",
+    "curl https://example.org \\\r\n--user synthetic",
     "Authorization: x",
     "Authorization=x",
     "Cookie: a=b",
@@ -155,5 +159,7 @@ test("unsafeEvidence runs in linear time on repeated URL colons and curl tokens"
     assert.ok(measured.wall < 2000, `${label}: wall=${measured.wall.toFixed(1)}ms`);
   };
   checkLinear("url-colons", (n) => "https://" + "a:".repeat(n));
+  checkLinear("url-ats", (n) => "https://" + "a@".repeat(n));
+  checkLinear("curl-lines", (n) => "curl x\n".repeat(n));
   checkLinear("curl-repeat", (n) => "curl ".repeat(n));
 });

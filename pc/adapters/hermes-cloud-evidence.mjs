@@ -24,16 +24,22 @@ with os.fdopen(fd, "rb") as source:
     data = source.read(${LIMIT + 1})
 print("${FRAME}" + base64.b64encode(data).decode("ascii"))`;
 
-const UNSAFE_EVIDENCE_RE = /(?:password|passwd|private[_-]?key|token|secret|api[_-]?key|session[_-]?id)["']?\s*[:=]|:\/\/[^/\s:@]+:[^/\s@]+@|\bsshpass\b|(?:authorization|cookie|x-auth)["']?\s*[:=]/i;
+// The URL part stays linear by taking the first ":" after the first character, then the first "@" after a one-character
+// password. It still matches a user name with "@" in it and a password that starts with "@".
+const UNSAFE_EVIDENCE_RE = /(?:password|passwd|private[_-]?key|token|secret|api[_-]?key|session[_-]?id)["']?\s*[:=]|:\/\/[^/\s][^/\s:]*:[^/\s][^/\s@]*@|\bsshpass\b|(?:authorization|cookie|x-auth)["']?\s*[:=]/i;
 const CURL_CMD_RE = /\bcurl\b/i;
 const CURL_AUTH_FLAG_RE = /(?:\s-[buH]|\s--(?:user|cookie|header))/i;
+// A flag at the very start of the next line, as after a backslash line continuation.
+const NEXT_LINE_FLAG_RE = /^-(?:[buH]|-(?:user|cookie|header))/i;
 
 export function unsafeEvidence(text) {
   const value = String(text ?? "");
   if (UNSAFE_EVIDENCE_RE.test(value)) return true;
-  for (const line of value.split(/\r?\n/)) {
+  const lines = value.split(/\r?\n/);
+  for (const [i, line] of lines.entries()) {
     const match = CURL_CMD_RE.exec(line);
-    if (match && CURL_AUTH_FLAG_RE.test(line.slice(match.index + match[0].length))) return true;
+    if (match && (CURL_AUTH_FLAG_RE.test(line.slice(match.index + match[0].length)) ||
+        NEXT_LINE_FLAG_RE.test(lines[i + 1] ?? ""))) return true;
   }
   return false;
 }
