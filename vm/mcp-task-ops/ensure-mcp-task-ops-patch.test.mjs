@@ -338,7 +338,9 @@ test("patched assertCrossIssueInfluenceWithinRunCap allows runless agent_key onl
       assert.equal(auditLogs.length, 1);
       assert.equal(auditLogs[0].action, "issue.runless_agent_key_write_allowed");
       assert.equal(auditLogs[0].agentApiKeyId, "key-1");
-      assert.equal(auditLogs[0].responsibleUserId, "u-1");
+      assert.equal(auditLogs[0].details.agentApiKeyId, "key-1");
+      assert.equal(auditLogs[0].responsibleUserIdOverride, "u-1");
+      assert.equal("responsibleUserId" in auditLogs[0], false);
       assert.equal(auditLogs[0].issueId, "issue-uuid-1");
     }
 
