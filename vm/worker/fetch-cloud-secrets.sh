@@ -52,11 +52,20 @@ ref_fingerprint() {
 }
 
 # Auth/token-level failures mean the 1Password service account or vault access itself was rejected/revoked.
+has_http_status() {
+  local text="$1" codes="$2"
+  [[ "$text" =~ (^|[^a-z0-9])(http([[:space:]]*status)?|status([[:space:]]*code)?|error|response)[[:space:]:=/#-]*($codes)([^0-9]|$) ]] \
+    || [[ "$text" =~ (^|[^a-z0-9])($codes)[[:space:]]+(unauthorized|forbidden|not[[:space:]]+found|too[[:space:]]+many[[:space:]]+requests|bad[[:space:]]+gateway|service[[:space:]]+unavailable|gateway[[:space:]]+timeout|could[[:space:]]+not|rate[[:space:]]+limit)([^a-z0-9]|$) ]]
+}
+
 is_auth_op_error() {
   local errf="$1" lower
   lower="$(tr '[:upper:]' '[:lower:]' < "$errf" 2>/dev/null || true)"
+  if has_http_status "$lower" "401"; then
+    return 0
+  fi
   case "$lower" in
-    *unauthorized*|*"not signed in"*|*"invalid token"*|*"service account token"*|*authentication*|*revoked*|*expired*|*"access denied"*|*"401"*)
+    *unauthorized*|*"not signed in"*|*"invalid token"*|*"service account token"*|*authentication*|*revoked*|*expired*|*"access denied"*)
       return 0
       ;;
   esac
@@ -71,8 +80,11 @@ is_definitive_op_error() {
     return 0
   fi
   lower="$(tr '[:upper:]' '[:lower:]' < "$errf" 2>/dev/null || true)"
+  if has_http_status "$lower" "403|404"; then
+    return 0
+  fi
   case "$lower" in
-    *forbidden*|*"permission denied"*|*"403"*|*"not found"*|*"doesn't exist"*|*"does not exist"*|*"isn't an item"*|*"is not an item"*|*"isn't a vault"*|*"is not a vault"*|*"isn't a field"*|*"is not a field"*|*"no item"*|*"could not find"*|*"could not resolve"*|*"no such item"*|*"invalid reference"*|*"invalid secret reference"*|*"malformed"*|*"404"*)
+    *forbidden*|*"permission denied"*|*"not found"*|*"doesn't exist"*|*"does not exist"*|*"isn't an item"*|*"is not an item"*|*"isn't a vault"*|*"is not a vault"*|*"isn't a field"*|*"is not a field"*|*"no item"*|*"could not find"*|*"could not resolve"*|*"no such item"*|*"invalid reference"*|*"invalid secret reference"*|*"malformed"*)
       return 0
       ;;
   esac
@@ -100,8 +112,12 @@ classify_transient_op_error() {
     return 0
   fi
   lower="$(tr '[:upper:]' '[:lower:]' < "$errf" 2>/dev/null || true)"
+  if has_http_status "$lower" "429|502|503|504"; then
+    printf 'transient_rate_limit_or_network'
+    return 0
+  fi
   case "$lower" in
-    *"rate limit"*|*"rate-limit"*|*ratelimit*|*"too many requests"*|*"429"*|*"daily limit"*|*"quota exceeded"*|*"temporary failure"*|*"temporarily unavailable"*|*"connection reset"*|*"connection refused"*|*"connection timed out"*|*"timed out"*|*"network is unreachable"*|*"no such host"*|*"dial tcp"*|*"i/o timeout"*|*"502"*|*"503"*|*"504"*|*"bad gateway"*|*"service unavailable"*|*"gateway timeout"*)
+    *"rate limit"*|*"rate-limit"*|*ratelimit*|*"too many requests"*|*"daily limit"*|*"quota exceeded"*|*"temporary failure"*|*"temporarily unavailable"*|*"connection reset"*|*"connection refused"*|*"connection timed out"*|*"timed out"*|*"network is unreachable"*|*"no such host"*|*"dial tcp"*|*"i/o timeout"*|*"bad gateway"*|*"service unavailable"*|*"gateway timeout"*)
       printf 'transient_rate_limit_or_network'
       return 0
       ;;
@@ -139,7 +155,14 @@ while read -r name ref _ || [ -n "${name:-}" ]; do
   name="${name%$'\r'}"; ref="${ref%$'\r'}"
   case "${name:-}" in ''|'#'*) continue ;; esac
   case "$name" in */*|..*) echo "fetch-cloud-secrets: bad file name in map" >&2; exit 1 ;; esac
-  case "${ref:-}" in op://*) ;; *) echo "fetch-cloud-secrets: $name: reference must start with op://" >&2; exit 1 ;; esac
+  case "${ref:-}" in
+    op://*) ;;
+    *)
+      rm -f "$DEST/$name" "$DEST/.$name.ref.sha256" "$DEST/.$name.tmp" "$DEST/.$name.ref.sha256.tmp" "$DEST/.$name.err"
+      echo "fetch-cloud-secrets: $name: reference must start with op://" >&2
+      exit 1
+      ;;
+  esac
   fp="$(ref_fingerprint "$ref")"
   tmp="$DEST/.$name.tmp"
   meta="$DEST/.$name.ref.sha256"

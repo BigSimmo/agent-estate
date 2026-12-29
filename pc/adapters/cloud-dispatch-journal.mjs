@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
-import { closeSync, fsyncSync, lstatSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
+import { closeSync, existsSync, fsyncSync, lstatSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { homedir, hostname } from "node:os";
 import { dirname, join } from "node:path";
 
@@ -83,6 +83,7 @@ function readLockOwner(lockDir) {
     pidStartTime: typeof parsed.pidStartTime === "string" && /^\d+$/.test(parsed.pidStartTime) ? parsed.pidStartTime : null,
     token: parsed.token,
     acquiredAt: typeof parsed.acquiredAt === "string" ? parsed.acquiredAt : null,
+    reclaimed: parsed.reclaimed === true,
   };
 }
 
@@ -103,7 +104,7 @@ function isStaleLock(lockDir, st, owner, nowMs, { orphanGraceMs = ORPHAN_LOCK_GR
     // Confirmed-live same-host/same-boot owner: never steal its lock solely because of age.
     return false;
   }
-  return ageMs >= staleLockMs;
+  return ageMs >= (owner.reclaimed ? orphanGraceMs : staleLockMs);
 }
 
 function removeLockDir(lockDir, tag) {
@@ -194,6 +195,38 @@ function tryRecoverStaleLock(lockDir, nowMs, lockOpts = {}) {
     }
     return false;
   }
+  if (!afterOwner) {
+    // Claim owner.json exclusively before deleting an ownerless lock directory so an acquirer
+    // that paused right after mkdirSync cannot publish owner.json and enter fn() concurrently.
+    let sentinelFd;
+    try {
+      sentinelFd = openSync(join(lockDir, "owner.json"), "wx", 0o600);
+    } catch (claimErr) {
+      if (claimErr?.code === "EEXIST") {
+        const rec = readJsonFile(reclaimFile);
+        if (rec?.token === reclaimToken) {
+          try { unlinkSync(reclaimFile); } catch { /* ignore */ }
+        }
+        return false;
+      }
+      if (claimErr?.code === "ENOENT" || claimErr?.code === "ENOTDIR") {
+        return false;
+      }
+      throw claimErr;
+    }
+    try {
+      // Use pid: 0 so if this recoverer crashes before removeLockDir, the sentinel is immediately stale.
+      writeFileSync(sentinelFd, JSON.stringify({
+        pid: 0,
+        hostname: CURRENT_HOSTNAME,
+        bootId: CURRENT_BOOT_ID,
+        token: reclaimToken,
+        reclaimed: true,
+      }) + "\n");
+    } finally {
+      try { closeSync(sentinelFd); } catch { /* ignore */ }
+    }
+  }
   return removeLockDir(lockDir, "stale");
 }
 
@@ -244,7 +277,7 @@ export function cloudDispatchJournal(issue, reviewWake, lockOpts = {}) {
         }
         // Verify lockDir identity before creating owner.json so a stalled acquirer can never
         // overwrite or delete a live contender's lockDir/owner.json.
-        if (!sameCreatedLock()) {
+        if (!sameCreatedLock() || existsSync(join(lockDir, ".reclaim"))) {
           lostLock = true;
         } else {
           let ownerFd;

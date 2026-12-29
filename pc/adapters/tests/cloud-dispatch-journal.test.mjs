@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
@@ -1019,6 +1019,72 @@ test("owner-aware crash recovery reclaims orphaned locks after SIGKILL without b
       await new Promise(resolve => liveRecoverer.once("close", resolve));
       rmSync(lockDir, { recursive: true, force: true });
     }
+  } finally {
+    if (prevHome === undefined) delete process.env.HOME; else process.env.HOME = prevHome;
+    if (prevProfile === undefined) delete process.env.USERPROFILE; else process.env.USERPROFILE = prevProfile;
+  }
+});
+
+test("tryRecoverStaleLock claims owner.json exclusively before deleting stalled ownerless lockDir", async t => {
+  const { createHash } = await import("node:crypto");
+  const { cloudDispatchJournal } = await import("../cloud-dispatch-journal.mjs");
+  const prevHome = process.env.HOME;
+  const prevProfile = process.env.USERPROFILE;
+  const fakeHome = mkdtempSync(join(tmpdir(), "cdj-stale-claim-"));
+  t.after(() => rmSync(fakeHome, { recursive: true, force: true }));
+  process.env.HOME = fakeHome;
+  process.env.USERPROFILE = fakeHome;
+  const issue = { id: "issue-stale-claim", companyId: "company-stale-claim", statusVersion: 1 };
+  const key = createHash("sha256").update(JSON.stringify([issue.companyId, issue.id, "execution"])).digest("hex");
+  const lockDir = join(fakeHome, ".paperclip", "cloud-dispatch-journal", `${key}.json.lock`);
+  try {
+    let intercepted = false;
+    const first = cloudDispatchJournal(issue, false, {
+      orphanGraceMs: 0,
+      timeoutMs: 500,
+      onAfterMkdir: ({ lockDir: ld }) => {
+        if (intercepted) return;
+        intercepted = true;
+        // Simulate a concurrent recoverer winning stale recovery after mkdirSync but before owner.json.
+        const past = new Date(Date.now() - 10_000);
+        utimesSync(ld, past, past);
+        const contender = cloudDispatchJournal(issue, false, { orphanGraceMs: 1000, timeoutMs: 500 });
+        const rel = contender.reserve("dispatch-cloud.mjs", "plan-recoverer-won");
+        assert.equal(typeof rel, "function");
+        const wonHash = createHash("sha256").update("plan-recoverer-won").digest("hex");
+        assert.equal(contender.read()?.planHash, wonHash);
+        assert.equal(rel(), true);
+      },
+    });
+    // First acquirer aborted/retried cleanly after losing the lock during onAfterMkdir, then succeeded serially.
+    const rel2 = first.reserve("dispatch-cloud.mjs", "plan-stalled-retried");
+    assert.equal(typeof rel2, "function");
+    const retriedHash = createHash("sha256").update("plan-stalled-retried").digest("hex");
+    assert.equal(first.read()?.planHash, retriedHash);
+    assert.equal(rel2(), true);
+    assert.equal(existsSync(lockDir), false);
+
+    // If a recoverer leaves behind a pid:0 reclaimed sentinel in owner.json + .reclaim and exits, next caller recovers it cleanly.
+    mkdirSync(lockDir, { recursive: true, mode: 0o700 });
+    writeFileSync(join(lockDir, "owner.json"), JSON.stringify({
+      pid: 0,
+      hostname: "dead-host",
+      token: "dead-sentinel-tok",
+      reclaimed: true,
+    }) + "\n", { mode: 0o600 });
+    writeFileSync(join(lockDir, ".reclaim"), JSON.stringify({
+      pid: 0,
+      hostname: "dead-host",
+      token: "dead-sentinel-tok",
+    }) + "\n", { mode: 0o600 });
+    const past = new Date(Date.now() - 10_000);
+    utimesSync(lockDir, past, past);
+    utimesSync(join(lockDir, ".reclaim"), past, past);
+    const recovered = cloudDispatchJournal(issue, false, { orphanGraceMs: 50, timeoutMs: 500 });
+    const rel3 = recovered.reserve("dispatch-cloud.mjs", "plan-after-dead-sentinel");
+    assert.equal(typeof rel3, "function");
+    assert.equal(rel3(), true);
+    assert.equal(existsSync(lockDir), false);
   } finally {
     if (prevHome === undefined) delete process.env.HOME; else process.env.HOME = prevHome;
     if (prevProfile === undefined) delete process.env.USERPROFILE; else process.env.USERPROFILE = prevProfile;
