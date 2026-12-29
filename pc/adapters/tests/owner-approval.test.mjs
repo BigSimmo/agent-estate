@@ -144,7 +144,9 @@ test("missing, ambiguous, mismatched and owner-only requests fail closed", () =>
     assert.equal(checkComment(comment({ body: body({ allow, ...fields }) }), opts).ok, false, JSON.stringify(fields));
   }
   assert.equal(checkComment(comment({ body: "card tap\n" + body({ allow }) }), opts).ok, false);
-  assert.equal(checkComment(comment({ body: body({ allow, scope: "update card UI and poll worker" }) }), opts).ok, true);
+  for (const scope of ["approved on the decision card", "Josh chose Yes on cards 1-3", "from the poll answer Josh picked"]) {
+    assert.equal(checkComment(comment({ body: body({ allow, scope }) }), opts).ok, false, scope);
+  }
   assert.equal(checkComment(comment({ body: body({ allow, said_at: "2026-02-31T10:00:00+08:00" }) }), opts).ok, false);
 });
 
