@@ -447,7 +447,7 @@ export async function reportCloudResult(brief, {
   // monitor, so the run is still collected; its result then goes to the blocked comparison below, never to done.
   const parkable = (stillRunning || (waiting && !expired)) && !versionMoved && brief.issue?.id && Number.isSafeInteger(originalVersion) &&
     !isMentionWakeReason(brief.wakeReason);
-  const parkedSince = pendingDispatch?.parkedSince ?? (stillRunning && parkable ? new Date().toISOString() : null);
+  const parkedSince = pendingDispatch?.parkedSince ?? ((stillRunning && parkable) || (pending && isMentionWakeReason(brief.wakeReason)) ? new Date().toISOString() : null);
   const parkExpired = stillRunning && parkable && !(Date.now() - Date.parse(parkedSince) < cloudParkMaxHours() * 3_600_000);
   const note = expired
     ? `[hermes-cloud] Approval deadline reached for ${runId}.\nAutomatic checks stopped.` +
@@ -561,7 +561,8 @@ function findPendingCloudDispatch(comments, includeAuthor) {
     const identity = { runId, planId: fields && fields[1] !== "?" ? fields[1] : null,
       statusVersion: Number.isSafeInteger(version) ? version : null,
       ...(fields?.[3] ? { parkedSince: fields[3] } : {}),
-      ...(fields?.[4] === "mention" ? { mentionWake: true } : {}) };
+      ...(fields?.[4] === "mention" ? { mentionWake: true } : {}),
+      ...(c?.createdAt ? { createdAt: c.createdAt } : {}) };
     if (fields) return identity;
     // An old-format status note can follow a structured marker for the same run.
     pending ??= identity;
@@ -952,14 +953,13 @@ export async function runHermesCloud() {
                 await parkOccupied();
               }
             } else {
-              if (Boolean(saved.mentionWake) !== currentMentionWake) {
-                await parkOccupied();
-              }
               journalPending = {
                 runId: saved.runId,
                 planId: saved.planId,
                 statusVersion: saved.issueVersion,
                 fromJournal: true,
+                ...(saved.mentionWake ? { mentionWake: true } : {}),
+                ...(saved.reservedAt ? { reservedAt: saved.reservedAt } : {}),
               };
             }
           } else {
@@ -1016,10 +1016,7 @@ export async function runHermesCloud() {
   }
   recentComments ??= [];
   const commentPending = pendingCloudDispatchFromComments(recentComments);
-  if (commentPending && !reviewWake && Boolean(commentPending.mentionWake) !== isMentionWakeReason(brief.wakeReason)) {
-    park();
-  }
-  const pendingDispatch = commentPending
+  let pendingDispatch = commentPending
     ? (journalPending && commentPending.runId === journalPending.runId ? { ...commentPending, fromJournal: true } : commentPending)
     : journalPending;
   const {
@@ -1037,9 +1034,63 @@ export async function runHermesCloud() {
         return createHash("sha256").update(scopeKey).digest("hex").slice(0, 12);
       })()
     : "";
+  const expectedPlanId = buildPlanId(brief.sessionSlug, brief.issue, isMention, mentionTag);
+  if (pendingDispatch && !reviewWake) {
+    if (pendingDispatch.mentionWake) {
+      const foreignMention = !isMention || Boolean(pendingDispatch.planId && pendingDispatch.planId !== expectedPlanId);
+      if (foreignMention) {
+        const forPlan = pendingDispatch.planId && /^[A-Za-z0-9-]+$/.test(pendingDispatch.planId)
+          ? ` for plan ${pendingDispatch.planId}` : "";
+        let settledBody = null;
+        if (dispatchAvailable) {
+          const obs = await execChecked({
+            executable: POWERSHELL_EXE,
+            args: [...POWERSHELL_ARGS, DISPATCH_CLOUD_SCRIPT, "-Status", pendingDispatch.runId, "-Json"],
+            env: cloudEnv, defaultTimeoutMs: 15_000, allowEnvTimeoutOverride: false, streamOutput: false,
+          });
+          const reconciled = parseReceipt(obs.stdout);
+          const matched = obs.exitCode === 0 && !obs.timedOut &&
+            matchesCloudDispatch(reconciled, pendingDispatch.runId, pendingDispatch.planId);
+          if (matched && successfulReceipt(reconciled)) {
+            const replyText = withoutCompletionProof(String(reconciled.reply ?? reconciled.message ?? reconciled.summary ?? "")).trim() || "(empty reply)";
+            settledBody = `[hermes-cloud] Cloud run ${pendingDispatch.runId} returned a result via ssh-api-8642${forPlan} [wake=mention]:\n${replyText}`;
+          } else if (matched && reconciled?.ok === false && ["failed", "cancelled", "canceled", "denied", "aborted"].includes(reconciled.status)) {
+            settledBody = `[hermes-cloud] Cloud run ${pendingDispatch.runId} returned a diagnostic receipt (not task completion) via ssh-api-8642${forPlan} [wake=mention]:\nPrior Cloud mention run ended with status ${String(reconciled.status)}.`;
+          }
+        }
+        if (!settledBody) {
+          const parkedAtMs = Date.parse(pendingDispatch.parkedSince || "");
+          const createdAtMs = Date.parse(pendingDispatch.createdAt || "");
+          const mentionAgeMs = pendingDispatch.fromJournal
+            ? journal.ageMs()
+            : Number.isFinite(parkedAtMs) ? Math.max(0, Date.now() - parkedAtMs)
+            : Number.isFinite(createdAtMs) ? Math.max(0, Date.now() - createdAtMs)
+            : 0;
+          if (mentionAgeMs >= STALE_RESERVATION_MS) {
+            settledBody = `[hermes-cloud] Cloud run ${pendingDispatch.runId} returned a diagnostic receipt (not task completion) via ssh-api-8642${forPlan} [wake=mention]:\nAutomatic reconciliation for this mention timed out without a verified result.`;
+          } else {
+            park();
+          }
+        }
+        const posted = brief.issue?.id ? await postRunComment(brief.issue.id, settledBody) : null;
+        if (!posted?.ok) park();
+        recentComments.unshift({
+          id: posted.body?.id ?? `reconciled-${pendingDispatch.runId}`,
+          authorAgentId: currentCloudSeat(),
+          body: settledBody,
+        });
+        if (pendingDispatch.fromJournal && !journal.releaseAccepted(pendingDispatch.runId)) {
+          await parkOccupied();
+        }
+        pendingDispatch = null;
+      }
+    } else if (isMention) {
+      park();
+    }
+  }
   const executionPlan = pendingDispatch
     ? pendingDispatch.planId
-    : buildPlanId(brief.sessionSlug, brief.issue, isMention, mentionTag);
+    : expectedPlanId;
   if (brief.issue && !pendingDispatch && !reviewWake && !isMentionWakeReason(brief.wakeReason) &&
       !admittedCloudRunFromComments(recentComments, executionPlan)) {
     const content = await readHermesEvidence(brief.issue.identifier, { env: cloudEnv });

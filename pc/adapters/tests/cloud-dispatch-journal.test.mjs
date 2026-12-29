@@ -595,16 +595,16 @@ const fs = require("node:fs");
   release();
   await mentionRun.result;
 
-  // Subsequent assignment wake must park cleanly without polling/collecting the mention reply as assigned work.
+  // Subsequent assignment wake performs one bounded status check while live/in-flight and parks without mutating task status or stealing mention work.
   const assignWake = await f.start("issue_assigned").result;
   assert.equal(assignWake.code, 1);
   assert.match(assignWake.stderr, /parked/);
   assert.equal(f.cloud.filter(({ kind }) => kind === "submit").length, 1);
-  assert.equal(f.cloud.filter(({ kind }) => kind === "status").length, 0);
+  assert.equal(f.cloud.filter(({ kind }) => kind === "status").length, 1);
   assert.equal(f.writes.length, 0);
 });
 
-test("pending mention comment handoff (wake=mention) does not reconcile onto an assignment wake", { skip: process.platform === "win32" }, async t => {
+test("pending mention comment handoff (wake=mention) parks while running, then settles comment-only and unblocks assignment when completed or expired", { skip: process.platform === "win32", timeout: 45_000 }, async t => {
   const f = await fixture(t);
   f.comments.push({
     id: "mention-pending-1",
@@ -614,12 +614,45 @@ test("pending mention comment handoff (wake=mention) does not reconcile onto an 
   });
   const parsed = pendingCloudDispatchFromComments(f.comments, f.issue.assigneeAgentId);
   assert.equal(parsed?.mentionWake, true);
-  const assignWake = await f.start("issue_assigned").result;
-  assert.equal(assignWake.code, 1);
-  assert.match(assignWake.stderr, /parked/);
+  // 1) Mention still running -> assignment does one bounded status poll and parks without touching task status.
+  const assignWhileRunning = await f.start("issue_assigned").result;
+  assert.equal(assignWhileRunning.code, 1);
+  assert.match(assignWhileRunning.stderr, /parked/);
   assert.equal(f.cloud.filter(({ kind }) => kind === "submit").length, 0);
-  assert.equal(f.cloud.filter(({ kind }) => kind === "status").length, 0);
+  assert.equal(f.cloud.filter(({ kind }) => kind === "status").length, 1);
   assert.equal(f.writes.length, 0);
+
+  // 2) Mention B arriving while mention A is still running must park (never collect A and exit 0).
+  const mentionBWhileARunning = await f.start("issue_comment_mentioned", { PAPERCLIP_WAKE_COMMENT_ID: "comment-b" }).result;
+  assert.equal(mentionBWhileARunning.code, 1);
+  assert.match(mentionBWhileARunning.stderr, /parked/);
+
+  // 3) Once mention A finishes on Hermes Cloud, an assignment wake reconciles A comment-only ([wake=mention]) and executes the assignment.
+  f.status = ({ statusRunId }) => ({ ok: true, status: "completed", run_id: statusRunId, plan_id: "PAPERCLIP-MENTION-1", reply: "Mention A done" });
+  f.send = ({ plan }) => ({ ok: true, status: "completed", run_id: "run_" + "c".repeat(32), plan_id: plan, reply: "Assignment work done" });
+  const assignAfterMentionDone = await f.start("issue_assigned").result;
+  assert.equal(assignAfterMentionDone.code, 0, assignAfterMentionDone.stderr);
+  assert.ok(f.comments.some(c => c.body.includes(`Cloud run ${cloudRun} returned a result`) && c.body.includes("[wake=mention]")));
+  assert.equal(f.cloud.filter(({ kind }) => kind === "submit").length, 1);
+  assert.match(f.cloud.find(({ kind }) => kind === "submit").plan, /^PAPERCLIP-synthetic-issue-9$/);
+  assert.ok(!f.writes.some(w => w.method === "PATCH" && String(w.body?.comment || "").includes("Mention A done")));
+});
+
+test("stale pending mention expires after STALE_RESERVATION_MS as comment-only diagnostic and unblocks assignment", { skip: process.platform === "win32", timeout: 45_000 }, async t => {
+  const f = await fixture(t);
+  const expiredIso = new Date(Date.now() - 25 * 60_000).toISOString();
+  f.comments.push({
+    id: "mention-stale-1",
+    authorAgentId: f.issue.assigneeAgentId,
+    body: `[hermes-cloud] Cloud run ${cloudRun} is still running on Hermes Cloud.\n` +
+      `[hermes-cloud-dispatch] plan=PAPERCLIP-MENTION-STALE issueVersion=9 parkedSince=${expiredIso} wake=mention\nCollect the existing run before retrying.`,
+  });
+  f.status = () => ({ exitCode: 1 });
+  f.send = ({ plan }) => ({ ok: true, status: "completed", run_id: "run_" + "d".repeat(32), plan_id: plan, reply: "Fresh assignment" });
+  const res = await f.start("issue_assigned").result;
+  assert.equal(res.code, 0, res.stderr);
+  assert.ok(f.comments.some(c => c.body.includes("timed out without a verified result") && c.body.includes("[wake=mention]")));
+  assert.equal(f.cloud.filter(({ kind }) => kind === "submit").length, 1);
 });
 
 test("cross-seat reassignment after journal recordAccepted does not collect prior seat's run", { skip: process.platform === "win32", timeout: 45_000 }, async t => {
