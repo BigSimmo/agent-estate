@@ -58,8 +58,8 @@ export function parseBlock(body) {
 }
 
 const STRICT_ISO_RE = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::(\d{2})(\.\d+)?)?(Z|([+-])(\d{2}):?(\d{2}))$/;
+// Read across the whole comment, scope included: "scope: approved on the decision card" says the yes was a tap.
 const V1_CARD_BAN_RE = /\b(?:card|cards|tap|tapped|button|clicked|callback|poll|self approved)\b/;
-const V1_SCOPE_BAN_RE = /\b(?:tap|tapped|button|clicked|callback|self approved)\b/;
 
 // Strict ISO-8601 parser: requires full date+time+timezone (YYYY-MM-DDTHH:MM[:SS[.fff]](Z|±HH:MM)).
 // Returns the epoch-ms value, or NaN if the string is missing, lacks a timezone, rolls over the calendar, or is invalid.
@@ -169,11 +169,8 @@ export function checkComment(comment, { issueId, issueIdentifier, now = Date.now
   const created = parseTime(comment.createdAt);
   if (ownerOnlyV2([f.scope, f.words], f.allow)) return { ok: false, reason: "owner-only action" };
   const source = v2Norm(f.said_in);
-  const [beforeMarker, afterMarker = ""] = String(comment.body || "").split(MARKER);
-  const afterWithoutScope = afterMarker.split(/\r?\n/).filter(line => !/^scope\s*:/i.test(line.trim())).join("\n");
-  const nonScopeNorm = v2Norm(`${beforeMarker}\n${afterWithoutScope}`);
   if (!/[a-z]/.test(source) || /^(?:agent|app|chat|unknown|none|n a|self|me)$/.test(source) ||
-      /[<>]/.test(f.said_in) || V1_CARD_BAN_RE.test(nonScopeNorm) || V1_SCOPE_BAN_RE.test(v2Norm(f.scope)) ||
+      /[<>]/.test(f.said_in) || V1_CARD_BAN_RE.test(v2Norm(comment.body)) ||
       !typedOwnerYes(f.words) || f.words.includes("\uff1f")) {
     return { ok: false, reason: "need Josh's typed yes and the originating app or agent, never a decision card" };
   }
