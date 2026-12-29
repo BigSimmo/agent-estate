@@ -1137,9 +1137,9 @@ export function createGuardProxyServer(userOptions = {}) {
     return true;
   }
 
-  async function ownerCloseRefusal(issue, caller, reqHeaders, closeStep = 'close', pendingApprovals = null) {
+  async function ownerCloseRefusal(issue, caller, reqHeaders, closeStep = 'close', pendingApprovals = null, { allowSignedApproval = true } = {}) {
     if (!actorNeedsOwnerGuard(caller)) return null;
-    if (!issue?.id) return opts.allowAgentTaskOps ? null : LOOKUP_REFUSAL;
+    if (!issue?.id) return LOOKUP_REFUSAL;
     // Resolve project metadata first so a clinical/private project mark can never be bypassed by allowAgentTaskOps or a signed approval.
     let fullIssue = issue;
     if (issue.projectId && !issue.project?.name) {
@@ -1162,7 +1162,7 @@ export function createGuardProxyServer(userOptions = {}) {
       needsOwner = takenFromOwner(fullIssue, activity);
     }
     if (!needsOwner) return null;
-    if (validateSignedOwnerCloseApproval(reqHeaders, fullIssue, closeStep, pendingApprovals)) return null;
+    if (allowSignedApproval && validateSignedOwnerCloseApproval(reqHeaders, fullIssue, closeStep, pendingApprovals)) return null;
     return OWNER_CLOSES_REFUSAL;
   }
 
@@ -1182,7 +1182,7 @@ export function createGuardProxyServer(userOptions = {}) {
     const run = runId && await upstreamRequest(opts.upstreamHost, opts.upstreamPort, 'GET',
       `/api/heartbeat-runs/${encodeURIComponent(decodeURIComponent(runId))}`, forwardAuthHeaders(headers)).catch(() => null);
     const issueId = run?.statusCode === 200 && (run.json?.nativeIssueId ?? run.json?.issueId);
-    if (!issueId) return opts.allowAgentTaskOps ? null : LOOKUP_REFUSAL;
+    if (!issueId) return LOOKUP_REFUSAL;
     const { issue } = await fetchIssueContext(opts.upstreamHost, opts.upstreamPort, issueId, headers);
     const refusal = await ownerCloseRefusal(issue, caller, reqHeaders, 'close', pendingApprovals);
     return refusal === OWNER_CLOSES_REFUSAL ? { status: 422, payload: { ...refusal.payload,
@@ -1208,7 +1208,9 @@ export function createGuardProxyServer(userOptions = {}) {
     const ctx = known ?? await fetchIssueContext(opts.upstreamHost, opts.upstreamPort, decodeURIComponent(match[1]), lookupHeaders(caller, reqHeaders));
     if (closes) {
       const closeStep = tail === '/cancel' ? 'cancelled' : done ? 'done' : lower(body.status || request || 'close');
-      const refusal = await ownerCloseRefusal(ctx.issue, caller, reqHeaders, closeStep, pendingApprovals);
+      const refusal = await ownerCloseRefusal(ctx.issue, caller, reqHeaders, closeStep, pendingApprovals, {
+        allowSignedApproval: tail !== '/comments',
+      });
       if (refusal) return refusal;
       if (!opts.allowAgentTaskOps && done && caller.connector) {
         await loadOpenChildren(opts.upstreamHost, opts.upstreamPort, ctx, lookupHeaders(caller, reqHeaders));

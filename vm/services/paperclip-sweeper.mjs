@@ -1533,6 +1533,8 @@ export async function runRetryCapPass({ report, issues, call, dryRun, writerKey,
       }
       if (locked(current)) { rc.held.push({ issueId: issue.id, reason: 'execution_locked' }); continue; }
       if (completedWork) {
+        const ownerHold = await ownerCloseHold(current, call, ownerClosesOnly, options);
+        if (ownerHold) { rc.held.push({ issueId: issue.id, reason: ownerHold }); continue; }
         const closed = await call('PATCH', route, { status: 'done',
           comment: `Closed as done by the sweeper: valid completion proof is already on this task, avoiding a blocked retry-cap dead-end (${events.length} disposition-repair notices).` }).catch(() => null);
         if (!closed || closed.statusCode < 200 || closed.statusCode >= 300) {

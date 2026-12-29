@@ -5107,6 +5107,16 @@ test('retry cap (P1): assignment-scoped completion proof closes the task as done
   assert.deepEqual(patches.map((b) => b.status), ['done']);
   assert.equal(report.retryCap.closed.length, 1);
 });
+test('retry cap (P1): clinical/waiting-on-Josh marked task with valid proof is held owner_closes_only even with allowAgentTaskOps', async () => {
+  const clinIssue = { ...rcIssue, labels: [{ name: 'Clinical' }], kvLabels: { needs: 'josh' } };
+  const comments = [...rcRecent, nb28Proof('[PROOF] command=npm-test exit_code=0 scope=assignment')];
+  const { call, patches } = nb28RetryCall(clinIssue, comments);
+  const report = {};
+  await nb28.runRetryCapPass({ report, issues: [clinIssue], call, dryRun: false, writerKey: 'synthetic', estopFile: '/nonexistent-nb28', nowMs: at('05:20:00'), options: { retryCap: 'apply', allowAgentTaskOps: true } });
+  assert.deepEqual(patches, []);
+  assert.deepEqual(report.retryCap.held, [{ issueId: clinIssue.id, reason: 'owner_closes_only' }]);
+  assert.equal(report.retryCap.closed, undefined);
+});
 test('retry cap: an actively running task is held, never written', async () => {
   const locked = { ...rcIssue, executionRunId: 'run-live' };
   const comments = [...rcRecent, nb28Proof('[PROOF] command=npm-test exit_code=0 scope=assignment')];

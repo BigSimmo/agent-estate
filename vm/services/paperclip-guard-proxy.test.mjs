@@ -3014,8 +3014,22 @@ test('canonical v2 signed owner approval closes non-clinical owner tasks once ac
   assert.equal((await sendClose(makeApproval({ id: 'appr-wrong-target', scope: { targets: ['JOSA-9999'], steps: ['done'] } }))).status, 422);
   assert.equal((await sendClose(makeApproval({ id: 'appr-wrong-step', scope: { targets: ['JOSA-2135'], steps: ['reopen'] } }))).status, 422);
 
-  // Premature-consumption fix: missing [PROOF] fails 422 WITHOUT spending the approval; retry with [PROOF] succeeds 200.
+  // Premature-consumption fix (Codex P2): CLOSE-REQUEST comment does not spend approval; ordinary comment does not spend it;
+  // missing [PROOF] fails 422 WITHOUT spending it; retry with valid [PROOF] succeeds 200 and consumes once.
   const valid = makeApproval({ id: 'appr-valid-1', scope: { targets: ['JOSA-2135'], steps: ['close'] } });
+  const closeReqRes = await fetch(`${base}/api/issues/${currentIssue.id}/comments`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', authorization: 'Bearer agent-tok', 'x-paperclip-owner-approval': valid },
+    body: JSON.stringify({ body: 'CLOSE-REQUEST: done' }),
+  });
+  assert.equal(closeReqRes.status, 422);
+  assert.equal((await closeReqRes.json()).error, 'owner_closes_only');
+  const noteRes = await fetch(`${base}/api/issues/${currentIssue.id}/comments`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', authorization: 'Bearer agent-tok', 'x-paperclip-owner-approval': valid },
+    body: JSON.stringify({ body: 'just a status update' }),
+  });
+  assert.equal(noteRes.status, 200);
   assert.equal((await sendClose(valid, { comment: 'no proof here' })).status, 422);
   const okRes = await sendClose(valid);
   assert.equal(okRes.status, 200);
@@ -3059,4 +3073,51 @@ test('canonical v2 signed owner approval closes non-clinical owner tasks once ac
   };
   currentProject = { id: 'proj-ops', name: 'Agent Ops' };
   assert.equal((await sendClose(null)).status, 200);
+});
+
+test('default allowAgentTaskOps fails closed (422 issue_lookup_failed) when closing issue or run cannot be verified', {
+  skip: vendorStaged ? false : 'vendor patient filter not staged',
+}, async (t) => {
+  const { createGuardProxyServer } = await import('./paperclip-guard-proxy.mjs');
+  const upstream = createServer((req, res) => {
+    const url = new URL(req.url, 'http://127.0.0.1');
+    if (url.pathname === '/api/agents/me') {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      return res.end(JSON.stringify({ id: 'agent-1', name: 'agent-1' }));
+    }
+    if (url.pathname === '/api/issues/missing-issue' || url.pathname === '/api/heartbeat-runs/run-missing') {
+      res.writeHead(404, { 'content-type': 'application/json' });
+      return res.end(JSON.stringify({ error: 'not found' }));
+    }
+    res.writeHead(200, { 'content-type': 'application/json' });
+    return res.end(JSON.stringify({ ok: true }));
+  });
+  await new Promise((r) => upstream.listen(0, '127.0.0.1', r));
+  const proxy = createGuardProxyServer({
+    upstreamPort: upstream.address().port,
+    automationKey: 'a'.repeat(32),
+    boardUserId: 'josh',
+    allowAgentTaskOps: true,
+  });
+  await new Promise((r) => proxy.listen(0, '127.0.0.1', r));
+  t.after(() => { proxy.close(); upstream.close(); });
+
+  const base = `http://127.0.0.1:${proxy.address().port}`;
+  const headers = { 'content-type': 'application/json', authorization: 'Bearer pcp_agent_tok' };
+
+  const missingIssue = await fetch(`${base}/api/issues/missing-issue`, {
+    method: 'PATCH', headers, body: JSON.stringify({ status: 'done' }),
+  });
+  assert.equal(missingIssue.status, 422);
+  assert.equal((await missingIssue.json()).error, 'issue_lookup_failed');
+
+  const missingRun = await fetch(`${base}/mcp/native-runs/run-missing`, {
+    method: 'POST', headers,
+    body: JSON.stringify({
+      jsonrpc: '2.0', id: 1, method: 'tools/call',
+      params: { name: 'paperclip_finish', arguments: { status: 'done' } },
+    }),
+  });
+  assert.equal(missingRun.status, 422);
+  assert.equal((await missingRun.json()).error, 'issue_lookup_failed');
 });
