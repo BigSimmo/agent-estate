@@ -124,6 +124,32 @@ class StartGateTests(unittest.TestCase):
         self.assertIn("TimeoutStartSec=20min", unit)
         self.assertLess(unit.index("ExecCondition="), unit.index("ExecStartPre="))
 
+    def test_alert_default_text_preserved_and_custom_overrides_apply(self):
+        self.state.write_text(f"7 {int(time.time())}\n")
+        self.assertEqual(self.gate().returncode, 1)
+        expected_default = (
+            "🔴 The cloud job runner has stopped. It failed to start 8 times in a row, "
+            "so it won't try again by itself. Hermes Cloud and OpenClaw Cloud can't take "
+            "new Paperclip jobs until it is started. An agent should read its log first: "
+            "a likely cause is the daily 1Password limit."
+        )
+        self.assertEqual(self.sent[-1][1]["text"], [expected_default])
+
+        self.state.write_text(f"4 {int(time.time())}\n")
+        res = self.gate(
+            CLOUD_START_MAX_FAILURES="5",
+            CLOUD_START_LABEL="The Switchboard cloud line",
+            CLOUD_START_IMPACT="The Switchboard cloud line will not reconnect until you restart it.",
+        )
+        self.assertEqual(res.returncode, 1)
+        expected_custom = (
+            "🔴 The Switchboard cloud line has stopped. It failed to start 5 times in a row, "
+            "so it won't try again by itself. The Switchboard cloud line will not reconnect "
+            "until you restart it. An agent should read its log first: "
+            "a likely cause is the daily 1Password limit."
+        )
+        self.assertEqual(self.sent[-1][1]["text"], [expected_custom])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -23,6 +23,14 @@ StateDirectoryMode=0700
 Environment=SWITCHBOARD_RUN=/run/switchboard-line
 RuntimeDirectory=switchboard-line
 RuntimeDirectoryMode=0700
+Environment=CLOUD_START_STATE=/run/switchboard-cloud-line.starts
+Environment=CLOUD_START_MAX_FAILURES=5
+Environment=CLOUD_START_BASE_SEC=30
+Environment=CLOUD_START_CAP_SEC=900
+Environment="CLOUD_START_LABEL=The Switchboard cloud line"
+Environment="CLOUD_START_IMPACT=The Switchboard cloud line will not reconnect until you restart it."
+ExecCondition=+/opt/paperclip/worker/start-gate.sh
+TimeoutStartSec=20min
 ExecStartPre=+/opt/paperclip/worker/fetch-cloud-secrets.sh
 ExecStart=/usr/bin/node /opt/switchboard-line/vm/switchboard/cloud-line.mjs
 Restart=always
@@ -40,7 +48,7 @@ ProtectSystem=strict
 ProtectHome=true
 PrivateTmp=true
 PrivateDevices=true
-ReadOnlyPaths=/run/switchboard-secrets -/run/paperclip-secrets -/var/lib/paperclip-control
+ReadOnlyPaths=-/run/switchboard-secrets -/run/paperclip-secrets -/var/lib/paperclip-control
 RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
 ProtectKernelTunables=true
 ProtectKernelModules=true

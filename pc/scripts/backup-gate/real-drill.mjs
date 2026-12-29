@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Real-backup restore drill (JOSA-1097). DRY-RUN IS THE DEFAULT.
 //
-//   node real-drill.mjs [--config FILE] [--paperclip DIR] [--hermes DIR] [--openclaw DIR] [--ocenc DIR ...] [--browsernode DIR] [--wardflow DIR]
+//   node real-drill.mjs [--config FILE] [--paperclip DIR] [--hermes DIR] [--hermes-full DIR] [--openclaw DIR] [--ocenc DIR ...] [--browsernode DIR] [--wardflow DIR]
 //                       [--apply] [--timeout-ms N] [--out FILE] [--post https://URL]
 //
 // Dry run: for each kind, lists the newest real backup it WOULD use (name, age, size). Writes nothing.
@@ -17,9 +17,9 @@
 // --post URL (needs --apply; Bearer from env EDGE_HUB_TOKEN): sends a counts-only result to the hub's /api/backup-gate
 //   AFTER --out is written. Kinds are renamed real-<kind> so they are never mistaken for the synthetic gate's kinds;
 //   backup names, ages and sizes are never sent. Exit 3 if the post fails (the JSON is still printed).
-// Config JSON: {"paperclip":"DIR","hermes":"DIR","openclaw":"DIR","ocenc":"DIR" or ["DIR",...],"browsernode":"DIR","wardflow":"DIR"}
-//   (flags override). hermes/openclaw/ocenc all use the ocenc restore and the same DRILL_OCENC_PRIVATE_KEY; each folder is its
-//   own result entry: `hermes`, `openclaw`, `ocenc` (single string, as before) or `ocenc:<folder name>` (a list or repeated --ocenc).
+// Config JSON: {"paperclip":"DIR","hermes":"DIR","hermes-full":"DIR","openclaw":"DIR","ocenc":"DIR" or ["DIR",...],"browsernode":"DIR","wardflow":"DIR"}
+//   (flags override). hermes/hermes-full/openclaw/ocenc all use the ocenc restore and the same DRILL_OCENC_PRIVATE_KEY; each folder is its
+//   own result entry: `hermes`, `hermes-full`, `openclaw`, `ocenc` (single string, as before) or `ocenc:<folder name>` (a list or repeated --ocenc).
 //   --timeout-ms (default 600000) is the limit for each kind; the child processes (git, age, tar) inside it share it.
 import fs from 'node:fs';
 import os from 'node:os';
@@ -43,9 +43,9 @@ export const KINDS = [
   { kind: 'wardflow-bundle', ext: '.bundle' },
 ];
 const CONFIG_KEY = { paperclip: 'paperclip', ocenc: 'ocenc', browsernode: 'browsernode', 'wardflow-bundle': 'wardflow' };
-const CONFIG_KEYS = ['paperclip', 'ocenc', 'hermes', 'openclaw', 'browsernode', 'wardflow'];
+const CONFIG_KEYS = ['paperclip', 'ocenc', 'hermes', 'hermes-full', 'openclaw', 'browsernode', 'wardflow'];
 
-// Reported name for an ocenc folder: ocenc:<folder basename> (a list), or the explicit key name (hermes, openclaw).
+// Reported name for an ocenc folder: ocenc:<folder basename> (a list), or the explicit key name (hermes, hermes-full, openclaw).
 const baseName = (dir) => String(dir).split(/[\\/]+/).filter(Boolean).pop() || 'folder'; // works for Windows and POSIX paths on any host
 export function expandTargets(locations = {}) {
   const targets = [];
@@ -53,7 +53,7 @@ export function expandTargets(locations = {}) {
   for (const { kind, ext } of KINDS) {
     if (kind !== 'ocenc') { targets.push({ name: kind, kind, ext, dir: locations[CONFIG_KEY[kind]] }); continue; }
     const list = asList(locations.ocenc), found = [];
-    for (const k of ['hermes', 'openclaw']) for (const dir of asList(locations[k])) found.push({ name: k, dir });
+    for (const k of ['hermes', 'hermes-full', 'openclaw']) for (const dir of asList(locations[k])) found.push({ name: k, dir });
     if (Array.isArray(locations.ocenc) ? list.length : false) {
       const seen = new Map();
       for (const dir of list) {
@@ -225,7 +225,7 @@ export function parseArgs(a) {
     else if (a[i] === '--config') config = val(++i, '--config');
     else if (a[i] === '--out') o.out = val(++i, '--out');
     else if (a[i] === '--ocenc') { const f = a[i]; flagOcenc.push(path.resolve(val(++i, f))); }
-    else if (['--paperclip', '--hermes', '--openclaw', '--browsernode', '--wardflow'].includes(a[i])) { const f = a[i]; o.locations[f.slice(2)] = path.resolve(val(++i, f)); }
+    else if (['--paperclip', '--hermes', '--hermes-full', '--openclaw', '--browsernode', '--wardflow'].includes(a[i])) { const f = a[i]; o.locations[f.slice(2)] = path.resolve(val(++i, f)); }
     else if (a[i] === '--timeout-ms') { const v = val(++i, '--timeout-ms'); if (!/^[1-9]\d*$/.test(v)) usage('--timeout-ms must be a positive integer'); o.timeoutMs = Number(v); }
     else if (a[i] === '--post') { o.post = val(++i, '--post'); if (!isPostUrl(o.post)) usage('--post needs an https URL'); }
     else usage(`unknown argument ${a[i]}`);
