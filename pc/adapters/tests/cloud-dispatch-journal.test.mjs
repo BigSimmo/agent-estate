@@ -1818,4 +1818,46 @@ const fs = require("node:fs");
   assert.equal(expiredMissing.code, 1);
   assert.ok(fVer.comments.some(c => c.body.includes(`Cloud run ${missingRun}`) && c.body.includes("timed out without a verified result")));
   assert.deepEqual(readdirSync(fVer.journal).filter(name => !name.startsWith(".")), []);
+
+  // 5) Recovered assignment run whose -Status returns failed/cancelled settles immediately as diagnostic and releases journal.
+  for (const termStatus of ["failed", "cancelled"]) {
+    const fTerm = await fixture(t);
+    const termRun = "run_" + (termStatus === "failed" ? "7" : "8").repeat(32);
+    let acceptT, releaseT;
+    const acceptedT = new Promise(resolve => { acceptT = resolve; });
+    const gateT = new Promise(resolve => { releaseT = resolve; });
+    writeFileSync(join(fTerm.cwd, runner), `#!${process.execPath}
+const fs = require("node:fs");
+(async () => {
+  const args = process.argv.slice(2);
+  const kind = args.includes("-Health") ? "health" : args.includes("-Status") ? "status" : "submit";
+  const plan = args[args.indexOf("-PlanId") + 1];
+  const rfileIdx = args.indexOf("-ReceiptFile");
+  const rfile = rfileIdx >= 0 ? args[rfileIdx + 1] : null;
+  if (kind === "submit" && rfile) {
+    fs.writeFileSync(rfile, JSON.stringify({ ok: false, status: "running", run_id: ${JSON.stringify(termRun)} }));
+  }
+  const res = await fetch(process.env.PAPERCLIP_API_URL + "/fixture/" + kind, {
+    method: "POST", body: JSON.stringify({ plan, statusRunId: args[args.indexOf("-Status") + 1] || null })
+  });
+  const reply = await res.json();
+  process.stdout.write(reply.output || JSON.stringify(reply));
+  process.exitCode = reply.exitCode || 0;
+})().catch(() => { process.exitCode = 1; });
+`, { mode: 0o700 });
+    fTerm.send = async () => { acceptT(); await gateT; return { ok: false, status: "running", run_id: termRun }; };
+    const crashedAssign = fTerm.start("issue_assigned");
+    await acceptedT;
+    await new Promise(resolve => setTimeout(resolve, 400));
+    crashedAssign.child.kill("SIGKILL");
+    releaseT();
+    await crashedAssign.result;
+    fTerm.status = () => ({ exitCode: 1, ok: false, status: termStatus, run_id: termRun });
+    const settledAssign = await fTerm.start("issue_assigned").result;
+    assert.equal(settledAssign.code, 1);
+    assert.equal(fTerm.writes.at(-1)?.body?.status, "blocked");
+    assert.match(String(fTerm.writes.at(-1)?.body?.comment || ""), new RegExp(`Cloud run ${termRun} returned a diagnostic receipt`));
+    assert.doesNotMatch(String(fTerm.writes.at(-1)?.body?.comment || ""), /\[hermes-cloud-dispatch\]/);
+    assert.deepEqual(readdirSync(fTerm.journal).filter(name => !name.startsWith(".")), []);
+  }
 });

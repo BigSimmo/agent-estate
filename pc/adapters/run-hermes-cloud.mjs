@@ -426,8 +426,10 @@ export async function reportCloudResult(brief, {
   const stale = edited || textUnknown || versionMoved;
   const transport = useApi ? "ssh-api-8642" : "inbox-fallback";
   const reply = (useApi ? String(receipt?.reply || "") : String(res?.stdout || "")).trim();
+  const safeReply = hasSensitiveContent(reply).blocked ? "[paperclip-wrapper] Run output redacted by the secret/PHI guard." : withoutCompletionProof(reply);
   const received = verifiedCloudResult(res, receipt, useApi);
   const correlated = useApi && matchesCloudDispatch(receipt, runId, originalPlan);
+  const terminalFailed = Boolean(useApi && runId && correlated && isTerminalFailureReceipt(receipt));
   const outcomeLine = useApi ? statedOutcome(reply) : undefined;
   // Proof closes a task only when the same reply plainly says Status: done.
   const evidence = received && correlated && !stale && brief.issue && outcomeLine === "done" &&
@@ -453,7 +455,7 @@ export async function reportCloudResult(brief, {
       ? ` (HTTP ${receipt.http})`
       : inboxStale ? ` (not sent: ${apiReason} and the ${inboxStale})`
       : res?.timedOut ? " (wait deadline reached)" : "";
-  const pending = useApi && runId && !(received && correlated);
+  const pending = useApi && runId && !((received || terminalFailed) && correlated);
   const stillRunning = pending && correlated && ["running", "queued", "pending", "accepted"].includes(receipt.status);
   // Park only this wake's own assignment, while the task is still the version this run was sent for: a newer one needs
   // the blocked reconciliation path, and a mention must not replace the assignment's monitor. Edited text alone keeps the
@@ -483,18 +485,24 @@ export async function reportCloudResult(brief, {
       (evidence ? reply :
         (stale ? "Collected from an earlier or unknown version of this assignment; not completion evidence for this wake.\n" : "") +
         withoutCompletionProof(reply))
+    : terminalFailed
+    ? `[hermes-cloud] ${reference} returned a diagnostic receipt (not task completion) via ${transport}${forPlan}` +
+      `${isMentionWakeReason(brief.wakeReason) || Boolean(pendingDispatch?.mentionWake) ? " [wake=mention]" : ""}:\n${assignmentLine}` +
+      `Cloud run ended with status ${String(receipt.status)}.` +
+      (safeReply ? `\n${safeReply}` : "")
     : `[hermes-cloud] ${reference} did not return a verified result via ${transport}${diagnostic}${diagnostic.endsWith(".") ? "" : "."} ` +
       "Check the existing run or inbox receipt before dispatching again.";
   // A missing dispatch script is retried on the next poll. It does not block the issue.
-  const scriptMissing = dispatchAvailable === false && !received && !useApi;
+  const scriptMissing = dispatchAvailable === false && !received && !terminalFailed && !useApi;
   // A finished run always settles the task. A comment alone left it in progress with nothing queued, and Paperclip's
   // recovery then gave up without an outcome (JOSA-1684). An acknowledgement-only task still gets just the comment:
   // reportRunResult decides that from the task as it is now, because it can be edited while the run works.
-  const settled = received && !pending;
+  const settled = (received || terminalFailed) && !pending;
   const disposition = scriptMissing ? undefined : settled
     ? (evidence ? "done" : stated ?? (brief.issue ? "blocked" : undefined))
     : (pending || res || inboxStale) ? "blocked" : undefined;
   const unblockAction = waiting ? "Obtain Josh's decision on " + runId + " and collect that same run without resending."
+    : terminalFailed ? `${reference} ended with status ${String(receipt.status)} and did not complete the assignment. Check what failed before resuming.`
     : settled && stale ? `${reference} answered ${textUnknown && !versionMoved ? "an unknown" : "an earlier"} version of this assignment. Its reply is posted. ` +
       "Compare it with the current assignment, then resume the task only if the current version still needs a run."
     : stated === "blocked" ? "Clear the blocker Hermes Cloud named in its last comment, then resume."
@@ -1381,6 +1389,7 @@ export async function runHermesCloud() {
           (!receipt.plan_id || receipt.plan_id === planId)
           ? knownRunId
           : null;
+      var fastTerminalRunId = isTerminalFailureReceipt(receipt) ? knownRunId : null;
     } finally {
       rmSync(taskDir, { recursive: true, force: true });
     }
@@ -1486,7 +1495,11 @@ export async function runHermesCloud() {
     process.exit(exitCode);
   }
 
-  const acceptedRunId = pendingDispatch ? pendingDispatch.runId : useApi ? recheckableCloudRunId(receipt) : null;
+  const acceptedRunId = pendingDispatch
+    ? pendingDispatch.runId
+    : useApi
+      ? (recheckableCloudRunId(receipt) ?? (typeof fastTerminalRunId !== "undefined" ? fastTerminalRunId : null))
+      : null;
   let relayed = 0;
   let relayRefusal = "";
   const notices = [];
@@ -1529,17 +1542,19 @@ export async function runHermesCloud() {
   });
   const provedReceipt = verifiedCloudResult(res, receipt, useApi) &&
     (!useApi || matchesCloudDispatch(receipt, acceptedRunId, planId));
+  const settledTerminalFailure = Boolean(useApi && acceptedRunId && isTerminalFailureReceipt(receipt) &&
+    matchesCloudDispatch(receipt, acceptedRunId, planId));
   const canRelease = Boolean(releaseReservation || (pendingDispatch?.fromJournal && journal));
   if (canRelease && reported) {
     let handedOff = false;
-    if (!provedReceipt && acceptedRunId && !reviewWake && matchesCloudDispatch(receipt, acceptedRunId, planId)) {
+    if (!provedReceipt && !settledTerminalFailure && acceptedRunId && !reviewWake && matchesCloudDispatch(receipt, acceptedRunId, planId)) {
       // Reporting may return success without writing if ownership changed.
       const history = await readCloudHistory(brief.issue.id);
       const observed = pendingCloudDispatchFromComments(history);
       handedOff = observed?.runId === acceptedRunId && observed.planId === planId &&
         observed.statusVersion === brief.issue.statusVersion;
     }
-    if (provedReceipt || handedOff) {
+    if (provedReceipt || handedOff || settledTerminalFailure) {
       let released = false;
       try {
         released = releaseReservation
