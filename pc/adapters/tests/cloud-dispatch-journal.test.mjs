@@ -1099,6 +1099,29 @@ test("tryRecoverStaleLock claims owner.json exclusively before deleting stalled 
       assert.equal(relOrphan(), true, label);
       assert.equal(existsSync(lockDir), false, label);
     }
+
+    // Empty-owner race: if acquirer pauses between openSync("wx") and writeFileSync, and a recoverer writes .reclaim
+    // after orphanGraceMs, acquirer's post-write .reclaim check aborts cleanly without entering fn() concurrently.
+    let raceIntercepted = false;
+    const staleOwnerRace = cloudDispatchJournal(issue, false, {
+      orphanGraceMs: 0,
+      timeoutMs: 500,
+      onAfterOwnerOpen: () => {
+        if (raceIntercepted) return;
+        raceIntercepted = true;
+        const pastTime = new Date(Date.now() - 10_000);
+        utimesSync(lockDir, pastTime, pastTime);
+        utimesSync(join(lockDir, "owner.json"), pastTime, pastTime);
+        const recoverer = cloudDispatchJournal(issue, false, { orphanGraceMs: 0, timeoutMs: 500 });
+        const relWin = recoverer.reserve("dispatch-cloud.mjs", "plan-empty-owner-recoverer");
+        assert.equal(typeof relWin, "function");
+        assert.equal(relWin(), true);
+      },
+    });
+    const relRace = staleOwnerRace.reserve("dispatch-cloud.mjs", "plan-empty-owner-resumed");
+    assert.equal(typeof relRace, "function");
+    assert.equal(relRace(), true);
+    assert.equal(existsSync(lockDir), false);
   } finally {
     if (prevHome === undefined) delete process.env.HOME; else process.env.HOME = prevHome;
     if (prevProfile === undefined) delete process.env.USERPROFILE; else process.env.USERPROFILE = prevProfile;

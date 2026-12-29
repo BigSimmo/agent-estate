@@ -188,7 +188,7 @@ function tryRecoverStaleLock(lockDir, nowMs, lockOpts = {}) {
   const afterOwner = readLockOwner(lockDir);
   const sameInode = beforeStat.ino === 0 || afterStat.ino === 0 || beforeStat.ino === afterStat.ino;
   const sameToken = (beforeOwner?.token ?? null) === (afterOwner?.token ?? null);
-  if (!sameInode || !sameToken || !isStaleLock(lockDir, beforeStat, afterOwner, Date.now(), lockOpts)) {
+  if (!sameInode || !sameToken || !isStaleLock(lockDir, beforeStat, afterOwner, Date.now(), lockOpts) || (readLockOwner(lockDir)?.token ?? null) !== (afterOwner?.token ?? null)) {
     const rec = readJsonFile(reclaimFile);
     if (rec?.token === reclaimToken) {
       try { unlinkSync(reclaimFile); } catch { /* ignore */ }
@@ -313,6 +313,9 @@ export function cloudDispatchJournal(issue, reviewWake, lockOpts = {}) {
             }
           }
           if (!lostLock) {
+            if (typeof lockOpts.onAfterOwnerOpen === "function") {
+              lockOpts.onAfterOwnerOpen({ lockDir, ownerFile, token });
+            }
             try {
               writeFileSync(ownerFd, JSON.stringify({
                 pid: process.pid,
@@ -325,7 +328,10 @@ export function cloudDispatchJournal(issue, reviewWake, lockOpts = {}) {
             } finally {
               try { closeSync(ownerFd); } catch { /* ignore */ }
             }
-            if (!sameCreatedLock() || readLockOwner(lockDir)?.token !== token) {
+            if (!sameCreatedLock() || existsSync(join(lockDir, ".reclaim")) || readLockOwner(lockDir)?.token !== token) {
+              if (sameCreatedLock() && readLockOwner(lockDir)?.token === token) {
+                try { unlinkSync(ownerFile); } catch { /* ignore */ }
+              }
               lostLock = true;
             } else {
               ownerWritten = true;
