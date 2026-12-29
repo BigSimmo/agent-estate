@@ -401,8 +401,9 @@ def hub_checks(registry):
         ],
         "connections": connections,
         "expiries": [
+            # Personal/billing renewals belong in Todoist + Google Calendar Subscriptions, never Paperclip (29 Dec 2026).
             {"id": f"{category}:{item['id']}", "expiresOn": item["expiresOn"]}
-            for category in ("credentials", "connections", "renewals")
+            for category in ("credentials", "connections")
             for item in registry[category] if item["expiresOn"] is not None
         ],
     }
