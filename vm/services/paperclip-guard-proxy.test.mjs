@@ -2860,3 +2860,129 @@ test('isAutomationAllowedRoute enforces explicit allow-list and rejects traversa
   assert.equal(isAutomationAllowedRoute('PATCH', '/api/issues/issue-1', { description: 'nope' }, false), false);
   assert.equal(isAutomationAllowedRoute('POST', '/api/issues/%2e%2e/admin/force-release', {}, false), false);
 });
+
+test('signed owner approval closes non-clinical owner-assigned tasks once, strips header, and never bypasses clinical/private marks', {
+  skip: vendorStaged ? false : 'vendor patient filter not staged',
+}, async (t) => {
+  const { generateKeyPairSync, sign } = await import('node:crypto');
+  const { createGuardProxyServer } = await import('./paperclip-guard-proxy.mjs');
+  const { publicKey, privateKey } = generateKeyPairSync('ed25519');
+  const publicKeyPem = publicKey.export({ type: 'spki', format: 'pem' });
+  const canonical = (v) => Array.isArray(v)
+    ? '[' + v.map(canonical).join(',') + ']'
+    : v && typeof v === 'object'
+      ? '{' + Object.keys(v).sort().map((k) => `${JSON.stringify(k)}:${canonical(v[k])}`).join(',') + '}'
+      : JSON.stringify(v);
+  const makeApproval = (overrides = {}, key = privateKey) => {
+    const now = Date.now();
+    const payload = {
+      v: 1,
+      id: overrides.id ?? 'appr-test-001',
+      kind: overrides.kind ?? 'typed',
+      said_at: overrides.said_at ?? new Date(now - 5_000).toISOString(),
+      issued_at: overrides.issued_at ?? new Date(now - 5_000).toISOString(),
+      expires_at: overrides.expires_at ?? new Date(now + 30 * 60_000).toISOString(),
+      scope: overrides.scope ?? { targets: ['JOSA-2135'], steps: ['done'] },
+    };
+    const sig = sign(null, Buffer.from(canonical(payload), 'utf8'), key).toString('base64');
+    return Buffer.from(JSON.stringify({ ...payload, sig }), 'utf8').toString('base64');
+  };
+
+  let currentIssue = {
+    id: 'issue-owner-1', identifier: 'JOSA-2135', companyId: 'company',
+    status: 'todo', assigneeUserId: 'josh', projectId: 'proj-ops', labels: [], kvLabels: {},
+  };
+  let currentProject = { id: 'proj-ops', name: 'Agent Ops' };
+  const forwardedHeaders = [];
+  const upstream = createServer(async (req, res) => {
+    const url = new URL(req.url, 'http://127.0.0.1');
+    if (req.method === 'PATCH') {
+      forwardedHeaders.push({ ...req.headers });
+      res.writeHead(200, { 'content-type': 'application/json' });
+      return res.end(JSON.stringify({ ...currentIssue, status: 'done' }));
+    }
+    res.writeHead(200, { 'content-type': 'application/json' });
+    if (url.pathname === '/api/agents/me') return res.end(JSON.stringify({ id: 'agent-1' }));
+    if (url.pathname === `/api/issues/${currentIssue.id}` || url.pathname === `/api/issues/${currentIssue.identifier}`) {
+      return res.end(JSON.stringify(currentIssue));
+    }
+    if (url.pathname === `/api/issues/${currentIssue.id}/activity`) return res.end(JSON.stringify([]));
+    if (url.pathname === `/api/issues/${currentIssue.id}/comments`) return res.end(JSON.stringify([]));
+    if (url.pathname === `/api/issues/${currentIssue.id}/children`) return res.end(JSON.stringify([]));
+    if (url.pathname === `/api/companies/${currentIssue.companyId}/issues`) return res.end(JSON.stringify([]));
+    if (url.pathname === `/api/projects/${currentProject.id}`) return res.end(JSON.stringify(currentProject));
+    return res.end(JSON.stringify({}));
+  });
+  await new Promise((resolve) => upstream.listen(0, '127.0.0.1', resolve));
+  const proxy = createGuardProxyServer({
+    upstreamPort: upstream.address().port,
+    automationKey: 'a'.repeat(32),
+    boardUserId: 'josh',
+    allowAgentTaskOps: false,
+    approvalPublicKeyPem: publicKeyPem,
+  });
+  const proxyNoKey = createGuardProxyServer({
+    upstreamPort: upstream.address().port,
+    automationKey: 'a'.repeat(32),
+    boardUserId: 'josh',
+    allowAgentTaskOps: false,
+    approvalPublicKeyPem: '',
+  });
+  await new Promise((resolve) => proxy.listen(0, '127.0.0.1', resolve));
+  await new Promise((resolve) => proxyNoKey.listen(0, '127.0.0.1', resolve));
+  t.after(() => { proxy.close(); proxyNoKey.close(); upstream.close(); });
+
+  const base = `http://127.0.0.1:${proxy.address().port}`;
+  const baseNoKey = `http://127.0.0.1:${proxyNoKey.address().port}`;
+  const proof = '[agent] [PROOF] command=gh repo view exit_code=0 verified_at=2026-12-28T16:10:50Z';
+  const sendClose = (approval, urlBase = base) => fetch(`${urlBase}/api/issues/${currentIssue.id}`, {
+    method: 'PATCH',
+    headers: {
+      'content-type': 'application/json',
+      authorization: 'Bearer agent-tok',
+      ...(approval ? { 'x-paperclip-owner-approval': approval } : {}),
+    },
+    body: JSON.stringify({ status: 'done', comment: proof }),
+  });
+
+  // No header on owner-assigned task -> refused 422.
+  assert.equal((await sendClose(null)).status, 422);
+
+  // Missing public key fails closed even with a valid signature.
+  assert.equal((await sendClose(makeApproval({ id: 'appr-no-key' }), baseNoKey)).status, 422);
+
+  // Bad signature, expired, wrong target, wrong step -> all refused 422.
+  const otherKey = generateKeyPairSync('ed25519').privateKey;
+  assert.equal((await sendClose(makeApproval({ id: 'appr-bad-sig' }, otherKey))).status, 422);
+  assert.equal((await sendClose(makeApproval({
+    id: 'appr-expired',
+    issued_at: new Date(Date.now() - 3600_000).toISOString(),
+    expires_at: new Date(Date.now() - 10_000).toISOString(),
+  }))).status, 422);
+  assert.equal((await sendClose(makeApproval({ id: 'appr-wrong-target', scope: { targets: ['JOSA-9999'], steps: ['done'] } }))).status, 422);
+  assert.equal((await sendClose(makeApproval({ id: 'appr-wrong-step', scope: { targets: ['JOSA-2135'], steps: ['reopen'] } }))).status, 422);
+
+  // Valid signed approval closes non-clinical owner-assigned task and strips header upstream.
+  const valid = makeApproval({ id: 'appr-valid-1' });
+  const okRes = await sendClose(valid);
+  assert.equal(okRes.status, 200);
+  assert.equal(forwardedHeaders.at(-1)['x-paperclip-owner-approval'], undefined);
+
+  // Replaying the same approval ID is refused 422.
+  assert.equal((await sendClose(valid)).status, 422);
+
+  // Clinical / private / marked tasks are STILL refused even with a valid fresh signed approval.
+  currentIssue = { ...currentIssue, labels: [{ name: 'clinical' }] };
+  assert.equal((await sendClose(makeApproval({ id: 'appr-clin-1' }))).status, 422);
+  currentIssue = { ...currentIssue, labels: [], projectId: 'proj-priv' };
+  currentProject = { id: 'proj-priv', name: 'My Private Tasks' };
+  assert.equal((await sendClose(makeApproval({ id: 'appr-priv-1' }))).status, 422);
+
+  // Normal agent-owned non-clinical task closes with ZERO header (no added friction).
+  currentIssue = {
+    id: 'issue-agent-1', identifier: 'JOSA-3000', companyId: 'company',
+    status: 'in_progress', assigneeAgentId: 'agent-1', projectId: 'proj-ops', labels: [], kvLabels: {},
+  };
+  currentProject = { id: 'proj-ops', name: 'Agent Ops' };
+  assert.equal((await sendClose(null)).status, 200);
+});

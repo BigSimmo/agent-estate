@@ -4,7 +4,7 @@
 
 import { readFileSync } from 'node:fs';
 import http from 'node:http';
-import { createHmac, timingSafeEqual } from 'node:crypto';
+import { createHmac, timingSafeEqual, verify as cryptoVerify } from 'node:crypto';
 import { pathToFileURL } from 'node:url';
 import {
   readEstop, estopFile, isWeakSecret, requireStrongSecret, textHasValidProof, findStoredAssigneeProof, commentsSinceCheckout, hasStalledClosure,
@@ -694,6 +694,7 @@ function forwardToUpstream(req, rawBody, res, opts, onWritten) {
   delete headers['x-paperclip-actor-role'];
   delete headers['x-paperclip-agent-id'];
   delete headers['x-github-webhook-verified'];
+  delete headers['x-paperclip-owner-approval'];
   delete headers['transfer-encoding'];
 
   if (rawBody.length > 0) {
@@ -809,7 +810,12 @@ export function createGuardProxyServer(userOptions = {}) {
     operatorAgentIds: parseOperatorAgentIds(
       userOptions.operatorAgentIds ?? process.env.PAPERCLIP_OPERATOR_AGENT_IDS ?? '',
     ),
+    // Optional Ed25519 public key (PEM) for single-use signed owner approvals (ai-rules/docs/approval-records.md)
+    // allowing non-clinical, non-private owner-assigned tasks to close without manual clicks.
+    approvalPublicKeyPem:
+      userOptions.approvalPublicKeyPem ?? process.env.PAPERCLIP_APPROVAL_PUBLIC_KEY_PEM ?? '',
   };
+  const usedOwnerApprovals = new Map(); // replayKey -> expiresAtMs
 
   if (!opts.boardUserId) {
     console.warn('[paperclip-guard-proxy] PAPERCLIP_BOARD_USER_ID is unset or empty. Retaining existing authenticated board role detection.');
@@ -1095,21 +1101,99 @@ export function createGuardProxyServer(userOptions = {}) {
     return key ? { authorization: `Bearer ${key}` } : reqHeaders;
   }
 
-  async function ownerCloseRefusal(issue, caller, reqHeaders) {
+  function canonicalJson(val) {
+    if (Array.isArray(val)) return '[' + val.map(canonicalJson).join(',') + ']';
+    if (val && typeof val === 'object') {
+      return '{' + Object.keys(val).sort().map((k) => `${JSON.stringify(k)}:${canonicalJson(val[k])}`).join(',') + '}';
+    }
+    return JSON.stringify(val);
+  }
+
+  // Verify an optional single-use Ed25519 approval record (header: x-paperclip-owner-approval, base64 JSON).
+  // ONLY called for non-clinical, non-private issues where ownerMarks(issue).length === 0.
+  function consumeSignedOwnerCloseApproval(reqHeaders, issue, closeStep) {
+    const pem = opts.approvalPublicKeyPem;
+    const rawHeader = reqHeaders?.['x-paperclip-owner-approval'];
+    if (!pem || typeof rawHeader !== 'string' || !rawHeader || rawHeader.length > 10_924) return false;
+    let rec;
+    try {
+      const buf = Buffer.from(rawHeader.trim(), 'base64');
+      if (buf.length === 0 || buf.length > 8192) return false;
+      rec = JSON.parse(buf.toString('utf8'));
+    } catch {
+      return false;
+    }
+    if (!isObject(rec) || Number(rec.v) !== 1 || (rec.kind !== 'typed' && rec.kind !== 'card')) return false;
+    if (typeof rec.id !== 'string' || rec.id.length < 6 || rec.id.length > 128) return false;
+    if (typeof rec.said_at !== 'string' || typeof rec.sig !== 'string' || !rec.sig) return false;
+    if (!isObject(rec.scope) || !Array.isArray(rec.scope.targets) || !Array.isArray(rec.scope.steps)) return false;
+
+    const now = Date.now();
+    const issuedMs = Date.parse(rec.issued_at);
+    const expiresMs = Date.parse(rec.expires_at);
+    const maxTtlMs = 24 * 3600 * 1000;
+    if (!Number.isFinite(issuedMs) || !Number.isFinite(expiresMs)) return false;
+    if (issuedMs > now + 60_000 || now > expiresMs || expiresMs - issuedMs > maxTtlMs || expiresMs <= issuedMs) return false;
+
+    const targets = rec.scope.targets.map((t) => String(t ?? '').trim());
+    if (!targets.includes(String(issue.id)) && !(issue.identifier && targets.includes(String(issue.identifier)))) return false;
+
+    const normStep = lower(closeStep || 'close');
+    const acceptedSteps = new Set([normStep, 'close']);
+    if (normStep === 'cancelled') acceptedSteps.add('cancel');
+    const steps = rec.scope.steps.map((s) => lower(String(s ?? '').trim()));
+    if (!steps.some((s) => acceptedSteps.has(s))) return false;
+
+    const payload = {
+      v: rec.v, id: rec.id, kind: rec.kind, said_at: rec.said_at,
+      issued_at: rec.issued_at, expires_at: rec.expires_at, scope: rec.scope,
+    };
+    let ok = false;
+    try {
+      ok = cryptoVerify(null, Buffer.from(canonicalJson(payload), 'utf8'), pem, Buffer.from(rec.sig, 'base64'));
+    } catch {
+      return false;
+    }
+    if (!ok) return false;
+
+    // Prune expired replay entries when the map grows large.
+    if (usedOwnerApprovals.size > 1000) {
+      for (const [k, exp] of usedOwnerApprovals) {
+        if (exp <= now) usedOwnerApprovals.delete(k);
+      }
+    }
+    const replayKey = `${rec.id}|${issue.id}|${normStep}`;
+    if (usedOwnerApprovals.has(replayKey)) return false;
+    usedOwnerApprovals.set(replayKey, expiresMs);
+    console.log(`[paperclip-guard-proxy] owner_close_approved via signed record ${rec.id} for ${issue.id} (${normStep})`);
+    return true;
+  }
+
+  async function ownerCloseRefusal(issue, caller, reqHeaders, closeStep = 'close') {
     if (!ownerRulesApply(caller)) return null;
     if (!issue?.id) return LOOKUP_REFUSAL;
+    // Resolve project metadata first so a clinical/private project mark can never be bypassed by a signed approval.
+    let fullIssue = issue;
+    if (issue.projectId && !issue.project?.name) {
+      const res = await upstreamRequest(opts.upstreamHost, opts.upstreamPort, 'GET',
+        `/api/projects/${encodeURIComponent(issue.projectId)}`, forwardAuthHeaders(lookupHeaders(caller, reqHeaders))).catch(() => null);
+      if (res?.statusCode !== 200 || !res.json?.name) return LOOKUP_REFUSAL;
+      fullIssue = { ...issue, project: res.json };
+    }
+    // Clinical, private, or explicitly owner-marked tasks are ALWAYS Josh-only — never overridable by signed approval.
+    if (ownerMarks(fullIssue).length > 0) return OWNER_CLOSES_REFUSAL;
     // His login also makes the connector's own tasks, so there only the marks and who holds it now decide. A run session is an agent.
     const marksOnly = caller.connector && !caller.runSession && caller.role !== 'agent';
     const his = marksOnly ? (it) => ownerMarks(it).length > 0 || Boolean(it.assigneeUserId && !it.assigneeAgentId) : ownerClosesOnly;
-    if (his(issue)) return OWNER_CLOSES_REFUSAL;
-    const activity = await readIssueActivity(issue.id, lookupHeaders(caller, reqHeaders));
-    if (!activity) return LOOKUP_REFUSAL;
-    if (takenFromOwner(issue, activity)) return OWNER_CLOSES_REFUSAL;
-    if (!issue.projectId || issue.project?.name) return null;
-    const res = await upstreamRequest(opts.upstreamHost, opts.upstreamPort, 'GET',
-      `/api/projects/${encodeURIComponent(issue.projectId)}`, forwardAuthHeaders(lookupHeaders(caller, reqHeaders))).catch(() => null);
-    if (res?.statusCode !== 200 || !res.json?.name) return LOOKUP_REFUSAL;
-    return his({ ...issue, project: res.json }) ? OWNER_CLOSES_REFUSAL : null;
+    let needsOwner = his(fullIssue);
+    if (!needsOwner) {
+      const activity = await readIssueActivity(fullIssue.id, lookupHeaders(caller, reqHeaders));
+      if (!activity) return LOOKUP_REFUSAL;
+      needsOwner = takenFromOwner(fullIssue, activity);
+    }
+    if (!needsOwner) return null;
+    if (consumeSignedOwnerCloseApproval(reqHeaders, fullIssue, closeStep)) return null;
+    return OWNER_CLOSES_REFUSAL;
   }
 
   // Finds the task behind a run session's finish call. A bot's call names only its assignment, which its own connection
@@ -1149,7 +1233,8 @@ export function createGuardProxyServer(userOptions = {}) {
     if (!closes && !issueAfterChange(null, tail, body)) return null;
     const ctx = known ?? await fetchIssueContext(opts.upstreamHost, opts.upstreamPort, decodeURIComponent(match[1]), lookupHeaders(caller, reqHeaders));
     if (closes) {
-      const refusal = await ownerCloseRefusal(ctx.issue, caller, reqHeaders);
+      const closeStep = tail === '/cancel' ? 'cancelled' : done ? 'done' : lower(body.status || request || 'close');
+      const refusal = await ownerCloseRefusal(ctx.issue, caller, reqHeaders, closeStep);
       if (refusal) return refusal;
       if (done && caller.connector) {
         await loadOpenChildren(opts.upstreamHost, opts.upstreamPort, ctx, lookupHeaders(caller, reqHeaders));
@@ -1739,6 +1824,7 @@ export function createGuardProxyServer(userOptions = {}) {
       delete headers['x-paperclip-actor-role'];
       delete headers['x-paperclip-agent-id'];
       delete headers['x-github-webhook-verified'];
+      delete headers['x-paperclip-owner-approval'];
       headers['x-forwarded-host'] = req.headers.host || `${opts.host}:${opts.port}`;
       headers['x-forwarded-proto'] = req.headers['x-forwarded-proto'] || 'http';
       const upReq = http.request({
