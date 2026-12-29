@@ -119,43 +119,53 @@ export function loadRenewals(repoRoot = DEFAULT_REPO_ROOT, extraDatesPath = null
 
 const norm = (s) => String(s || '').toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
 
-// Key tokens from a renewal name (drop filler words) for conservative substring duplicate detection.
+const MARKER_RE = /\[renewal:([a-z0-9._-]+)\]/gi;
+const extractMarkers = (text) => [...String(text || '').toLowerCase().matchAll(MARKER_RE)].map((m) => m[1]);
+
+// Key tokens from a renewal name (drop filler and generic TLD words) for conservative word-level duplicate detection.
 function matchTokens(item) {
-  const stop = new Set(['plan', 'renewal', 'individual', 'apple', 'usage', 'billing', 'org', 'and', 'the', 'for', 'check', 'confirm', 'review', 'via', 'annual']);
+  const stop = new Set([
+    'plan', 'plans', 'renewal', 'renewals', 'individual', 'apple', 'billing', 'org',
+    'and', 'the', 'for', 'check', 'confirm', 'review', 'via', 'annual', 'add', 'ons',
+    'off', 'access', 'ends', 'requirement', 'research', 'medical', 'com', 'net', 'edu', 'gov',
+  ]);
   const nameParts = [...new Set(norm(item.name).split(' ').filter((w) => w.length >= 3 && !stop.has(w)))];
   if (nameParts.length > 0) return nameParts;
   return [...new Set(norm(item.id).split(' ').filter((w) => w.length >= 3 && !stop.has(w)))];
 }
 
 export function todoistHasMatch(item, openTasks) {
-  const marker = `[renewal:${item.id}]`.toLowerCase();
+  const wantId = String(item.id || '').toLowerCase();
   const toks = matchTokens(item);
   // Special case: keep Claude Duet Pro and Claude Ultra distinct even though both contain "claude".
   const isClaudePro = item.id === 'claude-pro-apple-plan';
   const isClaudeUltra = item.id === 'claude-ultra-apple-plan';
   for (const t of openTasks) {
-    const desc = String(t.description || '').toLowerCase();
-    const content = String(t.content || '').toLowerCase();
-    if (desc.includes(marker) || content.includes(marker)) return true;
-    const text = norm(`${t.content || ''} ${t.description || ''}`);
+    const raw = `${t.content || ''} ${t.description || ''}`;
+    const markers = extractMarkers(raw);
+    if (markers.includes(wantId)) return true;
+    // Never let a task explicitly tagged for a different renewal suppress this one.
+    if (markers.length > 0) continue;
+    const text = norm(raw);
+    const words = new Set(text.split(' ').filter(Boolean));
     if (isClaudePro) {
-      if (text.includes('claude') && (text.includes('duet pro') || text.includes('claude pro'))) return true;
+      if (words.has('claude') && (text.includes('duet pro') || text.includes('claude pro'))) return true;
       continue;
     }
     if (isClaudeUltra) {
-      if (text.includes('claude') && text.includes('ultra')) return true;
+      if (words.has('claude') && words.has('ultra')) return true;
       continue;
     }
-    // Require exact match on 2 distinctive tokens (or 1 if the item only has 1 distinctive token like "nous" or "telegram").
-    const hits = toks.filter((w) => text.includes(w));
-    const needed = toks.length >= 2 ? 2 : 1;
+    // Require exact word match on 2 distinctive tokens (or all if fewer than 2), avoiding TLD collisions.
+    const hits = toks.filter((w) => words.has(w));
+    const needed = Math.min(2, toks.length);
     if (toks.length > 0 && hits.length >= needed) return true;
   }
   return false;
 }
 
 export function calendarHasMatch(item, events) {
-  const marker = `[renewal:${item.id}]`.toLowerCase();
+  const wantId = String(item.id || '').toLowerCase();
   const wantTitle = norm(`Renews: ${item.name}`);
   const toks = matchTokens(item);
   const isClaudePro = item.id === 'claude-pro-apple-plan';
@@ -163,19 +173,23 @@ export function calendarHasMatch(item, events) {
   for (const e of events) {
     const start = e.start?.date || (typeof e.start?.dateTime === 'string' ? e.start.dateTime.slice(0, 10) : '');
     if (!start || Math.abs(daysUntil(start, item.expiresOn)) > 1) continue;
-    const desc = String(e.description || '').toLowerCase();
+    const raw = `${e.summary || ''} ${e.description || ''}`;
+    const markers = extractMarkers(raw);
+    if (markers.includes(wantId)) return true;
+    if (markers.length > 0) continue;
     const summary = norm(e.summary || '');
-    if (desc.includes(marker) || summary === wantTitle) return true;
+    if (summary === wantTitle) return true;
+    const words = new Set(summary.split(' ').filter(Boolean));
     if (isClaudePro) {
-      if (summary.includes('claude') && (summary.includes('pro') || summary.includes('duet'))) return true;
+      if (words.has('claude') && (words.has('pro') || words.has('duet'))) return true;
       continue;
     }
     if (isClaudeUltra) {
-      if (summary.includes('claude') && summary.includes('ultra')) return true;
+      if (words.has('claude') && words.has('ultra')) return true;
       continue;
     }
-    const hits = toks.filter((w) => summary.includes(w));
-    const needed = toks.length >= 2 ? 2 : 1;
+    const hits = toks.filter((w) => words.has(w));
+    const needed = Math.min(2, toks.length);
     if (toks.length > 0 && hits.length >= needed) return true;
   }
   return false;
@@ -320,27 +334,39 @@ export function runSync(opts, {
   const todoistSynced = new Set(Array.isArray(state.todoistSynced) ? state.todoistSynced : []);
   const calendarSynced = new Set(Array.isArray(state.calendarSynced) ? state.calendarSynced : []);
 
-  for (const t of plan.todoistCreates) {
-    composioExec('TODOIST_CREATE_TASK', t.payload);
-    todoistSynced.add(t.key);
-    result.todoistCreated += 1;
-  }
-  for (const c of plan.calendarCreates) {
-    gcalCreate(c.event);
-    calendarSynced.add(c.key);
-    result.calendarCreated += 1;
-  }
-
-  mkdirSync(path.dirname(opts.statePath), { recursive: true });
-  const nextState = {
-    lastRun: new Date().toISOString(),
-    asOf: opts.asOf,
-    todoistSynced: [...todoistSynced].slice(-2000),
-    calendarSynced: [...calendarSynced].slice(-2000),
+  const persistState = () => {
+    mkdirSync(path.dirname(opts.statePath), { recursive: true });
+    const nextState = {
+      lastRun: new Date().toISOString(),
+      asOf: opts.asOf,
+      todoistSynced: [...todoistSynced].slice(-2000),
+      calendarSynced: [...calendarSynced].slice(-2000),
+    };
+    const tmp = `${opts.statePath}.tmp`;
+    writeFileSync(tmp, JSON.stringify(nextState, null, 2) + '\n', 'utf8');
+    renameSync(tmp, opts.statePath);
   };
-  const tmp = `${opts.statePath}.tmp`;
-  writeFileSync(tmp, JSON.stringify(nextState, null, 2) + '\n', 'utf8');
-  renameSync(tmp, opts.statePath);
+
+  let completed = false;
+  try {
+    for (const t of plan.todoistCreates) {
+      if (isEstopActive(env)) throw new Error('ESTOP active or unreadable; aborting remaining live writes');
+      composioExec('TODOIST_CREATE_TASK', t.payload);
+      todoistSynced.add(t.key);
+      result.todoistCreated += 1;
+    }
+    for (const c of plan.calendarCreates) {
+      if (isEstopActive(env)) throw new Error('ESTOP active or unreadable; aborting remaining live writes');
+      gcalCreate(c.event);
+      calendarSynced.add(c.key);
+      result.calendarCreated += 1;
+    }
+    completed = true;
+  } finally {
+    if (completed || result.todoistCreated > 0 || result.calendarCreated > 0) {
+      persistState();
+    }
+  }
   return result;
 }
 
