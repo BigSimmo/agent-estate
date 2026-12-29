@@ -272,6 +272,66 @@ class FetchCloudSecretsTests(unittest.TestCase):
         res = self.run_fetch(OP_EXIT="0", OP_STDOUT="")
         self.assertNotEqual(res.returncode, 0)
         self.assertIn("empty secret", res.stderr)
+        self.assertFalse((self.dest / "alpha.key").exists())
+        self.assertFalse((self.dest / ".alpha.key.ref.sha256").exists())
+
+    def test_definitive_failures_invalidate_cache_blocking_subsequent_transient_reuse(self):
+        self.map_file.write_text(
+            "alpha.key op://vault/item/alpha\n"
+            "beta.key op://vault/item/beta\n"
+        )
+        # 1. Auth/revoked failure invalidates all mapped caches so a subsequent transient 429/network/timeout fails closed.
+        for label, rc, stderr in [
+            ("401 unauthorized", "1", "HTTP 401 unauthorized token-marker-secret"),
+            ("revoked token", "1", "service account token revoked"),
+            ("invalid token", "1", "invalid token"),
+        ]:
+            with self.subTest(auth_case=label):
+                self.alerts.clear()
+                ok = self.run_fetch(OP_STDOUT="live-secret")
+                self.assertEqual(ok.returncode, 0, ok.stderr)
+                # Sanity check: transient error works before definitive failure.
+                transient_before = self.run_fetch(OP_EXIT="1", OP_STDERR="HTTP 429 Too Many Requests: rate limit")
+                self.assertEqual(transient_before.returncode, 0, transient_before.stderr)
+
+                self.alerts.clear()
+                definitive = self.run_fetch(OP_EXIT=rc, OP_STDERR=stderr)
+                self.assertNotEqual(definitive.returncode, 0)
+                self.assertNotIn("token-marker-secret", definitive.stdout + definitive.stderr)
+                for secret_name in ("alpha.key", "beta.key"):
+                    self.assertFalse((self.dest / secret_name).exists(), f"{secret_name} should be invalidated")
+                    self.assertFalse((self.dest / f".{secret_name}.ref.sha256").exists(), f".{secret_name}.ref.sha256 should be invalidated")
+
+                # Consecutive transient errors MUST fail closed instead of resurrecting the revoked secret.
+                for t_label, t_rc, t_err in [
+                    ("429", "1", "HTTP 429 Too Many Requests: rate limit"),
+                    ("network", "1", "dial tcp: connection reset by peer"),
+                    ("timeout", "124", ""),
+                ]:
+                    res = self.run_fetch(OP_EXIT=t_rc, OP_STDERR=t_err)
+                    self.assertNotEqual(res.returncode, 0, f"{label} -> {t_label} resurrected cache")
+                self.assertEqual(len(self.alerts), 0)
+
+        # 2. Item-level definitive errors (404/not-found/403/invalid-ref/empty) invalidate that item's cache + fingerprint.
+        self.map_file.write_text("alpha.key op://vault/item/alpha\n")
+        for label, rc, stdout, stderr in [
+            ("404 not found", "1", "", "404 could not find item"),
+            ("missing item", "1", "", "isn't an item in vault"),
+            ("403 forbidden", "1", "", "HTTP 403 forbidden permission denied"),
+            ("invalid ref", "1", "", "invalid reference format"),
+            ("empty secret", "0", "", ""),
+        ]:
+            with self.subTest(item_case=label):
+                self.alerts.clear()
+                ok = self.run_fetch(OP_STDOUT="live-secret")
+                self.assertEqual(ok.returncode, 0, ok.stderr)
+                definitive = self.run_fetch(OP_EXIT=rc, OP_STDOUT=stdout, OP_STDERR=stderr)
+                self.assertNotEqual(definitive.returncode, 0)
+                self.assertFalse((self.dest / "alpha.key").exists())
+                self.assertFalse((self.dest / ".alpha.key.ref.sha256").exists())
+                after = self.run_fetch(OP_EXIT="1", OP_STDERR="HTTP 429 Too Many Requests: rate limit")
+                self.assertNotEqual(after.returncode, 0)
+                self.assertEqual(len(self.alerts), 0)
 
 
 if __name__ == "__main__":

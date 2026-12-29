@@ -812,3 +812,102 @@ test("same-millisecond lock contention and identical reservedAt cannot hijack re
     if (prevProfile === undefined) delete process.env.USERPROFILE; else process.env.USERPROFILE = prevProfile;
   }
 });
+
+test("owner-aware crash recovery reclaims orphaned locks after SIGKILL without breaking live mutual exclusion or ownership checks", async t => {
+  const { createHash } = await import("node:crypto");
+  const { mkdirSync, utimesSync, writeFileSync } = await import("node:fs");
+  const { hostname } = await import("node:os");
+  const home = mkdtempSync(join(tmpdir(), "cloud-journal-crash-"));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const { cloudDispatchJournal } = await import("../cloud-dispatch-journal.mjs");
+  const prevHome = process.env.HOME;
+  const prevProfile = process.env.USERPROFILE;
+  process.env.HOME = home;
+  process.env.USERPROFILE = home;
+  try {
+    const issue = { id: "issue-crash-1", companyId: "company-crash-1", statusVersion: 1 };
+    const key = createHash("sha256").update(JSON.stringify([issue.companyId, issue.id, "execution"])).digest("hex");
+    const journalDir = join(home, ".paperclip", "cloud-dispatch-journal");
+    const lockDir = join(journalDir, `${key}.json.lock`);
+    const j = cloudDispatchJournal(issue, false);
+
+    const spawnLocker = (writeOwner) => new Promise((resolve, reject) => {
+      const script = `
+        import { mkdirSync, writeFileSync } from "node:fs";
+        import { hostname } from "node:os";
+        import { join } from "node:path";
+        const lockDir = ${JSON.stringify(lockDir)};
+        mkdirSync(lockDir, { recursive: true, mode: 0o700 });
+        if (${JSON.stringify(writeOwner)}) {
+          writeFileSync(join(lockDir, "owner.json"), JSON.stringify({
+            pid: process.pid,
+            hostname: hostname(),
+            token: "child-tok-" + process.pid,
+            acquiredAt: new Date().toISOString(),
+          }) + "\\n", { mode: 0o600 });
+        }
+        process.stdout.write("LOCKED\\n");
+        setInterval(() => {}, 1000);
+      `;
+      const child = spawn(process.execPath, ["--input-type=module", "-e", script], {
+        env: { ...process.env, HOME: home, USERPROFILE: home },
+      });
+      let buf = "";
+      child.stdout.on("data", chunk => {
+        buf += chunk;
+        if (buf.includes("LOCKED")) resolve(child);
+      });
+      child.on("error", reject);
+    });
+
+    // Part A: live process holds lockDir with owner.json -> reserve MUST NOT steal live lock.
+    const liveHolder = await spawnLocker(true);
+    try {
+      const shortJournal = cloudDispatchJournal(issue, false, { timeoutMs: 250 });
+      assert.equal(shortJournal.reserve("dispatch-cloud.mjs", "plan-blocked-by-live"), null);
+      assert.equal(j.occupied(), false);
+    } finally {
+      liveHolder.kill("SIGKILL");
+      await new Promise(resolve => liveHolder.once("close", resolve));
+    }
+
+    // Part B: killed process left orphaned lockDir + owner.json (no .json record yet) -> reserve recovers immediately.
+    assert.equal(j.occupied(), false);
+    const relAfterKill = j.reserve("dispatch-cloud.mjs", "plan-after-kill");
+    assert.equal(typeof relAfterKill, "function");
+    assert.equal(j.occupied(), true);
+    const runId = "run_cccccccccccccccccccccccccccccccc";
+    assert.equal(j.recordAccepted(runId, "plan-after-kill", relAfterKill.planHash, relAfterKill.reservedAt, relAfterKill.reservationId), true);
+    assert.equal(j.recordAccepted("run_dddddddddddddddddddddddddddddddd", "plan-wrong", "wrong-hash", relAfterKill.reservedAt, "wrong-id"), false);
+    assert.equal(j.releaseAccepted(runId), true);
+    assert.equal(j.occupied(), false);
+
+    // Part C: process killed right after mkdirSync(lockDir) BEFORE owner.json is written -> recovered after orphan grace window.
+    const bareHolder = await spawnLocker(false);
+    bareHolder.kill("SIGKILL");
+    await new Promise(resolve => bareHolder.once("close", resolve));
+    assert.equal(j.occupied(), false);
+    const relAfterBare = j.reserve("dispatch-cloud.mjs", "plan-after-bare");
+    assert.equal(typeof relAfterBare, "function");
+    assert.equal(relAfterBare(), true);
+    assert.equal(j.occupied(), false);
+
+    // Part D: foreign-hostname lock older than staleLockMs is also recovered cleanly.
+    mkdirSync(lockDir, { recursive: true, mode: 0o700 });
+    writeFileSync(join(lockDir, "owner.json"), JSON.stringify({
+      pid: process.pid,
+      hostname: `${hostname()}-other-host`,
+      token: "foreign-tok",
+      acquiredAt: new Date(Date.now() - 120_000).toISOString(),
+    }) + "\n", { mode: 0o600 });
+    const oldTime = new Date(Date.now() - 120_000);
+    utimesSync(lockDir, oldTime, oldTime);
+    const relAfterForeign = j.reserve("dispatch-cloud.mjs", "plan-after-foreign");
+    assert.equal(typeof relAfterForeign, "function");
+    assert.equal(relAfterForeign(), true);
+    assert.equal(j.occupied(), false);
+  } finally {
+    if (prevHome === undefined) delete process.env.HOME; else process.env.HOME = prevHome;
+    if (prevProfile === undefined) delete process.env.USERPROFILE; else process.env.USERPROFILE = prevProfile;
+  }
+});

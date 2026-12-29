@@ -9,9 +9,24 @@ set -euo pipefail
 DRY=0; [ "${1:-}" = "--dry-run" ] && DRY=1
 run() { if [ "$DRY" = 1 ]; then echo "+ $*"; else "$@"; fi; }
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
-W=/opt/paperclip/worker
-SVC=/opt/paperclip/services
-CONTROL_DIR=/var/lib/paperclip-control
+W="${WORKER_INSTALL_DIR:-/opt/paperclip/worker}"
+SVC="${SERVICES_INSTALL_DIR:-/opt/paperclip/services}"
+CONTROL_DIR="${CONTROL_INSTALL_DIR:-/var/lib/paperclip-control}"
+STATE_DIR="${WORKER_STATE_DIR:-/var/lib/paperclip-worker}"
+LOG_DIR="${WORKER_LOG_DIR:-/var/log/paperclip-worker}"
+SYSTEMD_DIR="${SYSTEMD_INSTALL_DIR:-/etc/systemd/system}"
+ETC_DIR="${ETC_PAPERCLIP_DIR:-/etc/paperclip}"
+
+install_protected_file() {
+  local src="$1" dst="$2" label="$3"
+  if [ -L "$dst" ]; then
+    echo "WARNING: $dst is a symlink; left untouched ($label requires Josh's exact words to change)." >&2
+  elif [ ! -e "$dst" ]; then
+    run install -m 0644 "$src" "$dst"
+  elif [ "$(sha256sum "$src" | cut -d' ' -f1)" != "$(sha256sum "$dst" | cut -d' ' -f1)" ]; then
+    echo "WARNING: $dst differs from $src; left untouched ($label requires Josh's exact words to change)." >&2
+  fi
+}
 
 # Verify Python cryptography (needed by watchdog_gw.py for OpenClaw device signing).
 if [ "$DRY" = 1 ]; then
@@ -24,10 +39,10 @@ else
   }
 fi
 
-run install -d -m 0755 "$W" "$W/adapters" /var/lib/paperclip-worker/runs /var/log/paperclip-worker
+run install -d -m 0755 "$W" "$W/adapters" "$STATE_DIR/runs" "$LOG_DIR"
 [ -d "$CONTROL_DIR" ] || run install -d -m 0755 "$CONTROL_DIR"
-id paperclip-worker >/dev/null 2>&1 || run useradd --system --home /var/lib/paperclip-worker --shell /usr/sbin/nologin paperclip-worker
-run chown -R paperclip-worker:paperclip-worker /var/lib/paperclip-worker /var/log/paperclip-worker
+id paperclip-worker >/dev/null 2>&1 || run useradd --system --home "$STATE_DIR" --shell /usr/sbin/nologin paperclip-worker
+run chown -R paperclip-worker:paperclip-worker "$STATE_DIR" "$LOG_DIR"
 
 run install -m 0644 "$ROOT/vm/worker/paperclip-cloud-worker.mjs" "$ROOT/vm/worker/hub-checkin.mjs" "$W/"
 run install -m 0755 "$ROOT/vm/worker/fetch-cloud-secrets.sh" "$ROOT/vm/worker/start-gate.sh" "$W/"
@@ -41,16 +56,13 @@ done
 run install -m 0644 "$ROOT/vm/services/paperclip-completion-evidence.mjs" "$W/adapters/"
 # The worker imports ../services/*, which resolves to /opt/paperclip/services (including paperclip-phi.mjs -> filter-switches.mjs -> ./vendor/patient-filter.mjs).
 run install -d -m 0755 "$SVC" "$SVC/vendor"
-run install -m 0644 "$ROOT/vm/services/paperclip-lease-sidecar.mjs" "$ROOT/vm/services/paperclip-ops-common.mjs" "$ROOT/vm/services/paperclip-phi.mjs" "$ROOT/vm/services/filter-switches.mjs" "$SVC/"
-# Patient-filter files are installed only when absent; existing live copies are hash-checked and never overwritten silently.
+run install -m 0644 "$ROOT/vm/services/paperclip-lease-sidecar.mjs" "$ROOT/vm/services/paperclip-ops-common.mjs" "$SVC/"
+# PHI safeguards and patient-filter files are installed only when absent; existing live copies are hash-checked and never overwritten silently.
+for pf in paperclip-phi.mjs filter-switches.mjs; do
+  install_protected_file "$ROOT/vm/services/$pf" "$SVC/$pf" "PHI safeguard"
+done
 for vf in patient-filter.mjs sensitive-patterns.json; do
-  src="$ROOT/pc/worker/vendor/$vf"
-  dst="$SVC/vendor/$vf"
-  if [ ! -e "$dst" ]; then
-    run install -m 0644 "$src" "$dst"
-  elif [ "$(sha256sum "$src" | cut -d' ' -f1)" != "$(sha256sum "$dst" | cut -d' ' -f1)" ]; then
-    echo "WARNING: $dst differs from $src; left untouched (patient filter requires Josh's exact words to change)." >&2
-  fi
+  install_protected_file "$ROOT/pc/worker/vendor/$vf" "$SVC/vendor/$vf" "patient filter"
 done
 # cloud-intake.mjs lives in ai-rules (not this repo); copy it when AI_RULES_DIR is supplied, otherwise warn if absent.
 if [ -n "${AI_RULES_DIR:-}" ] && [ -r "$AI_RULES_DIR/cloud-intake.mjs" ]; then
@@ -62,7 +74,9 @@ if [ -d "$CONTROL_DIR" ] && [ "$DRY" != 1 ]; then
   su -s /bin/sh paperclip-worker -c "test -r '$CONTROL_DIR'" >/dev/null 2>&1 ||
     echo "WARNING: paperclip-worker cannot read $CONTROL_DIR (ESTOP checks fail closed)." >&2
 fi
-run install -m 0644 "$ROOT/vm/worker/systemd/paperclip-cloud-worker.service" /etc/systemd/system/
-[ -e /etc/paperclip/cloud-worker.env ] || run install -m 0640 -o root -g paperclip-worker "$ROOT/vm/worker/systemd/cloud-worker.env.example" /etc/paperclip/cloud-worker.env
+[ -d "$SYSTEMD_DIR" ] || run install -d -m 0755 "$SYSTEMD_DIR"
+[ -d "$ETC_DIR" ] || run install -d -m 0750 "$ETC_DIR"
+run install -m 0644 "$ROOT/vm/worker/systemd/paperclip-cloud-worker.service" "$SYSTEMD_DIR/"
+[ -e "$ETC_DIR/cloud-worker.env" ] || run install -m 0640 -o root -g paperclip-worker "$ROOT/vm/worker/systemd/cloud-worker.env.example" "$ETC_DIR/cloud-worker.env"
 run systemctl daemon-reload
 echo "Installed. Not started: place the secrets map, then follow the runbook (Verify, then Cut over)."

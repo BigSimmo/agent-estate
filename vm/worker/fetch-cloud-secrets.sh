@@ -51,20 +51,55 @@ ref_fingerprint() {
   printf '%s' "$digest"
 }
 
+# Auth/token-level failures mean the 1Password service account or vault access itself was rejected/revoked.
+is_auth_op_error() {
+  local errf="$1" lower
+  lower="$(tr '[:upper:]' '[:lower:]' < "$errf" 2>/dev/null || true)"
+  case "$lower" in
+    *unauthorized*|*"not signed in"*|*"invalid token"*|*"service account token"*|*authentication*|*revoked*|*"401"*)
+      return 0
+      ;;
+  esac
+  return 1
+}
+
+# Definitive failures (auth, permission, revoked, not-found, invalid/malformed reference) MUST NOT reuse cache
+# and MUST invalidate cached secrets/fingerprints so a subsequent transient error cannot resurrect them.
+is_definitive_op_error() {
+  local errf="$1" lower
+  if is_auth_op_error "$errf"; then
+    return 0
+  fi
+  lower="$(tr '[:upper:]' '[:lower:]' < "$errf" 2>/dev/null || true)"
+  case "$lower" in
+    *forbidden*|*"permission denied"*|*"403"*|*"not found"*|*"doesn't exist"*|*"does not exist"*|*"isn't an item"*|*"is not an item"*|*"no item"*|*"could not find"*|*"no such item"*|*"invalid reference"*|*"malformed"*|*"404"*)
+      return 0
+      ;;
+  esac
+  return 1
+}
+
+invalidate_all_mapped_caches() {
+  local m_name _rest
+  while read -r m_name _rest || [ -n "${m_name:-}" ]; do
+    m_name="${m_name%$'\r'}"
+    case "${m_name:-}" in ''|'#'*|*/*|*..*) continue ;; esac
+    rm -f "$DEST/$m_name" "$DEST/.$m_name.ref.sha256"
+  done < "$MAP"
+}
+
 # Returns a transient error class only when stderr/rc explicitly indicate a temporary rate-limit or network outage.
 # Auth, credential, permission, invalid-reference, not-found, and unknown errors ALWAYS fail closed (return 1).
 classify_transient_op_error() {
   local rc="$1" errf="$2" lower
-  lower="$(tr '[:upper:]' '[:lower:]' < "$errf" 2>/dev/null || true)"
-  case "$lower" in
-    *unauthorized*|*forbidden*|*"not signed in"*|*"invalid token"*|*"service account token"*|*authentication*|*"permission denied"*|*revoked*|*"401"*|*"403"*|*"not found"*|*"doesn't exist"*|*"does not exist"*|*"isn't an item"*|*"is not an item"*|*"no item"*|*"could not find"*|*"no such item"*|*"invalid reference"*|*"malformed"*|*"404"*)
-      return 1
-      ;;
-  esac
+  if is_definitive_op_error "$errf"; then
+    return 1
+  fi
   if [ "$rc" -eq 124 ]; then
     printf 'timeout'
     return 0
   fi
+  lower="$(tr '[:upper:]' '[:lower:]' < "$errf" 2>/dev/null || true)"
   case "$lower" in
     *"rate limit"*|*"rate-limit"*|*ratelimit*|*"too many requests"*|*"429"*|*"daily limit"*|*"quota exceeded"*|*"temporary failure"*|*"temporarily unavailable"*|*"connection reset"*|*"connection refused"*|*"connection timed out"*|*"timed out"*|*"network is unreachable"*|*"no such host"*|*"dial tcp"*|*"i/o timeout"*|*"502"*|*"503"*|*"504"*|*"bad gateway"*|*"service unavailable"*|*"gateway timeout"*)
       printf 'transient_rate_limit_or_network'
@@ -138,10 +173,18 @@ while read -r name ref _ || [ -n "${name:-}" ]; do
     echo "fetch-cloud-secrets: could not read $name ($cls; cached secret missing, invalid, expired, or reference changed)" >&2
     exit 1
   fi
-  rm -f "$errf"
   if [ "$op_rc" -eq 0 ]; then
-    echo "fetch-cloud-secrets: could not read $name (empty secret)" >&2
+    rm -f "$DEST/$name" "$meta" "$errf"
+    echo "fetch-cloud-secrets: could not read $name (empty secret; invalidated cached secret)" >&2
+  elif is_definitive_op_error "$errf"; then
+    rm -f "$DEST/$name" "$meta"
+    if is_auth_op_error "$errf"; then
+      invalidate_all_mapped_caches
+    fi
+    rm -f "$errf"
+    echo "fetch-cloud-secrets: could not read $name (definitive op error rc=$op_rc; invalidated cached secret)" >&2
   else
+    rm -f "$errf"
     echo "fetch-cloud-secrets: could not read $name (non-transient op error rc=$op_rc)" >&2
   fi
   exit 1
