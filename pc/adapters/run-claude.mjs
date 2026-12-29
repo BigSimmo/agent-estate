@@ -7,6 +7,7 @@ import {
   AGENTS_BROWSER_OFF_ACTION, AGENTS_BROWSER_OFF_NOTICE, agentsBrowserPreamble, agentsBrowserRequest, agentsBrowserRun,
 } from "./agents-browser.mjs";
 import { CLAUDE_QUOTA_EXIT, claudeQuotaNotice } from "./claude-quota.mjs";
+import { monitorWeeklyRefusal } from "./claude-weekly-monitor.mjs";
 import { allowanceWait, cooldownLine, watchAllowance } from "./claude-allowance.mjs";
 import { adapterTaskDisposition } from "./codex-task-disposition.mjs";
 import {
@@ -370,6 +371,11 @@ if (!isPaperclipMode) {
     ...(route.routePresent ? { correlationId: route.correlationId, routeHops: route.hops } : {}),
   });
 
+  if (backgroundJob && !reviewWake && !isMentionWakeReason(brief.wakeReason) &&
+      await monitorWeeklyRefusal(brief.issue, quotaReset).catch(() => false)) {
+    process.stdout.write(JSON.stringify({ wrapper: "run-claude", waitingForWeeklyReset: quotaReset }) + "\n");
+    process.exit(0);
+  }
   let reported = true;
   if (brief.issue?.id) {
     let disposition = !pausedUntil

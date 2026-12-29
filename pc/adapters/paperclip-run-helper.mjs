@@ -1671,7 +1671,7 @@ export async function setIssueMonitor(
   issueId,
   summary,
   delaySec,
-  { fetchImpl = paperclipFetch, now = Date.now(), agentId = process.env.PAPERCLIP_AGENT_ID?.trim(), notes, stillCurrent } = {},
+  { fetchImpl = paperclipFetch, now = Date.now(), agentId = process.env.PAPERCLIP_AGENT_ID?.trim(), notes, stillCurrent, comparePolicy = false } = {},
 ) {
   if (!issueId) return { ok: false, reason: "no_issue" };
   const route = `/issues/${encodeURIComponent(issueId)}`;
@@ -1688,6 +1688,10 @@ export async function setIssueMonitor(
     : {};
   const nextCheckAt = new Date(now + delaySec * 1000).toISOString();
   const body = { executionPolicy: { ...policy, monitor: { nextCheckAt, notes, scheduledBy: "assignee" } } };
+  if (comparePolicy) {
+    if (summary) throw new Error("A policy comparison requires a policy-only update");
+    body.expectedExecutionPolicy = current.body.executionPolicy ?? null;
+  }
   if (summary) body.comment = String(summary).slice(0, 4000);
   const res = await fetchImpl(route, { method: "PATCH", includeRunId: true, body });
   return res?.ok ? { ok: true, nextCheckAt } : { ok: false, reason: `patch_http_${res?.status ?? 0}` };
