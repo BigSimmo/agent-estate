@@ -71,7 +71,7 @@ export async function rewakeOnce({ issue, pendingFile, fetchImpl = paperclipFetc
       const decision = shouldRewake(current.body, { agentId, bounce });
       if (!decision.wake) return { ok: true, woke: false, reason: decision.reason };
       const status = bounce ? "todo" : "backlog";
-      const result = await fetchImpl(route, { method: "PATCH", body: { status } });
+      const result = await fetchImpl(route, { method: "PATCH", includeRunId: true, body: { status } });
       if (result.ok) {
         if (bounce) return { ok: true, woke: true, reason: decision.reason };
         bounce = result.body;

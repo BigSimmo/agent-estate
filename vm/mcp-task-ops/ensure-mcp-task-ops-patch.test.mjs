@@ -5,17 +5,23 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import {
+  MARKER,
+  NEW_ASSERT_MCP,
+  NEW_BOARD_OVERRIDE,
+  NEW_CANCEL_ACTIVE,
   OLD_ASSERT_MCP,
   OLD_BOARD_OVERRIDE,
   OLD_CANCEL_ACTIVE,
+  OLD_UNBLOCK_OWNER,
   applyPatchText,
   isPatchedText,
+  isV1PatchedText,
   runPatchCli,
 } from "./ensure-mcp-task-ops-patch.mjs";
 
 function makeFixtureIssuesJs() {
   return `// Fixture routes/issues.js
-export function makeIssueHandlers({ heartbeat, heartbeatRuns, and, eq, inArray, sql, forbidden, conflict }) {
+export function makeIssueHandlers({ heartbeat, heartbeatRuns, and, eq, inArray, sql, forbidden, conflict, unprocessable, db, agents, companyMemberships }) {
 ${OLD_ASSERT_MCP}
 
   function makeTransitionOpts(req) {
@@ -35,9 +41,25 @@ ${OLD_ASSERT_MCP}
     return shouldCancelActiveRunForCancelledStatus;
   }
 
-  return { assertMcpTaskParticipation, makeTransitionOpts, makeSecondTransitionOpts, checkCancel };
+  async function checkUnblockOwner(req, existing, updateFields) {
+    const nextStatus = updateFields.status ?? existing.status;
+    if (updateFields.unblockDescriptor && nextStatus !== "blocked") {
+      throw unprocessable("unblockDescriptor requires blocked status");
+    }
+${OLD_UNBLOCK_OWNER}
+    return updateFields.unblockDescriptor ?? null;
+  }
+
+  return { assertMcpTaskParticipation, makeTransitionOpts, makeSecondTransitionOpts, checkCancel, checkUnblockOwner };
 }
 `;
+}
+
+function makeV1PatchedFixture() {
+  return makeFixtureIssuesJs()
+    .replace(OLD_ASSERT_MCP, NEW_ASSERT_MCP)
+    .replaceAll(OLD_BOARD_OVERRIDE, NEW_BOARD_OVERRIDE)
+    .replace(OLD_CANCEL_ACTIVE, NEW_CANCEL_ACTIVE);
 }
 
 function createTempRuntime(content) {
@@ -110,6 +132,20 @@ test("patched assertMcpTaskParticipation allows in_review, clears queued/schedul
       sql: (s, ...v) => ({ s, v }),
       forbidden: (msg, details) => Object.assign(new Error(msg), { status: 403, details }),
       conflict: (msg, details) => Object.assign(new Error(msg), { status: 409, details }),
+      unprocessable: (msg) => Object.assign(new Error(msg), { status: 422 }),
+      db: {
+        select: () => ({
+          from: () => ({
+            where: () => ({
+              limit: () => ({
+                then: (resolve) => resolve([{ id: "agent-2" }]),
+              }),
+            }),
+          }),
+        }),
+      },
+      agents: { id: "id", companyId: "companyId" },
+      companyMemberships: { id: "id", companyId: "companyId", principalType: "principalType", principalId: "principalId", status: "status" },
     });
     const query = {
       select: () => ({
@@ -161,9 +197,67 @@ test("patched assertMcpTaskParticipation allows in_review, clears queued/schedul
     assert.equal(handlers.makeTransitionOpts(mcpReq).allowBoardOverride, true);
     assert.equal(handlers.makeSecondTransitionOpts(mcpReq).allowBoardOverride, true);
     assert.equal(handlers.checkCancel(mcpReq, { status: "in_progress" }, { status: "cancelled" }), true);
+
+    // 5. Agents may name another company agent, the board, or a user as unblock owner
+    const agentReq = { actor: { type: "agent", agentId: "agent-1" } };
+    const issue = { status: "in_progress", companyId: "co-1" };
+    assert.deepEqual(
+      await handlers.checkUnblockOwner(agentReq, issue, {
+        status: "blocked",
+        unblockDescriptor: { owner: { agentId: "agent-2" }, action: "Review the patch" },
+      }),
+      { owner: { agentId: "agent-2" }, action: "Review the patch" },
+    );
+    assert.deepEqual(
+      await handlers.checkUnblockOwner(agentReq, issue, {
+        status: "blocked",
+        unblockDescriptor: { owner: "board", action: "Josh to answer" },
+      }),
+      { owner: "board", action: "Josh to answer" },
+    );
   } finally {
     fs.rmSync(tmpFile, { force: true });
   }
+});
+
+test("V1-patched servers upgrade in place and keep the original backup for undo", () => {
+  const original = makeFixtureIssuesJs();
+  const v1 = makeV1PatchedFixture();
+  assert.equal(isV1PatchedText(v1), true);
+  assert.equal(isPatchedText(v1), false);
+  assert.ok(v1.includes(MARKER));
+  const { root, runtimeDir, backupDir, target } = createTempRuntime(v1);
+  try {
+    const upgraded = runPatchCli(["--runtime-dir", runtimeDir, "--backup-dir", backupDir, "--apply", "--allow-unverified-sha"]);
+    assert.equal(upgraded.status, "upgraded");
+    assert.ok(isPatchedText(fs.readFileSync(target, "utf8")));
+    const undone = runPatchCli(["--runtime-dir", runtimeDir, "--backup-dir", backupDir, "--undo"]);
+    assert.equal(undone.status, "restored");
+    assert.equal(fs.readFileSync(target, "utf8"), v1);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+
+  const recorded = createTempRuntime(v1);
+  try {
+    fs.mkdirSync(recorded.backupDir, { recursive: true });
+    fs.writeFileSync(path.join(recorded.backupDir, "issues.js.v1.bak"), original, "utf8");
+    fs.writeFileSync(path.join(recorded.backupDir, "active-install.json"), JSON.stringify({
+      target: "routes/issues.js",
+      backupFile: "issues.js.v1.bak",
+      originalSha256: crypto.createHash("sha256").update(original, "utf8").digest("hex"),
+    }), "utf8");
+    const upgraded = runPatchCli(["--runtime-dir", recorded.runtimeDir, "--backup-dir", recorded.backupDir, "--apply", "--allow-unverified-sha"]);
+    assert.equal(upgraded.status, "upgraded");
+    const undone = runPatchCli(["--runtime-dir", recorded.runtimeDir, "--backup-dir", recorded.backupDir, "--undo"]);
+    assert.equal(undone.status, "restored");
+    assert.equal(fs.readFileSync(recorded.target, "utf8"), original);
+  } finally {
+    fs.rmSync(recorded.root, { recursive: true, force: true });
+  }
+  const fresh = applyPatchText(original);
+  assert.equal(fresh.changed, true);
+  assert.ok(isPatchedText(fresh.text));
 });
 
 test('patch removes 403 MCP_REVIEW_REQUIRED but preserves the 409 MCP_ACTIVE_EXECUTION guard for running executions', async () => {
@@ -172,6 +266,9 @@ test('patch removes 403 MCP_REVIEW_REQUIRED but preserves the 409 MCP_ACTIVE_EXE
   assert.ok(!mod.NEW_ASSERT_MCP.includes('MCP_REVIEW_REQUIRED'));
   assert.ok(!mod.NEW_ASSERT_MCP.includes('forbidden('));
   assert.match(mod.NEW_ASSERT_MCP, /run\.status === "running"\)\) \{\s*throw conflict\([^)]*\{ code: "MCP_ACTIVE_EXECUTION" \}\)/);
+  assert.equal(mod.NEW_UNBLOCK_OWNER.includes("Agents may only name themselves as an unblock owner"), false);
+  assert.match(mod.NEW_UNBLOCK_OWNER, /Unblock owner agent must belong to the issue company/);
+  assert.match(mod.NEW_UNBLOCK_OWNER, /Unblock owner user must be an active company member/);
   // The running check throws BEFORE any queued/scheduled_retry run is cancelled.
   const runningAt = mod.NEW_ASSERT_MCP.indexOf('run.status === "running"');
   const throwAt = mod.NEW_ASSERT_MCP.indexOf('MCP_ACTIVE_EXECUTION');

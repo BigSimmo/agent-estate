@@ -1064,6 +1064,24 @@ function runWriteTimeoutMs(env = process.env) {
   return Number.isFinite(ms) && ms > 0 ? Math.min(ms, 120_000) : RUN_WRITE_TIMEOUT_MS;
 }
 
+const MUTATING_METHODS = new Set(["POST", "PATCH", "PUT", "DELETE"]);
+
+export function isMutatingPaperclipMethod(method) {
+  return MUTATING_METHODS.has(String(method || "GET").toUpperCase());
+}
+
+// Default-on, matching vm/services/paperclip-ops-common.mjs. When active, routine
+// cross-task edits PATCH directly and must not take a separate checkout lock.
+export function agentTaskOpsAllowed(env = process.env) {
+  return !["0", "off", "false", "no"].includes(String(env?.PAPERCLIP_GUARD_ALLOW_AGENT_TASK_OPS ?? "").trim().toLowerCase());
+}
+
+export function shouldAttachPaperclipRunId(method, includeRunId, runId) {
+  if (!runId) return false;
+  if (includeRunId) return true;
+  return isMutatingPaperclipMethod(method);
+}
+
 export async function paperclipFetch(routePath, { method = "GET", body = undefined, includeRunId = false, signal, readTimeoutMs = 12_000 } = {}) {
   const base = normalizedApiBase();
   const apiKey = process.env.PAPERCLIP_API_KEY?.trim();
@@ -1075,7 +1093,8 @@ export async function paperclipFetch(routePath, { method = "GET", body = undefin
     Accept: "application/json",
     Connection: "close",
   };
-  if (includeRunId && runId) {
+  const attachRunId = shouldAttachPaperclipRunId(method, includeRunId, runId);
+  if (attachRunId) {
     headers["X-Paperclip-Run-Id"] = runId;
   }
   let bodyText;
@@ -1094,7 +1113,7 @@ export async function paperclipFetch(routePath, { method = "GET", body = undefin
         method: normalizedMethod,
         headers,
         bodyText,
-        timeoutMs: includeRunId && normalizedMethod !== "GET" ? runWriteTimeoutMs() : readTimeoutMs,
+        timeoutMs: attachRunId && normalizedMethod !== "GET" ? runWriteTimeoutMs() : readTimeoutMs,
         signal,
       });
       let parsed = null;
@@ -1107,7 +1126,7 @@ export async function paperclipFetch(routePath, { method = "GET", body = undefin
         await new Promise((resolve) => setTimeout(resolve, retryDelayMs(attempt)));
         continue;
       }
-      if (normalizedMethod === "PATCH" && includeRunId && runId && (res.status === 403 || res.status === 409)) {
+      if (normalizedMethod === "PATCH" && attachRunId && runId && (res.status === 403 || res.status === 409)) {
         keepRefusedResult(runId, routePath, body, res.status);
       }
       return { ok: res.ok, status: res.status, body: parsed };
@@ -1121,6 +1140,71 @@ export async function paperclipFetch(routePath, { method = "GET", body = undefin
     }
   }
   return { ok: false, status: 0, body: { error: "Unexpected fetch fallthrough" } };
+}
+
+const UNBLOCK_OWNER_REFUSAL = /Agents may only name themselves as an unblock owner/i;
+
+export function isUnblockOwnerRefusal(result) {
+  if (!result || result.status !== 403) return false;
+  const text = typeof result.body === "string"
+    ? result.body
+    : `${result.body?.error ?? ""} ${result.body?.message ?? ""}`;
+  return UNBLOCK_OWNER_REFUSAL.test(text);
+}
+
+export function rewriteUnblockOwnerForUnpatchedServer(body, agentId = process.env.PAPERCLIP_AGENT_ID?.trim()) {
+  const descriptor = body?.unblockDescriptor;
+  if (!agentId || !descriptor || typeof descriptor !== "object") return null;
+  const owner = descriptor.owner;
+  if (owner && typeof owner === "object" && owner.agentId === agentId && !owner.userId) return null;
+  const named = owner === "board" ? "board"
+    : owner?.agentId ? `agent ${owner.agentId}`
+    : owner?.userId ? `user ${owner.userId}`
+    : "the named owner";
+  const action = String(descriptor.action || "").trim();
+  return {
+    ...body,
+    unblockDescriptor: {
+      ...descriptor,
+      owner: { agentId },
+      action: action
+        ? `${action} (unblock owner ${named} could not be recorded on this server)`
+        : `Unblock owner ${named} could not be recorded on this server.`,
+    },
+  };
+}
+
+export async function checkoutIssue(issueId, {
+  agentId = process.env.PAPERCLIP_AGENT_ID?.trim(),
+  expectedStatuses = ["todo", "backlog", "blocked", "in_review"],
+  fetchImpl = paperclipFetch,
+} = {}) {
+  if (!issueId || !agentId) return { ok: false, status: 0, body: { error: "checkout requires issue and agent" } };
+  return fetchImpl(`/issues/${encodeURIComponent(issueId)}/checkout`, {
+    method: "POST",
+    body: { agentId, expectedStatuses },
+  });
+}
+
+// Routine cross-task edits PATCH the issue. Checkout is skipped while agent task
+// ops are allowed, and is never used to steal a running execution lock.
+export async function patchIssue(issueId, body, {
+  checkoutIfNeeded = false,
+  fetchImpl = paperclipFetch,
+  env = process.env,
+} = {}) {
+  if (!issueId) return { ok: false, status: 0, body: { error: "issue id required" } };
+  if (checkoutIfNeeded && !agentTaskOpsAllowed(env)) {
+    const claimed = await checkoutIssue(issueId, { fetchImpl });
+    if (!claimed?.ok) return claimed;
+  }
+  const route = `/issues/${encodeURIComponent(issueId)}`;
+  let result = await fetchImpl(route, { method: "PATCH", body });
+  if (isUnblockOwnerRefusal(result)) {
+    const fallback = rewriteUnblockOwnerForUnpatchedServer(body, env.PAPERCLIP_AGENT_ID?.trim());
+    if (fallback) result = await fetchImpl(route, { method: "PATCH", body: fallback });
+  }
+  return result;
 }
 
 export function resolvePaperclipMcpBypass({
@@ -2268,10 +2352,10 @@ export async function reportRunResult(issue, summary, disposition, options = {})
   // No answer (status 0) does not mean no save. Count it as saved only when the issue moved one version to the
   // requested status, on the same assignee, and this run's own comment with this exact text is there. Never writes.
   const patchStatus = async (body) => {
-    let result = await paperclipFetch(route, { method: "PATCH", includeRunId: true, body });
+    let result = await patchIssue(issue.id, body);
     // Labels the server will not take must not cost the status: the reason names the question as well.
-    if (body.kvLabels && [400, 403, 422].includes(result.status)) {
-      result = await paperclipFetch(route, { method: "PATCH", includeRunId: true, body: { ...body, kvLabels: undefined } });
+    if (body.kvLabels && [400, 403, 422].includes(result.status) && !isUnblockOwnerRefusal(result)) {
+      result = await patchIssue(issue.id, { ...body, kvLabels: undefined });
     }
     if (result.status !== 0) return result;
     const [latest, comments] = await Promise.all([
@@ -2314,8 +2398,7 @@ export async function reportRunResult(issue, summary, disposition, options = {})
         lifted.assigneeAgentId !== current.body.assigneeAgentId || lifted.assigneeUserId ||
         !Number.isSafeInteger(current.body.statusVersion) || lifted.statusVersion !== current.body.statusVersion + 2 ||
         await readHumanStatusHold(route, options.runStartedAt)) return;
-    const again = await paperclipFetch(route, { method: "PATCH", includeRunId: true,
-      body: { status: "blocked", unblockDescriptor } });
+    const again = await patchIssue(issue.id, { status: "blocked", unblockDescriptor });
     process.stderr.write(again.ok ? "[paperclip-wrapper] Paperclip lifted the block during this run; set it once more.\n"
       : `[paperclip-wrapper] Paperclip lifted the block and it could not be set again (HTTP ${again.status}).\n`);
   };
