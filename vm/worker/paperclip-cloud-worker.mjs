@@ -355,6 +355,7 @@ export class PaperclipCloudWorker {
         const expiresAt = receipt?.lease?.expiresAt;
         if (!signal.aborted && receipt?.ok === true && receipt.lease?.leaseId === leaseId &&
             Number.isSafeInteger(expiresAt) && expiresAt > Date.now()) {
+          this.checkin.touchPoll();
           return { status, expiresAt };
         }
       } else {

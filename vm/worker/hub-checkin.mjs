@@ -46,7 +46,7 @@ export class HubCheckin {
     const rawClear = Number(clearAfterCleanPolls ?? env.CLOUD_WORKER_CHECKIN_CLEAR_POLLS);
     this.clearAfterCleanPolls = Number.isInteger(rawClear) && rawClear >= 1 ? rawClear : DEFAULT_CLEAR_CLEAN_POLLS;
     const rawStale = Number(pollStaleMs ?? env.CLOUD_WORKER_CHECKIN_POLL_STALE_MS);
-    this.pollStaleMs = Number.isFinite(rawStale) && rawStale > 0 ? rawStale : Math.max(this.intervalMs * 2, 10 * 60_000);
+    this.pollStaleMs = Number.isFinite(rawStale) && rawStale > 0 ? rawStale : Math.max(this.intervalMs * 3, 20 * 60_000);
     this.enabled = Boolean(this.url && this.key);
     this.fetchFn = fetchFn;
     this.logFn = logFn;
@@ -81,6 +81,11 @@ export class HubCheckin {
     if (!this._timer) return;
     clearInterval(this._timer);
     this._timer = null;
+  }
+
+  /** Record confirmed live sidecar progress (e.g. successful lease heartbeat) during long jobs. */
+  touchPoll() {
+    this.lastPollAt = this.nowFn();
   }
 
   /** Record one poll outcome (or a thrown error). Counters only: nothing else is kept. */

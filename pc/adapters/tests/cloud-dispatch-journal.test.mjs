@@ -672,21 +672,66 @@ test("terminally failed mention (exit 1 with ok:false receipt) and sensitive rec
   assert.ok(!postedSecretComment.body.includes("ghp_1234567890abcdef"));
 });
 
-test("stale pending mention expires after STALE_RESERVATION_MS as comment-only diagnostic and unblocks assignment", { skip: process.platform === "win32", timeout: 45_000 }, async t => {
+test("stale pending mention expires after STALE_RESERVATION_MS as comment-only diagnostic and unblocks assignment, while confirmed running mentions stay parked", { skip: process.platform === "win32", timeout: 45_000 }, async t => {
   const f = await fixture(t);
-  const expiredIso = new Date(Date.now() - 25 * 60_000).toISOString();
+  const aged25MinIso = new Date(Date.now() - 25 * 60_000).toISOString();
   f.comments.push({
-    id: "mention-stale-1",
+    id: "mention-live-1",
     authorAgentId: f.issue.assigneeAgentId,
     body: `[hermes-cloud] Cloud run ${cloudRun} is still running on Hermes Cloud.\n` +
-      `[hermes-cloud-dispatch] plan=PAPERCLIP-MENTION-STALE issueVersion=9 parkedSince=${expiredIso} wake=mention\nCollect the existing run before retrying.`,
+      `[hermes-cloud-dispatch] plan=PAPERCLIP-MENTION-LIVE issueVersion=9 parkedSince=${aged25MinIso} wake=mention\nCollect the existing run before retrying.`,
   });
+  // 1) Confirmed running mention aged 25 min (< 4h park limit) must NOT be abandoned.
+  f.status = () => ({ ok: true, status: "running", run_id: cloudRun, plan_id: "PAPERCLIP-MENTION-LIVE" });
+  const whileConfirmedLive = await f.start("issue_assigned").result;
+  assert.equal(whileConfirmedLive.code, 1);
+  assert.match(whileConfirmedLive.stderr, /parked/);
+
+  // 2) Unreadable status aged >= 20 min expires comment-only and unblocks assignment.
   f.status = () => ({ exitCode: 1 });
   f.send = ({ plan }) => ({ ok: true, status: "completed", run_id: "run_" + "d".repeat(32), plan_id: plan, reply: "Fresh assignment" });
   const res = await f.start("issue_assigned").result;
   assert.equal(res.code, 0, res.stderr);
   assert.ok(f.comments.some(c => c.body.includes("timed out without a verified result") && c.body.includes("[wake=mention]")));
   assert.equal(f.cloud.filter(({ kind }) => kind === "submit").length, 1);
+
+  // 3) Same-mention retry receiving exitCode 1 with ok:false terminal failure settles and clears journal.
+  const f2 = await fixture(t);
+  const failedRetryRun = "run_" + "2".repeat(32);
+  let rAccept, rRelease;
+  const rAccepted = new Promise(resolve => { rAccept = resolve; });
+  const rGate = new Promise(resolve => { rRelease = resolve; });
+  writeFileSync(join(f2.cwd, runner), `#!${process.execPath}
+const fs = require("node:fs");
+(async () => {
+  const args = process.argv.slice(2);
+  const kind = args.includes("-Health") ? "health" : args.includes("-Status") ? "status" : "submit";
+  const plan = args[args.indexOf("-PlanId") + 1];
+  const rfileIdx = args.indexOf("-ReceiptFile");
+  const rfile = rfileIdx >= 0 ? args[rfileIdx + 1] : null;
+  if (kind === "submit" && rfile) {
+    fs.writeFileSync(rfile, JSON.stringify({ ok: false, status: "running", run_id: ${JSON.stringify(failedRetryRun)} }));
+  }
+  const res = await fetch(process.env.PAPERCLIP_API_URL + "/fixture/" + kind, {
+    method: "POST", body: JSON.stringify({ plan, statusRunId: args[args.indexOf("-Status") + 1] || null })
+  });
+  const reply = await res.json();
+  process.stdout.write(reply.output || JSON.stringify(reply));
+  process.exitCode = reply.exitCode || 0;
+})().catch(() => { process.exitCode = 1; });
+`, { mode: 0o700 });
+  f2.send = async () => { rAccept(); await rGate; return { ok: false, status: "running", run_id: failedRetryRun }; };
+  const crashedSameMention = f2.start("issue_comment_mentioned", { PAPERCLIP_WAKE_COMMENT_ID: "retry-c1" });
+  await rAccepted;
+  await new Promise(resolve => setTimeout(resolve, 400));
+  crashedSameMention.child.kill("SIGKILL");
+  rRelease();
+  await crashedSameMention.result;
+  f2.status = () => ({ exitCode: 1, ok: false, status: "failed", run_id: failedRetryRun });
+  const retryFailed = await f2.start("issue_comment_mentioned", { PAPERCLIP_WAKE_COMMENT_ID: "retry-c1" }).result;
+  assert.equal(retryFailed.code, 1);
+  assert.ok(f2.comments.some(c => c.body.includes(`Cloud run ${failedRetryRun} returned a diagnostic receipt`) && c.body.includes("ended with status failed")));
+  assert.deepEqual(readdirSync(f2.journal).filter(name => !name.startsWith(".")), []);
 });
 
 test("cross-seat reassignment after journal recordAccepted does not collect prior seat's run", { skip: process.platform === "win32", timeout: 45_000 }, async t => {
