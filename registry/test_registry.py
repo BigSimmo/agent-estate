@@ -141,7 +141,6 @@ class RegistryTests(unittest.TestCase):
             "expiries": [
                 {"id": "credentials:example", "expiresOn": "2027-01-02"},
                 {"id": "connections:example", "expiresOn": "2027-01-02"},
-                {"id": "renewals:example", "expiresOn": "2027-01-02"},
             ],
         })
 

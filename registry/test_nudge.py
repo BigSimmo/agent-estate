@@ -52,7 +52,7 @@ class NudgeTests(unittest.TestCase):
         result = nudge.build_nudges(reg, AS_OF)
         self.assertEqual(
             [n["key"] for n in result["nudges"]],
-            ["credentials:a:14-day:2027-01-01", "connections:b:14-day:2027-01-01", "renewals:c:14-day:2027-01-01"],
+            ["credentials:a:14-day:2027-01-01", "connections:b:14-day:2027-01-01"],
         )
         self.assertEqual(set(result["nudges"][0]), {"key", "category", "id", "owner", "stage", "expiresOn"})
 
@@ -100,7 +100,6 @@ class NudgeTests(unittest.TestCase):
         self.assertEqual(sorted(n["key"] for n in result["nudges"]), [
             "connections:soon-connection:14-day:2027-01-03",
             "credentials:past-credential:expired:2026-12-01",
-            "renewals:monthly-plan:30-day:2027-01-15",
         ])
         self.assertEqual(result["unassigned"], ["credentials:past-credential"])
 

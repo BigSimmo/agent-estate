@@ -24,11 +24,11 @@ def stage_for(remaining):
 def build_nudges(registry, as_of, state=None):
     """Return the nudge report. `state` is {"raised": {key: {"owner", "raisedOn"}}}."""
     raised = (state or {}).get("raised", {})
-    # Reuse the Hub expiry projection; it lists credentials, connections and renewals only.
+    # Reuse the Hub expiry projection; excludes personal/billing renewals (Todoist + Calendar, 29 Dec 2026).
     expiries = build.hub_checks({"agents": [], **registry})["expiries"]
     owners = {
         f"{category}:{item['id']}": item.get("owner")
-        for category in ("credentials", "connections", "renewals") for item in registry.get(category, [])
+        for category in ("credentials", "connections") for item in registry.get(category, [])
         if not item.get("retired")
     }
     current, nudges, unassigned = {}, [], []
