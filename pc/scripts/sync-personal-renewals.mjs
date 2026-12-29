@@ -30,6 +30,7 @@ export const TODOIST_SECTIONS = Object.freeze({
   action: '6jH29fPf9WHh82Gj', // Action / Failed Payments
 });
 export const GCAL_SUBSCRIPTIONS_ID = 'e13f56147b108c20e1487077bc37846a948fbb60fe4fe3da74e5b2c8b95b1218@group.calendar.google.com';
+export const GCAL_COMPOSIO_ACCOUNT = 'googlecalendar_romaic-agar';
 
 const DAY_MS = 86_400_000;
 const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
@@ -227,8 +228,11 @@ export function planSync({ renewals, openTasks, events, asOf, state = {} }) {
   return { todoistCreates, calendarCreates };
 }
 
-function defaultComposioExec(slug, payload) {
-  const out = execFileSync('composio', ['execute', slug, '-d', '-'], {
+function defaultComposioExec(slug, payload, account = null) {
+  const args = ['execute', slug];
+  if (account) args.push('--account', account);
+  args.push('-d', '-');
+  const out = execFileSync('composio', args, {
     input: JSON.stringify(payload),
     encoding: 'utf8',
     timeout: 45_000,
@@ -240,30 +244,28 @@ function defaultComposioExec(slug, payload) {
 }
 
 function defaultGcalList(asOf) {
-  const start = `${addDays(asOf, -14)}T00:00:00+08:00`;
-  const end = `${addDays(asOf, 420)}T00:00:00+08:00`;
-  const out = execFileSync('gcalendar', [
-    'readonly', 'events', '--cal', GCAL_SUBSCRIPTIONS_ID,
-    '--start', start, '--end', end, '--max', '250', '--json',
-  ], { encoding: 'utf8', timeout: 45_000, windowsHide: true });
-  const parsed = JSON.parse(out);
-  return Array.isArray(parsed) ? parsed : (Array.isArray(parsed?.items) ? parsed.items : []);
+  const resp = defaultComposioExec('GOOGLECALENDAR_EVENTS_LIST', {
+    calendarId: GCAL_SUBSCRIPTIONS_ID,
+    timeMin: `${addDays(asOf, -14)}T00:00:00+08:00`,
+    timeMax: `${addDays(asOf, 420)}T00:00:00+08:00`,
+    singleEvents: true,
+    maxResults: 250,
+  }, GCAL_COMPOSIO_ACCOUNT);
+  return Array.isArray(resp?.data?.items) ? resp.data.items : [];
 }
 
 function defaultGcalCreate(event) {
-  execFileSync('gcalendar', [
-    'mutate', 'create',
-    '--cal', GCAL_SUBSCRIPTIONS_ID,
-    '--all-day',
-    '--no-reminders',
-    '--transparency', 'transparent',
-    '--send-updates', 'none',
-    '--summary', event.summary,
-    '--start', event.start,
-    '--end', event.end,
-    '--description', event.description,
-    '--json',
-  ], { encoding: 'utf8', timeout: 45_000, windowsHide: true });
+  defaultComposioExec('GOOGLECALENDAR_CREATE_EVENT', {
+    calendar_id: GCAL_SUBSCRIPTIONS_ID,
+    summary: event.summary,
+    start_date: event.start,
+    end_date: event.end,
+    description: event.description,
+    reminders: { useDefault: false, overrides: [] },
+    transparency: 'transparent',
+    send_updates: 'none',
+    create_meeting_room: false,
+  }, GCAL_COMPOSIO_ACCOUNT);
 }
 
 export function parseArgs(argv) {
