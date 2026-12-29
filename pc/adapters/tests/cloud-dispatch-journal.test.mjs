@@ -731,6 +731,47 @@ const fs = require("node:fs");
   assert.match(revBWake.stderr, /parked/);
 });
 
+test("claimAccepted preserves reservation age so repeated failed status polls block after STALE_RESERVATION_MS", { skip: process.platform === "win32", timeout: 45_000 }, async t => {
+  const f = await fixture(t);
+  writeFileSync(join(f.cwd, runner), `#!${process.execPath}
+const fs = require("node:fs");
+(async () => {
+  const args = process.argv.slice(2);
+  const kind = args.includes("-Health") ? "health" : args.includes("-Status") ? "status" : "submit";
+  const plan = args[args.indexOf("-PlanId") + 1];
+  const rfileIdx = args.indexOf("-ReceiptFile");
+  const rfile = rfileIdx >= 0 ? args[rfileIdx + 1] : null;
+  if (kind === "submit" && rfile) {
+    fs.writeFileSync(rfile, JSON.stringify({ ok: false, status: "running", run_id: ${JSON.stringify(cloudRun)} }));
+  }
+  const res = await fetch(process.env.PAPERCLIP_API_URL + "/fixture/" + kind, {
+    method: "POST", body: JSON.stringify({ plan, statusRunId: args[args.indexOf("-Status") + 1] || null })
+  });
+  const reply = await res.json();
+  process.stdout.write(reply.output || JSON.stringify(reply));
+  process.exitCode = reply.exitCode || 0;
+})().catch(() => { process.exitCode = 1; });
+`, { mode: 0o700 });
+  let accept, release;
+  const accepted = new Promise(resolve => { accept = resolve; });
+  const gate = new Promise(resolve => { release = resolve; });
+  f.send = async () => { accept(); await gate; return { ok: false, status: "running", run_id: cloudRun }; };
+  const orig = f.start();
+  await accepted;
+  await new Promise(resolve => setTimeout(resolve, 400));
+  orig.child.kill("SIGKILL");
+  release();
+  await orig.result;
+
+  // Age the reservation past STALE_RESERVATION_MS, then run a failed -Status reconciliation:
+  // claimAccepted must preserve mtime/age so parkOccupied() blocks instead of retrying indefinitely.
+  ageReservation(f, 21);
+  f.status = () => ({ exitCode: 1 });
+  const settled = await f.start().result;
+  assert.equal(settled.code, 0, settled.stderr);
+  assert.deepEqual(f.writes.map(({ method, body }) => [method, body.status]), [["PATCH", "blocked"]]);
+});
+
 test("bad recorded evidence refuses once with sanitized failure class and blocks the task", { skip: process.platform === "win32" }, async t => {
   const f = await fixture(t);
   const sshBin = join(f.cwd, "ssh");

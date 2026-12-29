@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
-import { closeSync, existsSync, fsyncSync, linkSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
+import { closeSync, existsSync, fsyncSync, futimesSync, linkSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { homedir, hostname } from "node:os";
 import { dirname, join } from "node:path";
 
@@ -514,10 +514,17 @@ export function cloudDispatchJournal(issue, reviewWake, lockOpts = {}) {
       catch (error) { if (error.code === "ENOENT") return false; throw error; }
     },
     read: readRecord,
-    // How long the reservation has stood, from the file itself, so a partial record still has an age. Null when there is none.
+    // How long the reservation has stood, preserving original age across recordAccepted/claimAccepted rewrites.
     ageMs(now = Date.now()) {
-      try { return now - lstatSync(file).mtimeMs; }
-      catch (error) { if (error.code === "ENOENT") return null; throw error; }
+      try {
+        const fileAge = now - lstatSync(file).mtimeMs;
+        const rec = readRecord();
+        const reservedAtMs = rec?.reservedAt ? Date.parse(rec.reservedAt) : NaN;
+        return Number.isFinite(reservedAtMs) ? Math.max(fileAge, now - reservedAtMs) : fileAge;
+      } catch (error) {
+        if (error.code === "ENOENT") return null;
+        throw error;
+      }
     },
     reserve(transport, planId, mentionWake = false) {
       const planHash = createHash("sha256").update(planId).digest("hex");
@@ -594,12 +601,14 @@ export function cloudDispatchJournal(issue, reviewWake, lockOpts = {}) {
           ...(CURRENT_PID_START_TIME ? { pidStartTime: CURRENT_PID_START_TIME } : {}),
           acceptedAt: new Date().toISOString(),
         };
+        const beforeStat = lstatSync(file);
         const tmp = join(dir, `.${key}.${process.pid}.${Date.now()}.${randomUUID().slice(0, 8)}.tmp`);
         let fd;
         try {
           fd = openSync(tmp, "wx", 0o600);
           writeFileSync(fd, JSON.stringify(next) + "\n");
           fsyncSync(fd);
+          try { futimesSync(fd, beforeStat.atime, beforeStat.mtime); } catch { /* ignore */ }
           closeSync(fd);
           fd = undefined;
           renameSync(tmp, file);
@@ -632,12 +641,14 @@ export function cloudDispatchJournal(issue, reviewWake, lockOpts = {}) {
           ...(CURRENT_PID_START_TIME ? { pidStartTime: CURRENT_PID_START_TIME } : {}),
           claimedAt: new Date().toISOString(),
         };
+        const beforeStat = lstatSync(file);
         const tmp = join(dir, `.${key}.${process.pid}.${Date.now()}.${randomUUID().slice(0, 8)}.tmp`);
         let fd;
         try {
           fd = openSync(tmp, "wx", 0o600);
           writeFileSync(fd, JSON.stringify(next) + "\n");
           fsyncSync(fd);
+          try { futimesSync(fd, beforeStat.atime, beforeStat.mtime); } catch { /* ignore */ }
           closeSync(fd);
           fd = undefined;
           renameSync(tmp, file);
