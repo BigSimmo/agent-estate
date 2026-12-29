@@ -1,0 +1,6 @@
+{
+  "name": "PC route health check (pc_route_health.py)",
+  "source": "cloud/pc-route/README.md (live at /opt/data/scripts/; outside alarm ping, health.py, API link rebuild, watch.log, vm_health.py)",
+  "host": "Hermes Cloud",
+  "cadence": "every 5 minutes"
+}

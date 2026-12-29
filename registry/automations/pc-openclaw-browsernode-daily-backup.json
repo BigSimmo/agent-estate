@@ -1,6 +1,6 @@
 {
   "name": "OpenClaw BrowserNode Daily Backup",
-  "source": "Windows Task Scheduler, 2026-12-19 AWST",
+  "source": "Windows Task Scheduler, 2026-12-19 AWST; staggered trigger verified 2026-12-23 (EE-20261223-1326003z, daily_backup.py per EE-20261223-132600fl)",
   "host": "pc",
-  "cadence": "unknown"
+  "cadence": "daily 04:28 Australia/Perth (PT3M delay)"
 }
