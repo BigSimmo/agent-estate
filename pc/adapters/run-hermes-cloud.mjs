@@ -891,7 +891,11 @@ export async function runHermesCloud() {
       journal = cloudDispatchJournal(brief.issue, reviewWake);
       if (journal.occupied()) {
         const saved = journal.read();
+        const currentMentionWake = isMentionWakeReason(brief.wakeReason);
         if (saved?.runId) {
+          if (!reviewWake && typeof saved.mentionWake === "boolean" && saved.mentionWake !== currentMentionWake) {
+            await parkOccupied();
+          }
           if (!reviewWake) {
             recentComments = await readCloudHistory(brief.issue.id);
             if (!recentComments) {
@@ -928,7 +932,7 @@ export async function runHermesCloud() {
   const reserve = async (transport, planId) => {
     if (!journal) return;
     try {
-      releaseReservation = journal.reserve(transport, planId);
+      releaseReservation = journal.reserve(transport, planId, isMentionWakeReason(brief.wakeReason));
       if (!releaseReservation) park();
       // Check again under the same lock used to record definitive refusals.
       if (guardRetry?.capped()) {

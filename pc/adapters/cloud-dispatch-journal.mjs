@@ -484,7 +484,8 @@ export function cloudDispatchJournal(issue, reviewWake, lockOpts = {}) {
       const planId = typeof parsed.planId === "string" && VALID_PLAN_ID_RE.test(parsed.planId) ? parsed.planId : null;
       const issueVersion = Number.isSafeInteger(parsed.issueVersion) ? parsed.issueVersion : null;
       const reservationId = typeof parsed.reservationId === "string" && parsed.reservationId.length > 0 ? parsed.reservationId : null;
-      return { ...parsed, runId, planId, issueVersion, reservationId };
+      const mentionWake = typeof parsed.mentionWake === "boolean" ? parsed.mentionWake : null;
+      return { ...parsed, runId, planId, issueVersion, reservationId, mentionWake };
     } catch {
       return null;
     }
@@ -501,7 +502,7 @@ export function cloudDispatchJournal(issue, reviewWake, lockOpts = {}) {
       try { return now - lstatSync(file).mtimeMs; }
       catch (error) { if (error.code === "ENOENT") return null; throw error; }
     },
-    reserve(transport, planId) {
+    reserve(transport, planId, mentionWake = false) {
       const planHash = createHash("sha256").update(planId).digest("hex");
       const reservationId = randomUUID();
       let reservedAt = null;
@@ -513,6 +514,7 @@ export function cloudDispatchJournal(issue, reviewWake, lockOpts = {}) {
         try {
           // No prompt, credentials, output, receipt body, or raw override values.
           writeFileSync(fd, JSON.stringify({ role, transport,
+            mentionWake: Boolean(mentionWake),
             planHash,
             reservationId,
             issueVersion: Number.isSafeInteger(issue.statusVersion) ? issue.statusVersion : null,
@@ -559,6 +561,7 @@ export function cloudDispatchJournal(issue, reviewWake, lockOpts = {}) {
         const next = {
           role: current.role,
           transport: current.transport,
+          ...(typeof current.mentionWake === "boolean" ? { mentionWake: current.mentionWake } : {}),
           planHash: current.planHash,
           ...(current.reservationId ? { reservationId: current.reservationId } : {}),
           issueVersion: current.issueVersion,
