@@ -129,12 +129,14 @@ export class HubCheckin {
     }
   }
 
-  payload(now) {
+  payload(_now) {
     const active = this.activeCount();
-    const note = `lastPoll=${new Date(this.lastPollAt ?? now).toISOString()} active=${active} started=${this.started} finished=${this.finished}` +
-      (this.lastError ? ` err=${this.lastError}` : "");
+    const lastPoll = this.lastPollAt === null ? "unknown" : new Date(this.lastPollAt).toISOString();
+    const status = this.lastError || this.lastPollAt === null ? "warn" : "ok";
+    const note = `lastPoll=${lastPoll} active=${active} started=${this.started} finished=${this.finished}` +
+      (this.lastError ? ` err=${this.lastError}` : this.lastPollAt === null ? " state=awaiting_first_poll" : "");
     return {
-      agent: CHECKIN_ID, kind: "service", status: this.lastError ? "warn" : "ok", lane: "system",
+      agent: CHECKIN_ID, kind: "service", status, lane: "system",
       interval_min: Math.min(1440, Math.max(1, Math.ceil(this.intervalMs / 60000) * 2)),
       host: os.hostname().replace(/[^A-Za-z0-9._-]/g, "-").slice(0, 63) || "unknown",
       version: String(this.version).replace(/[^A-Za-z0-9 ._:+@/-]/g, "-").slice(0, 63),

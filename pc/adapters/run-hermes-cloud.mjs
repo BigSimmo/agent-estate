@@ -1033,14 +1033,7 @@ export async function runHermesCloud() {
   const mentionTag = isMention
     ? (() => {
         const wakeCommentId = (process.env.PAPERCLIP_WAKE_COMMENT_ID || "").trim();
-        const triggerComment = !wakeCommentId && Array.isArray(recentComments)
-          ? recentComments.find(c => !c?.deletedAt && !/^(?:\[HERMES_ROUTE |\[route\] )?\s*\[hermes-cloud\]/m.test(String(c?.body ?? "")))
-          : null;
-        const scopeKey = wakeCommentId
-          ? `wc:${wakeCommentId}`
-          : triggerComment?.id
-            ? `c:${String(triggerComment.id)}`
-            : `p:${String(prompt || "")}`;
+        const scopeKey = wakeCommentId ? `wc:${wakeCommentId}` : `p:${String(prompt || "")}`;
         return createHash("sha256").update(scopeKey).digest("hex").slice(0, 12);
       })()
     : "";

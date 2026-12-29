@@ -277,17 +277,21 @@ report_services() {
   fi
 }
 
-SYNC_EVIDENCE_ADAPTER=0
-if [ -n "${WANT[$EVIDENCE_FILE]:-}" ] && [ -d "$ADAPTERS" ]; then
-  if [ -e "$ADAPTERS/$EVIDENCE_FILE" ] || [ -L "$ADAPTERS/$EVIDENCE_FILE" ]; then
-    [ -f "$ADAPTERS/$EVIDENCE_FILE" ] && [ ! -L "$ADAPTERS/$EVIDENCE_FILE" ] || die "$ADAPTERS/$EVIDENCE_FILE is not a plain file"
-    if [ "$(sum "$ADAPTERS/$EVIDENCE_FILE")" != "${WANT[$EVIDENCE_FILE]}" ]; then
+check_sync_evidence_adapter() {
+  SYNC_EVIDENCE_ADAPTER=0
+  if [ -n "${WANT[$EVIDENCE_FILE]:-}" ] && [ -d "$ADAPTERS" ]; then
+    if [ -e "$ADAPTERS/$EVIDENCE_FILE" ] || [ -L "$ADAPTERS/$EVIDENCE_FILE" ]; then
+      [ -f "$ADAPTERS/$EVIDENCE_FILE" ] && [ ! -L "$ADAPTERS/$EVIDENCE_FILE" ] || die "$ADAPTERS/$EVIDENCE_FILE is not a plain file"
+      if [ "$(sum "$ADAPTERS/$EVIDENCE_FILE")" != "${WANT[$EVIDENCE_FILE]}" ]; then
+        SYNC_EVIDENCE_ADAPTER=1
+      fi
+    else
       SYNC_EVIDENCE_ADAPTER=1
     fi
-  else
-    SYNC_EVIDENCE_ADAPTER=1
   fi
-fi
+}
+
+check_sync_evidence_adapter
 
 echo "commit $COMMIT"
 for f in "${ORDER[@]}"; do
@@ -310,6 +314,7 @@ if [ "$MODE" = dry ]; then
 fi
 
 lock
+check_sync_evidence_adapter
 BK=$BASE/$(date -u +%Y%m%dT%H%M%SZ)-$$
 mkdir "$BK" "$BK/files"
 cp "$STATE" "$BK/state.before" 2>/dev/null || : > "$BK/state.before"

@@ -709,6 +709,7 @@ const fs = require("node:fs");
 
   // Reviewer reassignment must also isolate accepted journal runs by seat.
   f.issue.status = "in_review";
+  f.issue.assigneeAgentId = "reviewer-seat-a";
   f.issue.executionState = {
     status: "pending",
     currentStageType: "review",
@@ -726,6 +727,7 @@ const fs = require("node:fs");
   revRelease();
   await revRun.result;
 
+  f.issue.assigneeAgentId = "reviewer-seat-b";
   f.issue.executionState.currentParticipant.agentId = "reviewer-seat-b";
   const revBWake = await f.start("execution_review_requested", { PAPERCLIP_AGENT_ID: "reviewer-seat-b" }).result;
   assert.equal(revBWake.code, 1);
@@ -797,25 +799,45 @@ test("mention wake uses distinct planId and settled work-evidence reservation un
   assert.notEqual(assignPlan, mentionPlan);
 
   // If a mention posts its terminal result and crashes before releasing its journal entry, assignment still releases and proceeds.
-  const { cloudDispatchJournal } = await import("../cloud-dispatch-journal.mjs");
-  const prevHome = process.env.HOME;
-  process.env.HOME = f.cwd;
-  try {
-    const j = cloudDispatchJournal(f.issue, false);
-    const rel = j.reserve("api", mentionPlan, true);
-    const crashedMentionRun = "run_" + "b".repeat(32);
-    j.recordAccepted(crashedMentionRun, { pid: 999_999 });
-    f.comments.unshift({
-      id: "mention-res-crash",
-      authorAgentId: f.issue.assigneeAgentId,
-      body: `[hermes-cloud] Cloud run ${crashedMentionRun} returned a result via ssh-api-8642 for plan ${mentionPlan} [wake=mention]:\nMention answer.`,
-    });
-    assert.ok(rel);
-  } finally {
-    if (prevHome === undefined) delete process.env.HOME; else process.env.HOME = prevHome;
+  const crashedMentionRun = "run_" + "b".repeat(32);
+  writeFileSync(join(f.cwd, runner), `#!${process.execPath}
+const fs = require("node:fs");
+(async () => {
+  const args = process.argv.slice(2);
+  const kind = args.includes("-Health") ? "health" : args.includes("-Status") ? "status" : "submit";
+  const plan = args[args.indexOf("-PlanId") + 1];
+  const rfileIdx = args.indexOf("-ReceiptFile");
+  const rfile = rfileIdx >= 0 ? args[rfileIdx + 1] : null;
+  if (kind === "submit" && rfile) {
+    fs.writeFileSync(rfile, JSON.stringify({ ok: false, status: "running", run_id: ${JSON.stringify(crashedMentionRun)} }));
   }
+  const res = await fetch(process.env.PAPERCLIP_API_URL + "/fixture/" + kind, {
+    method: "POST", body: JSON.stringify({ plan, statusRunId: args[args.indexOf("-Status") + 1] || null })
+  });
+  const reply = await res.json();
+  process.stdout.write(reply.output || JSON.stringify(reply));
+  process.exitCode = reply.exitCode || 0;
+})().catch(() => { process.exitCode = 1; });
+`, { mode: 0o700 });
+  let mAccept, mRelease;
+  const mAccepted = new Promise(resolve => { mAccept = resolve; });
+  const mGate = new Promise(resolve => { mRelease = resolve; });
+  f.send = async () => { mAccept(); await mGate; return { ok: false, status: "running", run_id: crashedMentionRun }; };
+  const crashedMentionChild = f.start("issue_comment_mentioned", { PAPERCLIP_WAKE_COMMENT_ID: "comment-3" });
+  await mAccepted;
+  await new Promise(resolve => setTimeout(resolve, 400));
+  crashedMentionChild.child.kill("SIGKILL");
+  mRelease();
+  await crashedMentionChild.result;
+  f.comments.unshift({
+    id: "mention-res-crash",
+    authorAgentId: f.issue.assigneeAgentId,
+    body: `[hermes-cloud] Cloud run ${crashedMentionRun} returned a result via ssh-api-8642 for plan ${mentionPlan} [wake=mention]:\nMention answer.`,
+  });
+  f.send = ({ plan }) => ({ ok: true, status: "completed", run_id: cloudRun, plan_id: plan, reply: "Assignment reply" });
   const assignAfterSettledMention = await f.start("issue_assigned").result;
   assert.equal(assignAfterSettledMention.code, 0, assignAfterSettledMention.stderr);
+  assert.deepEqual(readdirSync(f.journal).filter(name => !name.startsWith(".")), []);
 });
 
 test("bad recorded evidence refuses once with sanitized failure class and blocks the task", { skip: process.platform === "win32" }, async t => {

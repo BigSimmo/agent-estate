@@ -166,6 +166,8 @@ test("start drives tick on an unref'd interval even with no polls, and stop clea
   c.stop();
   assert.equal(c._timer, null);
   assert.ok(hub.hits.length >= 1);
+  assert.equal(hub.hits[0].body.status, "warn");
+  assert.match(hub.hits[0].body.note, /lastPoll=unknown/);
   assert.match(hub.hits[0].body.note, /active=1/);
   const count = hub.hits.length;
   active = 0;
