@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
-import { closeSync, existsSync, fsyncSync, linkSync, lstatSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
+import { closeSync, existsSync, fsyncSync, linkSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { homedir, hostname } from "node:os";
 import { dirname, join } from "node:path";
 
@@ -124,6 +124,44 @@ function removeLockDir(lockDir, tag) {
   }
 }
 
+const RECLAIM_NAME_RE = /^\.reclaim(?:\.(\d+))?$/;
+
+function listReclaimMarkers(lockDir) {
+  let names;
+  try { names = readdirSync(lockDir); }
+  catch { return null; }
+  const nameSet = new Set(names);
+  const out = [];
+  for (const name of names) {
+    const m = RECLAIM_NAME_RE.exec(name);
+    if (!m) continue;
+    const seq = m[1] === undefined ? 0 : Number(m[1]);
+    if (Number.isSafeInteger(seq)) {
+      out.push({ seq, name, done: nameSet.has(`${name}.done`) });
+    }
+  }
+  out.sort((a, b) => a.seq - b.seq);
+  return out;
+}
+
+function hasActiveReclaimMarker(lockDir) {
+  const markers = listReclaimMarkers(lockDir);
+  return markers !== null && markers.some((m) => !m.done);
+}
+
+function isReclaimMarkerDead(owner, stat, nowMs, recGraceMs) {
+  if (owner?.hostname === CURRENT_HOSTNAME) {
+    if (CURRENT_BOOT_ID && owner.bootId && owner.bootId !== CURRENT_BOOT_ID) return true;
+    if (!isProcessAlive(owner.pid)) return true;
+    if (owner.pidStartTime) {
+      const currentStartTime = readProcessStartTime(owner.pid);
+      return Boolean(currentStartTime && currentStartTime !== owner.pidStartTime);
+    }
+    return false;
+  }
+  return (nowMs - stat.mtimeMs) >= recGraceMs;
+}
+
 function tryRecoverStaleLock(lockDir, nowMs, lockOpts = {}) {
   let beforeStat;
   try { beforeStat = lstatSync(lockDir); }
@@ -132,8 +170,45 @@ function tryRecoverStaleLock(lockDir, nowMs, lockOpts = {}) {
   const beforeOwner = readLockOwner(lockDir);
   if (!isStaleLock(lockDir, beforeStat, beforeOwner, nowMs, lockOpts)) return false;
 
-  const reclaimFile = join(lockDir, ".reclaim");
+  // Monotonic write-once .reclaim.<seq> protocol: markers are never unlinked or overwritten in place.
+  const markers = listReclaimMarkers(lockDir);
+  if (markers === null) return false;
+  const recGraceMs = lockOpts.orphanGraceMs ?? ORPHAN_LOCK_GRACE_MS;
+  let targetSeq = 0;
+  let reclaimName = ".reclaim";
+  if (markers.length > 0) {
+    const latest = markers[markers.length - 1];
+    if (!latest.done) {
+      const latestPath = join(lockDir, latest.name);
+      try {
+        const recStat = lstatSync(latestPath);
+        const recOwner = readJsonFile(latestPath);
+        if (!isReclaimMarkerDead(recOwner, recStat, nowMs, recGraceMs)) {
+          return false;
+        }
+      } catch {
+        return false;
+      }
+    }
+    targetSeq = latest.seq + 1;
+    reclaimName = `.reclaim.${targetSeq}`;
+  }
+
+  const reclaimFile = join(lockDir, reclaimName);
+  const reclaimDoneFile = `${reclaimFile}.done`;
   const reclaimToken = randomUUID();
+  const markReclaimDone = () => {
+    try {
+      const dfd = openSync(reclaimDoneFile, "wx", 0o600);
+      try { writeFileSync(dfd, reclaimToken + "\n"); }
+      finally { try { closeSync(dfd); } catch { /* ignore */ } }
+    } catch { /* ignore */ }
+  };
+
+  if (typeof lockOpts.onBeforeReclaimLink === "function") {
+    lockOpts.onBeforeReclaimLink({ lockDir, reclaimFile, targetSeq, reclaimToken });
+  }
+
   const reclaimTmp = `${lockDir}.reclaim.${process.pid}.${randomUUID().slice(0, 8)}.tmp`;
   let reclaimTmpFd;
   try {
@@ -158,104 +233,17 @@ function tryRecoverStaleLock(lockDir, nowMs, lockOpts = {}) {
     try {
       linkSync(reclaimTmp, reclaimFile);
       reclaimIno = lstatSync(reclaimFile).ino;
-    } catch (error) {
-      if (error?.code === "EEXIST") {
-        // If a previous recoverer died holding .reclaim, serialize dead-marker replacement through an
-        // atomic token-scoped .reclaim.gc.<tag> lock and atomically overwrite .reclaim via renameSync
-        // without ever vacating .reclaim.
-        const gcTag = (oldOwner) =>
-          typeof oldOwner?.token === "string" && /^[A-Za-z0-9-]+$/.test(oldOwner.token) ? oldOwner.token : "empty";
-        const isRecDead = (owner, stat, recGraceMs) => {
-          if (owner?.hostname === CURRENT_HOSTNAME) {
-            if (CURRENT_BOOT_ID && owner.bootId && owner.bootId !== CURRENT_BOOT_ID) return true;
-            if (!isProcessAlive(owner.pid)) return true;
-            if (owner.pidStartTime) {
-              const currentStartTime = readProcessStartTime(owner.pid);
-              return Boolean(currentStartTime && currentStartTime !== owner.pidStartTime);
-            }
-            return false;
-          }
-          return (nowMs - stat.mtimeMs) >= recGraceMs;
-        };
-        let claimedDeadGc = false;
-        let gcFilePath = null;
-        try {
-          const recStat = lstatSync(reclaimFile);
-          const recOwner = readJsonFile(reclaimFile);
-          const recGraceMs = lockOpts.orphanGraceMs ?? ORPHAN_LOCK_GRACE_MS;
-          if (isRecDead(recOwner, recStat, recGraceMs)) {
-            if (typeof lockOpts.onBeforeDeadReclaimUnlink === "function") {
-              lockOpts.onBeforeDeadReclaimUnlink({ lockDir, reclaimFile, recOwner });
-            }
-            gcFilePath = join(lockDir, `.reclaim.gc.${gcTag(recOwner)}`);
-            const gcTmp = `${lockDir}.reclaim-gc.${process.pid}.${randomUUID().slice(0, 8)}.tmp`;
-            let gcFd;
-            try {
-              gcFd = openSync(gcTmp, "wx", 0o600);
-              writeFileSync(gcFd, JSON.stringify({
-                pid: process.pid,
-                hostname: CURRENT_HOSTNAME,
-                bootId: CURRENT_BOOT_ID,
-                pidStartTime: CURRENT_PID_START_TIME,
-                token: reclaimToken,
-              }) + "\n");
-              closeSync(gcFd);
-              gcFd = undefined;
-              try {
-                linkSync(gcTmp, gcFilePath);
-                claimedDeadGc = true;
-              } catch (gcErr) {
-                if (gcErr?.code === "EEXIST") {
-                  // Clean up an already-dead GC lock if its holder died before finishing.
-                  try {
-                    const gcStat = lstatSync(gcFilePath);
-                    const gcOwner = readJsonFile(gcFilePath);
-                    if (isRecDead(gcOwner, gcStat, recGraceMs)) {
-                      try { unlinkSync(gcFilePath); } catch { /* ignore */ }
-                    }
-                  } catch { /* ignore */ }
-                }
-              }
-            } finally {
-              if (gcFd !== undefined) { try { closeSync(gcFd); } catch { /* ignore */ } }
-              try { unlinkSync(gcTmp); } catch { /* ignore */ }
-            }
-            if (claimedDeadGc) {
-              try {
-                const curStat = lstatSync(reclaimFile);
-                const curOwner = readJsonFile(reclaimFile);
-                const sameMarker = (curOwner?.token ?? null) === (recOwner?.token ?? null);
-                if (sameMarker && isRecDead(curOwner, curStat, recGraceMs)) {
-                  // Atomically replace the dead marker with our own live marker without vacating .reclaim.
-                  renameSync(reclaimTmp, reclaimFile);
-                  reclaimIno = lstatSync(reclaimFile).ino;
-                }
-              } catch { /* ignore */ }
-            }
-          }
-        } catch { /* ignore */ }
-        if (claimedDeadGc && gcFilePath) {
-          try { unlinkSync(gcFilePath); } catch { /* ignore */ }
-        }
-        if (!reclaimIno && readJsonFile(reclaimFile)?.token === reclaimToken) {
-          try { reclaimIno = lstatSync(reclaimFile).ino; } catch { /* ignore */ }
-        }
-        if (readJsonFile(reclaimFile)?.token !== reclaimToken) {
-          return false;
-        }
-      } else {
-        return false;
-      }
+    } catch {
+      return false;
     }
   } finally {
     try { unlinkSync(reclaimTmp); } catch { /* ignore */ }
   }
   if (typeof lockOpts.onAfterReclaimOpen === "function") {
-    lockOpts.onAfterReclaimOpen({ lockDir, reclaimFile, reclaimToken });
+    lockOpts.onAfterReclaimOpen({ lockDir, reclaimFile, targetSeq, reclaimToken });
   }
 
-  // Re-verify lockDir identity, reclaim ownership, and owner after winning .reclaim so a stalled
-  // recoverer can never remove a successor recoverer's lock or a freshly acquired live lock.
+  // Re-verify lockDir identity, monotonic reclaim ownership, and owner after winning .reclaim.<seq>.
   // Use beforeStat for mtime because creating .reclaim inside lockDir updates lockDir's own mtime.
   let afterStat;
   let reclaimAfterStat;
@@ -263,17 +251,17 @@ function tryRecoverStaleLock(lockDir, nowMs, lockOpts = {}) {
     afterStat = lstatSync(lockDir);
     reclaimAfterStat = lstatSync(reclaimFile);
   } catch { return false; }
+  const afterMarkers = listReclaimMarkers(lockDir);
+  const latestAfter = afterMarkers && afterMarkers.length > 0 ? afterMarkers[afterMarkers.length - 1] : null;
   const afterReclaim = readJsonFile(reclaimFile);
   const afterOwner = readLockOwner(lockDir);
   const sameInode = beforeStat.ino === 0 || afterStat.ino === 0 || beforeStat.ino === afterStat.ino;
   const sameReclaimInode = reclaimIno === 0 || reclaimAfterStat.ino === 0 || reclaimIno === reclaimAfterStat.ino;
+  const isHighestReclaim = Boolean(latestAfter && latestAfter.seq === targetSeq && !latestAfter.done);
   const sameReclaimToken = afterReclaim?.token === reclaimToken;
   const sameToken = (beforeOwner?.token ?? null) === (afterOwner?.token ?? null);
-  if (!sameInode || !sameReclaimInode || !sameReclaimToken || !sameToken || !isStaleLock(lockDir, beforeStat, afterOwner, Date.now(), lockOpts) || (readLockOwner(lockDir)?.token ?? null) !== (afterOwner?.token ?? null)) {
-    const rec = readJsonFile(reclaimFile);
-    if (rec?.token === reclaimToken && sameReclaimInode) {
-      try { unlinkSync(reclaimFile); } catch { /* ignore */ }
-    }
+  if (!sameInode || !sameReclaimInode || !isHighestReclaim || !sameReclaimToken || !sameToken || !isStaleLock(lockDir, beforeStat, afterOwner, Date.now(), lockOpts) || (readLockOwner(lockDir)?.token ?? null) !== (afterOwner?.token ?? null)) {
+    if (sameReclaimInode && sameReclaimToken) markReclaimDone();
     return false;
   }
   if (!afterOwner) {
@@ -293,10 +281,7 @@ function tryRecoverStaleLock(lockDir, nowMs, lockOpts = {}) {
     if (existingOwnerStat) {
       const graceMs = lockOpts.orphanGraceMs ?? ORPHAN_LOCK_GRACE_MS;
       if ((Date.now() - existingOwnerStat.mtimeMs) < graceMs) {
-        const rec = readJsonFile(reclaimFile);
-        if (rec?.token === reclaimToken) {
-          try { unlinkSync(reclaimFile); } catch { /* ignore */ }
-        }
+        markReclaimDone();
         return false;
       }
     } else {
@@ -305,10 +290,7 @@ function tryRecoverStaleLock(lockDir, nowMs, lockOpts = {}) {
         sentinelFd = openSync(ownerFile, "wx", 0o600);
       } catch (claimErr) {
         if (claimErr?.code === "EEXIST") {
-          const rec = readJsonFile(reclaimFile);
-          if (rec?.token === reclaimToken) {
-            try { unlinkSync(reclaimFile); } catch { /* ignore */ }
-          }
+          markReclaimDone();
           return false;
         }
         if (claimErr?.code === "ENOENT" || claimErr?.code === "ENOTDIR") {
@@ -330,7 +312,9 @@ function tryRecoverStaleLock(lockDir, nowMs, lockOpts = {}) {
       }
     }
   }
-  if (readJsonFile(reclaimFile)?.token !== reclaimToken) {
+  const finalMarkers = listReclaimMarkers(lockDir);
+  const finalLatest = finalMarkers && finalMarkers.length > 0 ? finalMarkers[finalMarkers.length - 1] : null;
+  if (!finalLatest || finalLatest.seq !== targetSeq || finalLatest.done || readJsonFile(reclaimFile)?.token !== reclaimToken) {
     return false;
   }
   return removeLockDir(lockDir, "stale");
@@ -383,7 +367,7 @@ export function cloudDispatchJournal(issue, reviewWake, lockOpts = {}) {
         }
         // Verify lockDir identity before creating owner.json so a stalled acquirer can never
         // overwrite or delete a live contender's lockDir/owner.json.
-        if (!sameCreatedLock() || existsSync(join(lockDir, ".reclaim"))) {
+        if (!sameCreatedLock() || hasActiveReclaimMarker(lockDir)) {
           lostLock = true;
         } else {
           let ownerFd;
@@ -412,7 +396,7 @@ export function cloudDispatchJournal(issue, reviewWake, lockOpts = {}) {
             } finally {
               try { closeSync(ownerFd); } catch { /* ignore */ }
             }
-            if (!sameCreatedLock() || existsSync(join(lockDir, ".reclaim")) || readLockOwner(lockDir)?.token !== token) {
+            if (!sameCreatedLock() || hasActiveReclaimMarker(lockDir) || readLockOwner(lockDir)?.token !== token) {
               if (sameCreatedLock() && readLockOwner(lockDir)?.token === token) {
                 try { unlinkSync(ownerFile); } catch { /* ignore */ }
               }
