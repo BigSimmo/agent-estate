@@ -10,6 +10,18 @@ const ORPHAN_LOCK_GRACE_MS = 5_000;
 const STALE_LOCK_MS = 30_000;
 const CURRENT_HOSTNAME = hostname();
 
+function isJournalRecordOwnerAlive(record) {
+  if (!record || !Number.isInteger(record.pid) || record.pid <= 0) return false;
+  if (record.hostname !== CURRENT_HOSTNAME) return false;
+  if (CURRENT_BOOT_ID && record.bootId && record.bootId !== CURRENT_BOOT_ID) return false;
+  if (!isProcessAlive(record.pid)) return false;
+  if (record.pidStartTime) {
+    const currentStartTime = readProcessStartTime(record.pid);
+    if (currentStartTime && currentStartTime !== record.pidStartTime) return false;
+  }
+  return true;
+}
+
 function readBootId() {
   if (process.platform !== "linux") return null;
   try {
@@ -486,7 +498,11 @@ export function cloudDispatchJournal(issue, reviewWake, lockOpts = {}) {
       const reservationId = typeof parsed.reservationId === "string" && parsed.reservationId.length > 0 ? parsed.reservationId : null;
       const mentionWake = parsed.mentionWake === true;
       const seat = typeof parsed.seat === "string" && parsed.seat.trim().length > 0 ? parsed.seat.trim() : null;
-      return { ...parsed, runId, planId, issueVersion, reservationId, mentionWake, seat };
+      const pid = Number.isInteger(parsed.pid) && parsed.pid > 0 ? parsed.pid : null;
+      const hostname = typeof parsed.hostname === "string" ? parsed.hostname : null;
+      const bootId = typeof parsed.bootId === "string" ? parsed.bootId : null;
+      const pidStartTime = typeof parsed.pidStartTime === "string" && /^\d+$/.test(parsed.pidStartTime) ? parsed.pidStartTime : null;
+      return { ...parsed, runId, planId, issueVersion, reservationId, mentionWake, seat, pid, hostname, bootId, pidStartTime };
     } catch {
       return null;
     }
@@ -559,7 +575,8 @@ export function cloudDispatchJournal(issue, reviewWake, lockOpts = {}) {
         if (expectedReservedAt !== null && expectedReservedAt !== undefined && current.reservedAt !== expectedReservedAt) return false;
         if (expectedReservationId !== null && expectedReservationId !== undefined && current.reservationId !== expectedReservationId) return false;
         if (current.runId && current.runId !== runId) return false;
-        if (current.runId === runId && current.planId === cleanPlanId && (!cleanSeat || current.seat === cleanSeat)) return true;
+        if (current.runId === runId && current.planId === cleanPlanId && (!cleanSeat || current.seat === cleanSeat) &&
+            current.pid === process.pid && current.hostname === CURRENT_HOSTNAME) return true;
         const next = {
           role: current.role,
           transport: current.transport,
@@ -571,7 +588,49 @@ export function cloudDispatchJournal(issue, reviewWake, lockOpts = {}) {
           reservedAt: current.reservedAt,
           runId,
           ...(cleanPlanId ? { planId: cleanPlanId } : {}),
+          pid: process.pid,
+          hostname: CURRENT_HOSTNAME,
+          ...(CURRENT_BOOT_ID ? { bootId: CURRENT_BOOT_ID } : {}),
+          ...(CURRENT_PID_START_TIME ? { pidStartTime: CURRENT_PID_START_TIME } : {}),
           acceptedAt: new Date().toISOString(),
+        };
+        const tmp = join(dir, `.${key}.${process.pid}.${Date.now()}.${randomUUID().slice(0, 8)}.tmp`);
+        let fd;
+        try {
+          fd = openSync(tmp, "wx", 0o600);
+          writeFileSync(fd, JSON.stringify(next) + "\n");
+          fsyncSync(fd);
+          closeSync(fd);
+          fd = undefined;
+          renameSync(tmp, file);
+          syncDirectory(dir);
+          return true;
+        } catch {
+          if (fd !== undefined) { try { closeSync(fd); } catch { /* ignore */ } }
+          try { unlinkSync(tmp); } catch { /* ignore */ }
+          return false;
+        }
+      });
+      return res.locked && res.value;
+    },
+    // Claim exclusive reconciliation ownership for an accepted run when no live dispatcher holds it.
+    claimAccepted(expectedRunId) {
+      if (typeof expectedRunId !== "string" || !VALID_RUN_ID_RE.test(expectedRunId)) return false;
+      const res = withLock(() => {
+        const current = readRecord();
+        if (!current || current.runId !== expectedRunId) return false;
+        if (current.pid === process.pid && current.hostname === CURRENT_HOSTNAME &&
+            (!CURRENT_BOOT_ID || !current.bootId || current.bootId === CURRENT_BOOT_ID)) {
+          return true;
+        }
+        if (isJournalRecordOwnerAlive(current)) return false;
+        const next = {
+          ...current,
+          pid: process.pid,
+          hostname: CURRENT_HOSTNAME,
+          ...(CURRENT_BOOT_ID ? { bootId: CURRENT_BOOT_ID } : {}),
+          ...(CURRENT_PID_START_TIME ? { pidStartTime: CURRENT_PID_START_TIME } : {}),
+          claimedAt: new Date().toISOString(),
         };
         const tmp = join(dir, `.${key}.${process.pid}.${Date.now()}.${randomUUID().slice(0, 8)}.tmp`);
         let fd;
@@ -599,6 +658,7 @@ export function cloudDispatchJournal(issue, reviewWake, lockOpts = {}) {
       const res = withLock(() => {
         const current = readRecord();
         if (!current || current.runId !== expectedRunId) return false;
+        if (current.pid && current.pid !== process.pid && isJournalRecordOwnerAlive(current)) return false;
         try { unlinkSync(file); } catch (error) { if (error.code === "ENOENT") return false; throw error; }
         syncDirectory(dir);
         return true;

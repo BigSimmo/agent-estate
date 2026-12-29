@@ -902,11 +902,14 @@ export async function runHermesCloud() {
         const currentMentionWake = isMentionWakeReason(brief.wakeReason);
         if (saved?.runId) {
           const seat = currentCloudSeat();
-          if (!reviewWake && saved.seat && seat && saved.seat !== seat) {
+          if (saved.seat && seat && saved.seat !== seat) {
             await parkOccupied();
           }
           if (!reviewWake && Boolean(saved.mentionWake) !== currentMentionWake) {
             await parkOccupied();
+          }
+          if (!journal.claimAccepted(saved.runId)) {
+            park();
           }
           if (!reviewWake) {
             recentComments = await readCloudHistory(brief.issue.id);
