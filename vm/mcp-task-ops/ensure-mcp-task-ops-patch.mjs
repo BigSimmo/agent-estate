@@ -7,7 +7,9 @@
 //      A RUNNING execution still gets 409 MCP_ACTIVE_EXECUTION: active task ownership is preserved so
 //      MCP writes never conflict with an agent that is actively working the task.
 //   3. Cancel active runs when setting a task to `cancelled` via MCP.
-//   4. Allow authenticated interactive `agent_key` callers without a background `runId` (excluding
+//   4. Let an agent name another company agent, an active company user, or the board as
+//      unblockDescriptor.owner. Membership checks stay; only the self-only 403 is lifted.
+//   5. Allow authenticated interactive `agent_key` callers without a background `runId` (excluding
 //      non-interactive `task_bridge` and `skill_test` scoped keys) to edit, comment on, and cancel
 //      non-`in_progress` tasks under their own agent identity, logging `issue.runless_agent_key_write_allowed`
 //      in activityLog. Default on; unset/"" or 1|true|on|yes enables, any other value (including
@@ -16,8 +18,8 @@
 //      Routes still requiring a run ID by design: `in_progress` mutation/checkout locks (401),
 //      `checkout`/`release`/create-interaction (401), `recovery-actions/resolve` (401), and
 //      interaction resolution/withdrawal (422).
-//      Note: V1-patched files must be reverted with `--undo` before applying V2 in `runPatchCli` so
-//      `active-install.json` always points to the original unpatched backup.
+//      In-place upgrades from V1/V2 preserve the original backup referenced by `active-install.json`
+//      (refusing to overwrite if that backup file is missing).
 //
 // Usage:
 //   node ensure-mcp-task-ops-patch.mjs [--runtime-dir <dir>] [--backup-dir <dir>] [--apply|--check|--undo]
@@ -29,6 +31,7 @@ import { execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 
 export const MARKER = "/* PAPERCLIP_MCP_TASK_OPS_PATCH_V1 */";
+export const MARKER_V2 = "/* PAPERCLIP_MCP_TASK_OPS_PATCH_V2 */";
 export const MARKER_RUNLESS = "/* PAPERCLIP_RUNLESS_AGENT_KEY_PATCH_V1 */";
 export const TARGET_REL = path.join("routes", "issues.js");
 export const KNOWN_LIVE_SHA256 = "504bcee0a60a2dab4e3f992b0069b7daaf667256b938369779493918e2338726";
@@ -61,6 +64,64 @@ export const NEW_BOARD_OVERRIDE = `allowBoardOverride: req.actor.type === "board
 
 export const OLD_CANCEL_ACTIVE = 'const shouldCancelActiveRunForCancelledStatus = req.actor.source !== "mcp_oauth" && existing.status !== "cancelled" && updateFields.status === "cancelled";';
 export const NEW_CANCEL_ACTIVE = `const shouldCancelActiveRunForCancelledStatus = existing.status !== "cancelled" && updateFields.status === "cancelled"; ${MARKER}`;
+
+export const OLD_UNBLOCK_OWNER = `        const descriptor = updateFields.unblockDescriptor ?? null;
+        if (descriptor && typeof descriptor === "object") {
+            const owner = descriptor.owner;
+            if (req.actor.type === "agent" &&
+                (owner === "board" || "userId" in owner)) {
+                throw forbidden("Agents may only name themselves as an unblock owner");
+            }
+            if (owner !== "board" && "agentId" in owner) {
+                const target = await db
+                    .select({ id: agents.id })
+                    .from(agents)
+                    .where(and(eq(agents.id, owner.agentId), eq(agents.companyId, existing.companyId)))
+                    .limit(1)
+                    .then((rows) => rows[0] ?? null);
+                if (!target)
+                    throw unprocessable("Unblock owner agent must belong to the issue company");
+                if (req.actor.type === "agent" &&
+                    req.actor.agentId !== owner.agentId) {
+                    throw forbidden("Agents may only name themselves as an unblock owner");
+                }
+            }
+            else if (owner !== "board" && "userId" in owner) {
+                const member = await db
+                    .select({ id: companyMemberships.id })
+                    .from(companyMemberships)
+                    .where(and(eq(companyMemberships.companyId, existing.companyId), eq(companyMemberships.principalType, "user"), eq(companyMemberships.principalId, owner.userId), eq(companyMemberships.status, "active")))
+                    .limit(1)
+                    .then((rows) => rows[0] ?? null);
+                if (!member)
+                    throw unprocessable("Unblock owner user must be an active company member");
+            }
+        }`;
+
+export const NEW_UNBLOCK_OWNER = `        const descriptor = updateFields.unblockDescriptor ?? null;
+        if (descriptor && typeof descriptor === "object") { ${MARKER_V2}
+            const owner = descriptor.owner;
+            if (owner !== "board" && owner && "agentId" in owner) {
+                const target = await db
+                    .select({ id: agents.id })
+                    .from(agents)
+                    .where(and(eq(agents.id, owner.agentId), eq(agents.companyId, existing.companyId)))
+                    .limit(1)
+                    .then((rows) => rows[0] ?? null);
+                if (!target)
+                    throw unprocessable("Unblock owner agent must belong to the issue company");
+            }
+            else if (owner !== "board" && owner && "userId" in owner) {
+                const member = await db
+                    .select({ id: companyMemberships.id })
+                    .from(companyMemberships)
+                    .where(and(eq(companyMemberships.companyId, existing.companyId), eq(companyMemberships.principalType, "user"), eq(companyMemberships.principalId, owner.userId), eq(companyMemberships.status, "active")))
+                    .limit(1)
+                    .then((rows) => rows[0] ?? null);
+                if (!member)
+                    throw unprocessable("Unblock owner user must be an active company member");
+            }
+        }`;
 
 export const OLD_RUN_CAP_GUARD = `    async function assertCrossIssueInfluenceWithinRunCap(req, res, issue, kind) {
         if (req.actor.type !== "agent")
@@ -115,7 +176,68 @@ function parseArg(argv, flag, fallback) {
   return hit ? hit.slice(prefix.length) : fallback;
 }
 
-function isV1PatchedText(src) {
+function countAnchor(src, anchor) {
+  return src.split(anchor).length - 1;
+}
+
+function applyUnblockOwnerPatch(src) {
+  if (src.includes(NEW_UNBLOCK_OWNER) && !src.includes(OLD_UNBLOCK_OWNER)) return src;
+  const unblockCount = countAnchor(src, OLD_UNBLOCK_OWNER);
+  if (unblockCount !== 1) {
+    throw new Error(`unblockDescriptor owner anchor found ${unblockCount} times (expected 1)`);
+  }
+  return src.replace(OLD_UNBLOCK_OWNER, NEW_UNBLOCK_OWNER);
+}
+
+function applyRunCapPatch(src) {
+  if (src.includes(NEW_RUN_CAP_GUARD) && !src.includes(OLD_RUN_CAP_GUARD)) return src;
+  const runCapCount = countAnchor(src, OLD_RUN_CAP_GUARD);
+  if (runCapCount !== 1) {
+    throw new Error(`assertCrossIssueInfluenceWithinRunCap anchor found ${runCapCount} times (expected 1)`);
+  }
+  return src.replace(OLD_RUN_CAP_GUARD, NEW_RUN_CAP_GUARD);
+}
+
+export function applyPatchText(src) {
+  if (isPatchedText(src)) {
+    return { changed: false, text: src };
+  }
+  if (src.includes(MARKER) || src.includes(MARKER_V2) || src.includes(MARKER_RUNLESS)) {
+    if (src.includes(MARKER_RUNLESS)) {
+      throw new Error("partial or corrupted patch marker detected");
+    }
+    if (isV2PatchedText(src)) {
+      return { changed: true, text: applyRunCapPatch(src) };
+    }
+    if (isV1PatchedText(src) && !src.includes(MARKER_V2)) {
+      return { changed: true, text: applyRunCapPatch(applyUnblockOwnerPatch(src)) };
+    }
+    throw new Error("partial or corrupted patch marker detected");
+  }
+  const assertCount = countAnchor(src, OLD_ASSERT_MCP);
+  if (assertCount !== 1) {
+    throw new Error(`assertMcpTaskParticipation anchor found ${assertCount} times (expected 1)`);
+  }
+  const overrideCount = countAnchor(src, OLD_BOARD_OVERRIDE);
+  if (overrideCount < 1) {
+    throw new Error(`allowBoardOverride anchor found ${overrideCount} times (expected >= 1)`);
+  }
+  const cancelCount = countAnchor(src, OLD_CANCEL_ACTIVE);
+  if (cancelCount !== 1) {
+    throw new Error(`shouldCancelActiveRunForCancelledStatus anchor found ${cancelCount} times (expected 1)`);
+  }
+  const text = applyRunCapPatch(
+    applyUnblockOwnerPatch(
+      src
+        .replace(OLD_ASSERT_MCP, NEW_ASSERT_MCP)
+        .replaceAll(OLD_BOARD_OVERRIDE, NEW_BOARD_OVERRIDE)
+        .replace(OLD_CANCEL_ACTIVE, NEW_CANCEL_ACTIVE),
+    ),
+  );
+  return { changed: true, text };
+}
+
+export function isV1PatchedText(src) {
   return (
     src.includes(NEW_ASSERT_MCP) &&
     !src.includes(OLD_ASSERT_MCP) &&
@@ -126,54 +248,20 @@ function isV1PatchedText(src) {
   );
 }
 
-export function applyPatchText(src) {
-  if (isPatchedText(src)) {
-    return { changed: false, text: src };
-  }
-  const hasV1Marker = src.includes(MARKER);
-  const hasRunlessMarker = src.includes(MARKER_RUNLESS);
-  if (hasRunlessMarker) {
-    throw new Error("partial or corrupted patch marker detected");
-  }
-  const runCapCount = src.split(OLD_RUN_CAP_GUARD).length - 1;
-  if (hasV1Marker) {
-    // Clean upgrade path from V1-only patched file.
-    if (!isV1PatchedText(src) || runCapCount !== 1) {
-      throw new Error("partial or corrupted patch marker detected");
-    }
-    return {
-      changed: true,
-      text: src.replace(OLD_RUN_CAP_GUARD, NEW_RUN_CAP_GUARD),
-    };
-  }
-  const assertCount = src.split(OLD_ASSERT_MCP).length - 1;
-  if (assertCount !== 1) {
-    throw new Error(`assertMcpTaskParticipation anchor found ${assertCount} times (expected 1)`);
-  }
-  const overrideCount = src.split(OLD_BOARD_OVERRIDE).length - 1;
-  if (overrideCount < 1) {
-    throw new Error(`allowBoardOverride anchor found ${overrideCount} times (expected >= 1)`);
-  }
-  const cancelCount = src.split(OLD_CANCEL_ACTIVE).length - 1;
-  if (cancelCount !== 1) {
-    throw new Error(`shouldCancelActiveRunForCancelledStatus anchor found ${cancelCount} times (expected 1)`);
-  }
-  if (runCapCount !== 1) {
-    throw new Error(`assertCrossIssueInfluenceWithinRunCap anchor found ${runCapCount} times (expected 1)`);
-  }
-  const text = src
-    .replace(OLD_ASSERT_MCP, NEW_ASSERT_MCP)
-    .replaceAll(OLD_BOARD_OVERRIDE, NEW_BOARD_OVERRIDE)
-    .replace(OLD_CANCEL_ACTIVE, NEW_CANCEL_ACTIVE)
-    .replace(OLD_RUN_CAP_GUARD, NEW_RUN_CAP_GUARD);
-  return { changed: true, text };
+export function isV2PatchedText(src) {
+  return (
+    isV1PatchedText(src) &&
+    src.includes(NEW_UNBLOCK_OWNER) &&
+    !src.includes(OLD_UNBLOCK_OWNER) &&
+    !src.includes('throw forbidden("Agents may only name themselves as an unblock owner")')
+  );
 }
 
 export function isPatchedText(src) {
   return (
-    isV1PatchedText(src) &&
-    !src.includes(OLD_RUN_CAP_GUARD) &&
-    src.includes(NEW_RUN_CAP_GUARD)
+    isV2PatchedText(src) &&
+    src.includes(NEW_RUN_CAP_GUARD) &&
+    !src.includes(OLD_RUN_CAP_GUARD)
   );
 }
 
@@ -234,10 +322,8 @@ export function runPatchCli(argv = process.argv.slice(2), env = process.env) {
   if (isPatchedText(src)) {
     return { status: "already_applied", mode, target, sha256: currentSha };
   }
-  if (src.includes(MARKER) && !src.includes(MARKER_RUNLESS) && isV1PatchedText(src)) {
-    throw new Error("existing V1 patch detected; run --undo first, then --apply to preserve original backup");
-  }
-  if (!allowUnverifiedSha && currentSha !== KNOWN_LIVE_SHA256) {
+  const upgradingPrior = isV1PatchedText(src) || isV2PatchedText(src);
+  if (!upgradingPrior && !allowUnverifiedSha && currentSha !== KNOWN_LIVE_SHA256) {
     throw new Error(`unexpected SHA-256 for ${TARGET_REL}: ${currentSha} (expected ${KNOWN_LIVE_SHA256}; pass --allow-unverified-sha for non-live fixtures)`);
   }
 
@@ -254,8 +340,20 @@ export function runPatchCli(argv = process.argv.slice(2), env = process.env) {
   }
 
   fs.mkdirSync(backupDir, { recursive: true });
-  const backupName = `issues.js.${new Date().toISOString().replace(/[:.]/g, "-")}.bak`;
-  fs.writeFileSync(path.join(backupDir, backupName), src, "utf8");
+  let backupName;
+  let originalSha256 = currentSha;
+  if (upgradingPrior && fs.existsSync(recordPath)) {
+    const prior = JSON.parse(fs.readFileSync(recordPath, "utf8"));
+    backupName = prior.backupFile;
+    originalSha256 = prior.originalSha256 || currentSha;
+    const backupFile = path.join(backupDir, backupName);
+    if (!backupName || !fs.existsSync(backupFile)) {
+      throw new Error(`Prior install record is missing its backup; refuse to overwrite ${recordPath}`);
+    }
+  } else {
+    backupName = `issues.js.${new Date().toISOString().replace(/[:.]/g, "-")}.bak`;
+    fs.writeFileSync(path.join(backupDir, backupName), src, "utf8");
+  }
   fs.renameSync(tmp, target);
   const patchedSha = sha256(patched);
   fs.writeFileSync(
@@ -263,13 +361,13 @@ export function runPatchCli(argv = process.argv.slice(2), env = process.env) {
     JSON.stringify({
       target: TARGET_REL,
       backupFile: backupName,
-      originalSha256: currentSha,
+      originalSha256,
       patchedSha256: patchedSha,
       appliedAt: new Date().toISOString(),
     }, null, 2),
     "utf8",
   );
-  return { status: "applied", mode, target, originalSha256: currentSha, patchedSha256: patchedSha };
+  return { status: upgradingPrior ? "upgraded" : "applied", mode, target, originalSha256, patchedSha256: patchedSha };
 }
 
 const isMain = process.argv[1] && path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url));

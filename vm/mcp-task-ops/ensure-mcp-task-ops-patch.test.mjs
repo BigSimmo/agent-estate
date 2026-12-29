@@ -5,16 +5,22 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import {
-  OLD_ASSERT_MCP,
-  OLD_BOARD_OVERRIDE,
-  OLD_CANCEL_ACTIVE,
-  OLD_RUN_CAP_GUARD,
+  MARKER,
+  MARKER_V2,
   NEW_ASSERT_MCP,
   NEW_BOARD_OVERRIDE,
   NEW_CANCEL_ACTIVE,
   NEW_RUN_CAP_GUARD,
+  NEW_UNBLOCK_OWNER,
+  OLD_ASSERT_MCP,
+  OLD_BOARD_OVERRIDE,
+  OLD_CANCEL_ACTIVE,
+  OLD_RUN_CAP_GUARD,
+  OLD_UNBLOCK_OWNER,
   applyPatchText,
   isPatchedText,
+  isV1PatchedText,
+  isV2PatchedText,
   runPatchCli,
 } from "./ensure-mcp-task-ops-patch.mjs";
 
@@ -29,7 +35,10 @@ export function makeIssueHandlers({
   sql,
   forbidden,
   conflict,
+  unprocessable,
   db,
+  agents,
+  companyMemberships,
   logActivity,
   observeCrossIssueInfluence,
   crossIssueInfluenceRunContextError,
@@ -53,6 +62,15 @@ ${OLD_ASSERT_MCP}
   function checkCancel(req, existing, updateFields) {
     ${OLD_CANCEL_ACTIVE}
     return shouldCancelActiveRunForCancelledStatus;
+  }
+
+  async function checkUnblockOwner(req, existing, updateFields) {
+    const nextStatus = updateFields.status ?? existing.status;
+    if (updateFields.unblockDescriptor && nextStatus !== "blocked") {
+      throw unprocessable("unblockDescriptor requires blocked status");
+    }
+${OLD_UNBLOCK_OWNER}
+    return updateFields.unblockDescriptor ?? null;
   }
 
 ${OLD_RUN_CAP_GUARD}
@@ -83,10 +101,22 @@ ${OLD_RUN_CAP_GUARD}
     makeTransitionOpts,
     makeSecondTransitionOpts,
     checkCancel,
+    checkUnblockOwner,
     assertCrossIssueInfluenceWithinRunCap,
   };
 }
 `;
+}
+
+function makeV1PatchedFixture() {
+  return makeFixtureIssuesJs()
+    .replace(OLD_ASSERT_MCP, NEW_ASSERT_MCP)
+    .replaceAll(OLD_BOARD_OVERRIDE, NEW_BOARD_OVERRIDE)
+    .replace(OLD_CANCEL_ACTIVE, NEW_CANCEL_ACTIVE);
+}
+
+function makeV2PatchedFixture() {
+  return makeV1PatchedFixture().replace(OLD_UNBLOCK_OWNER, NEW_UNBLOCK_OWNER);
 }
 
 function createTempRuntime(content) {
@@ -159,6 +189,20 @@ test("patched assertMcpTaskParticipation allows in_review, clears queued/schedul
       sql: (s, ...v) => ({ s, v }),
       forbidden: (msg, details) => Object.assign(new Error(msg), { status: 403, details }),
       conflict: (msg, details) => Object.assign(new Error(msg), { status: 409, details }),
+      unprocessable: (msg) => Object.assign(new Error(msg), { status: 422 }),
+      db: {
+        select: () => ({
+          from: () => ({
+            where: () => ({
+              limit: () => ({
+                then: (resolve) => resolve([{ id: "agent-2" }]),
+              }),
+            }),
+          }),
+        }),
+      },
+      agents: { id: "id", companyId: "companyId" },
+      companyMemberships: { id: "id", companyId: "companyId", principalType: "principalType", principalId: "principalId", status: "status" },
     });
     const query = {
       select: () => ({
@@ -210,9 +254,110 @@ test("patched assertMcpTaskParticipation allows in_review, clears queued/schedul
     assert.equal(handlers.makeTransitionOpts(mcpReq).allowBoardOverride, true);
     assert.equal(handlers.makeSecondTransitionOpts(mcpReq).allowBoardOverride, true);
     assert.equal(handlers.checkCancel(mcpReq, { status: "in_progress" }, { status: "cancelled" }), true);
+
+    // 5. Agents may name another company agent, the board, or a user as unblock owner
+    const agentReq = { actor: { type: "agent", agentId: "agent-1" } };
+    const issue = { status: "in_progress", companyId: "co-1" };
+    assert.deepEqual(
+      await handlers.checkUnblockOwner(agentReq, issue, {
+        status: "blocked",
+        unblockDescriptor: { owner: { agentId: "agent-2" }, action: "Review the patch" },
+      }),
+      { owner: { agentId: "agent-2" }, action: "Review the patch" },
+    );
+    assert.deepEqual(
+      await handlers.checkUnblockOwner(agentReq, issue, {
+        status: "blocked",
+        unblockDescriptor: { owner: "board", action: "Josh to answer" },
+      }),
+      { owner: "board", action: "Josh to answer" },
+    );
   } finally {
     fs.rmSync(tmpFile, { force: true });
   }
+});
+
+test("V1- and V2-patched servers upgrade in place, keep original backup, and refuse missing backup or partial markers", () => {
+  const original = makeFixtureIssuesJs();
+  const originalSha = crypto.createHash("sha256").update(original, "utf8").digest("hex");
+  const v1 = makeV1PatchedFixture();
+  const v2 = makeV2PatchedFixture();
+  assert.equal(isV1PatchedText(v1), true);
+  assert.equal(isV2PatchedText(v1), false);
+  assert.equal(isPatchedText(v1), false);
+  assert.ok(v1.includes(MARKER));
+  assert.equal(isV1PatchedText(v2), true);
+  assert.equal(isV2PatchedText(v2), true);
+  assert.equal(isPatchedText(v2), false);
+  assert.ok(v2.includes(MARKER_V2));
+
+  // V1 without prior active-install.json upgrades in place and --undo restores v1
+  const { root, runtimeDir, backupDir, target } = createTempRuntime(v1);
+  try {
+    const upgraded = runPatchCli(["--runtime-dir", runtimeDir, "--backup-dir", backupDir, "--apply", "--allow-unverified-sha"]);
+    assert.equal(upgraded.status, "upgraded");
+    assert.ok(isPatchedText(fs.readFileSync(target, "utf8")));
+    const undone = runPatchCli(["--runtime-dir", runtimeDir, "--backup-dir", backupDir, "--undo"]);
+    assert.equal(undone.status, "restored");
+    assert.equal(fs.readFileSync(target, "utf8"), v1);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+
+  // V1 and V2 with active-install.json preserve original unpatched backup for --undo
+  for (const [label, priorSrc] of [["v1", v1], ["v2", v2]]) {
+    const recorded = createTempRuntime(priorSrc);
+    try {
+      fs.mkdirSync(recorded.backupDir, { recursive: true });
+      fs.writeFileSync(path.join(recorded.backupDir, `issues.js.${label}.bak`), original, "utf8");
+      fs.writeFileSync(path.join(recorded.backupDir, "active-install.json"), JSON.stringify({
+        target: "routes/issues.js",
+        backupFile: `issues.js.${label}.bak`,
+        originalSha256: originalSha,
+      }), "utf8");
+      const upgraded = runPatchCli(["--runtime-dir", recorded.runtimeDir, "--backup-dir", recorded.backupDir, "--apply", "--allow-unverified-sha"]);
+      assert.equal(upgraded.status, "upgraded");
+      assert.equal(upgraded.originalSha256, originalSha);
+      assert.ok(isPatchedText(fs.readFileSync(recorded.target, "utf8")));
+      const undone = runPatchCli(["--runtime-dir", recorded.runtimeDir, "--backup-dir", recorded.backupDir, "--undo"]);
+      assert.equal(undone.status, "restored");
+      assert.equal(fs.readFileSync(recorded.target, "utf8"), original);
+    } finally {
+      fs.rmSync(recorded.root, { recursive: true, force: true });
+    }
+  }
+
+  // Missing backup referenced by active-install.json must fail closed without overwriting record
+  const missingBak = createTempRuntime(v2);
+  try {
+    const sentinel = JSON.stringify({ backupFile: "missing.bak", originalSha256: originalSha });
+    fs.mkdirSync(missingBak.backupDir, { recursive: true });
+    fs.writeFileSync(path.join(missingBak.backupDir, "active-install.json"), sentinel, "utf8");
+    assert.throws(
+      () => runPatchCli(["--runtime-dir", missingBak.runtimeDir, "--backup-dir", missingBak.backupDir, "--apply", "--allow-unverified-sha"]),
+      /Prior install record is missing its backup/,
+    );
+    assert.equal(fs.readFileSync(path.join(missingBak.backupDir, "active-install.json"), "utf8"), sentinel);
+    assert.equal(fs.readFileSync(missingBak.target, "utf8"), v2);
+  } finally {
+    fs.rmSync(missingBak.root, { recursive: true, force: true });
+  }
+
+  // Partial/corrupted V1, V2, and runless markers must all fail closed
+  const corruptedV1 = makeFixtureIssuesJs().replace(OLD_ASSERT_MCP, NEW_ASSERT_MCP);
+  assert.throws(() => applyPatchText(corruptedV1), /partial or corrupted patch marker/);
+  const corruptedV2 = makeV1PatchedFixture().replace(OLD_UNBLOCK_OWNER, `${OLD_UNBLOCK_OWNER} ${MARKER_V2}`);
+  assert.throws(() => applyPatchText(corruptedV2), /partial or corrupted patch marker/);
+  const corruptedRunless = makeFixtureIssuesJs().replace(OLD_RUN_CAP_GUARD, NEW_RUN_CAP_GUARD);
+  assert.throws(() => applyPatchText(corruptedRunless), /partial or corrupted patch marker/);
+
+  // Re-applying on upgraded text is a no-op
+  const fresh = applyPatchText(original);
+  assert.equal(fresh.changed, true);
+  assert.ok(isPatchedText(fresh.text));
+  const second = applyPatchText(fresh.text);
+  assert.equal(second.changed, false);
+  assert.equal(second.text, fresh.text);
 });
 
 test('patch removes 403 MCP_REVIEW_REQUIRED but preserves the 409 MCP_ACTIVE_EXECUTION guard for running executions', async () => {
@@ -221,51 +366,14 @@ test('patch removes 403 MCP_REVIEW_REQUIRED but preserves the 409 MCP_ACTIVE_EXE
   assert.ok(!mod.NEW_ASSERT_MCP.includes('MCP_REVIEW_REQUIRED'));
   assert.ok(!mod.NEW_ASSERT_MCP.includes('forbidden('));
   assert.match(mod.NEW_ASSERT_MCP, /run\.status === "running"\)\) \{\s*throw conflict\([^)]*\{ code: "MCP_ACTIVE_EXECUTION" \}\)/);
+  assert.equal(mod.NEW_UNBLOCK_OWNER.includes("Agents may only name themselves as an unblock owner"), false);
+  assert.match(mod.NEW_UNBLOCK_OWNER, /Unblock owner agent must belong to the issue company/);
+  assert.match(mod.NEW_UNBLOCK_OWNER, /Unblock owner user must be an active company member/);
   // The running check throws BEFORE any queued/scheduled_retry run is cancelled.
   const runningAt = mod.NEW_ASSERT_MCP.indexOf('run.status === "running"');
   const throwAt = mod.NEW_ASSERT_MCP.indexOf('MCP_ACTIVE_EXECUTION');
   const cancelAt = mod.NEW_ASSERT_MCP.indexOf('heartbeat.cancelRun');
   assert.ok(runningAt > 0 && throwAt > runningAt && cancelAt > throwAt, 'running check must precede cancellation');
-});
-
-test("upgrades cleanly from V1-only patched file to V2 patched file and rejects partial marker corruption", () => {
-  const v1Only = makeFixtureIssuesJs()
-    .replace(OLD_ASSERT_MCP, NEW_ASSERT_MCP)
-    .replaceAll(OLD_BOARD_OVERRIDE, NEW_BOARD_OVERRIDE)
-    .replace(OLD_CANCEL_ACTIVE, NEW_CANCEL_ACTIVE);
-
-  assert.equal(isPatchedText(v1Only), false);
-  const upgraded = applyPatchText(v1Only);
-  assert.equal(upgraded.changed, true);
-  assert.equal(isPatchedText(upgraded.text), true);
-
-  // Re-applying on upgraded text is a no-op
-  const second = applyPatchText(upgraded.text);
-  assert.equal(second.changed, false);
-  assert.equal(second.text, upgraded.text);
-
-  // Corrupted/partial V1 text must fail closed
-  const corruptedV1 = makeFixtureIssuesJs().replace(OLD_ASSERT_MCP, NEW_ASSERT_MCP);
-  assert.throws(() => applyPatchText(corruptedV1), /partial or corrupted patch marker/);
-
-  // Corrupted/partial runless marker must fail closed
-  const corruptedV2 = makeFixtureIssuesJs().replace(OLD_RUN_CAP_GUARD, NEW_RUN_CAP_GUARD);
-  assert.throws(() => applyPatchText(corruptedV2), /partial or corrupted patch marker/);
-
-  // runPatchCli must refuse in-place V1 -> V2 upgrade so active-install.json keeps the original backup
-  const { root, runtimeDir, backupDir } = createTempRuntime(v1Only);
-  try {
-    const sentinel = JSON.stringify({ backupFile: "orig.bak", originalSha256: "deadbeef" });
-    fs.mkdirSync(backupDir, { recursive: true });
-    fs.writeFileSync(path.join(backupDir, "active-install.json"), sentinel, "utf8");
-    assert.throws(
-      () => runPatchCli(["--runtime-dir", runtimeDir, "--backup-dir", backupDir, "--apply", "--allow-unverified-sha"]),
-      /existing V1 patch detected; run --undo first/,
-    );
-    assert.equal(fs.readFileSync(path.join(backupDir, "active-install.json"), "utf8"), sentinel);
-  } finally {
-    fs.rmSync(root, { recursive: true, force: true });
-  }
 });
 
 test("patched assertCrossIssueInfluenceWithinRunCap allows runless agent_key only and keeps all other guards", async () => {
@@ -287,7 +395,10 @@ test("patched assertCrossIssueInfluenceWithinRunCap allows runless agent_key onl
       sql: (s, ...v) => ({ s, v }),
       forbidden: (msg, details) => Object.assign(new Error(msg), { status: 403, details }),
       conflict: (msg, details) => Object.assign(new Error(msg), { status: 409, details }),
+      unprocessable: (msg) => Object.assign(new Error(msg), { status: 422 }),
       db: {},
+      agents: {},
+      companyMemberships: {},
       logActivity: async (_db, entry) => { auditLogs.push(entry); },
       observeCrossIssueInfluence: async (_db, input) => {
         observed.push(input);

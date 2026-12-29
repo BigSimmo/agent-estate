@@ -1233,9 +1233,11 @@ export function latestCloseRequest(comments, allowedAgents = new Set()) {
  */
 const markedOrHeldByPerson = (issue) => ownerMarks(issue).length > 0 || Boolean(issue.assigneeUserId && !issue.assigneeAgentId);
 async function ownerCloseHold(fresh, call, his = markedOrHeldByPerson, options = {}) {
+  // Clinical, private, and waiting-on-Josh marks (ownerMarks) are ALWAYS held for Josh even when allowAgentTaskOps is on.
+  if (fresh.projectId && !fresh.project?.name) return 'project_unavailable';
+  if (ownerMarks(fresh).length > 0) return 'owner_closes_only';
   if (allowAgentTaskOps(options)) return null;
   if (his(fresh)) return 'owner_closes_only';
-  if (fresh.projectId && !fresh.project?.name) return 'project_unavailable';
   const activity = completeProofList(
     await call('GET', `/api/issues/${encodeURIComponent(fresh.id)}/activity`).catch(() => null), 'activity');
   if (!activity) return 'activity_unavailable';
@@ -1531,6 +1533,8 @@ export async function runRetryCapPass({ report, issues, call, dryRun, writerKey,
       }
       if (locked(current)) { rc.held.push({ issueId: issue.id, reason: 'execution_locked' }); continue; }
       if (completedWork) {
+        const ownerHold = await ownerCloseHold(current, call, ownerClosesOnly, options);
+        if (ownerHold) { rc.held.push({ issueId: issue.id, reason: ownerHold }); continue; }
         const closed = await call('PATCH', route, { status: 'done',
           comment: `Closed as done by the sweeper: valid completion proof is already on this task, avoiding a blocked retry-cap dead-end (${events.length} disposition-repair notices).` }).catch(() => null);
         if (!closed || closed.statusCode < 200 || closed.statusCode >= 300) {

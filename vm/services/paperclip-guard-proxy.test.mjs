@@ -2530,7 +2530,7 @@ test('XPAR-22: fails closed with explicit diagnostic when ./vendor/patient-filte
   const { cpSync } = await import('node:fs');
   const isolated = mkdtempSync(join(tmpdir(), 'guard-no-vendor-'));
   try {
-    for (const f of ['paperclip-guard-proxy.mjs', 'paperclip-ops-common.mjs', 'paperclip-me-cache.mjs', 'paperclip-upload-scan.mjs', 'paperclip-pdf-parser.mjs', 'paperclip-phi.mjs', 'filter-switches.mjs']) {
+    for (const f of ['paperclip-guard-proxy.mjs', 'paperclip-ops-common.mjs', 'paperclip-owner-approval-v2.mjs', 'paperclip-me-cache.mjs', 'paperclip-upload-scan.mjs', 'paperclip-pdf-parser.mjs', 'paperclip-phi.mjs', 'filter-switches.mjs']) {
       cpSync(new URL(`./${f}`, import.meta.url), join(isolated, f));
     }
     const target = new URL(`file://${join(isolated, 'paperclip-guard-proxy.mjs')}`).href;
@@ -2542,7 +2542,7 @@ test('XPAR-22: fails closed with explicit diagnostic when ./vendor/patient-filte
   }
 });
 
-test('default PAPERCLIP_GUARD_ALLOW_AGENT_TASK_OPS allows any agent/MCP/automation to edit, checkout, reopen, block, and close any task while keeping hard safety guards', {
+test('default PAPERCLIP_GUARD_ALLOW_AGENT_TASK_OPS allows non-clinical routine ops while keeping clinical/private marks and hard safety guards', {
   skip: vendorStaged ? false : 'vendor patient filter not staged',
 }, async (t) => {
   const { createGuardProxyServer } = await import('./paperclip-guard-proxy.mjs');
@@ -2550,6 +2550,16 @@ test('default PAPERCLIP_GUARD_ALLOW_AGENT_TASK_OPS allows any agent/MCP/automati
     id: 'issue-1',
     companyId: 'company',
     status: 'done',
+    title: 'Routine non-clinical ops cleanup',
+    labels: [],
+    kvLabels: {},
+    assigneeUserId: 'josh-owner-id',
+    assigneeAgentId: null,
+  };
+  let clinicalIssue = {
+    id: 'issue-clinical',
+    companyId: 'company',
+    status: 'in_progress',
     title: 'Clinical review waiting on Josh',
     labels: [{ name: 'Clinical' }],
     kvLabels: { needs: 'josh', owner_only: 'true' },
@@ -2569,6 +2579,11 @@ test('default PAPERCLIP_GUARD_ALLOW_AGENT_TASK_OPS allows any agent/MCP/automati
     if (req.method === 'GET' && url.pathname === '/api/issues/issue-1') {
       res.writeHead(200, { 'content-type': 'application/json' });
       res.end(JSON.stringify(issue));
+      return;
+    }
+    if (req.method === 'GET' && url.pathname === '/api/issues/issue-clinical') {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify(clinicalIssue));
       return;
     }
     if (req.method === 'GET' && url.pathname.endsWith('/comments')) {
@@ -2592,6 +2607,12 @@ test('default PAPERCLIP_GUARD_ALLOW_AGENT_TASK_OPS allows any agent/MCP/automati
       res.end(JSON.stringify(issue));
       return;
     }
+    if (req.method === 'PATCH' && url.pathname === '/api/issues/issue-clinical') {
+      clinicalIssue = { ...clinicalIssue, ...body };
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify(clinicalIssue));
+      return;
+    }
     res.writeHead(200, { 'content-type': 'application/json' });
     res.end(JSON.stringify({ ok: true, id: 'issue-1' }));
   });
@@ -2611,11 +2632,11 @@ test('default PAPERCLIP_GUARD_ALLOW_AGENT_TASK_OPS allows any agent/MCP/automati
   const agentHeaders = { authorization: 'Bearer pcp_agent_test_key', 'content-type': 'application/json' };
   const autoHeaders = { authorization: 'Bearer auto-key-fixture-1234567890', 'content-type': 'application/json' };
 
-  // 1. Agent can reopen a terminal (done) clinical/Josh task without status_change_refused
+  // 1. Agent can reopen a terminal (done) non-clinical Josh-assigned task without status_change_refused
   const reopen = await fetch(`${base}/api/issues/issue-1`, { method: 'PATCH', headers: agentHeaders, body: JSON.stringify({ status: 'in_progress' }) });
   assert.equal(reopen.status, 200);
 
-  // 2. Agent can checkout a task assigned to a person without assigned_to_person
+  // 2. Agent can checkout a non-clinical task assigned to a person without assigned_to_person
   const co = await fetch(`${base}/api/issues/issue-1/checkout`, { method: 'POST', headers: agentHeaders, body: JSON.stringify({}) });
   assert.equal(co.status, 200);
 
@@ -2623,15 +2644,28 @@ test('default PAPERCLIP_GUARD_ALLOW_AGENT_TASK_OPS allows any agent/MCP/automati
   const blk = await fetch(`${base}/api/issues/issue-1`, { method: 'PATCH', headers: agentHeaders, body: JSON.stringify({ status: 'blocked' }) });
   assert.equal(blk.status, 200);
 
-  // 4. Agent can close clinical/Josh task without [PROOF] and with open child issues
+  // 4. Agent can close non-clinical Josh-assigned task without [PROOF] and with open child issues
   const close = await fetch(`${base}/api/issues/issue-1`, { method: 'PATCH', headers: agentHeaders, body: JSON.stringify({ status: 'done' }) });
   assert.equal(close.status, 200);
 
-  // 5. paperclip-automation can edit description and close without stored assignee proof or forbidden_automation_scope
+  // 5. Clinical/waiting-on-Josh tasks stay strictly Josh-only even with allowAgentTaskOps ON
+  const clinClose = await fetch(`${base}/api/issues/issue-clinical`, { method: 'PATCH', headers: agentHeaders, body: JSON.stringify({ status: 'done' }) });
+  assert.equal(clinClose.status, 422);
+  assert.equal((await clinClose.json()).error, 'owner_closes_only');
+
+  const clinUnmark = await fetch(`${base}/api/issues/issue-clinical`, { method: 'PATCH', headers: agentHeaders, body: JSON.stringify({ labels: [], kvLabels: {} }) });
+  assert.equal(clinUnmark.status, 422);
+  assert.equal((await clinUnmark.json()).error, 'owner_mark_removal');
+
+  const clinTreeCancel = await fetch(`${base}/api/issues/issue-clinical/tree-holds`, { method: 'POST', headers: agentHeaders, body: JSON.stringify({ mode: 'cancel' }) });
+  assert.equal(clinTreeCancel.status, 422);
+  assert.equal((await clinTreeCancel.json()).error, 'owner_closes_only');
+
+  // 6. paperclip-automation can edit description and close non-clinical task without stored assignee proof or forbidden_automation_scope
   const autoEdit = await fetch(`${base}/api/issues/issue-1`, { method: 'PATCH', headers: autoHeaders, body: JSON.stringify({ description: 'updated by automation', status: 'done' }) });
   assert.equal(autoEdit.status, 200);
 
-  // 6. HARD SAFETY GUARDS STILL ENFORCED:
+  // 7. HARD SAFETY GUARDS STILL ENFORCED:
   // 6a. forged_pr_merged_url_proof still refused (422)
   const forged = await fetch(`${base}/api/issues/issue-1`, {
     method: 'PATCH',
@@ -2859,4 +2893,254 @@ test('isAutomationAllowedRoute enforces explicit allow-list and rejects traversa
   assert.equal(isAutomationAllowedRoute('PATCH', '/api/issues/issue-1', { status: 'done' }, false), true);
   assert.equal(isAutomationAllowedRoute('PATCH', '/api/issues/issue-1', { description: 'nope' }, false), false);
   assert.equal(isAutomationAllowedRoute('POST', '/api/issues/%2e%2e/admin/force-release', {}, false), false);
+});
+
+test('canonical v2 signed owner approval closes non-clinical owner tasks once across verbs/restarts/double-inspection and never bypasses clinical/private marks', {
+  skip: vendorStaged ? false : 'vendor patient filter not staged',
+}, async (t) => {
+  const { generateKeyPairSync, sign } = await import('node:crypto');
+  const { createGuardProxyServer } = await import('./paperclip-guard-proxy.mjs');
+  const { canonicalV2 } = await import('../../pc/adapters/owner-approval.mjs');
+  const { publicKey, privateKey } = generateKeyPairSync('ed25519');
+  const rawPubB64 = publicKey.export({ type: 'spki', format: 'der' }).subarray(-32).toString('base64');
+  const pubkeysPath = join(tmpdir(), `owner-pubkeys-${process.pid}-${Date.now()}.json`);
+  const ledgerPath = join(tmpdir(), `owner-ledger-${process.pid}-${Date.now()}.jsonl`);
+  writeFileSync(pubkeysPath, JSON.stringify({ 'josh-test-k1': rawPubB64 }), 'utf8');
+  t.after(() => {
+    try { unlinkSync(pubkeysPath); } catch {}
+    try { unlinkSync(ledgerPath); } catch {}
+  });
+
+  // Sign using canonicalV2 from pc/adapters/owner-approval.mjs (no issued_at; includes key_id, risk, claude_msg_id, words).
+  const makeApproval = (overrides = {}, key = privateKey) => {
+    const now = Date.now();
+    const rec = {
+      v: 1,
+      id: overrides.id ?? 'appr-test-001',
+      kind: overrides.kind ?? 'typed',
+      claude_msg_id: overrides.claude_msg_id ?? 'msg-12345',
+      said_at: overrides.said_at ?? new Date(now - 5_000).toISOString(),
+      expires_at: overrides.expires_at ?? new Date(now + 30 * 60_000).toISOString(),
+      scope: overrides.scope ?? { targets: ['JOSA-2135'], steps: ['done'] },
+      risk: overrides.risk ?? 'low',
+      key_id: overrides.key_id ?? 'josh-test-k1',
+      ...(overrides.kind === 'card'
+        ? { card: overrides.card ?? { id: 'card-001', question: 'Close JOSA-2135?', option: 'yes' } }
+        : { words: overrides.words ?? 'yes, go ahead' }),
+    };
+    const sig = sign(null, canonicalV2(rec), key).toString('base64');
+    return Buffer.from(JSON.stringify({ ...rec, sig }), 'utf8').toString('base64');
+  };
+
+  let currentIssue = {
+    id: 'issue-owner-1', identifier: 'JOSA-2135', companyId: 'company',
+    status: 'todo', assigneeUserId: 'josh', projectId: 'proj-ops', labels: [], kvLabels: {},
+  };
+  let currentProject = { id: 'proj-ops', name: 'Agent Ops' };
+  const forwardedHeaders = [];
+  const upstream = createServer(async (req, res) => {
+    const url = new URL(req.url, 'http://127.0.0.1');
+    if (req.method === 'PATCH' || (req.method === 'POST' && url.pathname === '/mcp')) {
+      forwardedHeaders.push({ ...req.headers });
+      res.writeHead(200, { 'content-type': 'application/json' });
+      return res.end(JSON.stringify(req.method === 'PATCH' ? { ...currentIssue, status: 'done' } : { jsonrpc: '2.0', id: 1, result: { ok: true } }));
+    }
+    res.writeHead(200, { 'content-type': 'application/json' });
+    if (url.pathname === '/api/agents/me') return res.end(JSON.stringify({ id: 'agent-1' }));
+    if (url.pathname === `/api/issues/${currentIssue.id}` || url.pathname === `/api/issues/${currentIssue.identifier}`) {
+      return res.end(JSON.stringify(currentIssue));
+    }
+    if (url.pathname === `/api/issues/${currentIssue.id}/activity`) return res.end(JSON.stringify([]));
+    if (url.pathname === `/api/issues/${currentIssue.id}/comments`) return res.end(JSON.stringify([]));
+    if (url.pathname === `/api/issues/${currentIssue.id}/children`) return res.end(JSON.stringify([]));
+    if (url.pathname === `/api/companies/${currentIssue.companyId}/issues`) return res.end(JSON.stringify([]));
+    if (url.pathname === `/api/projects/${currentProject.id}`) return res.end(JSON.stringify(currentProject));
+    if (url.pathname === '/api/heartbeat-runs/run-owner-1') {
+      return res.end(JSON.stringify({ id: 'run-owner-1', nativeIssueId: currentIssue.id }));
+    }
+    return res.end(JSON.stringify({}));
+  });
+  await new Promise((resolve) => upstream.listen(0, '127.0.0.1', resolve));
+  const startProxy = (extra = {}) => createGuardProxyServer({
+    upstreamPort: upstream.address().port,
+    automationKey: 'a'.repeat(32),
+    boardUserId: 'josh',
+    allowAgentTaskOps: false,
+    ownerApprovalPubkeysPath: pubkeysPath,
+    ownerApprovalLedgerPath: ledgerPath,
+    ...extra,
+  });
+  const proxy = startProxy();
+  const proxyNoKey = startProxy({ ownerApprovalPublicKeys: new Map(), ownerApprovalPubkeysPath: '' });
+  await new Promise((resolve) => proxy.listen(0, '127.0.0.1', resolve));
+  await new Promise((resolve) => proxyNoKey.listen(0, '127.0.0.1', resolve));
+  t.after(() => { proxy.close(); proxyNoKey.close(); upstream.close(); });
+
+  const base = `http://127.0.0.1:${proxy.address().port}`;
+  const baseNoKey = `http://127.0.0.1:${proxyNoKey.address().port}`;
+  const proof = '[agent] [PROOF] command=gh repo view exit_code=0 verified_at=2026-12-28T16:10:50Z';
+  const sendClose = (approval, { urlBase = base, status = 'done', comment = proof } = {}) => fetch(`${urlBase}/api/issues/${currentIssue.id}`, {
+    method: 'PATCH',
+    headers: {
+      'content-type': 'application/json',
+      authorization: 'Bearer agent-tok',
+      ...(approval ? { 'x-paperclip-owner-approval': approval } : {}),
+    },
+    body: JSON.stringify({ status, ...(comment !== undefined ? { comment } : {}) }),
+  });
+
+  // Missing header, missing key, unknown key_id, bad signature, expired, future said_at, TTL > 24h,
+  // conditional words, card record, ESTOP words, wrong target, wrong step -> all refused 422.
+  assert.equal((await sendClose(null)).status, 422);
+  assert.equal((await sendClose(makeApproval({ id: 'appr-no-key' }), { urlBase: baseNoKey })).status, 422);
+  assert.equal((await sendClose(makeApproval({ id: 'appr-unk-key', key_id: 'unknown-k' }))).status, 422);
+  const otherKey = generateKeyPairSync('ed25519').privateKey;
+  assert.equal((await sendClose(makeApproval({ id: 'appr-bad-sig' }, otherKey))).status, 422);
+  assert.equal((await sendClose(makeApproval({
+    id: 'appr-expired',
+    said_at: new Date(Date.now() - 3600_000).toISOString(),
+    expires_at: new Date(Date.now() - 10_000).toISOString(),
+  }))).status, 422);
+  assert.equal((await sendClose(makeApproval({
+    id: 'appr-future',
+    said_at: new Date(Date.now() + 3600_000).toISOString(),
+    expires_at: new Date(Date.now() + 7200_000).toISOString(),
+  }))).status, 422);
+  assert.equal((await sendClose(makeApproval({
+    id: 'appr-long-ttl',
+    said_at: new Date(Date.now() - 5_000).toISOString(),
+    expires_at: new Date(Date.now() + 26 * 3600_000).toISOString(),
+  }))).status, 422);
+  assert.equal((await sendClose(makeApproval({ id: 'appr-cond', words: 'yes only after review' }))).status, 422);
+  assert.equal((await sendClose(makeApproval({ id: 'appr-card', kind: 'card' }))).status, 422);
+  assert.equal((await sendClose(makeApproval({ id: 'appr-estop', words: 'yes, clear estop' }))).status, 422);
+  assert.equal((await sendClose(makeApproval({ id: 'appr-wrong-target', scope: { targets: ['JOSA-9999'], steps: ['done'] } }))).status, 422);
+  assert.equal((await sendClose(makeApproval({ id: 'appr-wrong-step', scope: { targets: ['JOSA-2135'], steps: ['reopen'] } }))).status, 422);
+
+  // Premature-consumption fix (Codex P2): CLOSE-REQUEST comment does not spend approval; ordinary comment does not spend it;
+  // missing [PROOF] fails 422 WITHOUT spending it; retry with valid [PROOF] succeeds 200 and consumes once.
+  const valid = makeApproval({ id: 'appr-valid-1', scope: { targets: ['JOSA-2135'], steps: ['close'] } });
+  const closeReqRes = await fetch(`${base}/api/issues/${currentIssue.id}/comments`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', authorization: 'Bearer agent-tok', 'x-paperclip-owner-approval': valid },
+    body: JSON.stringify({ body: 'CLOSE-REQUEST: done' }),
+  });
+  assert.equal(closeReqRes.status, 422);
+  assert.equal((await closeReqRes.json()).error, 'owner_closes_only');
+  const noteRes = await fetch(`${base}/api/issues/${currentIssue.id}/comments`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', authorization: 'Bearer agent-tok', 'x-paperclip-owner-approval': valid },
+    body: JSON.stringify({ body: 'just a status update' }),
+  });
+  assert.equal(noteRes.status, 200);
+  currentIssue = { ...currentIssue, status: 'in_review' };
+  const reviewRes = await fetch(`${base}/api/issues/${currentIssue.id}/comments`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', authorization: 'Bearer agent-tok', 'x-paperclip-owner-approval': valid },
+    body: JSON.stringify({ body: `## Review: APPROVED\n${proof}` }),
+  });
+  assert.equal(reviewRes.status, 422);
+  assert.equal((await reviewRes.json()).error, 'owner_closes_only');
+  currentIssue = { ...currentIssue, status: 'todo' };
+  const finishDone = makeApproval({ id: 'appr-finish-done', scope: { targets: ['JOSA-2135'], steps: ['done'] } });
+  const finishRes = await fetch(`${base}/mcp/native-runs/run-owner-1`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', authorization: 'Bearer agent-tok', 'x-paperclip-owner-approval': finishDone },
+    body: JSON.stringify({
+      jsonrpc: '2.0', id: 1, method: 'tools/call',
+      params: { name: 'paperclip_finish', arguments: { status: 'done', reportedWorkDisposition: 'done', comment: proof } },
+    }),
+  });
+  assert.equal(finishRes.status, 200);
+  assert.equal((await sendClose(finishDone)).status, 422);
+  assert.equal((await sendClose(valid, { comment: 'no proof here' })).status, 422);
+  const okRes = await sendClose(valid);
+  assert.equal(okRes.status, 200);
+  assert.equal(forwardedHeaders.at(-1)['x-paperclip-owner-approval'], undefined);
+
+  // Replay refused (same verb AND cross-verb: "close" cannot be reused for "cancelled").
+  assert.equal((await sendClose(valid)).status, 422);
+  assert.equal((await sendClose(valid, { status: 'cancelled' })).status, 422);
+
+  // Restart-persistent replay: a brand new proxy reading the same ledger still refuses replay.
+  const proxy2 = startProxy();
+  await new Promise((resolve) => proxy2.listen(0, '127.0.0.1', resolve));
+  t.after(() => proxy2.close());
+  assert.equal((await sendClose(valid, { urlBase: `http://127.0.0.1:${proxy2.address().port}` })).status, 422);
+
+  // MCP double-inspection fix: paperclip_update_issue calls inspectIssueMutation twice; one approval succeeds once.
+  const mcpApproval = makeApproval({ id: 'appr-mcp-1', scope: { targets: ['JOSA-2135'], steps: ['done'] } });
+  const mcpRes = await fetch(`${base}/mcp`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', authorization: 'Bearer agent-tok', 'x-paperclip-owner-approval': mcpApproval },
+    body: JSON.stringify({
+      jsonrpc: '2.0', id: 1, method: 'tools/call',
+      params: { name: 'paperclip_update_issue', arguments: { issueId: 'issue-owner-1', status: 'done', comment: proof } },
+    }),
+  });
+  assert.equal(mcpRes.status, 200);
+  assert.equal(forwardedHeaders.at(-1)['x-paperclip-owner-approval'], undefined);
+  assert.equal((await sendClose(mcpApproval)).status, 422);
+
+  // Clinical / private / marked tasks are STILL refused even with a valid fresh signed approval.
+  currentIssue = { ...currentIssue, labels: [{ name: 'clinical' }] };
+  assert.equal((await sendClose(makeApproval({ id: 'appr-clin-1' }))).status, 422);
+  currentIssue = { ...currentIssue, labels: [], projectId: 'proj-priv' };
+  currentProject = { id: 'proj-priv', name: 'My Private Tasks' };
+  assert.equal((await sendClose(makeApproval({ id: 'appr-priv-1' }))).status, 422);
+
+  // Normal agent-owned non-clinical task closes with ZERO header (no added friction).
+  currentIssue = {
+    id: 'issue-agent-1', identifier: 'JOSA-3000', companyId: 'company',
+    status: 'in_progress', assigneeAgentId: 'agent-1', projectId: 'proj-ops', labels: [], kvLabels: {},
+  };
+  currentProject = { id: 'proj-ops', name: 'Agent Ops' };
+  assert.equal((await sendClose(null)).status, 200);
+});
+
+test('default allowAgentTaskOps fails closed (422 issue_lookup_failed) when closing issue or run cannot be verified', {
+  skip: vendorStaged ? false : 'vendor patient filter not staged',
+}, async (t) => {
+  const { createGuardProxyServer } = await import('./paperclip-guard-proxy.mjs');
+  const upstream = createServer((req, res) => {
+    const url = new URL(req.url, 'http://127.0.0.1');
+    if (url.pathname === '/api/agents/me') {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      return res.end(JSON.stringify({ id: 'agent-1', name: 'agent-1' }));
+    }
+    if (url.pathname === '/api/issues/missing-issue' || url.pathname === '/api/heartbeat-runs/run-missing') {
+      res.writeHead(404, { 'content-type': 'application/json' });
+      return res.end(JSON.stringify({ error: 'not found' }));
+    }
+    res.writeHead(200, { 'content-type': 'application/json' });
+    return res.end(JSON.stringify({ ok: true }));
+  });
+  await new Promise((r) => upstream.listen(0, '127.0.0.1', r));
+  const proxy = createGuardProxyServer({
+    upstreamPort: upstream.address().port,
+    automationKey: 'a'.repeat(32),
+    boardUserId: 'josh',
+    allowAgentTaskOps: true,
+  });
+  await new Promise((r) => proxy.listen(0, '127.0.0.1', r));
+  t.after(() => { proxy.close(); upstream.close(); });
+
+  const base = `http://127.0.0.1:${proxy.address().port}`;
+  const headers = { 'content-type': 'application/json', authorization: 'Bearer pcp_agent_tok' };
+
+  const missingIssue = await fetch(`${base}/api/issues/missing-issue`, {
+    method: 'PATCH', headers, body: JSON.stringify({ status: 'done' }),
+  });
+  assert.equal(missingIssue.status, 422);
+  assert.equal((await missingIssue.json()).error, 'issue_lookup_failed');
+
+  const missingRun = await fetch(`${base}/mcp/native-runs/run-missing`, {
+    method: 'POST', headers,
+    body: JSON.stringify({
+      jsonrpc: '2.0', id: 1, method: 'tools/call',
+      params: { name: 'paperclip_finish', arguments: { status: 'done' } },
+    }),
+  });
+  assert.equal(missingRun.status, 422);
+  assert.equal((await missingRun.json()).error, 'issue_lookup_failed');
 });
