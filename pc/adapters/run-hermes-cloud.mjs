@@ -1052,7 +1052,9 @@ export async function runHermesCloud() {
           const reconciled = parseReceipt(obs.stdout);
           const matched = !obs.timedOut &&
             matchesCloudDispatch(reconciled, pendingDispatch.runId, pendingDispatch.planId);
-          confirmedMentionRunning = Boolean(matched && recheckableCloudRunId(reconciled));
+          confirmedMentionRunning = Boolean(
+            matched && ["accepted", "pending", "queued", "running", "waiting_for_approval"].includes(reconciled?.status),
+          );
           if (matched && successfulReceipt(reconciled)) {
             const rawReply = String(reconciled.reply ?? reconciled.message ?? reconciled.summary ?? "");
             const cleanedReply = rawReply.replace(/\r\n/g, "\n").replace(/[\u0000-\u0008\u000B-\u001F\u007F-\u009F]/g, "").trim();

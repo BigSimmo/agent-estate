@@ -188,8 +188,17 @@ test("reports warn POLL_STALLED without advancing lastPoll if polling stops, whi
   assert.equal(c.payload(1_600_000).status, "ok");
   // Advance past 20 min default pollStaleMs without record() or touchPoll() -> flags POLL_STALLED and freezes lastPoll.
   advance(3_600_000);
+  // Frozen/disconnected poll outcomes must NOT refresh lastPollAt or clear stale status.
+  c.record({ status: "frozen" });
+  c.record(new Error("connect ECONNREFUSED"));
   const stalled = c.payload(5_200_000);
   assert.equal(stalled.status, "warn");
-  assert.match(stalled.note, /err=POLL_STALLED/);
+  assert.match(stalled.note, /err=EXCEPTION/);
   assert.match(stalled.note, new RegExp(`lastPoll=${new Date(1_600_000).toISOString()}`));
+  const c2 = make({ EDGE_HUB_CHECKIN_URL: "http://hub.test/api/checkin", EDGE_HUB_CHECKIN_KEY: KEY, CLOUD_WORKER_CHECKIN_SEC: "300" }).c;
+  c2.record({ status: "idle" });
+  c2.record({ status: "frozen" });
+  assert.equal(c2.payload(1_000_000 + 3_600_000).status, "warn");
+  assert.match(c2.payload(1_000_000 + 3_600_000).note, /err=POLL_STALLED/);
+  assert.match(c2.payload(1_000_000 + 3_600_000).note, new RegExp(`lastPoll=${expectedLastPoll}`));
 });

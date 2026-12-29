@@ -687,8 +687,8 @@ test("stale pending mention expires after STALE_RESERVATION_MS as comment-only d
   assert.equal(whileConfirmedLive.code, 1);
   assert.match(whileConfirmedLive.stderr, /parked/);
 
-  // 2) Unreadable status aged >= 20 min expires comment-only and unblocks assignment.
-  f.status = () => ({ exitCode: 1 });
+  // 1b) Unreadable/unknown status (ok:false without live status) still expires after 20 min (must not wait 48h).
+  f.status = () => ({ exitCode: 1, ok: false, status: "unknown", run_id: cloudRun, plan_id: "PAPERCLIP-MENTION-LIVE" });
   f.send = ({ plan }) => ({ ok: true, status: "completed", run_id: "run_" + "d".repeat(32), plan_id: plan, reply: "Fresh assignment" });
   const res = await f.start("issue_assigned").result;
   assert.equal(res.code, 0, res.stderr);

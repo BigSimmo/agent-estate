@@ -90,10 +90,12 @@ export class HubCheckin {
 
   /** Record one poll outcome (or a thrown error). Counters only: nothing else is kept. */
   record(result) {
-    this.lastPollAt = this.nowFn();
     if (result instanceof Error) {
       this._setError(errorClassOf(result));
       return;
+    }
+    if (result && !["frozen", "poll_error"].includes(result.status)) {
+      this.lastPollAt = this.nowFn();
     }
     if (result?.leaseId && !NOT_A_RUN.has(result.status)) this.started += 1;
     if (result?.closed === true) this.finished += 1;
