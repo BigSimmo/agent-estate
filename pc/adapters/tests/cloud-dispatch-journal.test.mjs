@@ -1159,6 +1159,39 @@ test("tryRecoverStaleLock claims owner.json exclusively before deleting stalled 
     assert.equal(reclaimRaceTriggered, true);
     assert.equal(JSON.parse(readFileSync(join(lockDir, "owner.json"), "utf8")).token, "live-successor-b-tok");
     rmSync(lockDir, { recursive: true, force: true });
+
+    // Delayed-unlink race: Recoverer B evaluates an empty/stale .reclaim as dead, then pauses before cleanup
+    // while a valid live .reclaim replaces it. B's rename+verify restores the live marker instead of discarding it,
+    // and never steals a live lock.
+    mkdirSync(lockDir, { recursive: true, mode: 0o700 });
+    writeFileSync(join(lockDir, "owner.json"), JSON.stringify({
+      pid: 999_999,
+      hostname: "dead-host",
+      token: "dead-orig-tok-2",
+      acquiredAt: new Date(Date.now() - 120_000).toISOString(),
+    }) + "\n", { mode: 0o600 });
+    writeFileSync(join(lockDir, ".reclaim"), "", { mode: 0o600 });
+    utimesSync(lockDir, past, past);
+    utimesSync(join(lockDir, ".reclaim"), past, past);
+    let delayedHookRan = false;
+    const recovererDelayed = cloudDispatchJournal(issue, false, {
+      orphanGraceMs: 0,
+      staleLockMs: 0,
+      timeoutMs: 120,
+      onBeforeDeadReclaimUnlink: ({ reclaimFile }) => {
+        if (delayedHookRan) return;
+        delayedHookRan = true;
+        writeFileSync(reclaimFile, JSON.stringify({
+          pid: process.pid,
+          hostname: hostname(),
+          token: "live-valid-reclaim-tok",
+        }) + "\n", { mode: 0o600 });
+      },
+    });
+    assert.equal(recovererDelayed.reserve("dispatch-cloud.mjs", "plan-must-respect-replaced-reclaim"), null);
+    assert.equal(delayedHookRan, true);
+    assert.equal(JSON.parse(readFileSync(join(lockDir, ".reclaim"), "utf8")).token, "live-valid-reclaim-tok");
+    rmSync(lockDir, { recursive: true, force: true });
   } finally {
     if (prevHome === undefined) delete process.env.HOME; else process.env.HOME = prevHome;
     if (prevProfile === undefined) delete process.env.USERPROFILE; else process.env.USERPROFILE = prevProfile;

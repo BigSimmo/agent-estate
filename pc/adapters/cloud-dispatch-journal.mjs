@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
-import { closeSync, existsSync, fsyncSync, lstatSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
+import { closeSync, existsSync, fsyncSync, linkSync, lstatSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { homedir, hostname } from "node:os";
 import { dirname, join } from "node:path";
 
@@ -134,47 +134,13 @@ function tryRecoverStaleLock(lockDir, nowMs, lockOpts = {}) {
 
   const reclaimFile = join(lockDir, ".reclaim");
   const reclaimToken = randomUUID();
-  let fd;
-  let reclaimIno = 0;
+  const reclaimTmp = `${lockDir}.reclaim.${process.pid}.${randomUUID().slice(0, 8)}.tmp`;
+  let reclaimTmpFd;
   try {
-    fd = openSync(reclaimFile, "wx", 0o600);
-    reclaimIno = lstatSync(reclaimFile).ino;
-  } catch (error) {
-    if (error?.code === "EEXIST") {
-      // If a previous recoverer died holding .reclaim, clean up its dead marker so the next attempt succeeds.
-      // Never unlink a confirmed-live same-host/same-boot recoverer's .reclaim solely on age.
-      try {
-        const recStat = lstatSync(reclaimFile);
-        const recOwner = readJsonFile(reclaimFile);
-        const recGraceMs = lockOpts.orphanGraceMs ?? ORPHAN_LOCK_GRACE_MS;
-        let recDead;
-        if (recOwner?.hostname === CURRENT_HOSTNAME) {
-          if (CURRENT_BOOT_ID && recOwner.bootId && recOwner.bootId !== CURRENT_BOOT_ID) {
-            recDead = true;
-          } else if (!isProcessAlive(recOwner.pid)) {
-            recDead = true;
-          } else if (recOwner.pidStartTime) {
-            const currentStartTime = readProcessStartTime(recOwner.pid);
-            recDead = Boolean(currentStartTime && currentStartTime !== recOwner.pidStartTime);
-          } else {
-            recDead = false;
-          }
-        } else {
-          // Empty/corrupt .reclaim or foreign hostname: fall back to orphanGraceMs.
-          recDead = (nowMs - recStat.mtimeMs) >= recGraceMs;
-        }
-        if (recDead) {
-          try { unlinkSync(reclaimFile); } catch { /* ignore */ }
-        }
-      } catch { /* ignore */ }
-    }
-    return false;
-  }
-  if (typeof lockOpts.onAfterReclaimOpen === "function") {
-    lockOpts.onAfterReclaimOpen({ lockDir, reclaimFile, reclaimToken });
-  }
-  try {
-    writeFileSync(fd, JSON.stringify({
+    // Stage the full .reclaim payload outside lockDir and publish via atomic linkSync so
+    // .reclaim never exists as an empty 0-byte file inside lockDir.
+    reclaimTmpFd = openSync(reclaimTmp, "wx", 0o600);
+    writeFileSync(reclaimTmpFd, JSON.stringify({
       pid: process.pid,
       hostname: CURRENT_HOSTNAME,
       bootId: CURRENT_BOOT_ID,
@@ -182,7 +148,61 @@ function tryRecoverStaleLock(lockDir, nowMs, lockOpts = {}) {
       token: reclaimToken,
     }) + "\n");
   } finally {
-    try { closeSync(fd); } catch { /* ignore */ }
+    if (reclaimTmpFd !== undefined) {
+      try { closeSync(reclaimTmpFd); } catch { /* ignore */ }
+    }
+  }
+
+  let reclaimIno = 0;
+  try {
+    try {
+      linkSync(reclaimTmp, reclaimFile);
+      reclaimIno = lstatSync(reclaimFile).ino;
+    } catch (error) {
+      if (error?.code === "EEXIST") {
+        // If a previous recoverer died holding .reclaim, rename and re-verify it before unlinking
+        // so a delayed cleanup can never delete a live replacement marker.
+        try {
+          const recStat = lstatSync(reclaimFile);
+          const recOwner = readJsonFile(reclaimFile);
+          const recGraceMs = lockOpts.orphanGraceMs ?? ORPHAN_LOCK_GRACE_MS;
+          const isRecDead = (owner, stat) => {
+            if (owner?.hostname === CURRENT_HOSTNAME) {
+              if (CURRENT_BOOT_ID && owner.bootId && owner.bootId !== CURRENT_BOOT_ID) return true;
+              if (!isProcessAlive(owner.pid)) return true;
+              if (owner.pidStartTime) {
+                const currentStartTime = readProcessStartTime(owner.pid);
+                return Boolean(currentStartTime && currentStartTime !== owner.pidStartTime);
+              }
+              return false;
+            }
+            return (nowMs - stat.mtimeMs) >= recGraceMs;
+          };
+          if (isRecDead(recOwner, recStat)) {
+            if (typeof lockOpts.onBeforeDeadReclaimUnlink === "function") {
+              lockOpts.onBeforeDeadReclaimUnlink({ lockDir, reclaimFile, recOwner });
+            }
+            const deadClaim = `${reclaimFile}.dead.${process.pid}.${randomUUID().slice(0, 8)}`;
+            try {
+              renameSync(reclaimFile, deadClaim);
+              const movedOwner = readJsonFile(deadClaim);
+              const movedStat = lstatSync(deadClaim);
+              const sameToken = (movedOwner?.token ?? null) === (recOwner?.token ?? null);
+              if (!sameToken || !isRecDead(movedOwner, movedStat)) {
+                try { linkSync(deadClaim, reclaimFile); } catch { /* ignore */ }
+              }
+            } catch { /* ignore */ }
+            try { unlinkSync(deadClaim); } catch { /* ignore */ }
+          }
+        } catch { /* ignore */ }
+      }
+      return false;
+    }
+  } finally {
+    try { unlinkSync(reclaimTmp); } catch { /* ignore */ }
+  }
+  if (typeof lockOpts.onAfterReclaimOpen === "function") {
+    lockOpts.onAfterReclaimOpen({ lockDir, reclaimFile, reclaimToken });
   }
 
   // Re-verify lockDir identity, reclaim ownership, and owner after winning .reclaim so a stalled
