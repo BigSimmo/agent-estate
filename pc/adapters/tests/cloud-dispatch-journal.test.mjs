@@ -251,6 +251,9 @@ test("a refused board write retains the reservation and parks the next wake", { 
   assert.equal((await f.start().result).code, 1);
   // The refused status change, then the attempt to keep the result as a comment.
   assert.deepEqual(f.writes.map(({ method }) => method), ["PATCH", "POST"]);
+  // Even a fast completed receipt persists runId before reporting fails so recovery can poll -Status.
+  const [resFile] = readdirSync(f.journal);
+  assert.equal(JSON.parse(readFileSync(join(f.journal, resFile), "utf8")).runId, cloudRun);
   f.issue.statusVersion += 1;
   f.issue.executionRunId = "wake-2";
   const restart = await f.start().result;

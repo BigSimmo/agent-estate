@@ -2,6 +2,7 @@
 
 import os
 from pathlib import Path
+import stat
 import subprocess
 import sys
 import tempfile
@@ -136,22 +137,13 @@ class InstallWorkerTests(unittest.TestCase):
         self.assertEqual(external.read_bytes(), b"// external live phi\n")
         self.assertIn(f"WARNING: {target} is a symlink; left untouched", rerun.stderr)
 
-    def test_etc_dir_uses_paperclip_worker_group_traversal_permissions(self):
-        install_log = self.root / "install-args.log"
-        install_stub = self.bin_dir / "install"
-        install_stub.write_text(
-            "#!/bin/bash\n"
-            f'printf "%s\\n" "$*" >> "{install_log}"\n'
-            "args=()\n"
-            "while [ $# -gt 0 ]; do\n"
-            '  case "$1" in -o|-g) shift 2 ;; *) args+=("$1"); shift ;; esac\n'
-            "done\n"
-            'exec /usr/bin/install "${args[@]}"\n'
-        )
-        install_stub.chmod(0o755)
+    def test_etc_dir_uses_shared_traversal_permissions_for_worker_and_auto(self):
+        self.etc_dir.mkdir(parents=True, mode=0o750)
+        self.etc_dir.chmod(0o750)
         res = self.run_install()
         self.assertEqual(res.returncode, 0, res.stderr)
-        self.assertIn(f"-d -m 0750 -o root -g paperclip-worker {self.etc_dir}", install_log.read_text())
+        self.assertEqual(stat.S_IMODE(self.etc_dir.stat().st_mode), 0o755)
+        self.assertEqual(stat.S_IMODE((self.etc_dir / "cloud-worker.env").stat().st_mode), 0o640)
 
 
 if __name__ == "__main__":

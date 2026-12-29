@@ -75,7 +75,7 @@ if [ -d "$CONTROL_DIR" ] && [ "$DRY" != 1 ]; then
     echo "WARNING: paperclip-worker cannot read $CONTROL_DIR (ESTOP checks fail closed)." >&2
 fi
 [ -d "$SYSTEMD_DIR" ] || run install -d -m 0755 "$SYSTEMD_DIR"
-run install -d -m 0750 -o root -g paperclip-worker "$ETC_DIR"
+run install -d -m 0755 "$ETC_DIR"
 run install -m 0644 "$ROOT/vm/worker/systemd/paperclip-cloud-worker.service" "$SYSTEMD_DIR/"
 [ -e "$ETC_DIR/cloud-worker.env" ] || run install -m 0640 -o root -g paperclip-worker "$ROOT/vm/worker/systemd/cloud-worker.env.example" "$ETC_DIR/cloud-worker.env"
 run systemctl daemon-reload

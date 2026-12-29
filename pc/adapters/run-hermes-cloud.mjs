@@ -1179,7 +1179,7 @@ export async function runHermesCloud() {
           receipt = null;
         }
       }
-      if (journal && expectedPlanHash && expectedReservationId && !successfulReceipt(receipt)) {
+      if (journal && expectedPlanHash && expectedReservationId) {
         const acceptedEarly = recheckableCloudRunId(receipt);
         if (acceptedEarly) {
           journal.recordAccepted(acceptedEarly, planId, expectedPlanHash, expectedReservedAt, expectedReservationId);
