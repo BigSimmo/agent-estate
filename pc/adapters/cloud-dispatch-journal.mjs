@@ -583,7 +583,9 @@ export function cloudDispatchJournal(issue, reviewWake, lockOpts = {}) {
         if (expectedReservationId !== null && expectedReservationId !== undefined && current.reservationId !== expectedReservationId) return false;
         if (current.runId && current.runId !== runId) return false;
         if (current.runId === runId && current.planId === cleanPlanId && (!cleanSeat || current.seat === cleanSeat) &&
-            current.pid === process.pid && current.hostname === CURRENT_HOSTNAME) return true;
+            current.pid === process.pid && current.hostname === CURRENT_HOSTNAME &&
+            (!CURRENT_BOOT_ID || !current.bootId || current.bootId === CURRENT_BOOT_ID) &&
+            (!CURRENT_PID_START_TIME || !current.pidStartTime || current.pidStartTime === CURRENT_PID_START_TIME)) return true;
         const next = {
           role: current.role,
           transport: current.transport,
@@ -629,7 +631,8 @@ export function cloudDispatchJournal(issue, reviewWake, lockOpts = {}) {
         const current = readRecord();
         if (!current || current.runId !== expectedRunId) return false;
         if (current.pid === process.pid && current.hostname === CURRENT_HOSTNAME &&
-            (!CURRENT_BOOT_ID || !current.bootId || current.bootId === CURRENT_BOOT_ID)) {
+            (!CURRENT_BOOT_ID || !current.bootId || current.bootId === CURRENT_BOOT_ID) &&
+            (!CURRENT_PID_START_TIME || !current.pidStartTime || current.pidStartTime === CURRENT_PID_START_TIME)) {
           return true;
         }
         if (isJournalRecordOwnerAlive(current)) return false;
@@ -669,7 +672,10 @@ export function cloudDispatchJournal(issue, reviewWake, lockOpts = {}) {
       const res = withLock(() => {
         const current = readRecord();
         if (!current || current.runId !== expectedRunId) return false;
-        if (current.pid && current.pid !== process.pid && isJournalRecordOwnerAlive(current)) return false;
+        const sameProcess = current.pid === process.pid && current.hostname === CURRENT_HOSTNAME &&
+          (!CURRENT_BOOT_ID || !current.bootId || current.bootId === CURRENT_BOOT_ID) &&
+          (!CURRENT_PID_START_TIME || !current.pidStartTime || current.pidStartTime === CURRENT_PID_START_TIME);
+        if (current.pid && !sameProcess && isJournalRecordOwnerAlive(current)) return false;
         try { unlinkSync(file); } catch (error) { if (error.code === "ENOENT") return false; throw error; }
         syncDirectory(dir);
         return true;

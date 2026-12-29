@@ -95,7 +95,7 @@ invalidate_all_mapped_caches() {
   local m_name _rest
   while read -r m_name _rest || [ -n "${m_name:-}" ]; do
     m_name="${m_name%$'\r'}"
-    case "${m_name:-}" in ''|'#'*|*/*|*..*) continue ;; esac
+    case "${m_name:-}" in ''|'#'*|.|..|*/*) continue ;; esac
     rm -f "$DEST/$m_name" "$DEST/.$m_name.ref.sha256"
   done < "$MAP"
 }
@@ -154,7 +154,7 @@ reused=()
 while read -r name ref _ || [ -n "${name:-}" ]; do
   name="${name%$'\r'}"; ref="${ref%$'\r'}"
   case "${name:-}" in ''|'#'*) continue ;; esac
-  case "$name" in */*|..*) echo "fetch-cloud-secrets: bad file name in map" >&2; exit 1 ;; esac
+  case "$name" in .|..|*/*) echo "fetch-cloud-secrets: bad file name in map" >&2; exit 1 ;; esac
   case "${ref:-}" in
     op://*) ;;
     *)

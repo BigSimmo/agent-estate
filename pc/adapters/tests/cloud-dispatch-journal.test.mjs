@@ -628,7 +628,7 @@ test("pending mention comment handoff (wake=mention) parks while running, then s
   assert.match(mentionBWhileARunning.stderr, /parked/);
 
   // 3) Once mention A finishes on Hermes Cloud, an assignment wake reconciles A comment-only ([wake=mention]) and executes the assignment.
-  f.status = ({ statusRunId }) => ({ ok: true, status: "completed", run_id: statusRunId, plan_id: "PAPERCLIP-MENTION-1", reply: "Mention A done" });
+  f.status = () => ({ ok: true, status: "completed", run_id: cloudRun, plan_id: "PAPERCLIP-MENTION-1", reply: "Mention A done" });
   f.send = ({ plan }) => ({ ok: true, status: "completed", run_id: "run_" + "c".repeat(32), plan_id: plan, reply: "Assignment work done" });
   const assignAfterMentionDone = await f.start("issue_assigned").result;
   assert.equal(assignAfterMentionDone.code, 0, assignAfterMentionDone.stderr);
@@ -636,6 +636,40 @@ test("pending mention comment handoff (wake=mention) parks while running, then s
   assert.equal(f.cloud.filter(({ kind }) => kind === "submit").length, 1);
   assert.match(f.cloud.find(({ kind }) => kind === "submit").plan, /^PAPERCLIP-synthetic-issue-9$/);
   assert.ok(!f.writes.some(w => w.method === "PATCH" && String(w.body?.comment || "").includes("Mention A done")));
+});
+
+test("terminally failed mention (exit 1 with ok:false receipt) and sensitive recovered mention reply are handled safely", { skip: process.platform === "win32", timeout: 45_000 }, async t => {
+  const f = await fixture(t);
+  const failedRun = "run_" + "e".repeat(32);
+  f.comments.push({
+    id: "mention-fail-1",
+    authorAgentId: f.issue.assigneeAgentId,
+    body: `[hermes-cloud] Cloud run ${failedRun} is still running on Hermes Cloud.\n` +
+      `[hermes-cloud-dispatch] plan=PAPERCLIP-MENTION-FAIL issueVersion=9 wake=mention\nCollect the existing run before retrying.`,
+  });
+  // Production dispatch-cloud returns exitCode 1 when ok === false; assignment wake must settle it immediately.
+  f.status = () => ({ exitCode: 1, ok: false, status: "failed", run_id: failedRun, plan_id: "PAPERCLIP-MENTION-FAIL" });
+  f.send = ({ plan }) => ({ ok: true, status: "completed", run_id: "run_" + "f".repeat(32), plan_id: plan, reply: "Assignment ok" });
+  const afterFail = await f.start("issue_assigned").result;
+  assert.equal(afterFail.code, 0, afterFail.stderr);
+  assert.ok(f.comments.some(c => c.body.includes(`Cloud run ${failedRun} returned a diagnostic receipt`) && c.body.includes("ended with status failed")));
+
+  // Sensitive mention reply recovered during assignment wake must be redacted before posting.
+  const secretRun = "run_" + "1".repeat(32);
+  f.issue.statusVersion += 1;
+  f.comments.unshift({
+    id: "mention-secret-1",
+    authorAgentId: f.issue.assigneeAgentId,
+    body: `[hermes-cloud] Cloud run ${secretRun} is still running on Hermes Cloud.\n` +
+      `[hermes-cloud-dispatch] plan=PAPERCLIP-MENTION-SEC issueVersion=${f.issue.statusVersion} wake=mention\nCollect the existing run before retrying.`,
+  });
+  f.status = () => ({ ok: true, status: "completed", run_id: secretRun, plan_id: "PAPERCLIP-MENTION-SEC", reply: "Leak ghp_1234567890abcdef1234567890abcdef1234" });
+  const afterSecret = await f.start("issue_assigned").result;
+  assert.equal(afterSecret.code, 0, afterSecret.stderr);
+  const postedSecretComment = f.comments.find(c => c.body.includes(`Cloud run ${secretRun} returned a result`));
+  assert.ok(postedSecretComment);
+  assert.match(postedSecretComment.body, /redacted by the secret\/PHI guard/);
+  assert.ok(!postedSecretComment.body.includes("ghp_1234567890abcdef"));
 });
 
 test("stale pending mention expires after STALE_RESERVATION_MS as comment-only diagnostic and unblocks assignment", { skip: process.platform === "win32", timeout: 45_000 }, async t => {

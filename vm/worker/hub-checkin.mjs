@@ -35,7 +35,7 @@ function readKey(file) {
 export class HubCheckin {
   constructor({
     env = process.env, fetchFn = globalThis.fetch, logFn = () => {}, nowFn = Date.now,
-    version, keyFile, activeCountFn = null, tickIntervalMs = null, clearAfterCleanPolls = null,
+    version, keyFile, activeCountFn = null, tickIntervalMs = null, clearAfterCleanPolls = null, pollStaleMs = null,
   } = {}) {
     this.url = String(env.EDGE_HUB_CHECKIN_URL || "").trim();
     this.key = String(env.EDGE_HUB_CHECKIN_KEY || readKey(keyFile ?? env.EDGE_HUB_CHECKIN_KEY_FILE ?? DEFAULT_CHECKIN_KEY_FILE)).trim();
@@ -45,6 +45,8 @@ export class HubCheckin {
     this.tickIntervalMs = Number.isFinite(rawTick) && rawTick > 0 ? rawTick : Math.min(this.intervalMs, MAX_TICK_MS);
     const rawClear = Number(clearAfterCleanPolls ?? env.CLOUD_WORKER_CHECKIN_CLEAR_POLLS);
     this.clearAfterCleanPolls = Number.isInteger(rawClear) && rawClear >= 1 ? rawClear : DEFAULT_CLEAR_CLEAN_POLLS;
+    const rawStale = Number(pollStaleMs ?? env.CLOUD_WORKER_CHECKIN_POLL_STALE_MS);
+    this.pollStaleMs = Number.isFinite(rawStale) && rawStale > 0 ? rawStale : Math.max(this.intervalMs * 2, 10 * 60_000);
     this.enabled = Boolean(this.url && this.key);
     this.fetchFn = fetchFn;
     this.logFn = logFn;
@@ -129,12 +131,19 @@ export class HubCheckin {
     }
   }
 
-  payload(_now) {
+  payload(now = this.nowFn()) {
     const active = this.activeCount();
     const lastPoll = this.lastPollAt === null ? "unknown" : new Date(this.lastPollAt).toISOString();
-    const status = this.lastError || this.lastPollAt === null ? "warn" : "ok";
-    const note = `lastPoll=${lastPoll} active=${active} started=${this.started} finished=${this.finished}` +
-      (this.lastError ? ` err=${this.lastError}` : this.lastPollAt === null ? " state=awaiting_first_poll" : "");
+    const pollStalled = this.lastPollAt !== null && Number.isFinite(now) && (now - this.lastPollAt > this.pollStaleMs);
+    const status = this.lastError || this.lastPollAt === null || pollStalled ? "warn" : "ok";
+    const noteSuffix = this.lastError
+      ? ` err=${this.lastError}`
+      : this.lastPollAt === null
+        ? " state=awaiting_first_poll"
+        : pollStalled
+          ? " err=POLL_STALLED"
+          : "";
+    const note = `lastPoll=${lastPoll} active=${active} started=${this.started} finished=${this.finished}${noteSuffix}`;
     return {
       agent: CHECKIN_ID, kind: "service", status, lane: "system",
       interval_min: Math.min(1440, Math.max(1, Math.ceil(this.intervalMs / 60000) * 2)),

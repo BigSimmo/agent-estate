@@ -1049,11 +1049,19 @@ export async function runHermesCloud() {
             env: cloudEnv, defaultTimeoutMs: 15_000, allowEnvTimeoutOverride: false, streamOutput: false,
           });
           const reconciled = parseReceipt(obs.stdout);
-          const matched = obs.exitCode === 0 && !obs.timedOut &&
+          const matched = !obs.timedOut &&
             matchesCloudDispatch(reconciled, pendingDispatch.runId, pendingDispatch.planId);
           if (matched && successfulReceipt(reconciled)) {
-            const replyText = withoutCompletionProof(String(reconciled.reply ?? reconciled.message ?? reconciled.summary ?? "")).trim() || "(empty reply)";
-            settledBody = `[hermes-cloud] Cloud run ${pendingDispatch.runId} returned a result via ssh-api-8642${forPlan} [wake=mention]:\n${replyText}`;
+            const rawReply = String(reconciled.reply ?? reconciled.message ?? reconciled.summary ?? "");
+            const cleanedReply = rawReply.replace(/\r\n/g, "\n").replace(/[\u0000-\u0008\u000B-\u001F\u007F-\u009F]/g, "").trim();
+            const isSensitive = hasSensitiveContent(rawReply).blocked || hasSensitiveContent(cleanedReply).blocked;
+            const replyText = isSensitive
+              ? "[paperclip-wrapper] Run output redacted by the secret/PHI guard."
+              : (withoutCompletionProof(cleanedReply) || "(empty reply)");
+            const candidateBody = `[hermes-cloud] Cloud run ${pendingDispatch.runId} returned a result via ssh-api-8642${forPlan} [wake=mention]:\n${replyText}`;
+            settledBody = hasSensitiveContent(candidateBody).blocked
+              ? `[hermes-cloud] Cloud run ${pendingDispatch.runId} returned a result via ssh-api-8642${forPlan} [wake=mention]:\n[paperclip-wrapper] Run output redacted by the secret/PHI guard.`
+              : candidateBody;
           } else if (matched && reconciled?.ok === false && ["failed", "cancelled", "canceled", "denied", "aborted"].includes(reconciled.status)) {
             settledBody = `[hermes-cloud] Cloud run ${pendingDispatch.runId} returned a diagnostic receipt (not task completion) via ssh-api-8642${forPlan} [wake=mention]:\nPrior Cloud mention run ended with status ${String(reconciled.status)}.`;
           }

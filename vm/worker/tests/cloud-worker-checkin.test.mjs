@@ -174,3 +174,18 @@ test("start drives tick on an unref'd interval even with no polls, and stop clea
   await new Promise((r) => setTimeout(r, 80));
   assert.equal(hub.hits.length, count);
 });
+
+test("reports warn POLL_STALLED without advancing lastPoll if polling stops after an initial clean poll", async () => {
+  const { c, advance } = make({ EDGE_HUB_CHECKIN_URL: "http://hub.test/api/checkin", EDGE_HUB_CHECKIN_KEY: KEY, CLOUD_WORKER_CHECKIN_SEC: "300" });
+  c.record({ status: "idle" });
+  const okPayload = c.payload(1_000_000);
+  assert.equal(okPayload.status, "ok");
+  const expectedLastPoll = new Date(1_000_000).toISOString();
+  assert.match(okPayload.note, new RegExp(`lastPoll=${expectedLastPoll}`));
+  // Advance past 2x interval (10 min default pollStaleMs) without calling record().
+  advance(3_600_000);
+  const stalled = c.payload(4_600_000);
+  assert.equal(stalled.status, "warn");
+  assert.match(stalled.note, /err=POLL_STALLED/);
+  assert.match(stalled.note, new RegExp(`lastPoll=${expectedLastPoll}`));
+});
