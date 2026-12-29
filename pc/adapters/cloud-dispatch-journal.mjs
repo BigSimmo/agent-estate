@@ -484,7 +484,7 @@ export function cloudDispatchJournal(issue, reviewWake, lockOpts = {}) {
       const planId = typeof parsed.planId === "string" && VALID_PLAN_ID_RE.test(parsed.planId) ? parsed.planId : null;
       const issueVersion = Number.isSafeInteger(parsed.issueVersion) ? parsed.issueVersion : null;
       const reservationId = typeof parsed.reservationId === "string" && parsed.reservationId.length > 0 ? parsed.reservationId : null;
-      const mentionWake = typeof parsed.mentionWake === "boolean" ? parsed.mentionWake : null;
+      const mentionWake = parsed.mentionWake === true;
       return { ...parsed, runId, planId, issueVersion, reservationId, mentionWake };
     } catch {
       return null;
@@ -514,7 +514,7 @@ export function cloudDispatchJournal(issue, reviewWake, lockOpts = {}) {
         try {
           // No prompt, credentials, output, receipt body, or raw override values.
           writeFileSync(fd, JSON.stringify({ role, transport,
-            mentionWake: Boolean(mentionWake),
+            ...(mentionWake ? { mentionWake: true } : {}),
             planHash,
             reservationId,
             issueVersion: Number.isSafeInteger(issue.statusVersion) ? issue.statusVersion : null,
@@ -561,7 +561,7 @@ export function cloudDispatchJournal(issue, reviewWake, lockOpts = {}) {
         const next = {
           role: current.role,
           transport: current.transport,
-          ...(typeof current.mentionWake === "boolean" ? { mentionWake: current.mentionWake } : {}),
+          ...(current.mentionWake ? { mentionWake: true } : {}),
           planHash: current.planHash,
           ...(current.reservationId ? { reservationId: current.reservationId } : {}),
           issueVersion: current.issueVersion,

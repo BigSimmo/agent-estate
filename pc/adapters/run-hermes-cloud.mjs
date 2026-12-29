@@ -304,10 +304,10 @@ function matchesCloudDispatch(receipt, runId, planId) {
     (planId == null || receipt.plan_id == null || receipt.plan_id === planId));
 }
 
-function pendingDispatchMarker(planId, statusVersion, parkedSince) {
+function pendingDispatchMarker(planId, statusVersion, parkedSince, mentionWake = false) {
   const plan = typeof planId === "string" && /^[A-Za-z0-9-]+$/.test(planId) ? planId : "?";
   const version = Number.isSafeInteger(statusVersion) && statusVersion >= 0 ? statusVersion : "?";
-  return `[hermes-cloud-dispatch] plan=${plan} issueVersion=${version}${parkedSince ? ` parkedSince=${parkedSince}` : ""}`;
+  return `[hermes-cloud-dispatch] plan=${plan} issueVersion=${version}${parkedSince ? ` parkedSince=${parkedSince}` : ""}${mentionWake ? " wake=mention" : ""}`;
 }
 
 // The issue version does not move when only the title, description or acceptance criteria are edited, so each run note
@@ -452,7 +452,7 @@ export async function reportCloudResult(brief, {
     ? `[hermes-cloud] ${reference} ${waiting ? "is waiting for approval on Hermes Cloud." :
       stillRunning ? "is still running on Hermes Cloud." :
       "is pending reconciliation on Hermes Cloud."}\n` +
-      `${pendingDispatchMarker(originalPlan, originalVersion, parkedSince)}\n${assignmentLine}Collect the existing run before retrying.` +
+      `${pendingDispatchMarker(originalPlan, originalVersion, parkedSince, isMentionWakeReason(brief.wakeReason) || Boolean(pendingDispatch?.mentionWake))}\n${assignmentLine}Collect the existing run before retrying.` +
       (edited ? "\nThe assignment was edited after this run was sent, so its result will not complete the task." : "") +
       (textUnknown ? "\nThe assignment text this run was sent was not recorded, so its result will not complete the task." : "") +
       (parkExpired ? `\nNo result within ${cloudParkMaxHours()} h, so automatic checks have stopped. Check this run on Hermes Cloud.` : "") +
@@ -551,11 +551,12 @@ function findPendingCloudDispatch(comments, includeAuthor) {
     if (!runId) continue;
     const key = JSON.stringify([author, runId]);
     if (closed.has(key) || (pending && pendingKey !== key)) continue;
-    const fields = lines[0]?.match(/^\[hermes-cloud-dispatch\] plan=([A-Za-z0-9-]+|\?) issueVersion=(\d+|\?)(?: parkedSince=(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z))?$/);
+    const fields = lines[0]?.match(/^\[hermes-cloud-dispatch\] plan=([A-Za-z0-9-]+|\?) issueVersion=(\d+|\?)(?: parkedSince=(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z))?(?: wake=(mention))?$/);
     const version = fields && fields[2] !== "?" ? Number(fields[2]) : null;
     const identity = { runId, planId: fields && fields[1] !== "?" ? fields[1] : null,
       statusVersion: Number.isSafeInteger(version) ? version : null,
-      ...(fields?.[3] ? { parkedSince: fields[3] } : {}) };
+      ...(fields?.[3] ? { parkedSince: fields[3] } : {}),
+      ...(fields?.[4] === "mention" ? { mentionWake: true } : {}) };
     if (fields) return identity;
     // An old-format status note can follow a structured marker for the same run.
     pending ??= identity;
@@ -893,7 +894,7 @@ export async function runHermesCloud() {
         const saved = journal.read();
         const currentMentionWake = isMentionWakeReason(brief.wakeReason);
         if (saved?.runId) {
-          if (!reviewWake && typeof saved.mentionWake === "boolean" && saved.mentionWake !== currentMentionWake) {
+          if (!reviewWake && Boolean(saved.mentionWake) !== currentMentionWake) {
             await parkOccupied();
           }
           if (!reviewWake) {
@@ -967,6 +968,9 @@ export async function runHermesCloud() {
   }
   recentComments ??= [];
   const commentPending = pendingCloudDispatchFromComments(recentComments);
+  if (commentPending && !reviewWake && Boolean(commentPending.mentionWake) !== isMentionWakeReason(brief.wakeReason)) {
+    park();
+  }
   const pendingDispatch = commentPending
     ? (journalPending && commentPending.runId === journalPending.runId ? { ...commentPending, fromJournal: true } : commentPending)
     : journalPending;

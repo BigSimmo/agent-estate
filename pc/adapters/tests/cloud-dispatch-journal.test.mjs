@@ -603,6 +603,24 @@ const fs = require("node:fs");
   assert.equal(f.writes.length, 0);
 });
 
+test("pending mention comment handoff (wake=mention) does not reconcile onto an assignment wake", { skip: process.platform === "win32" }, async t => {
+  const f = await fixture(t);
+  f.comments.push({
+    id: "mention-pending-1",
+    authorAgentId: f.issue.assigneeAgentId,
+    body: `[hermes-cloud] Cloud run ${cloudRun} is still running on Hermes Cloud.\n` +
+      `[hermes-cloud-dispatch] plan=PAPERCLIP-MENTION-1 issueVersion=9 wake=mention\nCollect the existing run before retrying.`,
+  });
+  const parsed = pendingCloudDispatchFromComments(f.comments, f.issue.assigneeAgentId);
+  assert.equal(parsed?.mentionWake, true);
+  const assignWake = await f.start("issue_assigned").result;
+  assert.equal(assignWake.code, 1);
+  assert.match(assignWake.stderr, /parked/);
+  assert.equal(f.cloud.filter(({ kind }) => kind === "submit").length, 0);
+  assert.equal(f.cloud.filter(({ kind }) => kind === "status").length, 0);
+  assert.equal(f.writes.length, 0);
+});
+
 test("bad recorded evidence refuses once with sanitized failure class and blocks the task", { skip: process.platform === "win32" }, async t => {
   const f = await fixture(t);
   const sshBin = join(f.cwd, "ssh");
