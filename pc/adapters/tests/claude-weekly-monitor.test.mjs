@@ -13,7 +13,7 @@ const reset = claudeQuotaNotice(refusal, now);
 const issue = { id: "child", status: "in_progress", executionRunId: "run", checkoutRunId: "run",
   companyId: "company", assigneeAgentId: "claude", executionPolicy: { mode: "normal" } };
 
-for (const outcome of ["accepted", "lost response", "refused", "not saved"]) {
+for (const outcome of ["accepted", "lost response", "refused", "not saved", "concurrent edit"]) {
   test("weekly monitor: " + outcome, async () => {
     let saved = issue;
     let writes = 0;
@@ -23,7 +23,12 @@ for (const outcome of ["accepted", "lost response", "refused", "not saved"]) {
       writes++;
       assert.equal(opts.method, "PATCH");
       assert.equal(opts.includeRunId, true);
-      assert.deepEqual(Object.keys(opts.body), ["executionPolicy"]);
+      assert.deepEqual(Object.keys(opts.body), ["executionPolicy", "expectedExecutionPolicy"]);
+      assert.deepEqual(opts.body.expectedExecutionPolicy, issue.executionPolicy);
+      if (outcome === "concurrent edit") {
+        saved = {...issue, executionPolicy:{monitor:{nextCheckAt:reset, notes:"other owner"}}};
+        return {ok:false, status:409};
+      }
       assert.equal(opts.body.executionPolicy.mode, "normal");
       assert.equal(opts.body.executionPolicy.monitor.nextCheckAt, "2026-12-31T00:00:00.001Z");
       if (outcome === "refused") return {ok:false, status:403};
@@ -46,6 +51,18 @@ test("no new timer for changed work or existing monitors", async () => {
     };
     assert.equal(await monitorWeeklyRefusal(issue, reset, read, now), false);
   }
+});
+
+test("first monitor explicitly compares against a null policy", async () => {
+  let current = {...issue, executionPolicy:null};
+  const read = async (_, opts) => {
+    if (opts) {
+      assert.equal(opts.body.expectedExecutionPolicy, null);
+      current = {...current, executionPolicy:opts.body.executionPolicy};
+    }
+    return {ok:true,body:current};
+  };
+  assert.equal(await monitorWeeklyRefusal(current, reset, read, now), true);
 });
 
 test("no timer for mixed output, checkpoint, undated or elapsed quota", async () => {

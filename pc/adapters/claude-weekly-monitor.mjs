@@ -12,7 +12,7 @@ export async function monitorWeeklyRefusal(issue, reset, fetchImpl = paperclipFe
   const notes = "Claude CLI weekly limit. Recheck the same assignment after " + reset;
   const seconds = Math.ceil(delay / 1000);
   const wait = await setIssueMonitor(issue.id, null, seconds, {
-    fetchImpl, now, notes, stillCurrent: eligible,
+    fetchImpl, now, notes, stillCurrent: eligible, comparePolicy: true,
   });
   if (!wait.ok && !wait.reason?.startsWith("patch_http_")) return false;
   // Reconcile even a lost PATCH response. Never send a second PATCH here.
