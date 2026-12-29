@@ -1663,3 +1663,116 @@ test("tryRecoverStaleLock claims owner.json exclusively before deleting stalled 
     if (prevProfile === undefined) delete process.env.USERPROFILE; else process.env.USERPROFILE = prevProfile;
   }
 });
+
+test("same-mention retry keeps planId across statusVersion bumps, expires after STALE_RESERVATION_MS, and settles fast terminal failures", { skip: process.platform === "win32", timeout: 45_000 }, async t => {
+  // 1) StatusVersion bump with identical PAPERCLIP_WAKE_COMMENT_ID keeps the same mention planId and reconciles once.
+  const f = await fixture(t);
+  const runVer = "run_" + "3".repeat(32);
+  let acceptV, releaseV;
+  const acceptedV = new Promise(resolve => { acceptV = resolve; });
+  const gateV = new Promise(resolve => { releaseV = resolve; });
+  writeFileSync(join(f.cwd, runner), `#!${process.execPath}
+const fs = require("node:fs");
+(async () => {
+  const args = process.argv.slice(2);
+  const kind = args.includes("-Health") ? "health" : args.includes("-Status") ? "status" : "submit";
+  const plan = args[args.indexOf("-PlanId") + 1];
+  const rfileIdx = args.indexOf("-ReceiptFile");
+  const rfile = rfileIdx >= 0 ? args[rfileIdx + 1] : null;
+  if (kind === "submit" && rfile) {
+    fs.writeFileSync(rfile, JSON.stringify({ ok: false, status: "running", run_id: ${JSON.stringify(runVer)} }));
+  }
+  const res = await fetch(process.env.PAPERCLIP_API_URL + "/fixture/" + kind, {
+    method: "POST", body: JSON.stringify({ plan, statusRunId: args[args.indexOf("-Status") + 1] || null })
+  });
+  const reply = await res.json();
+  process.stdout.write(reply.output || JSON.stringify(reply));
+  process.exitCode = reply.exitCode || 0;
+})().catch(() => { process.exitCode = 1; });
+`, { mode: 0o700 });
+  f.send = async () => { acceptV(); await gateV; return { ok: false, status: "running", run_id: runVer }; };
+  const crashedV = f.start("issue_comment_mentioned", { PAPERCLIP_WAKE_COMMENT_ID: "same-wc-id" });
+  await acceptedV;
+  await new Promise(resolve => setTimeout(resolve, 400));
+  crashedV.child.kill("SIGKILL");
+  releaseV();
+  await crashedV.result;
+
+  // Age past 20 min with unknown status: same-mention retry MUST expire and release journal instead of staying parked forever.
+  f.issue.statusVersion += 5;
+  ageReservation(f, 25);
+  f.status = () => ({ exitCode: 1, ok: false, status: "unknown", run_id: runVer });
+  const expiredSame = await f.start("issue_comment_mentioned", { PAPERCLIP_WAKE_COMMENT_ID: "same-wc-id" }).result;
+  assert.equal(expiredSame.code, 1);
+  assert.equal(f.cloud.filter(c => c.kind === "submit").length, 1);
+  assert.ok(f.comments.some(c => c.body.includes(`Cloud run ${runVer}`) && c.body.includes("timed out without a verified result")));
+  assert.deepEqual(readdirSync(f.journal).filter(name => !name.startsWith(".")), []);
+
+  // 2) Fast (<250ms) terminal failure writes receiptFile then exits with terminal stdout before watcher fires:
+  //    runId must still be recovered before cleanup and mention reservation settled cleanly.
+  const fFast = await fixture(t);
+  const fastRun = "run_" + "4".repeat(32);
+  writeFileSync(join(fFast.cwd, runner), `#!${process.execPath}
+const fs = require("node:fs");
+(async () => {
+  const args = process.argv.slice(2);
+  const kind = args.includes("-Health") ? "health" : args.includes("-Status") ? "status" : "submit";
+  const plan = args[args.indexOf("-PlanId") + 1];
+  const rfileIdx = args.indexOf("-ReceiptFile");
+  const rfile = rfileIdx >= 0 ? args[rfileIdx + 1] : null;
+  if (kind === "submit" && rfile) {
+    fs.writeFileSync(rfile, JSON.stringify({ ok: false, status: "running", run_id: ${JSON.stringify(fastRun)} }));
+  }
+  const res = await fetch(process.env.PAPERCLIP_API_URL + "/fixture/" + kind, {
+    method: "POST", body: JSON.stringify({ plan, statusRunId: args[args.indexOf("-Status") + 1] || null })
+  });
+  const reply = await res.json();
+  process.stdout.write(reply.output || JSON.stringify(reply));
+  process.exitCode = reply.exitCode || 0;
+})().catch(() => { process.exitCode = 1; });
+`, { mode: 0o700 });
+  fFast.send = () => ({ exitCode: 1, ok: false, status: "failed" });
+  const fastRes = await fFast.start("issue_comment_mentioned", { PAPERCLIP_WAKE_COMMENT_ID: "fast-fail-wc" }).result;
+  assert.equal(fastRes.code, 1);
+  assert.ok(fFast.comments.some(c => c.body.includes(`Cloud run ${fastRun} returned a diagnostic receipt`) && c.body.includes("ended with status failed")));
+  assert.deepEqual(readdirSync(fFast.journal).filter(name => !name.startsWith(".")), []);
+
+  // 3) Version bump between accepted run and completed status retry still collects completed run without resubmitting.
+  const fVer = await fixture(t);
+  const verRun = "run_" + "5".repeat(32);
+  let accept2, release2;
+  const accepted2 = new Promise(resolve => { accept2 = resolve; });
+  const gate2 = new Promise(resolve => { release2 = resolve; });
+  writeFileSync(join(fVer.cwd, runner), `#!${process.execPath}
+const fs = require("node:fs");
+(async () => {
+  const args = process.argv.slice(2);
+  const kind = args.includes("-Health") ? "health" : args.includes("-Status") ? "status" : "submit";
+  const plan = args[args.indexOf("-PlanId") + 1];
+  const rfileIdx = args.indexOf("-ReceiptFile");
+  const rfile = rfileIdx >= 0 ? args[rfileIdx + 1] : null;
+  if (kind === "submit" && rfile) {
+    fs.writeFileSync(rfile, JSON.stringify({ ok: false, status: "running", run_id: ${JSON.stringify(verRun)} }));
+  }
+  const res = await fetch(process.env.PAPERCLIP_API_URL + "/fixture/" + kind, {
+    method: "POST", body: JSON.stringify({ plan, statusRunId: args[args.indexOf("-Status") + 1] || null })
+  });
+  const reply = await res.json();
+  process.stdout.write(reply.output || JSON.stringify(reply));
+  process.exitCode = reply.exitCode || 0;
+})().catch(() => { process.exitCode = 1; });
+`, { mode: 0o700 });
+  fVer.send = async () => { accept2(); await gate2; return { ok: false, status: "running", run_id: verRun }; };
+  const crashedVer = fVer.start("issue_comment_mentioned", { PAPERCLIP_WAKE_COMMENT_ID: "ver-wc-id" });
+  await accepted2;
+  await new Promise(resolve => setTimeout(resolve, 400));
+  crashedVer.child.kill("SIGKILL");
+  release2();
+  await crashedVer.result;
+  fVer.issue.statusVersion += 3;
+  fVer.status = () => ({ ok: true, status: "completed", run_id: verRun, reply: "Reconciled after version bump" });
+  const collectedVer = await fVer.start("issue_comment_mentioned", { PAPERCLIP_WAKE_COMMENT_ID: "ver-wc-id" }).result;
+  assert.equal(collectedVer.code, 0, collectedVer.stderr);
+  assert.equal(fVer.cloud.filter(c => c.kind === "submit").length, 1);
+  assert.ok(fVer.comments.some(c => c.body.includes("Reconciled after version bump")));
+});

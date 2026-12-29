@@ -48,12 +48,23 @@ class CutoverTests(unittest.TestCase):
         stub = bin_dir / "systemctl"
         stub.write_text(
             '#!/bin/bash\n'
-            'case "$1" in is-enabled) exit "${WORKER_ENABLED:-0}";; is-active) exit "${WORKER_ACTIVE:-0}";;\n'
+            'case "$1" in\n'
+            '  is-enabled) exit "${WORKER_ENABLED:-0}";;\n'
+            '  is-active) [[ -f "$RESTART_LOG.worker_stopped" ]] && exit 3; exit "${WORKER_ACTIVE:-0}";;\n'
             '  show) case "$*" in *FragmentPath*) printf "%s\\n" "$UNIT_FILE";; *MainPID*) printf "%s\\n" "${PAPERCLIP_PID:-42}";;\n'
             '        *) printf "%s\\n" "${SIDECAR_DEPS:-}";; esac; exit 0;; esac\n'
             'printf "%s\\n" "$*" >> "$RESTART_LOG"\n'
             'printf "%s\\n" fixture-restart-output >&2\n'
-            '[[ $1 == stop || $1 == disable ]] && exit "${STOP_EXIT:-0}"\n'
+            'if [[ $1 == disable ]]; then\n'
+            '  code="${DISABLE_EXIT:-${STOP_EXIT:-0}}"\n'
+            '  [[ $code == 0 && $* == *--now* ]] && : > "$RESTART_LOG.worker_stopped"\n'
+            '  exit "$code"\n'
+            'fi\n'
+            'if [[ $1 == stop ]]; then\n'
+            '  code="${STOP_EXIT:-0}"\n'
+            '  [[ $code == 0 ]] && : > "$RESTART_LOG.worker_stopped"\n'
+            '  exit "$code"\n'
+            'fi\n'
             'exit "${RESTART_EXIT:-0}"\n'
         )
         stub.chmod(0o700)
@@ -356,12 +367,24 @@ class CutoverTests(unittest.TestCase):
         self.preflip().write_bytes(self.env_file.read_bytes())
         self.assertIn("cut over", self.run_cutover("undo", success=False).stderr)
 
-    def test_undo_reports_failure_to_stop_cloud_worker_but_restores(self):
+    def test_undo_warns_when_disable_fails_but_stop_renders_worker_inactive(self):
         self.drill()
         self.run_cutover("flip", "--drain-ok")
-        self.env["STOP_EXIT"] = "5"
+        self.env["DISABLE_EXIT"] = "5"
         self.assertIn("cloud worker", self.run_cutover("undo", success=False).stderr)
+        self.assertIn("stop paperclip-cloud-worker", self.restart_log.read_text())
         self.assertEqual(self.env_file.read_bytes(), ORIGINAL)
+
+    def test_undo_refuses_to_restore_pc_claims_while_cloud_worker_remains_active(self):
+        self.drill()
+        self.run_cutover("flip", "--drain-ok")
+        flipped = self.env_file.read_bytes()
+        self.env["STOP_EXIT"] = "5"
+        stderr = self.run_cutover("undo", success=False).stderr
+        self.assertIn("cloud worker", stderr)
+        self.assertIn("stop paperclip-cloud-worker", self.restart_log.read_text())
+        self.assertEqual(self.env_file.read_bytes(), flipped)
+        self.assertTrue(self.preflip().exists())
 
     def test_dependency_on_paperclip_blocks_drill_and_flip(self):
         self.env["SIDECAR_DEPS"] = "paperclip.service"

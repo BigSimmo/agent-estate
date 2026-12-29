@@ -238,7 +238,14 @@ do_undo() {
         printf 'cutover: drain before undo: unreadable\n' >&2
     fi
     ( dependency_check ) 2>/dev/null || printf 'cutover: warning: paperclip.service may depend on the sidecar; the restart could restart it\n' >&2
-    systemctl disable --now paperclip-cloud-worker >/dev/null 2>&1 || { printf 'cutover: warning: could not disable and stop the cloud worker\n' >&2; rc=1; }
+    if ! systemctl disable --now paperclip-cloud-worker >/dev/null 2>&1; then
+        printf 'cutover: warning: could not disable and stop the cloud worker\n' >&2
+        rc=1
+        systemctl stop paperclip-cloud-worker >/dev/null 2>&1 || true
+    fi
+    if systemctl is-active --quiet paperclip-cloud-worker 2>/dev/null; then
+        fail 'cloud worker is still active after stop; refusing to restore PC claims while both workers can poll'
+    fi
     # With the flag already restored (a retry after a failed restart or check), only redo the runtime steps.
     if [[ $current == 0 ]]; then
         [[ -n ${scratch:-} ]] || make_scratch
