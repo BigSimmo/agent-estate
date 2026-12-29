@@ -485,7 +485,8 @@ export function cloudDispatchJournal(issue, reviewWake, lockOpts = {}) {
       const issueVersion = Number.isSafeInteger(parsed.issueVersion) ? parsed.issueVersion : null;
       const reservationId = typeof parsed.reservationId === "string" && parsed.reservationId.length > 0 ? parsed.reservationId : null;
       const mentionWake = parsed.mentionWake === true;
-      return { ...parsed, runId, planId, issueVersion, reservationId, mentionWake };
+      const seat = typeof parsed.seat === "string" && parsed.seat.trim().length > 0 ? parsed.seat.trim() : null;
+      return { ...parsed, runId, planId, issueVersion, reservationId, mentionWake, seat };
     } catch {
       return null;
     }
@@ -547,9 +548,10 @@ export function cloudDispatchJournal(issue, reviewWake, lockOpts = {}) {
     },
     // Persist the accepted Hermes Cloud run_id atomically under the per-target lock so concurrent reconciliation
     // cannot overwrite or clobber a newer reservation. Never stores prompt text, credentials, or reply content.
-    recordAccepted(runId, planId = null, expectedPlanHash = null, expectedReservedAt = null, expectedReservationId = null) {
+    recordAccepted(runId, planId = null, expectedPlanHash = null, expectedReservedAt = null, expectedReservationId = null, expectedSeat = null) {
       if (typeof runId !== "string" || !VALID_RUN_ID_RE.test(runId)) return false;
       const cleanPlanId = typeof planId === "string" && VALID_PLAN_ID_RE.test(planId) ? planId : null;
+      const cleanSeat = typeof expectedSeat === "string" && expectedSeat.trim().length > 0 ? expectedSeat.trim() : null;
       const res = withLock(() => {
         const current = readRecord();
         if (!current) return false;
@@ -557,11 +559,12 @@ export function cloudDispatchJournal(issue, reviewWake, lockOpts = {}) {
         if (expectedReservedAt !== null && expectedReservedAt !== undefined && current.reservedAt !== expectedReservedAt) return false;
         if (expectedReservationId !== null && expectedReservationId !== undefined && current.reservationId !== expectedReservationId) return false;
         if (current.runId && current.runId !== runId) return false;
-        if (current.runId === runId && current.planId === cleanPlanId) return true;
+        if (current.runId === runId && current.planId === cleanPlanId && (!cleanSeat || current.seat === cleanSeat)) return true;
         const next = {
           role: current.role,
           transport: current.transport,
           ...(current.mentionWake ? { mentionWake: true } : {}),
+          ...((cleanSeat ?? current.seat) ? { seat: cleanSeat ?? current.seat } : {}),
           planHash: current.planHash,
           ...(current.reservationId ? { reservationId: current.reservationId } : {}),
           issueVersion: current.issueVersion,

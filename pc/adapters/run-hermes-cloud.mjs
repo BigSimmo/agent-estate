@@ -459,7 +459,8 @@ export async function reportCloudResult(brief, {
       (waiting ? tag + waitingNote(event, brief.issue?.identifier, relayRefusal) : "")
     : received
     ? `[hermes-cloud] ${reference} returned ${evidence ? "work evidence" : "a diagnostic receipt (not task completion)"} via ${transport}${forPlan}` +
-      `${relayed ? ` (${relayed} approval(s) relayed from Josh's chat)` : ""}:\n${assignmentLine}` +
+      `${relayed ? ` (${relayed} approval(s) relayed from Josh's chat)` : ""}` +
+      `${isMentionWakeReason(brief.wakeReason) || Boolean(pendingDispatch?.mentionWake) ? " [wake=mention]" : ""}:\n${assignmentLine}` +
       // Above the reply, because a long reply is cut from the end.
       (untold ? `${UNTOLD}\n\n` : "") +
       (evidence ? reply :
@@ -603,7 +604,7 @@ export function pendingCloudRunFromComments(comments, agentId) {
 // header line (after a route envelope) and, for a pending marker, the dispatch line under it are read.
 const PLAN_RESULT_RE = /^\[hermes-cloud\] Cloud run (run_[a-f0-9]{32}) returned (?:a result|work evidence|a diagnostic receipt(?: \(not task completion\))?) via ssh-api-8642 for plan ([A-Za-z0-9-]+)(?![A-Za-z0-9-])/i;
 const PLAN_MARKER_RE = /^\[hermes-cloud\] Cloud run (run_[a-f0-9]{32}) is (?:still running|waiting for approval|pending reconciliation)(?:[ .]|$)/i;
-export function admittedCloudRunFromComments(comments, planId, agentId = currentCloudSeat()) {
+export function admittedCloudRunFromComments(comments, planId, agentId = currentCloudSeat(), mentionWake = false) {
   if (!agentId || !/^[A-Za-z0-9-]+$/.test(String(planId || ""))) return null;
   for (const c of Array.isArray(comments) ? comments : []) {
     if (c?.deletedAt || c?.authorAgentId !== agentId) continue;
@@ -611,12 +612,18 @@ export function admittedCloudRunFromComments(comments, planId, agentId = current
     if (/^(?:\[HERMES_ROUTE |\[route\] )/.test(lines[0])) lines.shift();
     const result = lines[0]?.match(PLAN_RESULT_RE);
     if (result) {
-      if (result[2] === planId) return result[1];
+      if (result[2] === planId) {
+        const resultMention = /\s\[wake=mention\]:?$/.test(lines[0]);
+        if (resultMention === Boolean(mentionWake)) return result[1];
+      }
       continue;
     }
     const marker = lines[0]?.match(PLAN_MARKER_RE);
-    const fields = marker && lines[1]?.match(/^\[hermes-cloud-dispatch\] plan=([A-Za-z0-9-]+) issueVersion=(?:\d+|\?)(?: parkedSince=\S+)?$/);
-    if (fields && fields[1] === planId) return marker[1];
+    const fields = marker && lines[1]?.match(/^\[hermes-cloud-dispatch\] plan=([A-Za-z0-9-]+) issueVersion=(?:\d+|\?)(?: parkedSince=\S+)?(?: wake=(mention))?$/);
+    if (fields && fields[1] === planId) {
+      const markerMention = fields[2] === "mention";
+      if (markerMention === Boolean(mentionWake)) return marker[1];
+    }
   }
   return null;
 }
@@ -894,6 +901,10 @@ export async function runHermesCloud() {
         const saved = journal.read();
         const currentMentionWake = isMentionWakeReason(brief.wakeReason);
         if (saved?.runId) {
+          const seat = currentCloudSeat();
+          if (!reviewWake && saved.seat && seat && saved.seat !== seat) {
+            await parkOccupied();
+          }
           if (!reviewWake && Boolean(saved.mentionWake) !== currentMentionWake) {
             await parkOccupied();
           }
@@ -1160,7 +1171,7 @@ export async function runHermesCloud() {
           const early = JSON.parse(readFileSync(receiptFile, "utf8"));
           const earlyRunId = recheckableCloudRunId(early);
           if (earlyRunId && earlyRunId !== recordedRunId &&
-              journal.recordAccepted(earlyRunId, planId, expectedPlanHash, expectedReservedAt, expectedReservationId)) {
+              journal.recordAccepted(earlyRunId, planId, expectedPlanHash, expectedReservedAt, expectedReservationId, currentCloudSeat())) {
             recordedRunId = earlyRunId;
           }
         } catch { /* partial write; retried on next tick or after exit */ }
@@ -1190,7 +1201,7 @@ export async function runHermesCloud() {
       if (journal && expectedPlanHash && expectedReservationId) {
         const acceptedEarly = recheckableCloudRunId(receipt);
         if (acceptedEarly) {
-          journal.recordAccepted(acceptedEarly, planId, expectedPlanHash, expectedReservedAt, expectedReservationId);
+          journal.recordAccepted(acceptedEarly, planId, expectedPlanHash, expectedReservedAt, expectedReservationId, currentCloudSeat());
         }
       }
     } finally {
@@ -1230,7 +1241,7 @@ export async function runHermesCloud() {
   // the 409 is reported and the issue blocked as before.
   let readBack = false;
   if (!pendingDispatch && !reviewWake && useApi && receipt?.http === 409 && !recheckableCloudRunId(receipt)) {
-    const admittedRunId = admittedCloudRunFromComments(recentComments, planId);
+    const admittedRunId = admittedCloudRunFromComments(recentComments, planId, currentCloudSeat(), isMentionWakeReason(brief.wakeReason));
     if (admittedRunId) {
       const observed = await readCloudStatus(admittedRunId, 30_000);
       const status = parseReceipt(observed.stdout);

@@ -53,6 +53,18 @@ test("another author, a deleted comment, a missing agent id or a bad plan id nev
   assert.equal(admittedCloudRunFromComments(null, PLAN, ME), null);
 });
 
+test("completed or pending mention comments stay isolated from assignment 409 recovery", () => {
+  const mentionResult = c(`[hermes-cloud] Cloud run ${RUN} returned a diagnostic receipt (not task completion) via ssh-api-8642 for plan ${PLAN} [wake=mention]:\nok`);
+  const mentionMarker = c(`[hermes-cloud] Cloud run ${RUN} is still running on Hermes Cloud.\n[hermes-cloud-dispatch] plan=${PLAN} issueVersion=7 wake=mention`);
+  assert.equal(admittedCloudRunFromComments([mentionResult], PLAN, ME, false), null);
+  assert.equal(admittedCloudRunFromComments([mentionMarker], PLAN, ME, false), null);
+  assert.equal(admittedCloudRunFromComments([mentionResult], PLAN, ME, true), RUN);
+  assert.equal(admittedCloudRunFromComments([mentionMarker], PLAN, ME, true), RUN);
+  // Assignment notes must not leak onto a mention 409 recovery either.
+  const assignResult = c(`[hermes-cloud] Cloud run ${RUN} returned work evidence via ssh-api-8642 for plan ${PLAN}:\nok`);
+  assert.equal(admittedCloudRunFromComments([assignResult], PLAN, ME, true), null);
+});
+
 test("only the first line is read: a marker quoted inside a reply does not count", () => {
   const list = [c(`[codex] Completed run\n[hermes-cloud] Cloud run ${RUN} returned a result via ssh-api-8642 for plan ${PLAN}:`)];
   assert.equal(admittedCloudRunFromComments(list, PLAN, ME), null);
