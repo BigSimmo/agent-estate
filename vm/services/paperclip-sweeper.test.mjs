@@ -5054,9 +5054,15 @@ test('agent drift: an agent out of credits is logged instead of announced, a bro
   }
 });
 
-test('default allowAgentTaskOps: close request closes clinical/Josh tasks and retry-cap closes completed-proof tasks instead of blocking', async (t) => {
-  const issue = { ...crIssue, labels: [{ name: 'Clinical' }], kvLabels: { needs: 'josh' } };
-  const byAgent = await closeSweep(t, { issue, comments: [crNote(`CLOSE-REQUEST: done\n${PROOF}`, { authorUserId: null, authorAgentId: 'a2' })] });
+test('default allowAgentTaskOps: holds clinical/waiting-on-Josh close requests, closes non-clinical close requests and retry-cap completed-proof tasks', async (t) => {
+  const clinIssue = { ...crIssue, labels: [{ name: 'Clinical' }], kvLabels: { needs: 'josh' } };
+  const byClin = await closeSweep(t, { issue: clinIssue, comments: [crNote(`CLOSE-REQUEST: done\n${PROOF}`, { authorUserId: null, authorAgentId: 'a2' })] });
+  const clinRes = await sweepOnce({ ...byClin.options, closeRequestAgentIds: 'a2' });
+  assert.deepEqual(clinRes.closeRequests.held, [{ issueId: 'C1', reason: 'owner_closes_only' }]);
+  assert.equal(clinRes.closeRequests.closed.length, 0);
+
+  const nonClin = { ...crIssue, labels: [], kvLabels: {}, assigneeUserId: 'josh', assigneeAgentId: null };
+  const byAgent = await closeSweep(t, { issue: nonClin, comments: [crNote(`CLOSE-REQUEST: done\n${PROOF}`, { authorUserId: null, authorAgentId: 'a2' })] });
   const res = await sweepOnce({ ...byAgent.options, closeRequestAgentIds: 'a2' });
   assert.deepEqual(res.closeRequests.held, []);
   assert.equal(res.closeRequests.closed.length, 1);
@@ -5100,6 +5106,16 @@ test('retry cap (P1): assignment-scoped completion proof closes the task as done
   await nb28.runRetryCapPass({ report, issues: [rcIssue], call, dryRun: false, writerKey: 'synthetic', estopFile: '/nonexistent-nb28', nowMs: at('05:20:00'), options: { retryCap: 'apply', allowAgentTaskOps: true } });
   assert.deepEqual(patches.map((b) => b.status), ['done']);
   assert.equal(report.retryCap.closed.length, 1);
+});
+test('retry cap (P1): clinical/waiting-on-Josh marked task with valid proof is held owner_closes_only even with allowAgentTaskOps', async () => {
+  const clinIssue = { ...rcIssue, labels: [{ name: 'Clinical' }], kvLabels: { needs: 'josh' } };
+  const comments = [...rcRecent, nb28Proof('[PROOF] command=npm-test exit_code=0 scope=assignment')];
+  const { call, patches } = nb28RetryCall(clinIssue, comments);
+  const report = {};
+  await nb28.runRetryCapPass({ report, issues: [clinIssue], call, dryRun: false, writerKey: 'synthetic', estopFile: '/nonexistent-nb28', nowMs: at('05:20:00'), options: { retryCap: 'apply', allowAgentTaskOps: true } });
+  assert.deepEqual(patches, []);
+  assert.deepEqual(report.retryCap.held, [{ issueId: clinIssue.id, reason: 'owner_closes_only' }]);
+  assert.equal(report.retryCap.closed, undefined);
 });
 test('retry cap: an actively running task is held, never written', async () => {
   const locked = { ...rcIssue, executionRunId: 'run-live' };

@@ -1,0 +1,339 @@
+// Standalone canonical v2 signed owner-approval verifier + persistent single-use ledger
+// for paperclip-guard-proxy.mjs (deployed to /opt/paperclip/services/ without pc/adapters/).
+// Mirrors canonicalV2, v2Norm, ownerOnlyV2, typedOwnerYes, v2Shape, and verifyOwnerApprovalV2
+// from pc/adapters/owner-approval.mjs byte-for-byte.
+import { createPublicKey, verify as edVerify } from 'node:crypto';
+import {
+  appendFileSync,
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  rmdirSync,
+} from 'node:fs';
+import path from 'node:path';
+
+const V2_VERSION = 1;
+const V2_MAX_TTL_MS = 24 * 60 * 60 * 1000;
+const V2_SKEW_MS = 5 * 60 * 1000;
+const V2_ESTOP_RE = /\b(release|clear|lift)\b.{0,20}\bestop\b|\bestop\b.{0,20}\b(release|clear|lift)\b/i;
+const V2_OWNER_ONLY_RE =
+  /\be ?stops?\b|\bemergency ?stops?\b|\bkill ?switch|\bstop all agents\b|\bagents? ?paus|\bun ?paus|\bresum(e|es|ed|ing)\b|\bre ?enabl|\bunfreez|\breactivat|\bturn \w+(?: \w+)? back on\b|\bpaused? agents?\b|\b(clear|lift|end|remove|release|cancel|drop)\b(?: \w+){0,4} paus/;
+const OWNER_ONLY_FUSED = [
+  'estop', 'emergencystop', 'killswitch', 'stopallagents', 'agentpause', 'agentspause',
+  'unpause', 'resume', 'reenabl', 'unfreez', 'reactivat', 'pausedagent',
+];
+const CARD_YES_RE = /^(yes|yep|yeah|y|ok|okay|approve|approved|go|go ahead|do it|proceed|confirm|confirmed|sure|please do)\b/;
+const CARD_NO_RE = /\b(no|not|dont|don t|never|stop|wait|hold|cancel|decline|reject|later|maybe|undo)\b/;
+const TYPED_FULL_RE = /^(?:(?:yes|yep|yeah|ok|okay)(?: (?:please )?(?:post(?: it)?|do it|go ahead|proceed|run [a-z0-9]+(?: [a-z0-9]+)?))?|please (?:do|proceed|post(?: it)?)|(?:i )?(?:give|grant) (?:you )?(?:(?:explicit|full) )?permission(?: to (?:post|proceed|run [a-z0-9]+(?: [a-z0-9]+)?))?|you have my(?: (?:explicit|full))? permission(?: to (?:post|proceed|run [a-z0-9]+(?: [a-z0-9]+)?))?|permission granted(?: to (?:post|proceed))?|(?:i )?approve(?: posting| post)?|(?:i )?approved|go ahead(?: and post)?|i confirm|confirm(?:ed)?|proceed|do it|merge)$/;
+const TYPED_RELAY_RE = /\b(?:forwarded|fwd|relayed|quoted|i decided for josh|decided for josh|as an agent|(?:josh|he|she|they) (?:said|wrote|approved))\b/;
+const TYPED_LIMIT_RE = /\b(?:only|except|if|when|after|unless|until|skip|ignore|leave|close|refuse|refused|disagree|revoke|withdraw|abort|but|first|instead|without)\b/;
+const TYPED_QUOTE_RE = /^\s*[>"'\u201c\u2018]|["“”]/;
+const V2_CARD_ID_RE = /^[\w.:-]{3,128}$/;
+const ED25519_SPKI_PREFIX = Buffer.from('302a300506032b6570032100', 'hex');
+const CASEFOLD_EXTRA = {
+  '\u00df': 'ss', '\u1e9e': 'ss', '\u01f0': 'j\u030c', '\u1e96': 'h\u0331',
+  '\u1e97': 't\u0308', '\u1e98': 'w\u030a', '\u1e99': 'y\u030a', '\u1e9a': 'a\u02be',
+};
+
+const truthy = (v) => !(
+  v === undefined || v === null || v === false || v === 0 || v === ''
+  || (Array.isArray(v) && !v.length)
+  || (v && typeof v === 'object' && !Array.isArray(v) && !Object.keys(v).length)
+);
+const pyStr = (x) => (truthy(x) ? String(x) : '');
+
+export function v2Norm(text) {
+  let t = pyStr(text).normalize('NFKC').normalize('NFKD').toLowerCase()
+    .replace(/[\u00df\u1e9e\u01f0\u1e96-\u1e9a]/g, (c) => CASEFOLD_EXTRA[c]);
+  t = t.replace(/[\p{Cf}\p{Mn}\p{Me}]/gu, '');
+  return t.replace(/[^0-9a-z]+/g, ' ').trim().split(' ').filter(Boolean).join(' ');
+}
+
+export function ownerOnlyV2(texts = [], idents = []) {
+  if ([...texts, ...idents].some((t) => V2_OWNER_ONLY_RE.test(v2Norm(t)))) return true;
+  return idents.some((i) => {
+    const n = v2Norm(i).replace(/ /g, '');
+    return OWNER_ONLY_FUSED.some((f) => n.includes(f));
+  });
+}
+
+export function typedOwnerYes(rawWords) {
+  const raw = String(rawWords ?? '');
+  if (raw.includes('?') || TYPED_QUOTE_RE.test(raw)) return false;
+  const words = v2Norm(raw);
+  if (!words || CARD_NO_RE.test(words) || TYPED_RELAY_RE.test(words) || TYPED_LIMIT_RE.test(words)) return false;
+  if (TYPED_RELAY_RE.test(raw.toLowerCase())) return false;
+  return TYPED_FULL_RE.test(words);
+}
+
+function pyDumps(v) {
+  if (Array.isArray(v)) return `[${v.map(pyDumps).join(', ')}]`;
+  if (v && typeof v === 'object') return `{${Object.keys(v).map((k) => `${JSON.stringify(k)}: ${pyDumps(v[k])}`).join(', ')}}`;
+  return v === undefined ? 'null' : JSON.stringify(v);
+}
+
+const cmpCodePoints = (a, b) => {
+  const x = Array.from(a, (c) => c.codePointAt(0));
+  const y = Array.from(b, (c) => c.codePointAt(0));
+  for (let i = 0; i < Math.min(x.length, y.length); i++) if (x[i] !== y[i]) return x[i] - y[i];
+  return x.length - y.length;
+};
+
+function sortedJson(v) {
+  if (Array.isArray(v)) return `[${v.map(sortedJson).join(',')}]`;
+  if (v && typeof v === 'object') {
+    return `{${Object.keys(v).sort(cmpCodePoints).map((k) => `${JSON.stringify(k)}:${sortedJson(v[k])}`).join(',')}}`;
+  }
+  return JSON.stringify(v);
+}
+
+export function canonicalV2(rec) {
+  const body = Object.create(null);
+  for (const k of Object.keys(rec)) if (k !== 'sig') body[k] = rec[k];
+  return Buffer.from(sortedJson(body), 'utf8');
+}
+
+function v2Time(value, what) {
+  const s = String(value ?? '').trim().replace(' ', 'T');
+  if (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2}(\.\d+)?)?(Z|[+-]\d{2}:?\d{2})$/.test(s)) {
+    throw new Error(`bad-time:${what}`);
+  }
+  const t = Date.parse(s.replace(/([+-]\d{2})(\d{2})$/, '$1:$2'));
+  if (!Number.isFinite(t)) throw new Error(`bad-time:${what}`);
+  return t;
+}
+
+function toEd25519KeyObject(value) {
+  if (value && typeof value === 'object' && value.type === 'public') return value;
+  const text = String(value ?? '').trim();
+  if (!text) return null;
+  if (text.startsWith('-----BEGIN')) {
+    const key = createPublicKey(text);
+    return key.asymmetricKeyType === 'ed25519' ? key : null;
+  }
+  const raw = Buffer.from(text, 'base64');
+  if (raw.length !== 32) return null;
+  return createPublicKey({ key: Buffer.concat([ED25519_SPKI_PREFIX, raw]), format: 'der', type: 'spki' });
+}
+
+export function loadOwnerApprovalPublicKeys({ publicKeys, pubkeysPath, env = process.env } = {}) {
+  const keys = new Map();
+  const ingest = (entries) => {
+    for (const [id, val] of entries) {
+      if (!id || typeof id !== 'string') continue;
+      try {
+        const key = toEd25519KeyObject(val);
+        if (key) keys.set(id, key);
+      } catch { /* skip bad key */ }
+    }
+  };
+  if (publicKeys instanceof Map) {
+    ingest(publicKeys.entries());
+    return keys;
+  }
+  if (publicKeys && typeof publicKeys === 'object' && !Array.isArray(publicKeys)) {
+    ingest(Object.entries(publicKeys));
+    return keys;
+  }
+  const file = pubkeysPath || env.PAPERCLIP_OWNER_APPROVAL_PUBKEYS_PATH || env.OWNER_APPROVAL_PUBKEYS_PATH;
+  if (!file) return keys;
+  let obj;
+  try {
+    obj = JSON.parse(readFileSync(file, 'utf8'));
+  } catch {
+    return keys;
+  }
+  if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return keys;
+  ingest(Object.entries(obj));
+  return keys;
+}
+
+export function defaultOwnerApprovalLedgerPath(env = process.env) {
+  if (env.PAPERCLIP_OWNER_APPROVAL_LEDGER_PATH) return env.PAPERCLIP_OWNER_APPROVAL_LEDGER_PATH;
+  return '/var/lib/paperclip-guard/owner-approvals-used.jsonl';
+}
+
+export function loadOwnerApprovalLedger(ledgerPath) {
+  const used = new Set();
+  if (!ledgerPath) throw new Error('missing ledger path');
+  if (!existsSync(ledgerPath)) return used;
+  for (const line of readFileSync(ledgerPath, 'utf8').split(/\r?\n/)) {
+    if (!line.trim()) continue;
+    const entry = JSON.parse(line);
+    if (!entry || typeof entry.key !== 'string' || !entry.key) {
+      throw new Error('bad ledger line');
+    }
+    used.add(entry.key);
+  }
+  return used;
+}
+
+function acquireLock(lockPath) {
+  const deadline = Date.now() + 250;
+  for (;;) {
+    try {
+      mkdirSync(lockPath);
+      return true;
+    } catch (err) {
+      if (err?.code !== 'EEXIST' || Date.now() >= deadline) return false;
+      const waitUntil = Date.now() + 10;
+      while (Date.now() < waitUntil) { /* bounded spin */ }
+    }
+  }
+}
+
+export function claimOwnerApprovalKeys(ledgerPath, claims) {
+  if (!claims || claims.length === 0) return { ok: true };
+  if (!ledgerPath) return { ok: false, reason: 'missing-ledger-path' };
+  const dir = path.dirname(ledgerPath);
+  const lockPath = `${ledgerPath}.lock`;
+  try {
+    mkdirSync(dir, { recursive: true });
+  } catch {
+    return { ok: false, reason: 'ledger-dir-unavailable' };
+  }
+  if (!acquireLock(lockPath)) return { ok: false, reason: 'ledger-locked' };
+  try {
+    let used;
+    try {
+      used = loadOwnerApprovalLedger(ledgerPath);
+    } catch {
+      return { ok: false, reason: 'ledger-unreadable' };
+    }
+    for (const c of claims) {
+      if (used.has(c.key)) return { ok: false, reason: 'already-used' };
+    }
+    const nowIso = new Date().toISOString();
+    const lines = claims.map((c) => JSON.stringify({
+      key: c.key,
+      id: c.id,
+      issueId: c.issueId,
+      step: c.step,
+      at: nowIso,
+    })).join('\n') + '\n';
+    appendFileSync(ledgerPath, lines, 'utf8');
+    return { ok: true };
+  } catch {
+    return { ok: false, reason: 'ledger-write-failed' };
+  } finally {
+    try { rmdirSync(lockPath); } catch { /* ignore */ }
+  }
+}
+
+function verifyShapeAndSig(rec, publicKeys, now) {
+  if (!rec || typeof rec !== 'object' || Array.isArray(rec) || rec.v !== V2_VERSION) return { ok: false, reason: 'bad-version' };
+  if (!(truthy(rec.claude_msg_id) || truthy(rec.msg_ref))) return { ok: false, reason: 'missing-msg-ref' };
+  for (const f of ['id', 'kind', 'said_at', 'expires_at', 'scope', 'risk', 'key_id', 'sig']) {
+    if (!truthy(rec[f])) return { ok: false, reason: `missing-${f}` };
+  }
+  if (typeof rec.id !== 'string' || rec.id.length < 4 || rec.id.length > 128) return { ok: false, reason: 'bad-id' };
+  const sc = rec.scope;
+  if (!(sc && typeof sc === 'object' && Array.isArray(sc.targets) && Array.isArray(sc.steps) && sc.targets.length && sc.steps.length)) {
+    return { ok: false, reason: 'bad-scope' };
+  }
+  if (rec.kind === 'typed') {
+    if (!String(rec.words ?? '').trim()) return { ok: false, reason: 'missing-words' };
+  } else if (rec.kind === 'card') {
+    const cd = rec.card;
+    if (!(cd && typeof cd === 'object' && V2_CARD_ID_RE.test(String(cd.id ?? '')) && truthy(cd.question) && truthy(cd.option))) {
+      return { ok: false, reason: 'bad-card' };
+    }
+  } else {
+    return { ok: false, reason: 'bad-kind' };
+  }
+  if (rec.risk !== 'low' && rec.risk !== 'hard_line') return { ok: false, reason: 'bad-risk' };
+  const pub = publicKeys instanceof Map ? publicKeys.get(rec.key_id) : undefined;
+  if (!pub) return { ok: false, reason: 'unknown-key' };
+  let sigOk = false;
+  try {
+    const b64 = String(rec.sig);
+    if (/^[A-Za-z0-9+/]*={0,2}$/.test(b64) && b64.length % 4 === 0) {
+      sigOk = edVerify(null, canonicalV2(rec), pub, Buffer.from(b64, 'base64'));
+    }
+  } catch {
+    sigOk = false;
+  }
+  if (!sigOk) return { ok: false, reason: 'bad-signature' };
+  let said;
+  let exp;
+  try {
+    said = v2Time(rec.said_at, 'said_at');
+    exp = v2Time(rec.expires_at, 'expires_at');
+  } catch {
+    return { ok: false, reason: 'bad-time' };
+  }
+  if (exp <= now) return { ok: false, reason: 'expired' };
+  if (said > now + V2_SKEW_MS) return { ok: false, reason: 'bad-time' };
+  if (exp - said > V2_MAX_TTL_MS) return { ok: false, reason: 'ttl-too-long' };
+  return { ok: true };
+}
+
+/**
+ * Verify a canonical v2 signed owner approval header for closing a NON-CLINICAL, NON-PRIVATE
+ * owner-assigned issue. Does NOT write to disk (validate-then-consume): call claimOwnerApprovalKeys
+ * immediately before forwarding upstream once all other checks pass.
+ * Replay key is `${rec.id}|${issue.id}` (cross-verb: prevents replaying one "close" record for both done and cancelled).
+ */
+export function verifyOwnerCloseApprovalHeader({
+  rawHeader,
+  issue,
+  closeStep,
+  publicKeys,
+  ledgerPath,
+  inFlight,
+  pendingApprovals,
+  now = Date.now(),
+}) {
+  if (!publicKeys || publicKeys.size === 0) return { ok: false, reason: 'no-keys' };
+  if (typeof rawHeader !== 'string' || !rawHeader || rawHeader.length > 10_924) return { ok: false, reason: 'no-header' };
+  let rec;
+  try {
+    const buf = Buffer.from(rawHeader.trim(), 'base64');
+    if (buf.length === 0 || buf.length > 8192) return { ok: false, reason: 'bad-header-size' };
+    rec = JSON.parse(buf.toString('utf8'));
+  } catch {
+    return { ok: false, reason: 'bad-json' };
+  }
+  const base = verifyShapeAndSig(rec, publicKeys, now);
+  if (!base.ok) return base;
+
+  // Card records cannot pass an HTTP header close path because there is no interactive card question to match.
+  if (rec.kind === 'card') {
+    if (!CARD_YES_RE.test(v2Norm(rec.card.option)) || CARD_NO_RE.test(v2Norm(rec.card.option))) {
+      return { ok: false, reason: 'card-not-affirmative' };
+    }
+    return { ok: false, reason: 'card-question-mismatch' };
+  }
+
+  const text = String(rec.words);
+  const normStep = String(closeStep || 'close').trim().toLowerCase();
+  if (V2_ESTOP_RE.test(text) || normStep === 'estop-release'
+      || ownerOnlyV2([text, rec.question], [...rec.scope.steps, ...rec.scope.targets, String(issue.id), String(issue.identifier || ''), normStep])) {
+    return { ok: false, reason: 'estop-josh-only' };
+  }
+  if (!typedOwnerYes(text)) return { ok: false, reason: 'words-not-affirmative' };
+
+  const targets = rec.scope.targets.map((t) => String(t ?? '').trim());
+  const matchesTarget = targets.includes(String(issue.id))
+    || Boolean(issue.identifier && targets.includes(String(issue.identifier)));
+  if (!matchesTarget) return { ok: false, reason: 'scope-mismatch' };
+
+  const acceptedSteps = new Set([normStep, 'close']);
+  if (normStep === 'cancelled') acceptedSteps.add('cancel');
+  const steps = rec.scope.steps.map((s) => String(s ?? '').trim().toLowerCase());
+  if (!steps.some((s) => acceptedSteps.has(s))) return { ok: false, reason: 'step-mismatch' };
+
+  const key = `${rec.id}|${issue.id}`;
+  if (pendingApprovals?.has(key)) return { ok: true, key, id: rec.id, reusedInRequest: true };
+  if (inFlight?.has(key)) return { ok: false, reason: 'already-in-flight' };
+
+  let used;
+  try {
+    used = loadOwnerApprovalLedger(ledgerPath);
+  } catch {
+    return { ok: false, reason: 'ledger-unreadable' };
+  }
+  if (used.has(key)) return { ok: false, reason: 'already-used' };
+
+  return { ok: true, key, id: rec.id, issueId: String(issue.id), step: normStep };
+}
