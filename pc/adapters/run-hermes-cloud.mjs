@@ -125,15 +125,17 @@ const LOCAL_CODING_HINT_RE =
 const CEO_COORDINATION_MARKER_RE =
   /\[(?:notion-agent-dispatch|ceo-plan|ceo-coordination|ceo-dispatch|hermes-cloud-only|keep-on-hermes-cloud)\]|Coding\s*&\s*Estate\s+Controller\s+Task\s+for\s+Hermes\s+Cloud|Authorization\s*&\s*Full\s+Coding\s+Control\s+Scope\s*:/i;
 
-function buildPlanId(slug, issue, mentionWake = false) {
+function buildPlanId(slug, issue, mentionWake = false, mentionTag = "") {
   const explicit = process.env.PAPERCLIP_CLOUD_PLAN_ID?.trim();
   if (explicit && /^[A-Za-z0-9-]+$/.test(explicit)) {
     return explicit;
   }
   if (issue?.id && Number.isInteger(issue.statusVersion)) {
-    return mentionWake
-      ? `PAPERCLIP-MENTION-${issue.id}-${issue.statusVersion}`
-      : `PAPERCLIP-${issue.id}-${issue.statusVersion}`;
+    if (mentionWake) {
+      const suffix = mentionTag ? `-${mentionTag}` : "";
+      return `PAPERCLIP-MENTION-${issue.id}-${issue.statusVersion}${suffix}`;
+    }
+    return `PAPERCLIP-${issue.id}-${issue.statusVersion}`;
   }
   const cleanSlug =
     String(slug || "dispatch")
@@ -894,6 +896,17 @@ export async function runHermesCloud() {
     }
     park();
   };
+  const releaseReservationOrPark = () => {
+    if (!releaseReservation) return true;
+    let released = false;
+    try {
+      released = Boolean(releaseReservation());
+    } catch {
+      released = false;
+    }
+    if (!released) park();
+    return released;
+  };
   let journalPending = null;
   let recentComments = null;
   try {
@@ -905,9 +918,6 @@ export async function runHermesCloud() {
         if (saved?.runId) {
           const seat = currentCloudSeat();
           if (saved.seat && seat && saved.seat !== seat) {
-            await parkOccupied();
-          }
-          if (!reviewWake && Boolean(saved.mentionWake) !== currentMentionWake) {
             await parkOccupied();
           }
           if (!journal.claimAccepted(saved.runId)) {
@@ -942,6 +952,9 @@ export async function runHermesCloud() {
                 await parkOccupied();
               }
             } else {
+              if (Boolean(saved.mentionWake) !== currentMentionWake) {
+                await parkOccupied();
+              }
               journalPending = {
                 runId: saved.runId,
                 planId: saved.planId,
@@ -972,7 +985,7 @@ export async function runHermesCloud() {
       if (!releaseReservation) park();
       // Check again under the same lock used to record definitive refusals.
       if (guardRetry?.capped()) {
-        releaseReservation();
+        if (!releaseReservation()) park();
         await stopAtGuardCap();
       }
       if (!reviewWake) {
@@ -980,7 +993,7 @@ export async function runHermesCloud() {
         // wake was checking transport health. Recheck under our reservation.
         const currentHistory = await readCloudHistory(brief.issue.id);
         if (!currentHistory || findPendingCloudDispatch(currentHistory, () => true)) {
-          releaseReservation(); // This wake has not attempted submission.
+          if (!releaseReservation()) park(); // This wake has not attempted submission.
           process.stderr.write("[run-hermes-cloud] Cloud dispatch parked; check prior Cloud work on the next wake.\n");
           process.exit(1);
         }
@@ -1016,9 +1029,24 @@ export async function runHermesCloud() {
     HERMES_ROUTE_MODE: _rMode,
     ...cloudEnv
   } = process.env;
+  const isMention = isMentionWakeReason(brief.wakeReason);
+  const mentionTag = isMention
+    ? (() => {
+        const wakeCommentId = (process.env.PAPERCLIP_WAKE_COMMENT_ID || "").trim();
+        const triggerComment = !wakeCommentId && Array.isArray(recentComments)
+          ? recentComments.find(c => !c?.deletedAt && !/^(?:\[HERMES_ROUTE |\[route\] )?\s*\[hermes-cloud\]/m.test(String(c?.body ?? "")))
+          : null;
+        const scopeKey = wakeCommentId
+          ? `wc:${wakeCommentId}`
+          : triggerComment?.id
+            ? `c:${String(triggerComment.id)}`
+            : `p:${String(prompt || "")}`;
+        return createHash("sha256").update(scopeKey).digest("hex").slice(0, 12);
+      })()
+    : "";
   const executionPlan = pendingDispatch
     ? pendingDispatch.planId
-    : buildPlanId(brief.sessionSlug, brief.issue, isMentionWakeReason(brief.wakeReason));
+    : buildPlanId(brief.sessionSlug, brief.issue, isMention, mentionTag);
   if (brief.issue && !pendingDispatch && !reviewWake && !isMentionWakeReason(brief.wakeReason) &&
       !admittedCloudRunFromComments(recentComments, executionPlan)) {
     const content = await readHermesEvidence(brief.issue.identifier, { env: cloudEnv });
@@ -1060,7 +1088,7 @@ export async function runHermesCloud() {
       await reserve("evidence", brief.issue.id);
       const outcome = await reportHermesEvidence(brief.issue, evidence, readCloudHistory);
       if (outcome === "uncertain") park();
-      try { releaseReservation(); } catch { park(); }
+      releaseReservationOrPark();
       if (outcome === "recorded") {
         process.stdout.write("[hermes-cloud] Hermes Cloud's own recorded evidence is on the task.\n");
       } else {
@@ -1286,7 +1314,7 @@ export async function runHermesCloud() {
     // Explicit pre-submit refusal, not an ambiguous transport failure.
     try {
       guardRetry?.recordRefusal();
-      releaseReservation?.();
+      releaseReservationOrPark();
     } catch { park(); }
     const why = String(receipt.reason || "sensitive_marker").replace(/[^A-Za-z0-9_]/g, "").slice(0, 40) || "sensitive_marker";
     process.stderr.write(`[run-hermes-cloud] PC dispatch guard refused the brief: ${why}\n`);

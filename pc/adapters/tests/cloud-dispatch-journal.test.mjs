@@ -6,6 +6,7 @@ import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
+import { pendingCloudDispatchFromComments } from "../run-hermes-cloud.mjs";
 
 const wrapper = fileURLToPath(new URL("../run-hermes-cloud.mjs", import.meta.url));
 const runner = "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe";
@@ -98,14 +99,14 @@ export const estopStatus = ({ estopPath }) => ({ blocked: existsSync(estopPath) 
     await new Promise(resolve => server.close(resolve));
     rmSync(root, { recursive: true, force: true });
   });
-  state.start = (reason = "issue_assigned") => {
+  state.start = (reason = "issue_assigned", envOverrides = {}) => {
     const child = spawn(process.execPath, [...(state.windows ? ["--import", windowsAdapter] : []), wrapper], { cwd, env: {
       PATH: `${cwd}${delimiter}/usr/bin${delimiter}/bin`, HOME: cwd, LOCALAPPDATA: cwd, TMPDIR: cwd,
       PAPERCLIP_API_URL: `http://127.0.0.1:${server.address().port}`, PAPERCLIP_API_KEY: "synthetic-key",
       // Linux route (JOSA-560): node runs the dispatch script directly, so point it at the same fixture runner.
       PAPERCLIP_DISPATCH_CLOUD_SCRIPT: join(cwd, runner), PAPERCLIP_BRIDGE_TELEMETRY_LOG: join(cwd, telemetry),
       PAPERCLIP_TASK_ID: issue.id, PAPERCLIP_COMPANY_ID: issue.companyId, PAPERCLIP_AGENT_ID: issue.assigneeAgentId,
-      PAPERCLIP_RUN_ID: issue.executionRunId, PAPERCLIP_WAKE_REASON: reason, PAPERCLIP_SKIP_APPROVAL_NOTIFY: "1", ...state.env,
+      PAPERCLIP_RUN_ID: issue.executionRunId, PAPERCLIP_WAKE_REASON: reason, PAPERCLIP_SKIP_APPROVAL_NOTIFY: "1", ...state.env, ...envOverrides,
     } });
     children.add(child);
     let stderr = "";
@@ -774,11 +775,18 @@ const fs = require("node:fs");
 
 test("mention wake uses distinct planId and settled work-evidence reservation unblocks cleanly on next wake", { skip: process.platform === "win32", timeout: 45_000 }, async t => {
   const f = await fixture(t);
-  // First run is a mention wake that completes cleanly.
-  const mentionRes = await f.start("issue_comment_mentioned").result;
+  // First mention wake with comment-1 completes cleanly.
+  const mentionRes = await f.start("issue_comment_mentioned", { PAPERCLIP_WAKE_COMMENT_ID: "comment-1" }).result;
   assert.equal(mentionRes.code, 0, mentionRes.stderr);
   const mentionPlan = f.cloud.find(({ kind }) => kind === "submit")?.plan;
   assert.match(mentionPlan, /^PAPERCLIP-MENTION-/);
+
+  // Second distinct mention on the same issue statusVersion gets a distinct planId so 409 won't reuse mention 1.
+  const mention2Res = await f.start("issue_comment_mentioned", { PAPERCLIP_WAKE_COMMENT_ID: "comment-2" }).result;
+  assert.equal(mention2Res.code, 0, mention2Res.stderr);
+  const mention2Plan = f.cloud.filter(({ kind }) => kind === "submit").at(-1)?.plan;
+  assert.match(mention2Plan, /^PAPERCLIP-MENTION-/);
+  assert.notEqual(mention2Plan, mentionPlan);
 
   // Subsequent assignment wake at the same unchanged issue statusVersion gets a distinct assignment planId (not MENTION).
   const assignRes = await f.start("issue_assigned").result;
@@ -787,6 +795,27 @@ test("mention wake uses distinct planId and settled work-evidence reservation un
   assert.match(assignPlan, /^PAPERCLIP-/);
   assert.doesNotMatch(assignPlan, /^PAPERCLIP-MENTION-/);
   assert.notEqual(assignPlan, mentionPlan);
+
+  // If a mention posts its terminal result and crashes before releasing its journal entry, assignment still releases and proceeds.
+  const { cloudDispatchJournal } = await import("../cloud-dispatch-journal.mjs");
+  const prevHome = process.env.HOME;
+  process.env.HOME = f.cwd;
+  try {
+    const j = cloudDispatchJournal(f.issue, false);
+    const rel = j.reserve("api", mentionPlan, true);
+    const crashedMentionRun = "run_" + "b".repeat(32);
+    j.recordAccepted(crashedMentionRun, { pid: 999_999 });
+    f.comments.unshift({
+      id: "mention-res-crash",
+      authorAgentId: f.issue.assigneeAgentId,
+      body: `[hermes-cloud] Cloud run ${crashedMentionRun} returned a result via ssh-api-8642 for plan ${mentionPlan} [wake=mention]:\nMention answer.`,
+    });
+    assert.ok(rel);
+  } finally {
+    if (prevHome === undefined) delete process.env.HOME; else process.env.HOME = prevHome;
+  }
+  const assignAfterSettledMention = await f.start("issue_assigned").result;
+  assert.equal(assignAfterSettledMention.code, 0, assignAfterSettledMention.stderr);
 });
 
 test("bad recorded evidence refuses once with sanitized failure class and blocks the task", { skip: process.platform === "win32" }, async t => {
