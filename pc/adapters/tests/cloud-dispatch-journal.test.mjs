@@ -1192,6 +1192,41 @@ test("tryRecoverStaleLock claims owner.json exclusively before deleting stalled 
     assert.equal(delayedHookRan, true);
     assert.equal(JSON.parse(readFileSync(join(lockDir, ".reclaim"), "utf8")).token, "live-valid-reclaim-tok");
     rmSync(lockDir, { recursive: true, force: true });
+
+    // Three-contender delayed-cleanup race: when a live .reclaim ("live-a-tok") is in place,
+    // delayed cleaner B cannot vacate .reclaim via rename/unlink for C, and A's final token check stays isolated.
+    mkdirSync(lockDir, { recursive: true, mode: 0o700 });
+    writeFileSync(join(lockDir, "owner.json"), JSON.stringify({
+      pid: 999_999,
+      hostname: "dead-host",
+      token: "dead-orig-tok-3",
+      acquiredAt: new Date(Date.now() - 120_000).toISOString(),
+    }) + "\n", { mode: 0o600 });
+    writeFileSync(join(lockDir, ".reclaim"), "", { mode: 0o600 });
+    utimesSync(lockDir, past, past);
+    utimesSync(join(lockDir, ".reclaim"), past, past);
+    let contenderRanDuringB = false;
+    const delayedB = cloudDispatchJournal(issue, false, {
+      orphanGraceMs: 0,
+      staleLockMs: 0,
+      timeoutMs: 120,
+      onBeforeDeadReclaimUnlink: ({ reclaimFile }) => {
+        if (contenderRanDuringB) return;
+        contenderRanDuringB = true;
+        // Recoverer A atomically installs live marker; Contender C also attempts recovery.
+        writeFileSync(reclaimFile, JSON.stringify({
+          pid: process.pid,
+          hostname: hostname(),
+          token: "live-a-tok",
+        }) + "\n", { mode: 0o600 });
+        const contenderC = cloudDispatchJournal(issue, false, { orphanGraceMs: 0, staleLockMs: 0, timeoutMs: 30 });
+        assert.equal(contenderC.reserve("dispatch-cloud.mjs", "plan-contender-c-blocked"), null);
+      },
+    });
+    assert.equal(delayedB.reserve("dispatch-cloud.mjs", "plan-delayed-b-blocked"), null);
+    assert.equal(contenderRanDuringB, true);
+    assert.equal(JSON.parse(readFileSync(join(lockDir, ".reclaim"), "utf8")).token, "live-a-tok");
+    rmSync(lockDir, { recursive: true, force: true });
   } finally {
     if (prevHome === undefined) delete process.env.HOME; else process.env.HOME = prevHome;
     if (prevProfile === undefined) delete process.env.USERPROFILE; else process.env.USERPROFILE = prevProfile;

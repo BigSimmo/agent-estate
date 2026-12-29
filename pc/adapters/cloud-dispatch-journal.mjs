@@ -160,43 +160,92 @@ function tryRecoverStaleLock(lockDir, nowMs, lockOpts = {}) {
       reclaimIno = lstatSync(reclaimFile).ino;
     } catch (error) {
       if (error?.code === "EEXIST") {
-        // If a previous recoverer died holding .reclaim, rename and re-verify it before unlinking
-        // so a delayed cleanup can never delete a live replacement marker.
+        // If a previous recoverer died holding .reclaim, serialize dead-marker replacement through an
+        // atomic token-scoped .reclaim.gc.<tag> lock and atomically overwrite .reclaim via renameSync
+        // without ever vacating .reclaim.
+        const gcTag = (oldOwner) =>
+          typeof oldOwner?.token === "string" && /^[A-Za-z0-9-]+$/.test(oldOwner.token) ? oldOwner.token : "empty";
+        const isRecDead = (owner, stat, recGraceMs) => {
+          if (owner?.hostname === CURRENT_HOSTNAME) {
+            if (CURRENT_BOOT_ID && owner.bootId && owner.bootId !== CURRENT_BOOT_ID) return true;
+            if (!isProcessAlive(owner.pid)) return true;
+            if (owner.pidStartTime) {
+              const currentStartTime = readProcessStartTime(owner.pid);
+              return Boolean(currentStartTime && currentStartTime !== owner.pidStartTime);
+            }
+            return false;
+          }
+          return (nowMs - stat.mtimeMs) >= recGraceMs;
+        };
+        let claimedDeadGc = false;
+        let gcFilePath = null;
         try {
           const recStat = lstatSync(reclaimFile);
           const recOwner = readJsonFile(reclaimFile);
           const recGraceMs = lockOpts.orphanGraceMs ?? ORPHAN_LOCK_GRACE_MS;
-          const isRecDead = (owner, stat) => {
-            if (owner?.hostname === CURRENT_HOSTNAME) {
-              if (CURRENT_BOOT_ID && owner.bootId && owner.bootId !== CURRENT_BOOT_ID) return true;
-              if (!isProcessAlive(owner.pid)) return true;
-              if (owner.pidStartTime) {
-                const currentStartTime = readProcessStartTime(owner.pid);
-                return Boolean(currentStartTime && currentStartTime !== owner.pidStartTime);
-              }
-              return false;
-            }
-            return (nowMs - stat.mtimeMs) >= recGraceMs;
-          };
-          if (isRecDead(recOwner, recStat)) {
+          if (isRecDead(recOwner, recStat, recGraceMs)) {
             if (typeof lockOpts.onBeforeDeadReclaimUnlink === "function") {
               lockOpts.onBeforeDeadReclaimUnlink({ lockDir, reclaimFile, recOwner });
             }
-            const deadClaim = `${reclaimFile}.dead.${process.pid}.${randomUUID().slice(0, 8)}`;
+            gcFilePath = join(lockDir, `.reclaim.gc.${gcTag(recOwner)}`);
+            const gcTmp = `${lockDir}.reclaim-gc.${process.pid}.${randomUUID().slice(0, 8)}.tmp`;
+            let gcFd;
             try {
-              renameSync(reclaimFile, deadClaim);
-              const movedOwner = readJsonFile(deadClaim);
-              const movedStat = lstatSync(deadClaim);
-              const sameToken = (movedOwner?.token ?? null) === (recOwner?.token ?? null);
-              if (!sameToken || !isRecDead(movedOwner, movedStat)) {
-                try { linkSync(deadClaim, reclaimFile); } catch { /* ignore */ }
+              gcFd = openSync(gcTmp, "wx", 0o600);
+              writeFileSync(gcFd, JSON.stringify({
+                pid: process.pid,
+                hostname: CURRENT_HOSTNAME,
+                bootId: CURRENT_BOOT_ID,
+                pidStartTime: CURRENT_PID_START_TIME,
+                token: reclaimToken,
+              }) + "\n");
+              closeSync(gcFd);
+              gcFd = undefined;
+              try {
+                linkSync(gcTmp, gcFilePath);
+                claimedDeadGc = true;
+              } catch (gcErr) {
+                if (gcErr?.code === "EEXIST") {
+                  // Clean up an already-dead GC lock if its holder died before finishing.
+                  try {
+                    const gcStat = lstatSync(gcFilePath);
+                    const gcOwner = readJsonFile(gcFilePath);
+                    if (isRecDead(gcOwner, gcStat, recGraceMs)) {
+                      try { unlinkSync(gcFilePath); } catch { /* ignore */ }
+                    }
+                  } catch { /* ignore */ }
+                }
               }
-            } catch { /* ignore */ }
-            try { unlinkSync(deadClaim); } catch { /* ignore */ }
+            } finally {
+              if (gcFd !== undefined) { try { closeSync(gcFd); } catch { /* ignore */ } }
+              try { unlinkSync(gcTmp); } catch { /* ignore */ }
+            }
+            if (claimedDeadGc) {
+              try {
+                const curStat = lstatSync(reclaimFile);
+                const curOwner = readJsonFile(reclaimFile);
+                const sameMarker = (curOwner?.token ?? null) === (recOwner?.token ?? null);
+                if (sameMarker && isRecDead(curOwner, curStat, recGraceMs)) {
+                  // Atomically replace the dead marker with our own live marker without vacating .reclaim.
+                  renameSync(reclaimTmp, reclaimFile);
+                  reclaimIno = lstatSync(reclaimFile).ino;
+                }
+              } catch { /* ignore */ }
+            }
           }
         } catch { /* ignore */ }
+        if (claimedDeadGc && gcFilePath) {
+          try { unlinkSync(gcFilePath); } catch { /* ignore */ }
+        }
+        if (!reclaimIno && readJsonFile(reclaimFile)?.token === reclaimToken) {
+          try { reclaimIno = lstatSync(reclaimFile).ino; } catch { /* ignore */ }
+        }
+        if (readJsonFile(reclaimFile)?.token !== reclaimToken) {
+          return false;
+        }
+      } else {
+        return false;
       }
-      return false;
     }
   } finally {
     try { unlinkSync(reclaimTmp); } catch { /* ignore */ }
