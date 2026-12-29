@@ -42,7 +42,7 @@ For runless interactive agent chats (no `X-Paperclip-Run-Id`):
 
 - Non-`in_progress` writes pass straight through under the agent's own native Paperclip identity (via `ensure-mcp-task-ops-patch.mjs` V3).
 - When an allowlisted agent (`PAPERCLIP_OPERATOR_AGENT_IDS`) closes (`done`/`cancelled`) an `in_progress` or checkout-locked task from a runless chat, the proxy cancels its live runs and forwards the close with `PAPERCLIP_SWEEPER_WRITER_KEY`, stamping `[via <agent> chat-door]` onto the comment and logging each step to the journal (`grep chat-close-door`).
-- Every runless interactive agent close still requires `[PROOF]` and 0 open children on `done`, respects `human_terminal_status`, and never touches clinical/private/`owner_only` tasks or ESTOP.
+- Every runless interactive agent close requires `[PROOF]` and 0 open children on `done`, respects `human_terminal_status`, and never touches clinical/private/`owner_only` tasks or ESTOP when strict runless mode is active (default on whenever `PAPERCLIP_CHAT_CLOSE_DOOR` is enabled and `PAPERCLIP_OPERATOR_AGENT_IDS` is non-empty, or set explicitly with `PAPERCLIP_GUARD_STRICT_RUNLESS_CLOSE`). Clinical/private/`owner_only` marks and ESTOP always apply regardless of flag.
 
 Settings (all optional):
 

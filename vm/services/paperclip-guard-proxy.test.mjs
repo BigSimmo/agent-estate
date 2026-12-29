@@ -3177,12 +3177,17 @@ test('interactive chat close-door, strict runless guards, and runaway write limi
       'iss-clinical': { id: 'iss-clinical', companyId: 'c1', status: 'in_progress', projectId: 'p-clin', project: { id: 'p-clin', name: 'Clinical Care' }, checkoutRunId: 'run-clin-1' },
       'iss-with-child': { id: 'iss-with-child', companyId: 'c1', status: 'in_progress', projectId: 'p-ops', project: { id: 'p-ops', name: 'Agent Ops' }, checkoutRunId: 'run-child-1' },
       'iss-human-closed': { id: 'iss-human-closed', companyId: 'c1', status: 'cancelled', projectId: 'p-ops', project: { id: 'p-ops', name: 'Agent Ops' } },
+      'iss-human-woken': { id: 'iss-human-woken', companyId: 'c1', status: 'in_progress', projectId: 'p-ops', project: { id: 'p-ops', name: 'Agent Ops' }, checkoutRunId: 'run-wake-1' },
       'iss-blocked-cancel': { id: 'iss-blocked-cancel', companyId: 'c1', status: 'in_progress', projectId: 'p-ops', project: { id: 'p-ops', name: 'Agent Ops' }, checkoutRunId: 'run-cancel-1' },
     },
     comments: {},
     activity: {
       'iss-human-closed': [
         { action: 'issue.updated', actorType: 'user', actorId: 'owner', createdAt: '2026-12-30T00:00:00Z', details: { status: 'cancelled' } },
+      ],
+      'iss-human-woken': [
+        { action: 'issue.updated', actorType: 'user', actorId: 'owner', createdAt: '2026-12-30T00:00:00Z', details: { status: 'cancelled' } },
+        { action: 'issue.updated', actorType: 'agent', actorId: allowedAgentId, createdAt: '2026-12-30T00:05:00Z', details: { status: 'in_progress' } },
       ],
     },
     runs: {
@@ -3291,12 +3296,15 @@ test('interactive chat close-door, strict runless guards, and runaway write limi
   });
   assert.equal(rDone.status, 200);
   assert.equal(rDone.headers.get('x-paperclip-chat-close-door'), '1');
-  const cancelCall = events.find((e) => e.method === 'POST' && e.url === '/api/heartbeat-runs/run-live-1/cancel');
-  assert.ok(cancelCall, 'active run cancelled');
+  const cancelIdx = events.findIndex((e) => e.method === 'POST' && e.url === '/api/heartbeat-runs/run-live-1/cancel');
+  const patchIdx = events.findIndex((e) => e.method === 'PATCH' && e.url === '/api/issues/iss-inprog');
+  assert.ok(cancelIdx !== -1, 'active run cancelled');
+  assert.ok(patchIdx !== -1, 'close PATCH sent');
+  assert.ok(cancelIdx < patchIdx, 'active run must be cancelled before close PATCH');
+  const cancelCall = events[cancelIdx];
   assert.equal(cancelCall.auth, `Bearer ${operatorKey}`);
   assert.ok(!events.some((e) => e.url.includes('run-old')), 'terminal run is not cancelled');
-  const patchCall = events.find((e) => e.method === 'PATCH' && e.url === '/api/issues/iss-inprog');
-  assert.ok(patchCall);
+  const patchCall = events[patchIdx];
   assert.equal(patchCall.auth, `Bearer ${operatorKey}`);
   assert.ok(patchCall.body.comment.startsWith('[via antigravity chat-door]\nVerified complete.'));
 
@@ -3350,7 +3358,7 @@ test('interactive chat close-door, strict runless guards, and runaway write limi
   assert.equal((await rClin.json()).error, 'owner_closes_only');
   assert.ok(!events.some((e) => e.auth === `Bearer ${operatorKey}`));
 
-  // 7. Human-closed/cancelled task -> 409 status_change_refused for runless agent
+  // 7. Terminal & human-closed/cancelled tasks -> 409 status_change_refused for runless agent
   events.length = 0;
   const rHuman = await call(proxy, 'allowed-tok', 'PATCH', '/api/issues/iss-human-closed', {
     status: 'todo',
@@ -3358,6 +3366,12 @@ test('interactive chat close-door, strict runless guards, and runaway write limi
   });
   assert.equal(rHuman.status, 409);
   assert.equal((await rHuman.json()).reason, 'issue_terminal_status');
+  const rHumanWoken = await call(proxy, 'allowed-tok', 'PATCH', '/api/issues/iss-human-woken', {
+    status: 'done',
+    comment: '[PROOF] command=check exit_code=0',
+  });
+  assert.equal(rHumanWoken.status, 409);
+  assert.equal((await rHumanWoken.json()).reason, 'human_terminal_status');
   assert.ok(!events.some((e) => e.method === 'PATCH'));
 
   // 8. Unlisted agent -> never uses operatorKey
