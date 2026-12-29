@@ -4,8 +4,14 @@
 
 import { readFileSync } from 'node:fs';
 import http from 'node:http';
-import { createHmac, timingSafeEqual, verify as cryptoVerify } from 'node:crypto';
+import { createHmac, timingSafeEqual } from 'node:crypto';
 import { pathToFileURL } from 'node:url';
+import {
+  claimOwnerApprovalKeys,
+  defaultOwnerApprovalLedgerPath,
+  loadOwnerApprovalPublicKeys,
+  verifyOwnerCloseApprovalHeader,
+} from './paperclip-owner-approval-v2.mjs';
 import {
   readEstop, estopFile, isWeakSecret, requireStrongSecret, textHasValidProof, findStoredAssigneeProof, commentsSinceCheckout, hasStalledClosure,
   allowAgentTaskOps, storedAssigneeProofRefusal, isCompletionProof, terminalStatusRefusal, latestHumanStatusChange, TERMINAL_ISSUE_STATUSES, ownerClosesOnly, ownerMarks, takenFromOwner,
@@ -810,12 +816,17 @@ export function createGuardProxyServer(userOptions = {}) {
     operatorAgentIds: parseOperatorAgentIds(
       userOptions.operatorAgentIds ?? process.env.PAPERCLIP_OPERATOR_AGENT_IDS ?? '',
     ),
-    // Optional Ed25519 public key (PEM) for single-use signed owner approvals (ai-rules/docs/approval-records.md)
-    // allowing non-clinical, non-private owner-assigned tasks to close without manual clicks.
-    approvalPublicKeyPem:
-      userOptions.approvalPublicKeyPem ?? process.env.PAPERCLIP_APPROVAL_PUBLIC_KEY_PEM ?? '',
+    // Optional canonical v2 Ed25519 public keys + persistent single-use replay ledger for
+    // owner-assigned NON-CLINICAL, NON-PRIVATE tasks when PAPERCLIP_GUARD_ALLOW_AGENT_TASK_OPS=0.
+    // Clinical, private, and waiting-on-Josh tasks (ownerMarks > 0) are ALWAYS refused regardless of flag or signature.
+    ownerApprovalPublicKeys: loadOwnerApprovalPublicKeys({
+      publicKeys: userOptions.ownerApprovalPublicKeys,
+      pubkeysPath: userOptions.ownerApprovalPubkeysPath,
+    }),
+    ownerApprovalLedgerPath:
+      userOptions.ownerApprovalLedgerPath ?? defaultOwnerApprovalLedgerPath(),
   };
-  const usedOwnerApprovals = new Map(); // replayKey -> expiresAtMs
+  const inFlightOwnerApprovals = new Set(); // blocks concurrent in-process reuse before disk claim
 
   if (!opts.boardUserId) {
     console.warn('[paperclip-guard-proxy] PAPERCLIP_BOARD_USER_ID is unset or empty. Retaining existing authenticated board role detection.');
@@ -1093,7 +1104,10 @@ export function createGuardProxyServer(userOptions = {}) {
     message: 'To set a task to blocked, say why in `comment`, and name who or what unblocks it in `unblockDescriptor` or `blockedByIssueIds`. Add a check date if there is one.' } };
 
   // A connector acts under Josh's login, so its calls get these checks whatever the role.
-  const ownerRulesApply = (caller) => !opts.allowAgentTaskOps && (caller.role !== 'board' || Boolean(caller.connector));
+  // Clinical/private/waiting-on-Josh marks (ownerMarks) are ALWAYS protected for non-board/connector callers,
+  // even when PAPERCLIP_GUARD_ALLOW_AGENT_TASK_OPS is on.
+  const actorNeedsOwnerGuard = (caller) => caller.role !== 'board' || Boolean(caller.connector);
+  const ownerRulesApply = (caller) => !opts.allowAgentTaskOps && actorNeedsOwnerGuard(caller);
 
   // A connector's own token cannot read /api, so its lookups (only reads) use a server key.
   function lookupHeaders(caller, reqHeaders) {
@@ -1101,78 +1115,32 @@ export function createGuardProxyServer(userOptions = {}) {
     return key ? { authorization: `Bearer ${key}` } : reqHeaders;
   }
 
-  function canonicalJson(val) {
-    if (Array.isArray(val)) return '[' + val.map(canonicalJson).join(',') + ']';
-    if (val && typeof val === 'object') {
-      return '{' + Object.keys(val).sort().map((k) => `${JSON.stringify(k)}:${canonicalJson(val[k])}`).join(',') + '}';
+  function validateSignedOwnerCloseApproval(reqHeaders, issue, closeStep, pendingApprovals) {
+    const verdict = verifyOwnerCloseApprovalHeader({
+      rawHeader: reqHeaders?.['x-paperclip-owner-approval'],
+      issue,
+      closeStep,
+      publicKeys: opts.ownerApprovalPublicKeys,
+      ledgerPath: opts.ownerApprovalLedgerPath,
+      inFlight: inFlightOwnerApprovals,
+      pendingApprovals,
+    });
+    if (!verdict.ok) return false;
+    if (!verdict.reusedInRequest && pendingApprovals) {
+      pendingApprovals.set(verdict.key, {
+        key: verdict.key,
+        id: verdict.id,
+        issueId: verdict.issueId,
+        step: verdict.step,
+      });
     }
-    return JSON.stringify(val);
-  }
-
-  // Verify an optional single-use Ed25519 approval record (header: x-paperclip-owner-approval, base64 JSON).
-  // ONLY called for non-clinical, non-private issues where ownerMarks(issue).length === 0.
-  function consumeSignedOwnerCloseApproval(reqHeaders, issue, closeStep) {
-    const pem = opts.approvalPublicKeyPem;
-    const rawHeader = reqHeaders?.['x-paperclip-owner-approval'];
-    if (!pem || typeof rawHeader !== 'string' || !rawHeader || rawHeader.length > 10_924) return false;
-    let rec;
-    try {
-      const buf = Buffer.from(rawHeader.trim(), 'base64');
-      if (buf.length === 0 || buf.length > 8192) return false;
-      rec = JSON.parse(buf.toString('utf8'));
-    } catch {
-      return false;
-    }
-    if (!isObject(rec) || Number(rec.v) !== 1 || (rec.kind !== 'typed' && rec.kind !== 'card')) return false;
-    if (typeof rec.id !== 'string' || rec.id.length < 6 || rec.id.length > 128) return false;
-    if (typeof rec.said_at !== 'string' || typeof rec.sig !== 'string' || !rec.sig) return false;
-    if (!isObject(rec.scope) || !Array.isArray(rec.scope.targets) || !Array.isArray(rec.scope.steps)) return false;
-
-    const now = Date.now();
-    const issuedMs = Date.parse(rec.issued_at);
-    const expiresMs = Date.parse(rec.expires_at);
-    const maxTtlMs = 24 * 3600 * 1000;
-    if (!Number.isFinite(issuedMs) || !Number.isFinite(expiresMs)) return false;
-    if (issuedMs > now + 60_000 || now > expiresMs || expiresMs - issuedMs > maxTtlMs || expiresMs <= issuedMs) return false;
-
-    const targets = rec.scope.targets.map((t) => String(t ?? '').trim());
-    if (!targets.includes(String(issue.id)) && !(issue.identifier && targets.includes(String(issue.identifier)))) return false;
-
-    const normStep = lower(closeStep || 'close');
-    const acceptedSteps = new Set([normStep, 'close']);
-    if (normStep === 'cancelled') acceptedSteps.add('cancel');
-    const steps = rec.scope.steps.map((s) => lower(String(s ?? '').trim()));
-    if (!steps.some((s) => acceptedSteps.has(s))) return false;
-
-    const payload = {
-      v: rec.v, id: rec.id, kind: rec.kind, said_at: rec.said_at,
-      issued_at: rec.issued_at, expires_at: rec.expires_at, scope: rec.scope,
-    };
-    let ok = false;
-    try {
-      ok = cryptoVerify(null, Buffer.from(canonicalJson(payload), 'utf8'), pem, Buffer.from(rec.sig, 'base64'));
-    } catch {
-      return false;
-    }
-    if (!ok) return false;
-
-    // Prune expired replay entries when the map grows large.
-    if (usedOwnerApprovals.size > 1000) {
-      for (const [k, exp] of usedOwnerApprovals) {
-        if (exp <= now) usedOwnerApprovals.delete(k);
-      }
-    }
-    const replayKey = `${rec.id}|${issue.id}|${normStep}`;
-    if (usedOwnerApprovals.has(replayKey)) return false;
-    usedOwnerApprovals.set(replayKey, expiresMs);
-    console.log(`[paperclip-guard-proxy] owner_close_approved via signed record ${rec.id} for ${issue.id} (${normStep})`);
     return true;
   }
 
-  async function ownerCloseRefusal(issue, caller, reqHeaders, closeStep = 'close') {
-    if (!ownerRulesApply(caller)) return null;
-    if (!issue?.id) return LOOKUP_REFUSAL;
-    // Resolve project metadata first so a clinical/private project mark can never be bypassed by a signed approval.
+  async function ownerCloseRefusal(issue, caller, reqHeaders, closeStep = 'close', pendingApprovals = null) {
+    if (!actorNeedsOwnerGuard(caller)) return null;
+    if (!issue?.id) return opts.allowAgentTaskOps ? null : LOOKUP_REFUSAL;
+    // Resolve project metadata first so a clinical/private project mark can never be bypassed by allowAgentTaskOps or a signed approval.
     let fullIssue = issue;
     if (issue.projectId && !issue.project?.name) {
       const res = await upstreamRequest(opts.upstreamHost, opts.upstreamPort, 'GET',
@@ -1180,8 +1148,10 @@ export function createGuardProxyServer(userOptions = {}) {
       if (res?.statusCode !== 200 || !res.json?.name) return LOOKUP_REFUSAL;
       fullIssue = { ...issue, project: res.json };
     }
-    // Clinical, private, or explicitly owner-marked tasks are ALWAYS Josh-only — never overridable by signed approval.
+    // Clinical, private, or explicitly owner-marked tasks are ALWAYS Josh-only — never overridable by flag or signed approval.
     if (ownerMarks(fullIssue).length > 0) return OWNER_CLOSES_REFUSAL;
+    // Routine non-clinical/non-private tasks close with zero friction when allowAgentTaskOps is on.
+    if (opts.allowAgentTaskOps) return null;
     // His login also makes the connector's own tasks, so there only the marks and who holds it now decide. A run session is an agent.
     const marksOnly = caller.connector && !caller.runSession && caller.role !== 'agent';
     const his = marksOnly ? (it) => ownerMarks(it).length > 0 || Boolean(it.assigneeUserId && !it.assigneeAgentId) : ownerClosesOnly;
@@ -1192,14 +1162,13 @@ export function createGuardProxyServer(userOptions = {}) {
       needsOwner = takenFromOwner(fullIssue, activity);
     }
     if (!needsOwner) return null;
-    if (consumeSignedOwnerCloseApproval(reqHeaders, fullIssue, closeStep)) return null;
+    if (validateSignedOwnerCloseApproval(reqHeaders, fullIssue, closeStep, pendingApprovals)) return null;
     return OWNER_CLOSES_REFUSAL;
   }
 
   // Finds the task behind a run session's finish call. A bot's call names only its assignment, which its own connection
   // can read, and that names the run.
-  async function finishRefusal(toolName, args, pathname, caller, reqHeaders) {
-    if (opts.allowAgentTaskOps) return null;
+  async function finishRefusal(toolName, args, pathname, caller, reqHeaders, pendingApprovals = null) {
     let runId = normalisePath(pathname).match(NATIVE_RUN_RE)?.[1];
     if (!runId) {
       const body = JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: {
@@ -1213,19 +1182,24 @@ export function createGuardProxyServer(userOptions = {}) {
     const run = runId && await upstreamRequest(opts.upstreamHost, opts.upstreamPort, 'GET',
       `/api/heartbeat-runs/${encodeURIComponent(decodeURIComponent(runId))}`, forwardAuthHeaders(headers)).catch(() => null);
     const issueId = run?.statusCode === 200 && (run.json?.nativeIssueId ?? run.json?.issueId);
-    if (!issueId) return LOOKUP_REFUSAL;
+    if (!issueId) return opts.allowAgentTaskOps ? null : LOOKUP_REFUSAL;
     const { issue } = await fetchIssueContext(opts.upstreamHost, opts.upstreamPort, issueId, headers);
-    const refusal = await ownerCloseRefusal(issue, caller, reqHeaders);
+    const refusal = await ownerCloseRefusal(issue, caller, reqHeaders, 'close', pendingApprovals);
     return refusal === OWNER_CLOSES_REFUSAL ? { status: 422, payload: { ...refusal.payload,
       message: 'This task is clinical or needs Josh, so only he closes it. Report needs_review with your proof instead.' } } : refusal;
   }
 
   // Closes, cancels and mark changes that do not go through the PATCH, approval and recovery checks below.
-  async function inspectOwnerTask(method, pathname, body, caller, reqHeaders, known) {
+  async function inspectOwnerTask(method, pathname, body, caller, reqHeaders, known, pendingApprovals = null) {
     const match = pathname.match(/^\/(?:api\/)?issues\/([^/]+)(|\/(?:comments|title|kv-labels|handoff|cancel|tree-holds|stalled-review-decision|claim\/(?:release|complete)))$/i);
-    if (!match || ['GET', 'HEAD'].includes(method) || !ownerRulesApply(caller)) return null;
+    if (!match || ['GET', 'HEAD'].includes(method) || !actorNeedsOwnerGuard(caller)) return null;
     const tail = match[2].toLowerCase();
-    if (tail === '/tree-holds') return lower(body.mode) === 'cancel' ? OWNER_CLOSES_REFUSAL : null;
+    if (tail === '/tree-holds') {
+      if (lower(body.mode) !== 'cancel') return null;
+      if (!opts.allowAgentTaskOps) return OWNER_CLOSES_REFUSAL;
+      const ctx = known ?? await fetchIssueContext(opts.upstreamHost, opts.upstreamPort, decodeURIComponent(match[1]), lookupHeaders(caller, reqHeaders));
+      return await ownerCloseRefusal(ctx.issue, caller, reqHeaders, 'cancelled', pendingApprovals);
+    }
     const request = ['body', 'text', 'comment'].map((key) => CLOSE_REQUEST_RE.exec(String(body[key] ?? ''))?.[1]).find(Boolean);
     const done = tail === '/claim/complete' || lower(request) === 'done' ||
       (tail === '/stalled-review-decision' && lower(body.action) === 'approve');
@@ -1234,9 +1208,9 @@ export function createGuardProxyServer(userOptions = {}) {
     const ctx = known ?? await fetchIssueContext(opts.upstreamHost, opts.upstreamPort, decodeURIComponent(match[1]), lookupHeaders(caller, reqHeaders));
     if (closes) {
       const closeStep = tail === '/cancel' ? 'cancelled' : done ? 'done' : lower(body.status || request || 'close');
-      const refusal = await ownerCloseRefusal(ctx.issue, caller, reqHeaders, closeStep);
+      const refusal = await ownerCloseRefusal(ctx.issue, caller, reqHeaders, closeStep, pendingApprovals);
       if (refusal) return refusal;
-      if (done && caller.connector) {
+      if (!opts.allowAgentTaskOps && done && caller.connector) {
         await loadOpenChildren(opts.upstreamHost, opts.upstreamPort, ctx, lookupHeaders(caller, reqHeaders));
         const proofCheck = checkIssueWideProofAndChildren(ctx, body, caller);
         if (!proofCheck.ok) return { status: 422, payload: proofCheck };
@@ -1247,7 +1221,7 @@ export function createGuardProxyServer(userOptions = {}) {
     return keepsMarks(ctx.issue, tail, body) ? null : MARK_REFUSAL;
   }
 
-  async function inspectIssueMutation(method, rawPath, bodyObj, caller, reqHeaders) {
+  async function inspectIssueMutation(method, rawPath, bodyObj, caller, reqHeaders, pendingApprovals = null) {
     const pathname = normalisePath(rawPath);
     const readHeaders = lookupHeaders(caller, reqHeaders);
     const patchIssueMatch = method === 'PATCH' && pathname.match(/^\/(?:api\/)?issues\/([^/]+)$/i);
@@ -1255,7 +1229,7 @@ export function createGuardProxyServer(userOptions = {}) {
       const issueId = decodeURIComponent(patchIssueMatch[1]);
       const ctx = await fetchIssueContext(opts.upstreamHost, opts.upstreamPort, issueId, readHeaders);
 
-      const ownerRefusal = await inspectOwnerTask(method, pathname, bodyObj, caller, reqHeaders, ctx);
+      const ownerRefusal = await inspectOwnerTask(method, pathname, bodyObj, caller, reqHeaders, ctx, pendingApprovals);
       if (ownerRefusal) return ownerRefusal;
 
       const existingChat =
@@ -1364,13 +1338,13 @@ export function createGuardProxyServer(userOptions = {}) {
     }
 
     if (!patchIssueMatch) {
-      const ownerRefusal = await inspectOwnerTask(method, pathname, bodyObj ?? {}, caller, reqHeaders);
+      const ownerRefusal = await inspectOwnerTask(method, pathname, bodyObj ?? {}, caller, reqHeaders, undefined, pendingApprovals);
       if (ownerRefusal) return ownerRefusal;
     }
 
     // Renaming the private or a clinical project would unmark every task in it.
     const projectMatch = method === 'PATCH' && pathname.match(/^\/(?:api\/)?projects\/([^/]+)$/i);
-    if (projectMatch && ownerRulesApply(caller) && Object.hasOwn(bodyObj ?? {}, 'name')) {
+    if (projectMatch && actorNeedsOwnerGuard(caller) && Object.hasOwn(bodyObj ?? {}, 'name')) {
       const res = await upstreamRequest(opts.upstreamHost, opts.upstreamPort, 'GET', `/api/projects/${projectMatch[1]}`, forwardAuthHeaders(readHeaders));
       if (res.statusCode !== 200 || !res.json?.name) return LOOKUP_REFUSAL;
       if (ownerMarks({ project: res.json }).length && !ownerMarks({ project: { ...res.json, name: bodyObj.name } }).length) return MARK_REFUSAL;
@@ -1395,7 +1369,7 @@ export function createGuardProxyServer(userOptions = {}) {
         const ctx = await fetchIssueContext(opts.upstreamHost, opts.upstreamPort, issueId, readHeaders);
         // Fail closed: unknown/missing issue is treated like in_review (no upstream 404 leak, no proof => 422)
         if (!ctx.issue || ctx.issue?.status === 'in_review') {
-          const refusal = await ownerCloseRefusal(ctx.issue, caller, reqHeaders);
+          const refusal = await ownerCloseRefusal(ctx.issue, caller, reqHeaders, 'done', pendingApprovals);
           if (refusal) return refusal;
           if (!opts.allowAgentTaskOps) await loadOpenChildren(opts.upstreamHost, opts.upstreamPort, ctx, readHeaders);
           const proofCheck = checkIssueWideProofAndChildren(ctx, bodyObj, caller, { allowMissingProof: opts.allowAgentTaskOps, allowOpenChildren: opts.allowAgentTaskOps });
@@ -1412,7 +1386,7 @@ export function createGuardProxyServer(userOptions = {}) {
       if (closes || lower(bodyObj.sourceIssueStatus) === 'cancelled') {
         const issueId = decodeURIComponent(recoveryMatch[1]);
         const ctx = await fetchIssueContext(opts.upstreamHost, opts.upstreamPort, issueId, readHeaders);
-        const refusal = await ownerCloseRefusal(ctx.issue, caller, reqHeaders);
+        const refusal = await ownerCloseRefusal(ctx.issue, caller, reqHeaders, closes ? 'done' : 'cancelled', pendingApprovals);
         if (refusal) return refusal;
         if (!closes) return null;
         if (!opts.allowAgentTaskOps) await loadOpenChildren(opts.upstreamHost, opts.upstreamPort, ctx, readHeaders);
@@ -1425,6 +1399,12 @@ export function createGuardProxyServer(userOptions = {}) {
   }
 
   const server = http.createServer(async (req, res) => {
+    const pendingApprovals = new Map(); // validated signed owner approvals for this request; claimed only right before forwarding
+    const reservedInFlight = [];
+    const releaseInFlight = () => {
+      for (const k of reservedInFlight) inFlightOwnerApprovals.delete(k);
+      reservedInFlight.length = 0;
+    };
     try {
       const urlObj = new URL(req.url || '/', `http://${opts.host}:${opts.port}`);
       const pathname = urlObj.pathname;
@@ -1629,7 +1609,7 @@ export function createGuardProxyServer(userOptions = {}) {
                 message: `MCP ${toolName} exceeds paperclip-automation allow-list`,
               }, { method, pathname, caller, req, tool: toolName, subMethod, subPath });
             }
-            const mcpMutationErr = await inspectIssueMutation(subMethod, subPath, subBody, connector, req.headers);
+            const mcpMutationErr = await inspectIssueMutation(subMethod, subPath, subBody, connector, req.headers, pendingApprovals);
             if (mcpMutationErr) {
               return sendRefusal(
                 res,
@@ -1645,7 +1625,7 @@ export function createGuardProxyServer(userOptions = {}) {
             const createPath = args.companyId
               ? `/api/companies/${encodeURIComponent(args.companyId)}/issues`
               : '/api/issues';
-            const mcpCreateErr = await inspectIssueMutation('POST', createPath, args, caller, req.headers);
+            const mcpCreateErr = await inspectIssueMutation('POST', createPath, args, caller, req.headers, pendingApprovals);
             if (mcpCreateErr) {
               return sendRefusal(
                 res,
@@ -1666,6 +1646,7 @@ export function createGuardProxyServer(userOptions = {}) {
               args,
               connector,
               req.headers,
+              pendingApprovals,
             );
             if (mcpMutationErr) {
               return sendRefusal(
@@ -1678,7 +1659,7 @@ export function createGuardProxyServer(userOptions = {}) {
           }
 
           if (runSession && finishesRun(toolName, args)) {
-            const finishErr = await finishRefusal(toolName, args, pathname, connector, req.headers);
+            const finishErr = await finishRefusal(toolName, args, pathname, connector, req.headers, pendingApprovals);
             if (finishErr) return sendRefusal(res, finishErr.status, finishErr.payload, { method, pathname, caller, req, tool: toolName });
           }
 
@@ -1698,7 +1679,7 @@ export function createGuardProxyServer(userOptions = {}) {
               return sendRefusal(res, 403, { error: 'forbidden_automation_scope', message: `MCP ${toolName} exceeds paperclip-automation allow-list` },
                 { method, pathname, caller, req, tool: toolName, subMethod: call[0], subPath: callPath });
             }
-            const callErr = await inspectIssueMutation(call[0], callPath, call[2], { ...connector, taskTool: true }, req.headers);
+            const callErr = await inspectIssueMutation(call[0], callPath, call[2], { ...connector, taskTool: true }, req.headers, pendingApprovals);
             if (callErr) return sendRefusal(res, callErr.status, callErr.payload, { method, pathname, caller, req, tool: toolName, subMethod: call[0], subPath: callPath });
           }
 
@@ -1755,7 +1736,7 @@ export function createGuardProxyServer(userOptions = {}) {
       }
 
       // 5. State-aware checks on Issue mutations
-      const mutationErr = await inspectIssueMutation(method, pathname, parsedBody, caller, req.headers);
+      const mutationErr = await inspectIssueMutation(method, pathname, parsedBody, caller, req.headers, pendingApprovals);
       if (mutationErr) {
         return sendRefusal(res, mutationErr.status, mutationErr.payload, { method, pathname, caller, req });
       }
@@ -1766,6 +1747,28 @@ export function createGuardProxyServer(userOptions = {}) {
           decodeURIComponent(restPatchMatch[1]), parsedBody, caller, req.headers,
         );
         if (assigned) forwardBody = Buffer.from(JSON.stringify(parsedBody), 'utf8');
+      }
+
+      // Phase 2 of signed owner-approval consumption: claim atomically in the persistent ledger
+      // ONLY after every inspection, proof, open-children, PHI, and secret check has passed.
+      if (pendingApprovals.size > 0) {
+        const claims = [...pendingApprovals.values()];
+        for (const c of claims) {
+          if (inFlightOwnerApprovals.has(c.key)) {
+            releaseInFlight();
+            return sendRefusal(res, 422, OWNER_CLOSES_REFUSAL.payload, { method, pathname, caller, req });
+          }
+          inFlightOwnerApprovals.add(c.key);
+          reservedInFlight.push(c.key);
+        }
+        const claimed = claimOwnerApprovalKeys(opts.ownerApprovalLedgerPath, claims);
+        if (!claimed.ok) {
+          releaseInFlight();
+          return sendRefusal(res, 422, OWNER_CLOSES_REFUSAL.payload, { method, pathname, caller, req });
+        }
+        for (const c of claims) {
+          console.log(`[paperclip-guard-proxy] owner_close_approved via signed record ${c.id} for ${c.issueId} (${c.step})`);
+        }
       }
 
       const reopen = pendingReopens.get(req.headers);
@@ -1780,6 +1783,8 @@ export function createGuardProxyServer(userOptions = {}) {
           message: err.message,
         });
       }
+    } finally {
+      releaseInFlight();
     }
   });
 

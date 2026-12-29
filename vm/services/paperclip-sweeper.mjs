@@ -1233,9 +1233,11 @@ export function latestCloseRequest(comments, allowedAgents = new Set()) {
  */
 const markedOrHeldByPerson = (issue) => ownerMarks(issue).length > 0 || Boolean(issue.assigneeUserId && !issue.assigneeAgentId);
 async function ownerCloseHold(fresh, call, his = markedOrHeldByPerson, options = {}) {
+  // Clinical, private, and waiting-on-Josh marks (ownerMarks) are ALWAYS held for Josh even when allowAgentTaskOps is on.
+  if (fresh.projectId && !fresh.project?.name) return 'project_unavailable';
+  if (ownerMarks(fresh).length > 0) return 'owner_closes_only';
   if (allowAgentTaskOps(options)) return null;
   if (his(fresh)) return 'owner_closes_only';
-  if (fresh.projectId && !fresh.project?.name) return 'project_unavailable';
   const activity = completeProofList(
     await call('GET', `/api/issues/${encodeURIComponent(fresh.id)}/activity`).catch(() => null), 'activity');
   if (!activity) return 'activity_unavailable';
