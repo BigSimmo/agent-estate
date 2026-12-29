@@ -213,6 +213,69 @@ export function parseOperatorAgentIds(value) {
   return new Set(String(value || '').split(',').map((v) => v.trim()).filter((v) => /^[A-Za-z0-9_-]{8,128}$/.test(v)));
 }
 
+function parseNonNegativeInt(value, fallback) {
+  if (value === undefined || value === null || String(value).trim() === '') return fallback;
+  const n = Number(value);
+  return Number.isInteger(n) && n >= 0 ? n : fallback;
+}
+
+function parsePositiveInt(value, fallback) {
+  if (value === undefined || value === null || String(value).trim() === '') return fallback;
+  const n = Number(value);
+  return Number.isInteger(n) && n > 0 ? n : fallback;
+}
+
+const TERMINAL_RUN_STATUSES = new Set(['succeeded', 'failed', 'cancelled', 'timed_out', 'completed']);
+
+// Bounded sliding-window rate limiter for runless interactive agent writes (prevents runaway loops).
+export function createAgentWriteLimiter({
+  limit = 20,
+  windowMs = 600_000,
+  maxKeys = 512,
+  now = () => Date.now(),
+} = {}) {
+  const buckets = new Map();
+  return {
+    take(key) {
+      if (!Number.isFinite(limit) || limit <= 0) {
+        return { allowed: true, count: 0, limit: 0, windowMs };
+      }
+      const ts = now();
+      const cutoff = ts - windowMs;
+      const existing = buckets.get(key) || [];
+      const fresh = existing.filter((t) => t > cutoff);
+      if (fresh.length >= limit) {
+        buckets.delete(key);
+        buckets.set(key, fresh);
+        const retryAfterSeconds = Math.max(1, Math.ceil((fresh[0] + windowMs - ts) / 1000));
+        return { allowed: false, count: fresh.length, limit, windowMs, retryAfterSeconds };
+      }
+      fresh.push(ts);
+      buckets.delete(key);
+      buckets.set(key, fresh);
+      while (buckets.size > maxKeys) {
+        const oldestKey = buckets.keys().next().value;
+        buckets.delete(oldestKey);
+      }
+      return { allowed: true, count: fresh.length, limit, windowMs };
+    },
+    size() {
+      return buckets.size;
+    },
+  };
+}
+
+function isRunlessAgentCaller(caller, reqHeaders) {
+  return caller?.role === 'agent' && Boolean(caller?.agentId) && !String(reqHeaders?.['x-paperclip-run-id'] || '').trim();
+}
+
+function isRunlessIssueWriteRoute(method, pathname) {
+  const norm = normalisePath(pathname);
+  if (method === 'PATCH' && /^\/(?:api\/)?issues\/[^/]+$/i.test(norm)) return true;
+  if (method === 'POST' && /^\/(?:api\/)?issues\/[^/]+\/comments$/i.test(norm)) return true;
+  return false;
+}
+
 const ATTACHMENT_PATH_RE =
   /^\/(?:api\/)?(?:(?:companies\/[^/]+\/)?(?:issues\/[^/]+\/)?attachments|cases\/[^/]+\/attachments|assets)(?:\/|$)/i;
 
@@ -792,6 +855,23 @@ export function createEstopRelayServer({
 }
 
 export function createGuardProxyServer(userOptions = {}) {
+  const operatorAgentIds = parseOperatorAgentIds(
+    userOptions.operatorAgentIds ?? process.env.PAPERCLIP_OPERATOR_AGENT_IDS ?? '',
+  );
+  const chatCloseDoor = userOptions.chatCloseDoor ?? switchOn(process.env.PAPERCLIP_CHAT_CLOSE_DOOR);
+  const chatWriteRateLimit = parseNonNegativeInt(
+    userOptions.chatWriteRateLimit ?? process.env.PAPERCLIP_CHAT_WRITE_RATE_LIMIT,
+    20,
+  );
+  const chatWriteWindowMs = parsePositiveInt(
+    userOptions.chatWriteWindowMs ?? process.env.PAPERCLIP_CHAT_WRITE_WINDOW_MS,
+    600_000,
+  );
+  const strictRunlessClose = userOptions.strictRunlessClose ?? (
+    process.env.PAPERCLIP_GUARD_STRICT_RUNLESS_CLOSE !== undefined
+      ? switchOn(process.env.PAPERCLIP_GUARD_STRICT_RUNLESS_CLOSE)
+      : (Boolean(chatCloseDoor) && operatorAgentIds.size > 0)
+  );
   const opts = {
     host: userOptions.host ?? DEFAULT_HOST,
     port: userOptions.port ?? DEFAULT_PORT,
@@ -813,9 +893,12 @@ export function createGuardProxyServer(userOptions = {}) {
     // PAPERCLIP_GUARD_ALLOW_AGENT_TASK_OPS=0 restores legacy owner/proof/terminal/assignee/automation holds.
     allowAgentTaskOps: allowAgentTaskOps(userOptions),
     operatorKey: userOptions.operatorKey ?? process.env.PAPERCLIP_SWEEPER_WRITER_KEY ?? '',
-    operatorAgentIds: parseOperatorAgentIds(
-      userOptions.operatorAgentIds ?? process.env.PAPERCLIP_OPERATOR_AGENT_IDS ?? '',
-    ),
+    operatorAgentIds,
+    // Interactive chat close-door for stuck/in_progress issues + runaway cap + strict runless close guards.
+    chatCloseDoor: Boolean(chatCloseDoor),
+    chatWriteRateLimit,
+    chatWriteWindowMs,
+    strictRunlessClose: Boolean(strictRunlessClose),
     // Optional canonical v2 Ed25519 public keys + persistent single-use replay ledger for
     // owner-assigned NON-CLINICAL, NON-PRIVATE tasks when PAPERCLIP_GUARD_ALLOW_AGENT_TASK_OPS=0.
     // Clinical, private, and waiting-on-Josh tasks (ownerMarks > 0) are ALWAYS refused regardless of flag or signature.
@@ -826,6 +909,12 @@ export function createGuardProxyServer(userOptions = {}) {
     ownerApprovalLedgerPath:
       userOptions.ownerApprovalLedgerPath ?? defaultOwnerApprovalLedgerPath(),
   };
+  const chatWriteLimiter = createAgentWriteLimiter({
+    limit: opts.chatWriteRateLimit,
+    windowMs: opts.chatWriteWindowMs,
+    ...(typeof userOptions.chatWriteNow === 'function' ? { now: userOptions.chatWriteNow } : {}),
+  });
+  const inspectedIssues = new WeakMap();
   const inFlightOwnerApprovals = new Set(); // blocks concurrent in-process reuse before disk claim
 
   if (!opts.boardUserId) {
@@ -1226,10 +1315,12 @@ export function createGuardProxyServer(userOptions = {}) {
   async function inspectIssueMutation(method, rawPath, bodyObj, caller, reqHeaders, pendingApprovals = null) {
     const pathname = normalisePath(rawPath);
     const readHeaders = lookupHeaders(caller, reqHeaders);
+    const runlessStrict = opts.strictRunlessClose && isRunlessAgentCaller(caller, reqHeaders);
     const patchIssueMatch = method === 'PATCH' && pathname.match(/^\/(?:api\/)?issues\/([^/]+)$/i);
     if (patchIssueMatch && bodyObj && typeof bodyObj === 'object') {
       const issueId = decodeURIComponent(patchIssueMatch[1]);
       const ctx = await fetchIssueContext(opts.upstreamHost, opts.upstreamPort, issueId, readHeaders);
+      if (ctx.issue) inspectedIssues.set(reqHeaders, ctx.issue);
 
       const ownerRefusal = await inspectOwnerTask(method, pathname, bodyObj, caller, reqHeaders, ctx, pendingApprovals);
       if (ownerRefusal) return ownerRefusal;
@@ -1255,8 +1346,12 @@ export function createGuardProxyServer(userOptions = {}) {
         };
       }
 
-      if (bodyObj.status === 'done') {
-        if (opts.allowAgentTaskOps) {
+      if (lower(bodyObj.status) === 'done') {
+        if (runlessStrict) {
+          await loadOpenChildren(opts.upstreamHost, opts.upstreamPort, ctx, readHeaders);
+          const proofCheck = checkIssueWideProofAndChildren(ctx, bodyObj, caller, { allowMissingProof: false });
+          if (!proofCheck.ok) return { status: 422, payload: proofCheck };
+        } else if (opts.allowAgentTaskOps) {
           // Still enforce forged_pr_merged_url_proof even when agent task ops are allowed.
           const proofCheck = checkIssueWideProofAndChildren(ctx, bodyObj, caller, { allowMissingProof: true, allowOpenChildren: true });
           if (!proofCheck.ok) return { status: 422, payload: proofCheck };
@@ -1323,7 +1418,8 @@ export function createGuardProxyServer(userOptions = {}) {
       // human's latest cancelled/done decision (a comment wake can move it to in_progress in core).
       // Fails closed for the status field only: if the issue or its activity cannot be read, the
       // status change is refused (409) and the agent can retry or comment instead.
-      if (!opts.allowAgentTaskOps && caller.role !== 'board' && !caller.taskTool && Object.hasOwn(bodyObj, 'status')) {
+      if ((runlessStrict || (!opts.allowAgentTaskOps && caller.role !== 'board' && !caller.taskTool)) &&
+          Object.hasOwn(bodyObj, 'status')) {
         const refusal = await nonBoardStatusRefusal(issueId, ctx.issue, bodyObj.status, reqHeaders, caller, bodyObj);
         if (refusal) return refusal;
       }
@@ -1742,10 +1838,13 @@ export function createGuardProxyServer(userOptions = {}) {
       // 5. State-aware checks on Issue mutations
       const mutationErr = await inspectIssueMutation(method, pathname, parsedBody, caller, req.headers, pendingApprovals);
       if (mutationErr) {
+        inspectedIssues.delete(req.headers);
         return sendRefusal(res, mutationErr.status, mutationErr.payload, { method, pathname, caller, req });
       }
 
       const restPatchMatch = method === 'PATCH' && normalisePath(pathname).match(/^\/(?:api\/)?issues\/([^/]+)$/i);
+      const inspectedIssue = inspectedIssues.get(req.headers) ?? null;
+      inspectedIssues.delete(req.headers);
       if (restPatchMatch && parsedBody && typeof parsedBody === 'object') {
         const assigned = await assignBoardUserIfStartingUnassigned(
           decodeURIComponent(restPatchMatch[1]), parsedBody, caller, req.headers,
@@ -1753,8 +1852,24 @@ export function createGuardProxyServer(userOptions = {}) {
         if (assigned) forwardBody = Buffer.from(JSON.stringify(parsedBody), 'utf8');
       }
 
+      // 5b. Per-agent runaway rate cap for runless interactive chat writes (20 / 10 min by default).
+      if (isRunlessAgentCaller(caller, req.headers) && isRunlessIssueWriteRoute(method, pathname)) {
+        const limitVerdict = chatWriteLimiter.take(caller.agentId);
+        if (!limitVerdict.allowed) {
+          res.setHeader('retry-after', String(limitVerdict.retryAfterSeconds));
+          return sendRefusal(res, 429, {
+            error: 'chat_write_rate_limit_exceeded',
+            limit: limitVerdict.limit,
+            windowMs: limitVerdict.windowMs,
+            retryAfterSeconds: limitVerdict.retryAfterSeconds,
+            message: `Interactive chat write limit reached (${limitVerdict.limit} per ${Math.round(limitVerdict.windowMs / 60_000)} min). Retry after ${limitVerdict.retryAfterSeconds}s.`,
+          }, { method, pathname, caller, req });
+        }
+      }
+
       // Phase 2 of signed owner-approval consumption: claim atomically in the persistent ledger
-      // ONLY after every inspection, proof, open-children, PHI, and secret check has passed.
+      // ONLY after every inspection, proof, open-children, PHI, secret, and rate-limit check has passed,
+      // and BEFORE the interactive chat close-door can issue any operator-key mutation.
       if (pendingApprovals.size > 0) {
         const claims = [...pendingApprovals.values()];
         for (const c of claims) {
@@ -1772,6 +1887,120 @@ export function createGuardProxyServer(userOptions = {}) {
         }
         for (const c of claims) {
           console.log(`[paperclip-guard-proxy] owner_close_approved via signed record ${c.id} for ${c.issueId} (${c.step})`);
+        }
+      }
+
+      // 5c. Interactive chat close-door: when an allowlisted agent closes (done/cancelled) a stuck/in_progress
+      // task from a runless chat (where upstream requireAgentRunId refuses with 401), cancel its live runs
+      // and apply the close via operatorKey with stamped [via <agent> chat-door] attribution and audit logs.
+      const requestedCloseStatus = parsedBody && typeof parsedBody === 'object' ? lower(parsedBody.status) : '';
+      if (
+        opts.chatCloseDoor &&
+        opts.operatorKey &&
+        restPatchMatch &&
+        isRunlessAgentCaller(caller, req.headers) &&
+        opts.operatorAgentIds.has(caller.agentId) &&
+        (requestedCloseStatus === 'done' || requestedCloseStatus === 'cancelled')
+      ) {
+        const issueId = decodeURIComponent(restPatchMatch[1]);
+        let currentIssue = inspectedIssue;
+        if (!currentIssue) {
+          const r = await upstreamRequest(opts.upstreamHost, opts.upstreamPort, 'GET',
+            `/api/issues/${encodeURIComponent(issueId)}`, { authorization: `Bearer ${opts.operatorKey}` }).catch(() => null);
+          currentIssue = r?.statusCode === 200 ? r.json : null;
+        }
+        const needsCloseDoor = currentIssue && (
+          lower(currentIssue.status) === 'in_progress' ||
+          Boolean(currentIssue.checkoutRunId || currentIssue.executionRunId)
+        );
+        if (needsCloseDoor) {
+          const agentTag = safeLogCode(caller.agentSlug || caller.agentId) || caller.agentId;
+          const checkEstop = () => {
+            const estop = readEstop(opts.estopFile);
+            if (estop.active) {
+              sendJson(res, 423, { error: 'estop_active', reason: estop.reason, since: estop.since });
+              return true;
+            }
+            return false;
+          };
+          if (checkEstop()) return;
+          const runsRes = await upstreamRequest(opts.upstreamHost, opts.upstreamPort, 'GET',
+            `/api/issues/${encodeURIComponent(issueId)}/runs`, { authorization: `Bearer ${opts.operatorKey}` }).catch(() => null);
+          const runsList = Array.isArray(runsRes?.json)
+            ? runsRes.json
+            : Array.isArray(runsRes?.json?.runs)
+              ? runsRes.json.runs
+              : null;
+          if (runsRes?.statusCode !== 200 || !runsList) {
+            return sendRefusal(res, 502, {
+              error: 'chat_close_door_runs_unavailable',
+              message: 'Could not read issue runs to safely cancel active execution before closing',
+            }, { method, pathname, caller, req });
+          }
+          const liveRuns = runsList.filter((r) => !TERMINAL_RUN_STATUSES.has(lower(r?.status)));
+          const liveRunIds = liveRuns.map((r) => r?.runId ?? r?.id);
+          if (liveRunIds.some((id) => typeof id !== 'string' || !id.trim())) {
+            return sendRefusal(res, 502, {
+              error: 'chat_close_door_runs_unavailable',
+              message: 'Live run entry is missing its run ID; refusing to close',
+            }, { method, pathname, caller, req });
+          }
+          for (const runId of [...new Set(liveRunIds)]) {
+            if (checkEstop()) return;
+            const cancelTag = `[paperclip-guard-proxy] chat-close-door cancel_run ${runId} on ${issueId} by agent ${agentTag}`;
+            console.log(`${cancelTag}: sending`);
+            let cancelRes;
+            try {
+              cancelRes = await upstreamRequest(opts.upstreamHost, opts.upstreamPort, 'POST',
+                `/api/heartbeat-runs/${encodeURIComponent(runId)}/cancel`, {
+                  authorization: `Bearer ${opts.operatorKey}`,
+                  'content-type': 'application/json',
+                  'content-length': '2',
+                }, '{}');
+            } catch (err) {
+              console.log(`${cancelTag}: upstream failed (${String(err?.message || err).slice(0, 120)}); outcome unknown`);
+              throw err;
+            }
+            console.log(`${cancelTag}: upstream ${cancelRes.statusCode}`);
+            if (cancelRes.statusCode >= 400 && cancelRes.statusCode !== 404 && cancelRes.statusCode !== 409) {
+              return sendRefusal(res, 502, {
+                error: 'chat_close_door_cancel_failed',
+                runId,
+                statusCode: cancelRes.statusCode,
+                message: `Could not cancel active run ${runId} before closing (HTTP ${cancelRes.statusCode})`,
+              }, { method, pathname, caller, req });
+            }
+          }
+          if (checkEstop()) return;
+          const stamp = `[via ${agentTag} chat-door]`;
+          const patchBody = { ...parsedBody };
+          if (typeof patchBody.comment === 'string' && patchBody.comment.trim()) {
+            const trimmed = patchBody.comment.trim();
+            patchBody.comment = trimmed.startsWith(stamp) ? trimmed : `${stamp}\n${trimmed}`;
+          } else {
+            patchBody.comment = `${stamp} Closed as ${requestedCloseStatus}.`;
+          }
+          const serializedPatch = Buffer.from(JSON.stringify(patchBody), 'utf8');
+          const patchTag = `[paperclip-guard-proxy] chat-close-door PATCH ${issueId} status=${requestedCloseStatus} by agent ${agentTag}`;
+          console.log(`${patchTag}: sending`);
+          let up;
+          try {
+            up = await upstreamRequest(opts.upstreamHost, opts.upstreamPort, 'PATCH',
+              `/api/issues/${encodeURIComponent(issueId)}`, {
+                authorization: `Bearer ${opts.operatorKey}`,
+                'content-type': 'application/json',
+                'content-length': String(serializedPatch.length),
+              }, serializedPatch);
+          } catch (err) {
+            console.log(`${patchTag}: upstream failed (${String(err?.message || err).slice(0, 120)}); outcome unknown`);
+            throw err;
+          }
+          console.log(`${patchTag}: upstream ${up.statusCode}`);
+          res.writeHead(up.statusCode, {
+            'content-type': 'application/json; charset=utf-8',
+            'x-paperclip-chat-close-door': '1',
+          });
+          return res.end(up.text);
         }
       }
 

@@ -3144,3 +3144,386 @@ test('default allowAgentTaskOps fails closed (422 issue_lookup_failed) when clos
   assert.equal(missingRun.status, 422);
   assert.equal((await missingRun.json()).error, 'issue_lookup_failed');
 });
+
+test('interactive chat close-door, strict runless guards, and runaway write limiter', {
+  skip: vendorStaged ? false : 'vendor patient filter not staged',
+}, async (t) => {
+  const { createGuardProxyServer, createAgentWriteLimiter } = await import('./paperclip-guard-proxy.mjs');
+
+  // Unit test the sliding-window rate limiter directly
+  let fakeNow = 1_000_000;
+  const lim = createAgentWriteLimiter({ limit: 3, windowMs: 60_000, now: () => fakeNow });
+  assert.equal(lim.take('a1').allowed, true);
+  assert.equal(lim.take('a1').allowed, true);
+  assert.equal(lim.take('a1').allowed, true);
+  const blocked = lim.take('a1');
+  assert.equal(blocked.allowed, false);
+  assert.equal(blocked.limit, 3);
+  assert.ok(blocked.retryAfterSeconds >= 1);
+  assert.equal(lim.take('a2').allowed, true, 'different agent has its own bucket');
+  fakeNow += 61_000;
+  assert.equal(lim.take('a1').allowed, true, 'window expiry resets bucket');
+
+  const dir = mkdtempSync(join(tmpdir(), 'guard-chat-door-'));
+  const estopPath = join(dir, 'ESTOP');
+  const operatorKey = 'w'.repeat(32);
+  const allowedAgentId = 'agent-allowed-1';
+  const otherAgentId = 'agent-unlisted-2';
+  const events = [];
+  const state = {
+    issues: {
+      'iss-inprog': { id: 'iss-inprog', companyId: 'c1', status: 'in_progress', projectId: 'p-ops', project: { id: 'p-ops', name: 'Agent Ops' }, checkoutRunId: 'run-live-1' },
+      'iss-todo': { id: 'iss-todo', companyId: 'c1', status: 'todo', projectId: 'p-ops', project: { id: 'p-ops', name: 'Agent Ops' } },
+      'iss-clinical': { id: 'iss-clinical', companyId: 'c1', status: 'in_progress', projectId: 'p-clin', project: { id: 'p-clin', name: 'Clinical Care' }, checkoutRunId: 'run-clin-1' },
+      'iss-with-child': { id: 'iss-with-child', companyId: 'c1', status: 'in_progress', projectId: 'p-ops', project: { id: 'p-ops', name: 'Agent Ops' }, checkoutRunId: 'run-child-1' },
+      'iss-human-closed': { id: 'iss-human-closed', companyId: 'c1', status: 'cancelled', projectId: 'p-ops', project: { id: 'p-ops', name: 'Agent Ops' } },
+      'iss-human-woken': { id: 'iss-human-woken', companyId: 'c1', status: 'in_progress', projectId: 'p-ops', project: { id: 'p-ops', name: 'Agent Ops' }, checkoutRunId: 'run-wake-1' },
+      'iss-blocked-cancel': { id: 'iss-blocked-cancel', companyId: 'c1', status: 'in_progress', projectId: 'p-ops', project: { id: 'p-ops', name: 'Agent Ops' }, checkoutRunId: 'run-cancel-1' },
+    },
+    comments: {},
+    activity: {
+      'iss-human-closed': [
+        { action: 'issue.updated', actorType: 'user', actorId: 'owner', createdAt: '2026-12-30T00:00:00Z', details: { status: 'cancelled' } },
+      ],
+      'iss-human-woken': [
+        { action: 'issue.updated', actorType: 'user', actorId: 'owner', createdAt: '2026-12-30T00:00:00Z', details: { status: 'cancelled' } },
+        { action: 'issue.updated', actorType: 'agent', actorId: allowedAgentId, createdAt: '2026-12-30T00:05:00Z', details: { status: 'in_progress' } },
+      ],
+    },
+    runs: {
+      'iss-inprog': [{ id: 'run-live-1', status: 'running' }, { id: 'run-old', status: 'succeeded' }],
+      'iss-blocked-cancel': [{ id: 'run-cancel-1', status: 'queued' }],
+      'iss-with-child': [{ id: 'run-child-1', status: 'running' }],
+      'iss-clinical': [{ id: 'run-clin-1', status: 'running' }],
+    },
+    children: {
+      'iss-with-child': [{ id: 'child-1', status: 'todo' }],
+    },
+  };
+
+  const upstream = createServer(async (req, res) => {
+    const url = new URL(req.url, 'http://127.0.0.1');
+    const auth = req.headers.authorization || '';
+    const chunks = [];
+    for await (const c of req) chunks.push(c);
+    const raw = Buffer.concat(chunks).toString('utf8');
+    let json = null;
+    try { json = raw ? JSON.parse(raw) : null; } catch { /* ignore */ }
+    res.setHeader('content-type', 'application/json');
+
+    if (req.method === 'GET' && url.pathname === '/api/auth/get-session') {
+      res.writeHead(401); return res.end('{}');
+    }
+    if (req.method === 'GET' && url.pathname === '/api/agents/me') {
+      if (auth === 'Bearer allowed-tok') return res.end(JSON.stringify({ id: allowedAgentId, slug: 'antigravity', name: 'antigravity' }));
+      if (auth === 'Bearer other-tok') return res.end(JSON.stringify({ id: otherAgentId, slug: 'other', name: 'other' }));
+      res.writeHead(401); return res.end('{}');
+    }
+    const issueGet = url.pathname.match(/^\/api\/issues\/([^/]+)$/);
+    if (req.method === 'GET' && issueGet) {
+      const it = state.issues[issueGet[1]];
+      if (!it) { res.writeHead(404); return res.end('{}'); }
+      return res.end(JSON.stringify(it));
+    }
+    const commentsGet = url.pathname.match(/^\/api\/issues\/([^/]+)\/comments$/);
+    if (req.method === 'GET' && commentsGet) {
+      return res.end(JSON.stringify(state.comments[commentsGet[1]] || []));
+    }
+    const activityGet = url.pathname.match(/^\/api\/issues\/([^/]+)\/activity$/);
+    if (req.method === 'GET' && activityGet) {
+      return res.end(JSON.stringify(state.activity[activityGet[1]] || []));
+    }
+    const runsGet = url.pathname.match(/^\/api\/issues\/([^/]+)\/runs$/);
+    if (req.method === 'GET' && runsGet) {
+      events.push({ method: 'GET', url: url.pathname, auth });
+      return res.end(JSON.stringify(state.runs[runsGet[1]] || []));
+    }
+    if (req.method === 'GET' && url.pathname === '/api/companies/c1/issues') {
+      const pid = url.searchParams.get('parentIds');
+      return res.end(JSON.stringify(state.children[pid] || []));
+    }
+    if (req.method === 'POST' && /^\/api\/heartbeat-runs\/[^/]+\/cancel$/.test(url.pathname)) {
+      events.push({ method: 'POST', url: url.pathname, auth, body: raw });
+      return res.end(JSON.stringify({ ok: true }));
+    }
+    if (req.method === 'PATCH' && issueGet) {
+      events.push({ method: 'PATCH', url: url.pathname, auth, body: json, runId: req.headers['x-paperclip-run-id'] || null });
+      return res.end(JSON.stringify({ ok: true, id: issueGet[1], status: json?.status }));
+    }
+    if (req.method === 'POST' && commentsGet) {
+      events.push({ method: 'POST', url: url.pathname, auth, body: json, runId: req.headers['x-paperclip-run-id'] || null });
+      return res.end(JSON.stringify({ ok: true }));
+    }
+    res.writeHead(404); return res.end('{}');
+  });
+  await new Promise((r) => upstream.listen(0, '127.0.0.1', r));
+  const startProxy = async (extra = {}) => {
+    const p = createGuardProxyServer({
+      upstreamPort: upstream.address().port,
+      estopFile: estopPath,
+      automationKey: 'a'.repeat(32),
+      boardUserId: 'owner',
+      operatorKey,
+      operatorAgentIds: allowedAgentId,
+      allowAgentTaskOps: true,
+      ...extra,
+    });
+    await new Promise((r) => p.listen(0, '127.0.0.1', r));
+    return p;
+  };
+  const proxy = await startProxy();
+  const proxyDisabled = await startProxy({ chatCloseDoor: false });
+  const proxyCapped = await startProxy({ chatWriteRateLimit: 3, chatWriteWindowMs: 60_000 });
+  t.after(() => {
+    proxy.close(); proxyDisabled.close(); proxyCapped.close(); upstream.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+  t.mock.method(console, 'log', () => {});
+  t.mock.method(console, 'warn', () => {});
+
+  const call = (p, tok, method, path, body, extraHeaders = {}) =>
+    fetch(`http://127.0.0.1:${p.address().port}${path}`, {
+      method,
+      headers: { authorization: `Bearer ${tok}`, 'content-type': 'application/json', ...extraHeaders },
+      body: JSON.stringify(body),
+    });
+
+  // 1. Runless in_progress PATCH done WITH valid [PROOF] -> cancels live run, stamps comment, uses operatorKey
+  events.length = 0;
+  const rDone = await call(proxy, 'allowed-tok', 'PATCH', '/api/issues/iss-inprog', {
+    status: 'done',
+    comment: 'Verified complete.\n[PROOF] command=npm_test exit_code=0',
+  });
+  assert.equal(rDone.status, 200);
+  assert.equal(rDone.headers.get('x-paperclip-chat-close-door'), '1');
+  const cancelIdx = events.findIndex((e) => e.method === 'POST' && e.url === '/api/heartbeat-runs/run-live-1/cancel');
+  const patchIdx = events.findIndex((e) => e.method === 'PATCH' && e.url === '/api/issues/iss-inprog');
+  assert.ok(cancelIdx !== -1, 'active run cancelled');
+  assert.ok(patchIdx !== -1, 'close PATCH sent');
+  assert.ok(cancelIdx < patchIdx, 'active run must be cancelled before close PATCH');
+  const cancelCall = events[cancelIdx];
+  assert.equal(cancelCall.auth, `Bearer ${operatorKey}`);
+  assert.ok(!events.some((e) => e.url.includes('run-old')), 'terminal run is not cancelled');
+  const patchCall = events[patchIdx];
+  assert.equal(patchCall.auth, `Bearer ${operatorKey}`);
+  assert.ok(patchCall.body.comment.startsWith('[via antigravity chat-door]\nVerified complete.'));
+
+  // 2. Runless in_progress PATCH cancelled -> cancels queued run, stamps comment
+  events.length = 0;
+  const rCancel = await call(proxy, 'allowed-tok', 'PATCH', '/api/issues/iss-blocked-cancel', {
+    status: 'cancelled',
+  });
+  assert.equal(rCancel.status, 200);
+  assert.equal(rCancel.headers.get('x-paperclip-chat-close-door'), '1');
+  assert.ok(events.some((e) => e.method === 'POST' && e.url === '/api/heartbeat-runs/run-cancel-1/cancel'));
+  const patchCancel = events.find((e) => e.method === 'PATCH' && e.url === '/api/issues/iss-blocked-cancel');
+  assert.equal(patchCancel.body.comment, '[via antigravity chat-door] Closed as cancelled.');
+
+  // 3. Non-in_progress (todo) runless PATCH -> native passthrough with agent's own token (NO operatorKey!)
+  events.length = 0;
+  const rTodo = await call(proxy, 'allowed-tok', 'PATCH', '/api/issues/iss-todo', {
+    status: 'cancelled',
+    comment: 'No longer needed',
+  });
+  assert.equal(rTodo.status, 200);
+  assert.equal(rTodo.headers.get('x-paperclip-chat-close-door'), null);
+  const todoPatch = events.find((e) => e.method === 'PATCH' && e.url === '/api/issues/iss-todo');
+  assert.equal(todoPatch.auth, 'Bearer allowed-tok');
+  assert.ok(!events.some((e) => e.auth === `Bearer ${operatorKey}`));
+
+  // 4. Strict runless proof required -> 422 and operatorKey NEVER called
+  events.length = 0;
+  const rNoProof = await call(proxy, 'allowed-tok', 'PATCH', '/api/issues/iss-inprog', { status: 'done' });
+  assert.equal(rNoProof.status, 422);
+  assert.equal((await rNoProof.json()).error, 'missing_issue_wide_proof');
+  assert.ok(!events.some((e) => e.auth === `Bearer ${operatorKey}`));
+
+  // 5. Open child blocks done -> 422 and operatorKey NEVER called
+  events.length = 0;
+  const rChild = await call(proxy, 'allowed-tok', 'PATCH', '/api/issues/iss-with-child', {
+    status: 'done',
+    comment: '[PROOF] command=check exit_code=0',
+  });
+  assert.equal(rChild.status, 422);
+  assert.equal((await rChild.json()).error, 'open_child_issues');
+  assert.ok(!events.some((e) => e.auth === `Bearer ${operatorKey}`));
+
+  // 6. Clinical/private/owner-marked in_progress task -> 422 owner_closes_only and operatorKey NEVER called
+  events.length = 0;
+  const rClin = await call(proxy, 'allowed-tok', 'PATCH', '/api/issues/iss-clinical', {
+    status: 'done',
+    comment: '[PROOF] command=check exit_code=0',
+  });
+  assert.equal(rClin.status, 422);
+  assert.equal((await rClin.json()).error, 'owner_closes_only');
+  assert.ok(!events.some((e) => e.auth === `Bearer ${operatorKey}`));
+
+  // 7. Terminal & human-closed/cancelled tasks -> 409 status_change_refused for runless agent
+  events.length = 0;
+  const rHuman = await call(proxy, 'allowed-tok', 'PATCH', '/api/issues/iss-human-closed', {
+    status: 'todo',
+    reason: 'try reopen',
+  });
+  assert.equal(rHuman.status, 409);
+  assert.equal((await rHuman.json()).reason, 'issue_terminal_status');
+  const rHumanWoken = await call(proxy, 'allowed-tok', 'PATCH', '/api/issues/iss-human-woken', {
+    status: 'done',
+    comment: '[PROOF] command=check exit_code=0',
+  });
+  assert.equal(rHumanWoken.status, 409);
+  assert.equal((await rHumanWoken.json()).reason, 'human_terminal_status');
+  assert.ok(!events.some((e) => e.method === 'PATCH'));
+
+  // 8. Unlisted agent -> never uses operatorKey
+  events.length = 0;
+  const rUnlisted = await call(proxy, 'other-tok', 'PATCH', '/api/issues/iss-blocked-cancel', { status: 'cancelled' });
+  assert.equal(rUnlisted.status, 200);
+  assert.equal(rUnlisted.headers.get('x-paperclip-chat-close-door'), null);
+  assert.ok(!events.some((e) => e.auth === `Bearer ${operatorKey}`));
+
+  // 9. chatCloseDoor: false -> door disabled, never uses operatorKey
+  events.length = 0;
+  const rOff = await call(proxyDisabled, 'allowed-tok', 'PATCH', '/api/issues/iss-blocked-cancel', { status: 'cancelled' });
+  assert.equal(rOff.status, 200);
+  assert.equal(rOff.headers.get('x-paperclip-chat-close-door'), null);
+  assert.ok(!events.some((e) => e.auth === `Bearer ${operatorKey}`));
+
+  // 10. Rate limit: 3 runless writes succeed, 4th returns 429; run-scoped write is NOT counted
+  assert.equal((await call(proxyCapped, 'allowed-tok', 'POST', '/api/issues/iss-todo/comments', { body: '1' })).status, 200);
+  assert.equal((await call(proxyCapped, 'allowed-tok', 'POST', '/api/issues/iss-todo/comments', { body: '2' })).status, 200);
+  assert.equal((await call(proxyCapped, 'allowed-tok', 'POST', '/api/issues/iss-todo/comments', { body: '3' })).status, 200);
+  const r429 = await call(proxyCapped, 'allowed-tok', 'POST', '/api/issues/iss-todo/comments', { body: '4' });
+  assert.equal(r429.status, 429);
+  assert.equal((await r429.json()).error, 'chat_write_rate_limit_exceeded');
+  assert.ok(Number(r429.headers.get('retry-after')) >= 1);
+  // With X-Paperclip-Run-Id header -> not subject to chat write cap
+  assert.equal((await call(proxyCapped, 'allowed-tok', 'POST', '/api/issues/iss-todo/comments', { body: 'run' }, { 'x-paperclip-run-id': 'run-123' })).status, 200);
+
+  // 11. ESTOP freezes the chat close-door before any cancel or patch
+  writeFileSync(estopPath, JSON.stringify({ active: true, reason: 'drill' }));
+  events.length = 0;
+  const rEstop = await call(proxy, 'allowed-tok', 'PATCH', '/api/issues/iss-inprog', {
+    status: 'done',
+    comment: '[PROOF] command=npm_test exit_code=0',
+  });
+  assert.equal(rEstop.status, 423);
+  assert.equal(events.length, 0);
+});
+
+test('interactive chat close-door consumes single-use signed owner approvals before operator-key mutations', {
+  skip: vendorStaged ? false : 'vendor patient filter not staged',
+}, async (t) => {
+  const { generateKeyPairSync, sign } = await import('node:crypto');
+  const { createGuardProxyServer } = await import('./paperclip-guard-proxy.mjs');
+  const { canonicalV2 } = await import('../../pc/adapters/owner-approval.mjs');
+  const { publicKey, privateKey } = generateKeyPairSync('ed25519');
+  const rawPubB64 = publicKey.export({ type: 'spki', format: 'der' }).subarray(-32).toString('base64');
+  const dir = mkdtempSync(join(tmpdir(), 'guard-chat-appr-'));
+  const pubkeysPath = join(dir, 'owner-pubkeys.json');
+  const ledgerPath = join(dir, 'owner-ledger.jsonl');
+  const estopPath = join(dir, 'ESTOP');
+  writeFileSync(pubkeysPath, JSON.stringify({ 'josh-test-k1': rawPubB64 }), 'utf8');
+
+  const operatorKey = 'w'.repeat(32);
+  const allowedAgentId = 'agent-allowed-1';
+  const issue = {
+    id: 'iss-owner-inprog',
+    identifier: 'JOSA-9999',
+    companyId: 'c1',
+    status: 'in_progress',
+    assigneeUserId: 'josh',
+    projectId: 'p-ops',
+    project: { id: 'p-ops', name: 'Agent Ops' },
+    labels: [],
+    kvLabels: {},
+    checkoutRunId: 'run-owner-live',
+  };
+  const events = [];
+  const upstream = createServer(async (req, res) => {
+    const url = new URL(req.url, 'http://127.0.0.1');
+    const auth = req.headers.authorization || '';
+    const chunks = [];
+    for await (const c of req) chunks.push(c);
+    res.setHeader('content-type', 'application/json');
+    if (req.method === 'GET' && url.pathname === '/api/auth/get-session') { res.writeHead(401); return res.end('{}'); }
+    if (req.method === 'GET' && url.pathname === '/api/agents/me') {
+      if (auth === 'Bearer allowed-tok') return res.end(JSON.stringify({ id: allowedAgentId, slug: 'antigravity', name: 'antigravity' }));
+      res.writeHead(401); return res.end('{}');
+    }
+    if (req.method === 'GET' && url.pathname === `/api/issues/${issue.id}`) return res.end(JSON.stringify(issue));
+    if (req.method === 'GET' && url.pathname === `/api/issues/${issue.id}/comments`) return res.end('[]');
+    if (req.method === 'GET' && url.pathname === `/api/issues/${issue.id}/activity`) return res.end('[]');
+    if (req.method === 'GET' && url.pathname === `/api/companies/${issue.companyId}/issues`) return res.end('[]');
+    if (req.method === 'GET' && url.pathname === `/api/issues/${issue.id}/runs`) {
+      events.push({ method: 'GET', url: url.pathname, auth });
+      return res.end(JSON.stringify([{ id: 'run-owner-live', status: 'running' }]));
+    }
+    if (req.method === 'POST' && url.pathname === '/api/heartbeat-runs/run-owner-live/cancel') {
+      events.push({ method: 'POST', url: url.pathname, auth });
+      return res.end('{"ok":true}');
+    }
+    if (req.method === 'PATCH' && url.pathname === `/api/issues/${issue.id}`) {
+      events.push({ method: 'PATCH', url: url.pathname, auth });
+      return res.end(JSON.stringify({ ok: true, id: issue.id, status: 'done' }));
+    }
+    res.writeHead(404); return res.end('{}');
+  });
+  await new Promise((r) => upstream.listen(0, '127.0.0.1', r));
+  const proxy = createGuardProxyServer({
+    upstreamPort: upstream.address().port,
+    estopFile: estopPath,
+    automationKey: 'a'.repeat(32),
+    boardUserId: 'josh',
+    operatorKey,
+    operatorAgentIds: allowedAgentId,
+    allowAgentTaskOps: false,
+    ownerApprovalPubkeysPath: pubkeysPath,
+    ownerApprovalLedgerPath: ledgerPath,
+  });
+  await new Promise((r) => proxy.listen(0, '127.0.0.1', r));
+  t.after(() => {
+    proxy.close();
+    upstream.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+  t.mock.method(console, 'log', () => {});
+  t.mock.method(console, 'warn', () => {});
+
+  const now = Date.now();
+  const rec = {
+    v: 1,
+    id: 'appr-chat-door-once',
+    kind: 'typed',
+    claude_msg_id: 'msg-chat-door-1',
+    said_at: new Date(now - 5_000).toISOString(),
+    expires_at: new Date(now + 30 * 60_000).toISOString(),
+    scope: { targets: ['JOSA-9999'], steps: ['done'] },
+    risk: 'low',
+    key_id: 'josh-test-k1',
+    words: 'yes, go ahead',
+  };
+  const approval = Buffer.from(JSON.stringify({ ...rec, sig: sign(null, canonicalV2(rec), privateKey).toString('base64') }), 'utf8').toString('base64');
+  const send = () => fetch(`http://127.0.0.1:${proxy.address().port}/api/issues/${issue.id}`, {
+    method: 'PATCH',
+    headers: {
+      'content-type': 'application/json',
+      authorization: 'Bearer allowed-tok',
+      'x-paperclip-owner-approval': approval,
+    },
+    body: JSON.stringify({ status: 'done', comment: '[PROOF] command=verify exit_code=0' }),
+  });
+
+  const first = await send();
+  assert.equal(first.status, 200);
+  assert.equal(first.headers.get('x-paperclip-chat-close-door'), '1');
+  const cancelIdx = events.findIndex((e) => e.method === 'POST' && e.url === '/api/heartbeat-runs/run-owner-live/cancel');
+  const patchIdx = events.findIndex((e) => e.method === 'PATCH' && e.url === `/api/issues/${issue.id}`);
+  assert.ok(cancelIdx !== -1 && patchIdx !== -1 && cancelIdx < patchIdx, 'cancel precedes close PATCH');
+  assert.ok(readFileSync(ledgerPath, 'utf8').includes('appr-chat-door-once'), 'approval claimed in persistent ledger');
+
+  events.length = 0;
+  const replay = await send();
+  assert.equal(replay.status, 422);
+  assert.equal((await replay.json()).error, 'owner_closes_only');
+  assert.equal(events.length, 0, 'replayed approval never triggers operatorKey calls');
+});
