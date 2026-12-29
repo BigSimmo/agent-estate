@@ -1184,7 +1184,7 @@ export function createGuardProxyServer(userOptions = {}) {
     const issueId = run?.statusCode === 200 && (run.json?.nativeIssueId ?? run.json?.issueId);
     if (!issueId) return LOOKUP_REFUSAL;
     const { issue } = await fetchIssueContext(opts.upstreamHost, opts.upstreamPort, issueId, headers);
-    const refusal = await ownerCloseRefusal(issue, caller, reqHeaders, 'close', pendingApprovals);
+    const refusal = await ownerCloseRefusal(issue, caller, reqHeaders, 'done', pendingApprovals);
     return refusal === OWNER_CLOSES_REFUSAL ? { status: 422, payload: { ...refusal.payload,
       message: 'This task is clinical or needs Josh, so only he closes it. Report needs_review with your proof instead.' } } : refusal;
   }
@@ -1371,7 +1371,9 @@ export function createGuardProxyServer(userOptions = {}) {
         const ctx = await fetchIssueContext(opts.upstreamHost, opts.upstreamPort, issueId, readHeaders);
         // Fail closed: unknown/missing issue is treated like in_review (no upstream 404 leak, no proof => 422)
         if (!ctx.issue || ctx.issue?.status === 'in_review') {
-          const refusal = await ownerCloseRefusal(ctx.issue, caller, reqHeaders, 'done', pendingApprovals);
+          const refusal = await ownerCloseRefusal(ctx.issue, caller, reqHeaders, 'done', pendingApprovals, {
+            allowSignedApproval: false,
+          });
           if (refusal) return refusal;
           if (!opts.allowAgentTaskOps) await loadOpenChildren(opts.upstreamHost, opts.upstreamPort, ctx, readHeaders);
           const proofCheck = checkIssueWideProofAndChildren(ctx, bodyObj, caller, { allowMissingProof: opts.allowAgentTaskOps, allowOpenChildren: opts.allowAgentTaskOps });

@@ -2955,6 +2955,9 @@ test('canonical v2 signed owner approval closes non-clinical owner tasks once ac
     if (url.pathname === `/api/issues/${currentIssue.id}/children`) return res.end(JSON.stringify([]));
     if (url.pathname === `/api/companies/${currentIssue.companyId}/issues`) return res.end(JSON.stringify([]));
     if (url.pathname === `/api/projects/${currentProject.id}`) return res.end(JSON.stringify(currentProject));
+    if (url.pathname === '/api/heartbeat-runs/run-owner-1') {
+      return res.end(JSON.stringify({ id: 'run-owner-1', nativeIssueId: currentIssue.id }));
+    }
     return res.end(JSON.stringify({}));
   });
   await new Promise((resolve) => upstream.listen(0, '127.0.0.1', resolve));
@@ -3030,6 +3033,26 @@ test('canonical v2 signed owner approval closes non-clinical owner tasks once ac
     body: JSON.stringify({ body: 'just a status update' }),
   });
   assert.equal(noteRes.status, 200);
+  currentIssue = { ...currentIssue, status: 'in_review' };
+  const reviewRes = await fetch(`${base}/api/issues/${currentIssue.id}/comments`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', authorization: 'Bearer agent-tok', 'x-paperclip-owner-approval': valid },
+    body: JSON.stringify({ body: `## Review: APPROVED\n${proof}` }),
+  });
+  assert.equal(reviewRes.status, 422);
+  assert.equal((await reviewRes.json()).error, 'owner_closes_only');
+  currentIssue = { ...currentIssue, status: 'todo' };
+  const finishDone = makeApproval({ id: 'appr-finish-done', scope: { targets: ['JOSA-2135'], steps: ['done'] } });
+  const finishRes = await fetch(`${base}/mcp/native-runs/run-owner-1`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', authorization: 'Bearer agent-tok', 'x-paperclip-owner-approval': finishDone },
+    body: JSON.stringify({
+      jsonrpc: '2.0', id: 1, method: 'tools/call',
+      params: { name: 'paperclip_finish', arguments: { status: 'done', reportedWorkDisposition: 'done', comment: proof } },
+    }),
+  });
+  assert.equal(finishRes.status, 200);
+  assert.equal((await sendClose(finishDone)).status, 422);
   assert.equal((await sendClose(valid, { comment: 'no proof here' })).status, 422);
   const okRes = await sendClose(valid);
   assert.equal(okRes.status, 200);
