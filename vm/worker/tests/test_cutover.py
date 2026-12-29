@@ -50,7 +50,7 @@ class CutoverTests(unittest.TestCase):
             '#!/bin/bash\n'
             'case "$1" in\n'
             '  is-enabled) exit "${WORKER_ENABLED:-0}";;\n'
-            '  is-active) [[ -f "$RESTART_LOG.worker_stopped" ]] && exit 3; exit "${WORKER_ACTIVE:-0}";;\n'
+            '  is-active) [[ -f "$RESTART_LOG.worker_stopped" ]] && { printf "%s\\n" inactive; exit 3; }; printf "%s\\n" "${WORKER_ACTIVE_STATE:-active}"; exit "${WORKER_ACTIVE:-0}";;\n'
             '  show) case "$*" in *FragmentPath*) printf "%s\\n" "$UNIT_FILE";; *MainPID*) printf "%s\\n" "${PAPERCLIP_PID:-42}";;\n'
             '        *) printf "%s\\n" "${SIDECAR_DEPS:-}";; esac; exit 0;; esac\n'
             'printf "%s\\n" "$*" >> "$RESTART_LOG"\n'
@@ -394,6 +394,18 @@ class CutoverTests(unittest.TestCase):
         self.env["WORKER_ACTIVE"] = "1"
         stderr = self.run_cutover("undo", success=False).stderr
         self.assertIn("cloud worker", stderr)
+        self.assertEqual(self.env_file.read_bytes(), flipped)
+        self.assertTrue(self.preflip().exists())
+
+    def test_undo_refuses_to_restore_pc_claims_when_worker_is_activating(self):
+        self.drill()
+        self.run_cutover("flip", "--drain-ok")
+        flipped = self.env_file.read_bytes()
+        self.env["STOP_EXIT"] = "5"
+        self.env["WORKER_ACTIVE"] = "3"
+        self.env["WORKER_ACTIVE_STATE"] = "activating"
+        stderr = self.run_cutover("undo", success=False).stderr
+        self.assertIn("activating", stderr)
         self.assertEqual(self.env_file.read_bytes(), flipped)
         self.assertTrue(self.preflip().exists())
 

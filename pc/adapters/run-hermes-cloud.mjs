@@ -1270,19 +1270,21 @@ export async function runHermesCloud() {
     allowEnvTimeoutOverride: false,
     streamOutput: false,
   });
-  if (pendingDispatch && dispatchPoll.recheckNextPoll) {
-    // The script is not here. Do not call it, and do not send the plan by inbox.
-  } else if (pendingDispatch) {
-    // Status only, including on error: never send the plan again or try the inbox here.
-    res = await readCloudStatus(pendingDispatch.runId, 30_000);
-    const observed = parseReceipt(res.stdout);
-    const matched = !res.timedOut && matchesCloudDispatch(observed, pendingDispatch.runId, planId);
-    const terminalFail = isTerminalFailureReceipt(observed);
-    const confirmedMentionRunning = Boolean(
-      matched && ["accepted", "pending", "queued", "running", "waiting_for_approval"].includes(observed?.status),
-    );
-    if (matched && (res.exitCode === 0 || successfulReceipt(observed) || terminalFail)) {
-      receipt = observed;
+  if (pendingDispatch) {
+    let terminalFail = false;
+    let confirmedMentionRunning = false;
+    if (!dispatchPoll.recheckNextPoll) {
+      // Status only, including on error: never send the plan again or try the inbox here.
+      res = await readCloudStatus(pendingDispatch.runId, 30_000);
+      const observed = parseReceipt(res.stdout);
+      const matched = !res.timedOut && matchesCloudDispatch(observed, pendingDispatch.runId, planId);
+      terminalFail = isTerminalFailureReceipt(observed);
+      confirmedMentionRunning = Boolean(
+        matched && ["accepted", "pending", "queued", "running", "waiting_for_approval"].includes(observed?.status),
+      );
+      if (matched && (res.exitCode === 0 || successfulReceipt(observed) || terminalFail)) {
+        receipt = observed;
+      }
     }
     if (isMention && brief.issue?.id) {
       const forPlan = /^[A-Za-z0-9-]+$/.test(String(planId || "")) ? ` for plan ${planId}` : "";

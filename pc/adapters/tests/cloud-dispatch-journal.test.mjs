@@ -1779,4 +1779,43 @@ const fs = require("node:fs");
   assert.equal(collectedVer.code, 0, collectedVer.stderr);
   assert.equal(fVer.cloud.filter(c => c.kind === "submit").length, 1);
   assert.ok(fVer.comments.some(c => c.body.includes("Reconciled after version bump")));
+
+  // 4) Expired journal-backed mention with missing dispatch script still expires and releases journal instead of parking forever.
+  fVer.issue.statusVersion += 1;
+  let acceptM, releaseM;
+  const acceptedM = new Promise(resolve => { acceptM = resolve; });
+  const gateM = new Promise(resolve => { releaseM = resolve; });
+  const missingRun = "run_" + "6".repeat(32);
+  writeFileSync(join(fVer.cwd, runner), `#!${process.execPath}
+const fs = require("node:fs");
+(async () => {
+  const args = process.argv.slice(2);
+  const kind = args.includes("-Health") ? "health" : args.includes("-Status") ? "status" : "submit";
+  const plan = args[args.indexOf("-PlanId") + 1];
+  const rfileIdx = args.indexOf("-ReceiptFile");
+  const rfile = rfileIdx >= 0 ? args[rfileIdx + 1] : null;
+  if (kind === "submit" && rfile) {
+    fs.writeFileSync(rfile, JSON.stringify({ ok: false, status: "running", run_id: ${JSON.stringify(missingRun)} }));
+  }
+  const res = await fetch(process.env.PAPERCLIP_API_URL + "/fixture/" + kind, {
+    method: "POST", body: JSON.stringify({ plan, statusRunId: args[args.indexOf("-Status") + 1] || null })
+  });
+  const reply = await res.json();
+  process.stdout.write(reply.output || JSON.stringify(reply));
+  process.exitCode = reply.exitCode || 0;
+})().catch(() => { process.exitCode = 1; });
+`, { mode: 0o700 });
+  fVer.send = async () => { acceptM(); await gateM; return { ok: false, status: "running", run_id: missingRun }; };
+  const crashedMissing = fVer.start("issue_comment_mentioned", { PAPERCLIP_WAKE_COMMENT_ID: "missing-script-wc" });
+  await acceptedM;
+  await new Promise(resolve => setTimeout(resolve, 400));
+  crashedMissing.child.kill("SIGKILL");
+  releaseM();
+  await crashedMissing.result;
+  rmSync(join(fVer.cwd, runner), { force: true });
+  ageReservation(fVer, 25);
+  const expiredMissing = await fVer.start("issue_comment_mentioned", { PAPERCLIP_WAKE_COMMENT_ID: "missing-script-wc" }).result;
+  assert.equal(expiredMissing.code, 1);
+  assert.ok(fVer.comments.some(c => c.body.includes(`Cloud run ${missingRun}`) && c.body.includes("timed out without a verified result")));
+  assert.deepEqual(readdirSync(fVer.journal).filter(name => !name.startsWith(".")), []);
 });

@@ -243,12 +243,12 @@ do_undo() {
         rc=1
         systemctl stop paperclip-cloud-worker >/dev/null 2>&1 || true
     fi
-    local worker_rc=0
-    systemctl is-active --quiet paperclip-cloud-worker 2>/dev/null || worker_rc=$?
-    case "$worker_rc" in
-        3|4) ;;
-        0) fail 'cloud worker is still active after stop; refusing to restore PC claims while both workers can poll' ;;
-        *) fail 'could not verify that cloud worker is stopped; refusing to restore PC claims' ;;
+    local worker_rc=0 worker_state
+    worker_state=$(systemctl is-active paperclip-cloud-worker 2>/dev/null) || worker_rc=$?
+    case "$worker_rc:$worker_state" in
+        3:inactive|3:failed|4:inactive|4:unknown|4:'') ;;
+        0:*) fail 'cloud worker is still active after stop; refusing to restore PC claims while both workers can poll' ;;
+        *) fail "cloud worker state is not safely inactive (${worker_state:-exit $worker_rc}); refusing to restore PC claims" ;;
     esac
     # With the flag already restored (a retry after a failed restart or check), only redo the runtime steps.
     if [[ $current == 0 ]]; then
