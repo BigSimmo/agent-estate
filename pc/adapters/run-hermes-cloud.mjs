@@ -1289,7 +1289,7 @@ export async function runHermesCloud() {
       let diag = null;
       if (terminalFail && receipt) {
         diag = `[hermes-cloud] Cloud run ${pendingDispatch.runId} returned a diagnostic receipt (not task completion) via ssh-api-8642${forPlan} [wake=mention]:\nCloud run ended with status ${String(receipt.status)}.`;
-      } else if (pendingDispatch.mentionWake && (!receipt || confirmedMentionRunning)) {
+      } else if (pendingDispatch.mentionWake && !successfulReceipt(receipt)) {
         const parkedAtMs = Date.parse(pendingDispatch.parkedSince || "");
         const createdAtMs = Date.parse(pendingDispatch.createdAt || "");
         const mentionAgeMs = pendingDispatch.fromJournal
@@ -1374,28 +1374,33 @@ export async function runHermesCloud() {
       if (journal && expectedPlanHash && expectedReservationId && knownRunId && knownRunId !== recordedRunId) {
         journal.recordAccepted(knownRunId, planId, expectedPlanHash, expectedReservedAt, expectedReservationId, currentCloudSeat());
       }
-      if (isMention && isTerminalFailureReceipt(receipt) && knownRunId && brief.issue?.id && (!receipt.plan_id || receipt.plan_id === planId)) {
-        const forPlan = /^[A-Za-z0-9-]+$/.test(String(planId || "")) ? ` for plan ${planId}` : "";
-        const diag = `[hermes-cloud] Cloud run ${knownRunId} returned a diagnostic receipt (not task completion) via ssh-api-8642${forPlan} [wake=mention]:\nCloud run ended with status ${String(receipt.status)}.`;
-        const posted = await postRunComment(brief.issue.id, diag);
-        if (!posted?.ok) park();
-        if (journal && !journal.releaseAccepted(knownRunId)) {
-          await parkOccupied();
-        }
-        recordBridgeTelemetry({
-          adapter: "run-hermes-cloud",
-          model: "hermes-cloud",
-          transport: "ssh-api-8642",
-          outcome: "transport_failed",
-          exitCode: 1,
-          durationMs: Date.now() - startedAt,
-          issueIdentifier: brief.issue?.identifier || brief.issue?.id || null,
-          worker: "hermes-cloud",
-        });
-        process.exit(1);
-      }
+      var fastMentionFailRunId =
+        isMention && isTerminalFailureReceipt(receipt) && knownRunId && brief.issue?.id &&
+          (!receipt.plan_id || receipt.plan_id === planId)
+          ? knownRunId
+          : null;
     } finally {
       rmSync(taskDir, { recursive: true, force: true });
+    }
+    if (fastMentionFailRunId) {
+      const forPlan = /^[A-Za-z0-9-]+$/.test(String(planId || "")) ? ` for plan ${planId}` : "";
+      const diag = `[hermes-cloud] Cloud run ${fastMentionFailRunId} returned a diagnostic receipt (not task completion) via ssh-api-8642${forPlan} [wake=mention]:\nCloud run ended with status ${String(receipt.status)}.`;
+      const posted = await postRunComment(brief.issue.id, diag);
+      if (!posted?.ok) park();
+      if (journal && !journal.releaseAccepted(fastMentionFailRunId)) {
+        await parkOccupied();
+      }
+      recordBridgeTelemetry({
+        adapter: "run-hermes-cloud",
+        model: "hermes-cloud",
+        transport: "ssh-api-8642",
+        outcome: "transport_failed",
+        exitCode: 1,
+        durationMs: Date.now() - startedAt,
+        issueIdentifier: brief.issue?.identifier || brief.issue?.id || null,
+        worker: "hermes-cloud",
+      });
+      process.exit(1);
     }
   } else if (fallbackAvailable && !inboxStale) {
     // 13 Dec 2026: under 100% CPU the preflight and this fallback together ran past Paperclip's timeout and the

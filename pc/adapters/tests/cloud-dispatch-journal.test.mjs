@@ -1698,10 +1698,11 @@ const fs = require("node:fs");
   releaseV();
   await crashedV.result;
 
-  // Age past 20 min with unknown status: same-mention retry MUST expire and release journal instead of staying parked forever.
+  // Age past 20 min with unknown status (including exitCode 0 correlated unknown receipt):
+  // same-mention retry MUST expire and release journal instead of staying parked forever.
   f.issue.statusVersion += 5;
   ageReservation(f, 25);
-  f.status = () => ({ exitCode: 1, ok: false, status: "unknown", run_id: runVer });
+  f.status = () => ({ exitCode: 0, ok: false, status: "unknown", run_id: runVer });
   const expiredSame = await f.start("issue_comment_mentioned", { PAPERCLIP_WAKE_COMMENT_ID: "same-wc-id" }).result;
   assert.equal(expiredSame.code, 1);
   assert.equal(f.cloud.filter(c => c.kind === "submit").length, 1);
@@ -1709,9 +1710,11 @@ const fs = require("node:fs");
   assert.deepEqual(readdirSync(f.journal).filter(name => !name.startsWith(".")), []);
 
   // 2) Fast (<250ms) terminal failure writes receiptFile then exits with terminal stdout before watcher fires:
-  //    runId must still be recovered before cleanup and mention reservation settled cleanly.
+  //    runId must still be recovered before cleanup, temp dir cleaned up before exit, and mention reservation settled cleanly.
   const fFast = await fixture(t);
   const fastRun = "run_" + "4".repeat(32);
+  const tmpSpy = join(fFast.cwd, "fast-tmp");
+  mkdirSync(tmpSpy, { recursive: true });
   writeFileSync(join(fFast.cwd, runner), `#!${process.execPath}
 const fs = require("node:fs");
 (async () => {
@@ -1732,10 +1735,11 @@ const fs = require("node:fs");
 })().catch(() => { process.exitCode = 1; });
 `, { mode: 0o700 });
   fFast.send = () => ({ exitCode: 1, ok: false, status: "failed" });
-  const fastRes = await fFast.start("issue_comment_mentioned", { PAPERCLIP_WAKE_COMMENT_ID: "fast-fail-wc" }).result;
+  const fastRes = await fFast.start("issue_comment_mentioned", { PAPERCLIP_WAKE_COMMENT_ID: "fast-fail-wc", TMPDIR: tmpSpy }).result;
   assert.equal(fastRes.code, 1);
   assert.ok(fFast.comments.some(c => c.body.includes(`Cloud run ${fastRun} returned a diagnostic receipt`) && c.body.includes("ended with status failed")));
   assert.deepEqual(readdirSync(fFast.journal).filter(name => !name.startsWith(".")), []);
+  assert.deepEqual(readdirSync(tmpSpy), []);
 
   // 3) Version bump between accepted run and completed status retry still collects completed run without resubmitting.
   const fVer = await fixture(t);

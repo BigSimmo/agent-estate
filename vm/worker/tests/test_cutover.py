@@ -386,6 +386,17 @@ class CutoverTests(unittest.TestCase):
         self.assertEqual(self.env_file.read_bytes(), flipped)
         self.assertTrue(self.preflip().exists())
 
+    def test_undo_refuses_to_restore_pc_claims_when_worker_status_check_errors(self):
+        self.drill()
+        self.run_cutover("flip", "--drain-ok")
+        flipped = self.env_file.read_bytes()
+        self.env["STOP_EXIT"] = "5"
+        self.env["WORKER_ACTIVE"] = "1"
+        stderr = self.run_cutover("undo", success=False).stderr
+        self.assertIn("cloud worker", stderr)
+        self.assertEqual(self.env_file.read_bytes(), flipped)
+        self.assertTrue(self.preflip().exists())
+
     def test_dependency_on_paperclip_blocks_drill_and_flip(self):
         self.env["SIDECAR_DEPS"] = "paperclip.service"
         self.assertIn("paperclip.service", self.run_cutover("drill", success=False).stderr)
