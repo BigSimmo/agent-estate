@@ -450,11 +450,11 @@ Credentials and renewals are shown as counts only.
 
 ## credentials
 
-202 recorded. Names are not listed here.
+205 recorded. Names are not listed here.
 
 ## renewals
 
-23 recorded. Names are not listed here.
+20 recorded. Names are not listed here.
 
 ## incidents
 
