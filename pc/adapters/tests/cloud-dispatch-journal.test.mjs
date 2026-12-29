@@ -860,9 +860,12 @@ test("owner-aware crash recovery reclaims orphaned locks after SIGKILL without b
       child.on("error", reject);
     });
 
-    // Part A: live process holds lockDir with owner.json -> reserve MUST NOT steal live lock.
+    // Part A: live process holds lockDir with owner.json — even when aged 60s (> 30s staleLockMs),
+    // reserve MUST NOT steal a confirmed-live same-boot owner's lock.
     const liveHolder = await spawnLocker(true);
     try {
+      const agedLive = new Date(Date.now() - 60_000);
+      utimesSync(lockDir, agedLive, agedLive);
       const shortJournal = cloudDispatchJournal(issue, false, { timeoutMs: 250 });
       assert.equal(shortJournal.reserve("dispatch-cloud.mjs", "plan-blocked-by-live"), null);
       assert.equal(j.occupied(), false);
@@ -906,6 +909,22 @@ test("owner-aware crash recovery reclaims orphaned locks after SIGKILL without b
     assert.equal(typeof relAfterForeign, "function");
     assert.equal(relAfterForeign(), true);
     assert.equal(j.occupied(), false);
+
+    // Part E: on Linux, a same-PID owner whose recorded pidStartTime no longer matches (PID recycled) IS recovered.
+    if (process.platform === "linux") {
+      mkdirSync(lockDir, { recursive: true, mode: 0o700 });
+      writeFileSync(join(lockDir, "owner.json"), JSON.stringify({
+        pid: process.pid,
+        hostname: hostname(),
+        pidStartTime: "1",
+        token: "recycled-pid-tok",
+        acquiredAt: new Date().toISOString(),
+      }) + "\n", { mode: 0o600 });
+      const relAfterRecycled = j.reserve("dispatch-cloud.mjs", "plan-after-recycled");
+      assert.equal(typeof relAfterRecycled, "function");
+      assert.equal(relAfterRecycled(), true);
+      assert.equal(j.occupied(), false);
+    }
   } finally {
     if (prevHome === undefined) delete process.env.HOME; else process.env.HOME = prevHome;
     if (prevProfile === undefined) delete process.env.USERPROFILE; else process.env.USERPROFILE = prevProfile;

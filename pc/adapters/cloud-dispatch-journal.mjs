@@ -57,6 +57,22 @@ function readJsonFile(path) {
   }
 }
 
+function readProcessStartTime(pid) {
+  if (process.platform !== "linux" || !Number.isInteger(pid) || pid <= 0) return null;
+  try {
+    const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
+    const rparen = stat.lastIndexOf(")");
+    if (rparen < 0) return null;
+    // Field 22 (starttime) is index 19 after the closing ')' of comm (field 2).
+    const fields = stat.slice(rparen + 2).trim().split(/\s+/);
+    const startTime = fields[19];
+    return startTime && /^\d+$/.test(startTime) ? startTime : null;
+  } catch {
+    return null;
+  }
+}
+const CURRENT_PID_START_TIME = readProcessStartTime(process.pid);
+
 function readLockOwner(lockDir) {
   const parsed = readJsonFile(join(lockDir, "owner.json"));
   if (!parsed || typeof parsed.token !== "string" || !parsed.token) return null;
@@ -64,6 +80,7 @@ function readLockOwner(lockDir) {
     pid: Number.isInteger(parsed.pid) && parsed.pid > 0 ? parsed.pid : null,
     hostname: typeof parsed.hostname === "string" ? parsed.hostname : null,
     bootId: typeof parsed.bootId === "string" ? parsed.bootId : null,
+    pidStartTime: typeof parsed.pidStartTime === "string" && /^\d+$/.test(parsed.pidStartTime) ? parsed.pidStartTime : null,
     token: parsed.token,
     acquiredAt: typeof parsed.acquiredAt === "string" ? parsed.acquiredAt : null,
   };
@@ -79,7 +96,12 @@ function isStaleLock(lockDir, st, owner, nowMs, { orphanGraceMs = ORPHAN_LOCK_GR
   if (owner.hostname === CURRENT_HOSTNAME) {
     if (CURRENT_BOOT_ID && owner.bootId && owner.bootId !== CURRENT_BOOT_ID) return true;
     if (!isProcessAlive(owner.pid)) return true;
-    return ageMs >= staleLockMs;
+    if (owner.pidStartTime) {
+      const currentStartTime = readProcessStartTime(owner.pid);
+      if (currentStartTime && currentStartTime !== owner.pidStartTime) return true;
+    }
+    // Confirmed-live same-host/same-boot owner: never steal its lock solely because of age.
+    return false;
   }
   return ageMs >= staleLockMs;
 }
@@ -192,6 +214,7 @@ export function cloudDispatchJournal(issue, reviewWake, lockOpts = {}) {
             pid: process.pid,
             hostname: CURRENT_HOSTNAME,
             bootId: CURRENT_BOOT_ID,
+            pidStartTime: CURRENT_PID_START_TIME,
             token,
             acquiredAt: new Date().toISOString(),
           }) + "\n", { mode: 0o600 });
