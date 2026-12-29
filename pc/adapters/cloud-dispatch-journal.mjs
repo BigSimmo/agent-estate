@@ -135,8 +135,10 @@ function tryRecoverStaleLock(lockDir, nowMs, lockOpts = {}) {
   const reclaimFile = join(lockDir, ".reclaim");
   const reclaimToken = randomUUID();
   let fd;
+  let reclaimIno = 0;
   try {
     fd = openSync(reclaimFile, "wx", 0o600);
+    reclaimIno = lstatSync(reclaimFile).ino;
   } catch (error) {
     if (error?.code === "EEXIST") {
       // If a previous recoverer died holding .reclaim, clean up its dead marker so the next attempt succeeds.
@@ -168,6 +170,9 @@ function tryRecoverStaleLock(lockDir, nowMs, lockOpts = {}) {
     }
     return false;
   }
+  if (typeof lockOpts.onAfterReclaimOpen === "function") {
+    lockOpts.onAfterReclaimOpen({ lockDir, reclaimFile, reclaimToken });
+  }
   try {
     writeFileSync(fd, JSON.stringify({
       pid: process.pid,
@@ -180,17 +185,24 @@ function tryRecoverStaleLock(lockDir, nowMs, lockOpts = {}) {
     try { closeSync(fd); } catch { /* ignore */ }
   }
 
-  // Re-verify lockDir identity and owner after winning .reclaim so we can never remove a freshly acquired live lock.
+  // Re-verify lockDir identity, reclaim ownership, and owner after winning .reclaim so a stalled
+  // recoverer can never remove a successor recoverer's lock or a freshly acquired live lock.
   // Use beforeStat for mtime because creating .reclaim inside lockDir updates lockDir's own mtime.
   let afterStat;
-  try { afterStat = lstatSync(lockDir); }
-  catch { return false; }
+  let reclaimAfterStat;
+  try {
+    afterStat = lstatSync(lockDir);
+    reclaimAfterStat = lstatSync(reclaimFile);
+  } catch { return false; }
+  const afterReclaim = readJsonFile(reclaimFile);
   const afterOwner = readLockOwner(lockDir);
   const sameInode = beforeStat.ino === 0 || afterStat.ino === 0 || beforeStat.ino === afterStat.ino;
+  const sameReclaimInode = reclaimIno === 0 || reclaimAfterStat.ino === 0 || reclaimIno === reclaimAfterStat.ino;
+  const sameReclaimToken = afterReclaim?.token === reclaimToken;
   const sameToken = (beforeOwner?.token ?? null) === (afterOwner?.token ?? null);
-  if (!sameInode || !sameToken || !isStaleLock(lockDir, beforeStat, afterOwner, Date.now(), lockOpts) || (readLockOwner(lockDir)?.token ?? null) !== (afterOwner?.token ?? null)) {
+  if (!sameInode || !sameReclaimInode || !sameReclaimToken || !sameToken || !isStaleLock(lockDir, beforeStat, afterOwner, Date.now(), lockOpts) || (readLockOwner(lockDir)?.token ?? null) !== (afterOwner?.token ?? null)) {
     const rec = readJsonFile(reclaimFile);
-    if (rec?.token === reclaimToken) {
+    if (rec?.token === reclaimToken && sameReclaimInode) {
       try { unlinkSync(reclaimFile); } catch { /* ignore */ }
     }
     return false;
@@ -248,6 +260,9 @@ function tryRecoverStaleLock(lockDir, nowMs, lockOpts = {}) {
         try { closeSync(sentinelFd); } catch { /* ignore */ }
       }
     }
+  }
+  if (readJsonFile(reclaimFile)?.token !== reclaimToken) {
+    return false;
   }
   return removeLockDir(lockDir, "stale");
 }

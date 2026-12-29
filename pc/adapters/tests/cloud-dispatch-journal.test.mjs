@@ -1027,6 +1027,7 @@ test("owner-aware crash recovery reclaims orphaned locks after SIGKILL without b
 
 test("tryRecoverStaleLock claims owner.json exclusively before deleting stalled ownerless lockDir", async t => {
   const { createHash } = await import("node:crypto");
+  const { hostname } = await import("node:os");
   const { cloudDispatchJournal } = await import("../cloud-dispatch-journal.mjs");
   const prevHome = process.env.HOME;
   const prevProfile = process.env.USERPROFILE;
@@ -1122,6 +1123,42 @@ test("tryRecoverStaleLock claims owner.json exclusively before deleting stalled 
     assert.equal(typeof relRace, "function");
     assert.equal(relRace(), true);
     assert.equal(existsSync(lockDir), false);
+
+    // Overlapping-recoverer race: Recoverer A opens .reclaim and pauses before writing its token;
+    // Recoverer B removes the stale empty .reclaim, cleans lockDir, and holds a fresh live lock with owner.json;
+    // A resumes, writes its detached token, sees reclaim ownership is lost, and never deletes B's live lock.
+    mkdirSync(lockDir, { recursive: true, mode: 0o700 });
+    writeFileSync(join(lockDir, "owner.json"), JSON.stringify({
+      pid: 999_999,
+      hostname: "dead-host",
+      token: "dead-orig-tok",
+      acquiredAt: new Date(Date.now() - 120_000).toISOString(),
+    }) + "\n", { mode: 0o600 });
+    utimesSync(lockDir, past, past);
+    let reclaimRaceTriggered = false;
+    const recovererA = cloudDispatchJournal(issue, false, {
+      orphanGraceMs: 0,
+      staleLockMs: 0,
+      timeoutMs: 120,
+      onAfterReclaimOpen: () => {
+        if (reclaimRaceTriggered) return;
+        reclaimRaceTriggered = true;
+        // B unlinks A's empty .reclaim, replaces lockDir, and holds an active live lock (process.pid).
+        rmSync(lockDir, { recursive: true, force: true });
+        mkdirSync(lockDir, { recursive: true, mode: 0o700 });
+        writeFileSync(join(lockDir, "owner.json"), JSON.stringify({
+          pid: process.pid,
+          hostname: hostname(),
+          token: "live-successor-b-tok",
+          acquiredAt: new Date().toISOString(),
+        }) + "\n", { mode: 0o600 });
+      },
+    });
+    // Because B still holds live-successor-b-tok, A times out without deleting B's live lockDir or owner.json.
+    assert.equal(recovererA.reserve("dispatch-cloud.mjs", "plan-must-not-steal-b"), null);
+    assert.equal(reclaimRaceTriggered, true);
+    assert.equal(JSON.parse(readFileSync(join(lockDir, "owner.json"), "utf8")).token, "live-successor-b-tok");
+    rmSync(lockDir, { recursive: true, force: true });
   } finally {
     if (prevHome === undefined) delete process.env.HOME; else process.env.HOME = prevHome;
     if (prevProfile === undefined) delete process.env.USERPROFILE; else process.env.USERPROFILE = prevProfile;
