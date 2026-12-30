@@ -3527,3 +3527,134 @@ test('interactive chat close-door consumes single-use signed owner approvals bef
   assert.equal((await replay.json()).error, 'owner_closes_only');
   assert.equal(events.length, 0, 'replayed approval never triggers operatorKey calls');
 });
+
+test('split owner guard: clinical/private stays hard-locked while non-clinical admin owner_only/needs:josh is closable with allowAgentTaskOps', {
+  skip: vendorStaged ? false : 'vendor patient filter not staged',
+}, async (t) => {
+  const { clinicalOrPrivateMarks, ownerMarks } = await import('./paperclip-ops-common.mjs');
+  const { createGuardProxyServer } = await import('./paperclip-guard-proxy.mjs');
+
+  // 1. Unit assertions for clinicalOrPrivateMarks vs ownerMarks
+  for (const clinical of [
+    { labels: [{ name: 'Clinical' }] },
+    { labels: [{ name: 'clinical-review' }] },
+    { kvLabels: { lane: 'clinical' } },
+    { project: { name: 'Clinical Care' } },
+    { project: { name: 'My Private Tasks' } },
+    { project: { name: 'Agent Ops', personalOwnerUserId: 'josh' } },
+    { title: 'Review suicide-risk flowchart' },
+    { title: 'Check quetiapine dose wording' },
+    { description: 'Adjust lithium 400mg dosing note' },
+    { title: 'Check ECT guideline' },
+  ]) {
+    assert.ok(clinicalOrPrivateMarks(clinical).length > 0, `expected clinical/private mark for ${JSON.stringify(clinical)}`);
+    assert.ok(ownerMarks(clinical).length > 0, `expected ownerMarks to include clinical/private mark for ${JSON.stringify(clinical)}`);
+  }
+
+  for (const admin of [
+    { labels: [{ name: 'josh' }], project: { name: 'Agent Ops' }, title: 'Speed plan item 9' },
+    { labels: [{ name: 'owner' }], project: { name: 'Agent Ops' }, title: 'Plan Q46 approvals' },
+    { kvLabels: { owner_only: 'true' }, project: { name: 'Agent Ops' }, title: 'Import four shared skills' },
+    { kvLabels: { needs: 'josh' }, project: { name: 'Agent Ops' }, title: 'Hub handoff leftovers' },
+    { kvLabels: { waiting: 'owner' }, project: { name: 'Agent Ops' }, title: 'Old PR review' },
+    { needsJosh: true, project: { name: 'Agent Ops' }, title: 'Routine check' },
+    { title: 'Non-clinical patient filter check', project: { name: 'Agent Ops' } },
+  ]) {
+    assert.deepEqual(clinicalOrPrivateMarks(admin), [], `expected NO clinical/private mark for ${JSON.stringify(admin)}`);
+  }
+
+  // 2. HTTP proxy assertions with allowAgentTaskOps: true and allowAgentTaskOps: false
+  const issues = {
+    'admin-owner-only': {
+      id: 'admin-owner-only', companyId: 'c1', status: 'in_review',
+      assigneeUserId: 'josh', projectId: 'p-ops', project: { id: 'p-ops', name: 'Agent Ops' },
+      title: 'Speed plan item 9: readiness-sender cron', labels: [{ name: 'josh' }], kvLabels: { owner_only: 'true', needs: 'josh' },
+    },
+    'admin-needs-josh': {
+      id: 'admin-needs-josh', companyId: 'c1', status: 'in_review',
+      assigneeUserId: 'josh', projectId: 'p-ops', project: { id: 'p-ops', name: 'Agent Ops' },
+      title: 'HUB HANDOFF leftovers', labels: [], kvLabels: { owner_only: 'true' }, needsJosh: true,
+    },
+    'clin-label': {
+      id: 'clin-label', companyId: 'c1', status: 'in_review',
+      assigneeUserId: 'josh', projectId: 'p-ops', project: { id: 'p-ops', name: 'Agent Ops' },
+      title: 'General title', labels: [{ name: 'clinical' }], kvLabels: {},
+    },
+    'clin-project': {
+      id: 'clin-project', companyId: 'c1', status: 'todo',
+      projectId: 'p-priv', project: { id: 'p-priv', name: 'My Private Tasks' },
+      title: 'General title', labels: [], kvLabels: {},
+    },
+    'clin-dose': {
+      id: 'clin-dose', companyId: 'c1', status: 'in_review',
+      projectId: 'p-ops', project: { id: 'p-ops', name: 'Agent Ops' },
+      title: 'Read-only: is the dose block switched on here?', labels: [], kvLabels: {},
+    },
+  };
+  const upstream = createServer(async (req, res) => {
+    const url = new URL(req.url, 'http://127.0.0.1');
+    const chunks = [];
+    for await (const c of req) chunks.push(c);
+    res.setHeader('content-type', 'application/json');
+    if (req.method === 'GET' && url.pathname === '/api/auth/get-session') { res.writeHead(401); return res.end('{}'); }
+    if (req.method === 'GET' && url.pathname === '/api/agents/me') {
+      return res.end(JSON.stringify({ id: 'ag-1', slug: 'antigravity', name: 'antigravity' }));
+    }
+    if (req.method === 'GET' && url.pathname === '/api/projects/p-ops') return res.end(JSON.stringify({ id: 'p-ops', name: 'Agent Ops' }));
+    if (req.method === 'GET' && url.pathname === '/api/projects/p-priv') return res.end(JSON.stringify({ id: 'p-priv', name: 'My Private Tasks' }));
+    const m = url.pathname.match(/^\/api\/issues\/([^/]+)$/);
+    if (m && req.method === 'GET') {
+      const it = issues[m[1]];
+      if (!it) { res.writeHead(404); return res.end('{}'); }
+      return res.end(JSON.stringify(it));
+    }
+    if (m && req.method === 'PATCH') {
+      return res.end(JSON.stringify({ ...issues[m[1]], status: 'done' }));
+    }
+    if (req.method === 'GET' && url.pathname.endsWith('/comments')) return res.end('[]');
+    if (req.method === 'GET' && url.pathname.endsWith('/activity')) return res.end('[]');
+    if (req.method === 'POST' && url.pathname === '/mcp/paperclip') {
+      return res.end(JSON.stringify({ jsonrpc: '2.0', id: 1, result: { ok: true } }));
+    }
+    res.writeHead(200);
+    res.end('{}');
+  });
+  await new Promise((r) => upstream.listen(0, '127.0.0.1', r));
+  const proxyOn = createGuardProxyServer({ upstreamPort: upstream.address().port, estopFile: null, boardUserId: 'josh', allowAgentTaskOps: true });
+  const proxyOff = createGuardProxyServer({ upstreamPort: upstream.address().port, estopFile: null, boardUserId: 'josh', allowAgentTaskOps: false });
+  await new Promise((r) => proxyOn.listen(0, '127.0.0.1', r));
+  await new Promise((r) => proxyOff.listen(0, '127.0.0.1', r));
+  t.after(() => { proxyOn.close(); proxyOff.close(); upstream.close(); });
+
+  const patch = (proxy, id, body) => fetch(`http://127.0.0.1:${proxy.address().port}/api/issues/${id}`, {
+    method: 'PATCH',
+    headers: { 'content-type': 'application/json', authorization: 'Bearer ag-tok' },
+    body: JSON.stringify(body),
+  });
+
+  // allowAgentTaskOps: true -> admin cards close/cancel cleanly
+  assert.equal((await patch(proxyOn, 'admin-owner-only', { status: 'done', comment: '[PROOF] command=verify exit_code=0' })).status, 200);
+  assert.equal((await patch(proxyOn, 'admin-needs-josh', { status: 'cancelled' })).status, 200);
+
+  // allowAgentTaskOps: true -> clinical/private/dose cards remain hard-locked (422 owner_closes_only)
+  for (const id of ['clin-label', 'clin-project', 'clin-dose']) {
+    const r = await patch(proxyOn, id, { status: 'done', comment: '[PROOF] command=verify exit_code=0' });
+    assert.equal(r.status, 422, `${id} must stay locked`);
+    assert.equal((await r.json()).error, 'owner_closes_only');
+  }
+
+  // allowAgentTaskOps: true -> removing owner_only/clinical marks still returns 422 owner_mark_removal
+  const stripAdmin = await patch(proxyOn, 'admin-owner-only', { kvLabels: { owner_only: 'false' } });
+  assert.equal(stripAdmin.status, 422);
+  assert.equal((await stripAdmin.json()).error, 'owner_mark_removal');
+  const stripClin = await patch(proxyOn, 'clin-label', { labels: [] });
+  assert.equal(stripClin.status, 422);
+  assert.equal((await stripClin.json()).error, 'owner_mark_removal');
+
+  // allowAgentTaskOps: false -> admin owner_only / needs:josh still locked (422 owner_closes_only)
+  for (const id of ['admin-owner-only', 'admin-needs-josh']) {
+    const r = await patch(proxyOff, id, { status: 'done', comment: '[PROOF] command=verify exit_code=0' });
+    assert.equal(r.status, 422, `${id} must stay locked when allowAgentTaskOps=false`);
+    assert.equal((await r.json()).error, 'owner_closes_only');
+  }
+});

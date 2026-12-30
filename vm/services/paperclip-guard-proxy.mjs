@@ -14,7 +14,7 @@ import {
 } from './paperclip-owner-approval-v2.mjs';
 import {
   readEstop, estopFile, isWeakSecret, requireStrongSecret, textHasValidProof, findStoredAssigneeProof, commentsSinceCheckout, hasStalledClosure,
-  allowAgentTaskOps, storedAssigneeProofRefusal, isCompletionProof, terminalStatusRefusal, latestHumanStatusChange, TERMINAL_ISSUE_STATUSES, ownerClosesOnly, ownerMarks, takenFromOwner,
+  allowAgentTaskOps, storedAssigneeProofRefusal, isCompletionProof, terminalStatusRefusal, latestHumanStatusChange, TERMINAL_ISSUE_STATUSES, clinicalOrPrivateMarks, ownerClosesOnly, ownerMarks, takenFromOwner,
 } from './paperclip-ops-common.mjs';
 let redactObjectPatientData;
 try {
@@ -1237,9 +1237,10 @@ export function createGuardProxyServer(userOptions = {}) {
       if (res?.statusCode !== 200 || !res.json?.name) return LOOKUP_REFUSAL;
       fullIssue = { ...issue, project: res.json };
     }
-    // Clinical, private, or explicitly owner-marked tasks are ALWAYS Josh-only — never overridable by flag or signed approval.
-    if (ownerMarks(fullIssue).length > 0) return OWNER_CLOSES_REFUSAL;
-    // Routine non-clinical/non-private tasks close with zero friction when allowAgentTaskOps is on.
+    // Clinical and private tasks are ALWAYS Josh-only — never overridable by flag or signed approval.
+    if (clinicalOrPrivateMarks(fullIssue).length > 0) return OWNER_CLOSES_REFUSAL;
+    // Non-clinical, non-private tasks (including admin owner_only / needs:josh / in_review cards)
+    // may be closed/cancelled by authenticated agents when allowAgentTaskOps is on.
     if (opts.allowAgentTaskOps) return null;
     // His login also makes the connector's own tasks, so there only the marks and who holds it now decide. A run session is an agent.
     const marksOnly = caller.connector && !caller.runSession && caller.role !== 'agent';
