@@ -44,7 +44,10 @@ export function adapterRefusal(run, agent, comments) {
   for (const c of comments) {
     if (!c || c.deletedAt || c.issueId !== issueId || c.authorType !== 'agent' ||
         c.authorAgentId !== agent.id || c.createdByRunId !== run.id || typeof c.body !== 'string') continue;
-    const [header, diagnostic] = c.body.split(/\r?\n/, 2);
+    // PC adapters may prepend exactly one formatRouteEnvelope line.
+    const lines = c.body.split(/\r?\n/, 3);
+    if (/^\[HERMES_ROUTE cid=[A-Za-z0-9._:-]{1,128} hops=\d+ visited=[a-z0-9_.,:-]* mode=(?:dispatch|result_return)\]$/.test(lines[0])) lines.shift();
+    const [header, diagnostic] = lines;
     const m = /^\[([a-z0-9-]+)\] Run exited ([1-9]\d*):$/.exec(header);
     if (!m || m[1] !== lower(agent.name) || (run.exitCode != null && Number(m[2]) !== run.exitCode)) continue;
     const event = { ...run, errorMessage: diagnostic };
@@ -65,7 +68,8 @@ export function snapshot({ agents, runs, prior = {}, nowMs, groups = {}, reading
     if (!key || !Number.isFinite(at) || at > nowMs || nowMs - at > 35 * 86400000) continue;
     // Some adapters settle through a receipt with zero token counters. Only the exact
     // assigned job admitted by the lease trial can establish recovery that way.
-    const trial = probes[key];
+    const current = probes[key];
+    const trial = current?.runId === r.id ? current : current?.previous?.find(p => p.runId === r.id);
     const verifiedTrial = trial?.runId && trial.runId === r.id && trial.agentId === r.agentId &&
       trial.issueId && trial.issueId === (r.issueId || r.contextSnapshot?.issueId) &&
       trial.claimedAt <= at && ['assignment','automation'].includes(r.invocationSource) &&
@@ -178,9 +182,16 @@ export function availabilityBlocked(agent, nowMs, { claim = false, runId, issueI
     const prior = probes[row.key];
     // Keep the receipt binding until at least one sweep can observe the attempt.
     if (prior?.claimedAt >= data.checkedAt || nowMs < (prior?.until ?? prior ?? 0)) return true;
-    if (claim) save(path + '.probes', { ...probes, [row.key]: {
-      until: nowMs + 15 * minute, claimedAt: nowMs, agentId: row.id, runId, issueId
-    } });
+    if (claim) {
+      // A slow job can settle after the next trial. Keep flat receipt bindings
+      // for the same 35-day evidence window, bounded by the 15-minute cadence.
+      const { previous = [], ...last } = prior ?? {};
+      const history = [last, ...previous].filter(p => p.runId && p.issueId &&
+        p.claimedAt > row.availability.at && nowMs - p.claimedAt <= 35 * 86400000);
+      save(path + '.probes', { ...probes, [row.key]: {
+        until: nowMs + 15 * minute, claimedAt: nowMs, agentId: row.id, runId, issueId, previous: history
+      } });
+    }
     return false;
   } catch { return true; }
 }

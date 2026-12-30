@@ -78,7 +78,14 @@ test('only one due claim per shared pool, including after file reload and with m
   assert.equal(check({...receipt,id:'other'}),true);
   assert.equal(check({...receipt,issueId:'other'}),true);
   assert.equal(check({...receipt,usageJson:{}}),true);
-  assert.equal(check(receipt),false);
+  // A second seat can try after the cooldown while the first job is still running.
+  const later = due + 16*60000;
+  assert.equal(availabilityBlocked(agents[1],later,{claim:true,runId:'second',issueId:'other'}),false);
+  const settle = delta => refreshAvailability({agents,runs:[{...receipt,finishedAt:new Date(later+1000).toISOString(),...delta}],
+    nowMs:later+2000})[0].availability.blocked;
+  assert.equal(settle({issueId:'other'}),true);
+  assert.equal(settle({agentId:'hermes-local'}),true);
+  assert.equal(settle({}),false);
   const balanceFile = join(dir,'balance.json');
   writeFileSync(path+'.groups',JSON.stringify({codex:'chatgpt-credits'}));
   const balance = credits => {
@@ -97,6 +104,10 @@ test('adapter-only credit refusal requires the exact agent, issue, run and exit 
   const c = {issueId:'task',authorType:'agent',authorAgentId:'ag',createdByRunId:'run',
     body:'[antigravity] Run exited 3:\nerror: Your AI credits balance is too low to continue.\nAGY_ERROR: diagnostic'};
   const event = adapterRefusal(r,agent,[c]);
+  const prefix = '[HERMES_ROUTE cid=corr_123 hops=1 visited=hermes-cloud,antigravity mode=dispatch]\n';
+  assert.deepEqual(adapterRefusal(r,agent,[{...c,body:prefix+c.body}]),event);
+  assert.equal(adapterRefusal(r,agent,[{...c,body:prefix+prefix+c.body}]),null);
+  assert.equal(adapterRefusal(r,agent,[{...c,body:'[HERMES_ROUTE bad]\n'+c.body}]),null);
   assert.equal(snapshot({agents:[agent],runs:[event],nowMs}).agents[0].availability.reason,'no_credit');
   for (const delta of [{authorType:'user'},{deletedAt:iso(0)},{authorAgentId:'other'},{issueId:'other'},
     {createdByRunId:'other'},{body:'quoted '+c.body},{body:c.body.replace('3:', '4:')}])

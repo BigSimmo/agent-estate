@@ -5370,6 +5370,27 @@ test('fast-passes (F17): parseSweeperArgs and sweepOnce run recovery passes and 
   assert.equal(hits.some((h) => h.includes('/I-blocked/activity')), false);
 });
 
+test('cancelled retry cannot mask an earlier routed adapter credit refusal on first sweep', async t => {
+  const now = at('06:00:00');
+  const runs = [
+    {id:'retry',agentId:'ag-codex',status:'cancelled',finishedAt:new Date(now-1000).toISOString()},
+    {id:'refused',issueId:'old-job',agentId:'ag-codex',status:'failed',errorCode:'adapter_failed',
+      finishedAt:new Date(now-7200000).toISOString()},
+  ];
+  const mock = await reassignSweep(t,{issues:[],runs});
+  mock.routes['/api/issues/old-job/comments'] = [{authorType:'agent',authorAgentId:'ag-codex',
+    createdByRunId:'refused',issueId:'old-job',
+    body:'[HERMES_ROUTE cid=c1 hops=1 visited=codex mode=dispatch]\n[codex] Run exited 1:\nerror: Your AI credits balance is too low to continue.'}];
+  for (const [k,v] of Object.entries({PAPERCLIP_AVAILABILITY:'report',PAPERCLIP_AVAILABILITY_FILE:join(mock.estopDir,'snapshot')})) {
+    const before = process.env[k];
+    t.after(() => { if (before == null) delete process.env[k]; else process.env[k] = before; });
+    process.env[k] = v;
+  }
+  const report = await sweepOnce({...mock.options,nowMs:now});
+  assert.equal(report.availability.find(a => a.name === 'codex').reason,'no_credit');
+  assert.equal(mock.writes().length,0);
+});
+
 test('allowance hold moves only unstarted, unpinned, automated work and persists across a missing feed', async t => {
   const now = at('06:00:00');
   const issue = { id:'quota-task', identifier:'JOSA-11111', title:'Read public notes', status:'todo',

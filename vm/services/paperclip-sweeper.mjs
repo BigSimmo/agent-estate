@@ -3208,9 +3208,14 @@ export async function sweepOnce(options = {}) {
     const runs = [...feed];
     // List responses sometimes omit the typed error. Enrich at most one recent failure per agent.
     const latest = new Map();
-    for (const run of feed) if (run?.agentId && TERMINAL_RUN_STATUSES.has(run.status) && !latest.has(run.agentId)) latest.set(run.agentId, run);
-    const missing = [...latest.values()].filter(r => r.status === 'failed' && r.id && agentsById.has(r.agentId) &&
-      (!r.errorCode || r.errorCode === 'adapter_failed') && !r.errorMessage && nowMs - Date.parse(r.finishedAt) <= HOUR_MS);
+    for (const run of feed) {
+      if (!run?.agentId || !agentsById.has(run.agentId) || !run.id || run.status !== 'failed' ||
+          (run.errorCode && run.errorCode !== 'adapter_failed') || run.errorMessage) continue;
+      const at = Date.parse(run.finishedAt);
+      if (at <= nowMs && nowMs - at <= 24 * HOUR_MS &&
+          (!latest.has(run.agentId) || at > Date.parse(latest.get(run.agentId).finishedAt))) latest.set(run.agentId, run);
+    }
+    const missing = [...latest.values()];
     await mapLimit(missing, READ_CONCURRENCY, async r => {
       const issueId = r.issueId || r.contextSnapshot?.issueId;
       if (r.errorCode === 'adapter_failed' && issueId) {
