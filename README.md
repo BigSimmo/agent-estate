@@ -59,6 +59,7 @@ This repository is the reviewable source snapshot. Merging a pull request update
 | `vm/services/paperclip-me-cache.mjs` | `/opt/paperclip/services/paperclip-me-cache.mjs` (imported by the guard proxy) |
 | `vm/services/paperclip-lease-sidecar.mjs` | `/opt/paperclip/services/paperclip-lease-sidecar.mjs` |
 | `vm/services/paperclip-ops-common.mjs` | `/opt/paperclip/services/paperclip-ops-common.mjs` |
+| `vm/services/paperclip-config-schema.mjs` | `/opt/paperclip/services/paperclip-config-schema.mjs` (imported by the sweeper and sidecar; install it first) |
 | `vm/services/paperclip-orphan-reconciler.mjs` | `/opt/paperclip/services/paperclip-orphan-reconciler.mjs` |
 | `vm/services/paperclip-phi.mjs` | `/opt/paperclip/services/paperclip-phi.mjs` |
 | `vm/services/filter-switches.mjs` | `/opt/paperclip/services/filter-switches.mjs` (imported by `paperclip-phi.mjs`; install it first) |
