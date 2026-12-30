@@ -21,7 +21,7 @@ import {
   verifyOwnerApprovalV2, withOwnerApprovalLine,
 } from '../../pc/adapters/owner-approval.mjs'
 import { checkCoreContent, checkObjectCoreContent } from '../../pc/worker/vendor/patient-filter.mjs'
-import { summarizePass } from '../../pc/scripts/switchboard-e2e-verify.mjs'
+import { connectorAskOrCancel, parseCliArgs, summarizePass } from '../../pc/scripts/switchboard-e2e-verify.mjs'
 
 const ENGINE_PATH = 'D:\\Worktrees\\codex-cloud-switchboard-1227\\servers\\switchboard\\engine.mjs'
 const HAS_ENGINE = existsSync(ENGINE_PATH)
@@ -925,4 +925,41 @@ test('7c. summarizePass enforces hermesCloudConfigOk and flags uncleaned synthet
   assert.equal(summarizePass(uncleanedIssue), false)
   assert.ok(uncleanedIssue.failures.includes('teardown'))
   assert.ok(uncleanedIssue.failures.includes('teardown.createdPaperclipIssuesRequiringOwnerOrBoardCancel'))
+
+  // Empty/missing sections and missing teardown must fail closed.
+  const missingSections = makePassingReport()
+  missingSections.live.localConnectors = []
+  missingSections.live.liveAsks = {}
+  missingSections.live.paperclip = {}
+  missingSections.live.excludedAgents = {}
+  missingSections.stress = {}
+  missingSections.teardown = null
+  assert.equal(summarizePass(missingSections), false)
+  for (const key of ['live.localConnectors', 'live.liveAsks', 'live.paperclip', 'live.excludedAgents', 'stress', 'teardown']) {
+    assert.ok(missingSections.failures.includes(key), `expected failure ${key}`)
+  }
+  assert.equal(summarizePass({ mode: 'dry-run' }), true)
+  assert.equal(summarizePass({}), false)
+})
+
+test('7d. parseCliArgs rejects contradictory --teardown-only combinations and connectorAskOrCancel fails fast on early exit', async t => {
+  assert.throws(() => parseCliArgs(['--teardown-only', '--live']), /--teardown-only cannot be combined/)
+  assert.throws(() => parseCliArgs(['--teardown-only', '--stress']), /--teardown-only cannot be combined/)
+  assert.doesNotThrow(() => parseCliArgs(['--teardown-only']))
+
+  const dir = mkdtempSync(join(tmpdir(), 'sb-conn-exit-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  // Missing switchboard-mcp.mjs fails immediately without waiting for timeout.
+  await assert.rejects(
+    connectorAskOrCancel(dir, 'codex', 'ask', { to: 'paperclip', question: 'help', request_id: 'r1' }, { timeoutMs: 30_000 }),
+    /Missing .*switchboard-mcp\.mjs/,
+  )
+  // Failing child script rejects immediately with sanitized stderr rather than hanging until timeout.
+  writeFileSync(join(dir, 'switchboard-mcp.mjs'), "console.error('Switchboard key could not be read'); process.exit(1);\n")
+  const started = Date.now()
+  await assert.rejects(
+    connectorAskOrCancel(dir, 'codex', 'ask', { to: 'paperclip', question: 'help', request_id: 'r2' }, { timeoutMs: 30_000 }),
+    /Connector exited before replying \(code 1\): Switchboard key could not be read/,
+  )
+  assert.ok(Date.now() - started < 10_000, 'connectorAskOrCancel must fail fast on child exit')
 })

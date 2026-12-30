@@ -108,6 +108,9 @@ export function parseCliArgs(argv, env = process.env) {
     if (!opts.dryRun && !opts.live && !opts.stress && !opts.teardownOnly) {
       throw new Error('Specify at least one mode: --dry-run, --live, --stress, or --teardown-only');
     }
+    if (opts.teardownOnly && (opts.live || opts.stress)) {
+      throw new Error('--teardown-only cannot be combined with --live or --stress');
+    }
   }
   return opts;
 }
@@ -288,8 +291,7 @@ function buildSyntheticFilterFixtures() {
   const tfnText = ['T', 'F', 'N', ': ', ['123', '456', '782'].join(' ')].join('');
   const umrnText = ['Patient', 'Ochre Swift', ['UMRN', 'Z1234567'].join(' ')].join(' ');
   const approvalWords = ['synthetic', ['josh', 'words'].join('-'), 'override'].join(' ');
-  const approvalOwner = ['synthetic', ['owner', 'override'].join('-'), 'check'].join(' ');
-  return { secretToken, tfnText, umrnText, approvalWords, approvalOwner };
+  return { secretToken, tfnText, umrnText, approvalWords };
 }
 
 function readAgentKeyFromCredMan(connectorDir, agent) {
@@ -469,8 +471,11 @@ function testConnectorStdio(connectorDir, agent, timeoutMs = 25_000) {
   });
 }
 
-function connectorAskOrCancel(connectorDir, agent, tool, args, { noAgain = false, timeoutMs = 80_000 } = {}) {
+export function connectorAskOrCancel(connectorDir, agent, tool, args, { timeoutMs = 80_000 } = {}) {
   const mcpScript = path.join(connectorDir, 'switchboard-mcp.mjs');
+  if (!existsSync(mcpScript)) {
+    return Promise.reject(new Error(`Missing ${mcpScript}`));
+  }
   return new Promise((resolve, reject) => {
     const child = spawn(process.execPath, [mcpScript, agent], {
       shell: false,
@@ -478,6 +483,10 @@ function connectorAskOrCancel(connectorDir, agent, tool, args, { noAgain = false
       stdio: ['pipe', 'pipe', 'pipe'],
     });
     const rl = createInterface({ input: child.stdout });
+    let stderr = '';
+    child.stderr.setEncoding('utf8').on('data', (chunk) => {
+      if (stderr.length < 4096) stderr += chunk.slice(0, 4096 - stderr.length);
+    });
     let settled = false;
     const done = (err, val) => {
       if (settled) return;
@@ -501,19 +510,23 @@ function connectorAskOrCancel(connectorDir, agent, tool, args, { noAgain = false
       } catch {}
     });
     child.on('error', (e) => done(new Error(sanitizeText(e.message))));
-    const finalArgs = noAgain && typeof args.request_id === 'string' && args.request_id.length <= 90 && !args.request_id.endsWith('-again')
-      ? { ...args, request_id: args.request_id.padEnd(91, '0').slice(0, 96) }
-      : args;
-    child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: tool, arguments: finalArgs } })}\n`);
+    child.on('exit', (code, signal) => {
+      if (!settled) {
+        const detail = stderr.trim() ? `: ${sanitizeText(stderr.trim())}` : '';
+        done(new Error(`Connector exited before replying (${signal ? `signal ${signal}` : `code ${code}`})${detail}`));
+      }
+    });
+    child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: tool, arguments: args } })}\n`);
   });
 }
 
 async function callSwitchboard({ opts, keyStore, budget, trackedAsks }, agent, tool, args, label = '') {
+  const isExcludedExternal = tool === 'ask' && EXCLUDED_EXTERNAL.includes(args.to);
   if (tool === 'ask') {
-    if (budget && !['gemini-cli', 'claude-desktop', 'claude-duet', 'copilot-cli'].includes(args.to)) {
+    if (budget && !isExcludedExternal) {
       budget.recordAsk(agent, args.to, label);
     }
-    if (trackedAsks && typeof args.request_id === 'string') {
+    if (trackedAsks && !isExcludedExternal && typeof args.request_id === 'string') {
       trackedAsks.push({ agent, request_id: args.request_id, to: args.to });
     }
   } else if (tool === 'tell' && budget) {
@@ -523,7 +536,7 @@ async function callSwitchboard({ opts, keyStore, budget, trackedAsks }, agent, t
   if (opts.noAgain || tool === 'notes' || tool === 'who' || tool === 'cancel') {
     return workerToolCall(keyStore, agent, tool, args);
   }
-  return connectorAskOrCancel(opts.connectorDir, agent, tool, args, { noAgain: opts.noAgain });
+  return connectorAskOrCancel(opts.connectorDir, agent, tool, args);
 }
 
 async function checkWorkerNegativeAuth(keyStore) {
@@ -870,8 +883,9 @@ async function runLivePhase(ctx) {
         question: `create for hermes-cloud: Synthetic E2E verification ${opts.runId}\nAutomated check; cancel in teardown.`,
         request_id: createReqId,
       }, 'paperclip_create');
-      const ans = createRes?.structuredContent?.answer ?? '';
-      const idMatch = /\b([A-Z]{2,10}-\d+)\b/.exec(ans);
+      const sc = createRes?.structuredContent;
+      const ans = sc?.answer ?? '';
+      const idMatch = sc?.status === 'answered' ? /\bMade\s+([A-Z]{2,10}-\d+)\b/.exec(ans) : null;
       const issueId = idMatch ? idMatch[1] : null;
       if (issueId) createdPaperclipIssues.push(issueId);
 
@@ -1165,28 +1179,41 @@ async function runStressPhase(ctx) {
 }
 
 export function summarizePass(report) {
-  if (report.dryRun) return true;
+  if (report?.dryRun || report?.mode === 'dry-run') return true;
   const failures = [];
-  if (report.live) {
+  if (!report || (!report.live && !report.stress && !report.teardown)) {
+    failures.push('report.empty');
+  }
+  if (report?.live) {
     if (!report.live.workerNegativeAuth?.ok) failures.push('live.workerNegativeAuth');
-    if (!report.live.localConnectors?.every((c) => c.ok)) failures.push('live.localConnectors');
+    if (!Array.isArray(report.live.localConnectors) || report.live.localConnectors.length === 0 || !report.live.localConnectors.every((c) => c.ok)) {
+      failures.push('live.localConnectors');
+    }
     if (report.live.cloudInfrastructure?.paperclipCloudService !== 'active') failures.push('live.cloudInfrastructure.paperclipCloudService');
     if (report.live.cloudInfrastructure?.hermesCloudConfigOk !== true) failures.push('live.cloudInfrastructure.hermesCloudConfigOk');
     if (!report.live.dotDeterministicRefusal?.ok) failures.push('live.dotDeterministicRefusal');
-    for (const [k, v] of Object.entries(report.live.liveAsks ?? {})) if (!v.ok) failures.push(`live.liveAsks.${k}`);
-    for (const [k, v] of Object.entries(report.live.paperclip ?? {})) if (!v.ok) failures.push(`live.paperclip.${k}`);
+    const liveAskEntries = Object.entries(report.live.liveAsks ?? {});
+    if (liveAskEntries.length === 0) failures.push('live.liveAsks');
+    for (const [k, v] of liveAskEntries) if (!v?.ok) failures.push(`live.liveAsks.${k}`);
+    const paperclipEntries = Object.entries(report.live.paperclip ?? {});
+    if (paperclipEntries.length === 0) failures.push('live.paperclip');
+    for (const [k, v] of paperclipEntries) if (!v?.ok) failures.push(`live.paperclip.${k}`);
     if (!report.live.tellAndNotes?.ok) failures.push('live.tellAndNotes');
     if (!report.live.cancel?.ok) failures.push('live.cancel');
-    for (const [k, v] of Object.entries(report.live.excludedAgents ?? {})) if (!v.ok) failures.push(`live.excludedAgents.${k}`);
+    const excludedEntries = Object.entries(report.live.excludedAgents ?? {});
+    if (excludedEntries.length === 0) failures.push('live.excludedAgents');
+    for (const [k, v] of excludedEntries) if (!v?.ok) failures.push(`live.excludedAgents.${k}`);
   }
-  if (report.stress) {
-    for (const [k, v] of Object.entries(report.stress)) if (!v?.ok) failures.push(`stress.${k}`);
+  if (report?.stress) {
+    const stressEntries = Object.entries(report.stress);
+    if (stressEntries.length === 0) failures.push('stress');
+    for (const [k, v] of stressEntries) if (!v?.ok) failures.push(`stress.${k}`);
   }
-  if (report.teardown && !report.teardown.ok) failures.push('teardown');
-  if (report.teardown?.createdPaperclipIssuesRequiringOwnerOrBoardCancel?.length) {
+  if (!report?.teardown?.ok) failures.push('teardown');
+  if (report?.teardown?.createdPaperclipIssuesRequiringOwnerOrBoardCancel?.length) {
     failures.push('teardown.createdPaperclipIssuesRequiringOwnerOrBoardCancel');
   }
-  report.failures = failures;
+  if (report) report.failures = failures;
   return failures.length === 0;
 }
 
