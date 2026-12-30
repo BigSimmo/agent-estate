@@ -488,9 +488,9 @@ test('a late first terminal GET preserves the outcome for a retry', async () => 
     });
     await withSidecar(opts, async (call) => {
       assert.deepEqual(await runStatus(call, 'restart-first-get'), { status: 200,
-        json: { ok: true, runId: 'restart-first-get', status: 'done', exitCode: 0, summary: '' } });
+        json: { ok: true, runId: 'restart-first-get', status: 'done', exitCode: 0, summary: '', outcomeKind: 'worker' } });
       assert.deepEqual(await runStatus(call, 'late'), { status: 200,
-        json: { ok: true, runId: 'late', status: 'done', exitCode: 0, summary: '' } });
+        json: { ok: true, runId: 'late', status: 'done', exitCode: 0, summary: '', outcomeKind: 'worker' } });
       assert.equal((await register(call, 'codex', 'late')).json.status, 'done');
       assert.equal((await register(call, 'hermes-cloud', 'late')).status, 403);
       assert.equal((await poll(call, 'pc-key')).json.lease, null);
@@ -505,7 +505,7 @@ test('unpolled queue expiry frees a slot without losing the outcome or replay fe
     const expired = {
       status: 200,
       json: { ok: true, runId: 'unpolled', status: 'failed', exitCode: 75,
-        reason: 'queue_unclaimed', summary: 'queue_unclaimed: worker unavailable before claim' },
+        reason: 'queue_unclaimed', summary: 'queue_unclaimed: worker unavailable before claim', outcomeKind: 'queue_unclaimed' },
     };
     await withSidecar(opts, async (call) => {
       assert.equal((await register(call, 'codex', 'unpolled')).status, 202);
@@ -2057,7 +2057,7 @@ test('a run whose worker never heartbeated is not saved for adoption: counted in
 // 21 Dec 2026 (JOSA-1620/1621/1624): the openclaw-cloud adapter marks its own task done, Paperclip then cancels the
 // run's heartbeat, the shim cancels the remote run and the sidecar revokes the lease, all before the worker's
 // completion lands. That completion must still be acknowledged, and only when the run's own write closed the task.
-async function withSelfClosedRun(fn, { activityRunId, status = 'done', estopFile } = {}) {
+async function withSelfClosedRun(fn, { activityRunId, status = 'done', estopFile, timeoutMs } = {}) {
   const logs = [];
   let now = Date.now();
   const options = { log: (line) => logs.push(line), nowFn: () => now, ...(estopFile ? { estopFile } : {}) };
@@ -2065,7 +2065,9 @@ async function withSelfClosedRun(fn, { activityRunId, status = 'done', estopFile
   let onIssueRead = null;
   await withFakePaperclip(async (paperclipPort) => {
     await runSidecar({ paperclipPort, ...options }, async (call) => {
-      await register(call, 'openclaw-cloud', 'oc-late');
+      registeredRuns.set('oc-late', 'openclaw-cloud');
+      await call('POST', '/remote-runs', { token: 'openclaw-cloud', body: { runId: 'oc-late',
+        env: { PAPERCLIP_TASK_ID: 'issue-oc-late' }, ...(timeoutMs ? { timeoutMs } : {}) } });
       const lease = (await poll(call, 'cloud-key')).json.lease;
       assert.equal(lease.agentSlug, 'openclaw-cloud');
       assert.equal((await call('POST', `/worker-leases/${lease.leaseId}/heartbeat`, { token: 'cloud-key' })).status, 200);
@@ -2504,6 +2506,34 @@ test('a board timeout backs off instead of treating the run as immediately claim
       assert.equal((await poll(call, 'agent-key')).json.lease ?? null, null, 'backoff still holds after the board recovers');
     });
   } finally { boardDelayMs = 0; }
+});
+
+test('a status poll that publishes lease_lost still shows done after the late success', async () => {
+  registeredRuns.clear();
+  let now = Date.now();
+  await withSidecar({ ttlMs: 1_000, nowFn: () => now, heartbeatIntervalMs: 200 }, async (call) => {
+    await register(call, 'openclaw-cloud', 'oc-poll-late');
+    const lease = (await poll(call, 'cloud-key')).json.lease;
+    assert.equal((await call('POST', `/worker-leases/${lease.leaseId}/heartbeat`, { token: 'cloud-key' })).status, 200);
+    now += 2_000;
+    const lost = await call('GET', '/remote-runs/oc-poll-late', { token: 'openclaw-cloud' });
+    assert.equal(lost.json.status, 'failed');
+    assert.equal(lost.json.outcomeKind, 'lease_lost');
+    const done = await completeLease(call, lease.leaseId);
+    assert.equal(done.status, 200);
+    const after = await call('GET', '/remote-runs/oc-poll-late', { token: 'openclaw-cloud' });
+    assert.equal(after.json.status, 'done');
+    assert.equal(after.json.exitCode, 0);
+  });
+});
+
+test('a cancelled lease cannot acknowledge a first completion after the hard deadline', async () => {
+  await withSelfClosedRun(async ({ call, lease, closeTask, advance }) => {
+    closeTask();
+    assert.equal((await call('POST', '/remote-runs/oc-late/cancel', { token: 'openclaw-cloud' })).json.status, 'cancelled');
+    advance(60_001);
+    assert.equal((await completeLease(call, lease.leaseId)).status, 409, 'the hard deadline fences the cancelled path too');
+  }, { timeoutMs: 60_000 });
 });
 
 test('a successful completion after lease expiry is kept when the run still holds the task', async () => {

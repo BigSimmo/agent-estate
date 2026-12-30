@@ -982,7 +982,7 @@ export function createLeaseSidecarServer(userOptions = {}) {
     }
     const { lease } = entry;
     if (!workerMayUseLease(worker, lease)) return null;
-    if (expired && Number.isFinite(lease.deadlineAt) && lease.deadlineAt <= opts.nowFn()) return null;
+    if (Number.isFinite(lease.deadlineAt) && lease.deadlineAt <= opts.nowFn()) return null;
     if (body?.exitCode !== 0 || shutdown.signal.aborted || readEstop(opts.estopFile).active) return null;
     if (owned === null) return 'unknown';
     // Cancel races need the run's own close. An expired lease may still hold the task, or have closed it.
@@ -1993,7 +1993,7 @@ export function createLeaseSidecarServer(userOptions = {}) {
             }
           }
           requireDurableOutcome(rec);
-          const out = { ok: true, runId: rec.runId, status: rec.status, exitCode: rec.exitCode, summary: rec.summary, reason: rec.reason };
+          const out = { ok: true, runId: rec.runId, status: rec.status, exitCode: rec.exitCode, summary: rec.summary, reason: rec.reason, outcomeKind: rec.outcomeKind };
           if (terminalRunStatuses.has(rec.status)) res.once('finish', () => { unservedTerminal.delete(rec.runId); });
           return sendJson(res, 200, out);
         }

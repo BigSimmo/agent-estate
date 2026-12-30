@@ -395,11 +395,12 @@ if (!isPaperclipMode) {
     process.stdout.write(`\n[claude-cli cooldown] ${quotaReset || "unknown"}\n`);
   }
   if (pausedUntil) process.stdout.write(`\n${cooldownLine(pausedUntil)}\n`);
+  const adapterExit = pausedUntil || quotaReset !== null ? CLAUDE_QUOTA_EXIT : effectiveExitCode;
   const finalExit = recordAdapterFinish({
     adapter: "run-claude",
     model: modelLabel,
     transport: "local_cli",
-    cliExitCode: effectiveExitCode,
+    cliExitCode: adapterExit,
     reported,
     timedOut: res.timedOut,
     durationMs: Date.now() - startedAt,
@@ -407,5 +408,5 @@ if (!isPaperclipMode) {
     worker: "claude-cli",
     ...(route.routePresent ? { correlationId: route.correlationId, routeHops: route.hops } : {}),
   });
-  process.exitCode = pausedUntil || quotaReset !== null ? CLAUDE_QUOTA_EXIT : finalExit;
+  process.exitCode = finalExit;
 }

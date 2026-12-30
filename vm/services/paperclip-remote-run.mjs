@@ -23,6 +23,10 @@ const outageEnv = Number(process.env.PAPERCLIP_REMOTE_RUN_OUTAGE_MS || 90000);
 const OUTAGE_MS = Number.isFinite(outageEnv) ? Math.max(1000, outageEnv) : 90000;
 const BACKOFF_BASE_MS = Number(process.env.PAPERCLIP_REMOTE_RUN_BACKOFF_MS) > 0 ? Number(process.env.PAPERCLIP_REMOTE_RUN_BACKOFF_MS) : 1000;
 const BACKOFF_CAP_MS = Math.max(BACKOFF_BASE_MS, 15000);
+// A status poll can publish lease_lost at TTL expiry before the worker's proven success lands.
+// Keep reading for this window so a later done result can still become the launcher exit.
+const lateGraceEnv = Number(process.env.PAPERCLIP_REMOTE_RUN_LATE_GRACE_MS || 300000);
+const LATE_GRACE_MS = Number.isFinite(lateGraceEnv) && lateGraceEnv >= 0 ? lateGraceEnv : 300000;
 const REGISTER_ENV = /^PAPERCLIP_(TASK_ID|ISSUE_ID|AGENT_ID|COMPANY_ID|WAKE_[A-Z_]+|LINKED_ISSUE_IDS|APPROVAL_[A-Z_]+)$/;
 
 const runId = process.env.PAPERCLIP_RUN_ID || "";
@@ -111,6 +115,7 @@ async function main() {
     let failures = 0;
     let outageSince = 0;
     let outageAttempt = 0;
+    let leaseLostSince = 0;
     for (;;) {
       await delay(POLL_MS, undefined, { signal: stop.signal });
       let s;
@@ -149,6 +154,10 @@ async function main() {
       if (st === "done" && code !== 0) {
         log("invalid success result; reconciliation required");
         return 4;
+      }
+      if (st === "failed" && s.json.outcomeKind === "lease_lost") {
+        leaseLostSince ||= Date.now();
+        if (Date.now() - leaseLostSince < LATE_GRACE_MS) continue;
       }
       if (st === "done" || st === "failed" || st === "cancelled") {
         if (st === "failed" && code === 75 && ["queue_unclaimed", "queue_wait_exceeded"].includes(s.json.reason)) log("queue_unclaimed");

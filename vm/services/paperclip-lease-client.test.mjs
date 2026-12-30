@@ -105,7 +105,7 @@ test("heartbeat with raceAbort resolves immediately on timeout even if fetch han
   assert.ok(Date.now() - started < 500);
 });
 
-test("complete validates receipts, honors 409/410 fencing, and retries only ownership_unconfirmed for matching leaseId", async () => {
+test("complete validates receipts, honors 409/410 fencing, and retries unconfirmed ownership or an explicit no-commit answer", async () => {
   let seq = [
     () => Response.json({ error: "ownership_unconfirmed", leaseId: "L1" }, { status: 503 }),
     () => Response.json({ ok: true, action: "complete", lease: { leaseId: "L1", runId: "R1", issueId: "I1" } }),
@@ -130,6 +130,16 @@ test("complete validates receipts, honors 409/410 fencing, and retries only owne
   assert.equal(mismatchRetry.ok, false);
   assert.equal(mismatchRetry.status, "completion_unresolved");
   assert.equal(mismatchRetry.statusCode, 503);
+
+  seq = [
+    () => Response.json({ error: "remote_run_state_unavailable" }, { status: 503 }),
+    () => Response.json({ ok: true, action: "complete", lease: { leaseId: "L1", runId: "R1", issueId: "I1" } }),
+  ];
+  const ledgerRetry = await client.complete("L1", { exitCode: 0 }, {
+    expectedRunId: "R1", expectedIssueId: "I1", retryMs: 1, retryForMs: 5_000, sleepFn: async () => {},
+  });
+  assert.equal(ledgerRetry.ok, true);
+  assert.equal(ledgerRetry.status, "completed");
 
   seq = [() => Response.json({}, { status: 409 })];
   assert.equal((await client.complete("L1", { exitCode: 0 })).status, "fenced");

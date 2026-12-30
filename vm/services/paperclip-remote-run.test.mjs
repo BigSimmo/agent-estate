@@ -192,6 +192,28 @@ test('persistent registration HTTP 500 still exits 4 and logs the status', async
   assert.match(stderr, /registration not confirmed \(HTTP 500/);
 });
 
+test('a lease_lost status stays open until a later proven success or the grace window ends', async () => {
+  let polls = 0;
+  const recovered = await runShim((req, res) => {
+    if (req.method === 'POST') queued(res);
+    else {
+      polls += 1;
+      status(res, polls < 3
+        ? { status: 'failed', exitCode: 1, outcomeKind: 'lease_lost', summary: 'lease lost' }
+        : { status: 'done', exitCode: 0 });
+    }
+  }, undefined, 1000, { PAPERCLIP_REMOTE_RUN_LATE_GRACE_MS: '400' });
+  assert.equal(recovered, 0);
+
+  const started = Date.now();
+  const expired = await runShim((req, res) => {
+    if (req.method === 'POST') queued(res);
+    else status(res, { status: 'failed', exitCode: 1, outcomeKind: 'lease_lost', summary: 'lease lost' });
+  }, undefined, 1000, { PAPERCLIP_REMOTE_RUN_LATE_GRACE_MS: '40' });
+  assert.equal(expired, 1);
+  assert.ok(Date.now() - started >= 40, 'the launcher waits out the reconciliation window');
+});
+
 test('a plain TypeError (no connection code) is not retried', async () => {
   const started = Date.now();
   const code = await runShim(() => {}, undefined, 1000, { PAPERCLIP_REMOTE_RUN_SIDECAR: 'http://[bad', PAPERCLIP_REMOTE_RUN_OUTAGE_MS: '60000' });

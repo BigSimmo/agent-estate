@@ -256,10 +256,14 @@ export function createLeaseClient({
         });
         statusCode = res.status;
         if (statusCode === 200) receipt = await res.json();
-        // Sent again only on this one answer: the sidecar has settled nothing, Paperclip is just slow to say who owns the task.
+        // Sent again only when the sidecar says nothing was committed: ownership is still unconfirmed,
+        // or the ledger lock refused the write. The completion URL already names this lease.
         else if (statusCode === 503) {
           const pending = await res.json();
-          retry = pending?.error === "ownership_unconfirmed" && (!requireRetryLeaseId || pending.leaseId === leaseId);
+          const leaseMatches = !requireRetryLeaseId || pending?.leaseId === leaseId;
+          const noCommit = pending?.error === "remote_run_state_unavailable" &&
+            (!requireRetryLeaseId || pending.leaseId == null || pending.leaseId === leaseId);
+          retry = (pending?.error === "ownership_unconfirmed" && leaseMatches) || noCommit;
         } else {
           await res.body?.cancel?.();
         }
