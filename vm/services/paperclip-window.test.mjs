@@ -5,7 +5,7 @@ import { evaluate, guardPaths, loadConfig, ownerWordsPaths, topPaths } from '../
 
 test('a policy-only PR needs independent review and exact-head owner approval', () => {
   const source = readFileSync(new URL('./install-alert-routes.sh', import.meta.url), 'utf8');
-  const path = source.match(/\$sha:(vm\/services\/[^"]+)"/)?.[1];
+  const path = source.match(/\$sha\/(vm\/services\/[^"]+)"/)?.[1];
   assert.equal(path, 'vm/services/paperclip-window-owner-approval.conf');
   const files = [path];
   const config = loadConfig();
