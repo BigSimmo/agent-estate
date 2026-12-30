@@ -127,6 +127,32 @@ test('retry recover: backoff, recover cap, lock, ESTOP, report mode and a missin
   assert.deepEqual(capped.writes, []);
   capped.cleanup();
 
+  const lostProofIssue = blocked();
+  const firstProofComments = [
+    exhausted(ago(20)),
+    { id: 'r1', body: `${RETRY_RECOVER_MARKER} 1`, createdAt: ago(15) },
+    { id: 'r2', body: `${RETRY_RECOVER_MARKER} 2`, createdAt: ago(8) },
+    { id: 'r3', body: `${RETRY_RECOVER_MARKER} 3`, createdAt: ago(4) },
+    exhausted(ago(3)),
+    { id: 'old', authorAgentId: 'a1', createdAt: ago(6), body: PROOF },
+    { id: 'now', authorAgentId: 'a1', createdAt: ago(2), body: PROOF },
+  ];
+  const laterProofComments = firstProofComments.filter((comment) => comment.id !== 'now');
+  let proofReads = 0;
+  const lostProof = harness({ issue: lostProofIssue, comments: firstProofComments, activity: [{ action: 'issue.checked_out', createdAt: ago(2.5) }] });
+  await runRetryRecoverPass({ report: lostProof.report, issues: [lostProofIssue], call: async (method, route, body) => {
+    if (method !== 'GET') lostProof.writes.push([method, route, body]);
+    if (route.endsWith('/comments')) {
+      proofReads++;
+      return { statusCode: 200, json: proofReads === 1 ? firstProofComments : laterProofComments };
+    }
+    if (route.endsWith('/activity')) return { statusCode: 200, json: [{ action: 'issue.checked_out', createdAt: ago(2.5) }] };
+    return { statusCode: 200, json: lostProofIssue };
+  }, dryRun: false, writerKey: 'k', estopFile: join(lostProof.dir, 'estop'), nowMs: NOW, options: { retryCap: 'apply', allowAgentTaskOps: true } });
+  assert.deepEqual(lostProof.writes, []);
+  assert.equal(lostProof.report.retryRecover.held[0].reason, 'recover_cap');
+  lostProof.cleanup();
+
   const locked = harness({ issue: blocked({ executionRunId: 'run-live' }) });
   await locked.recover();
   assert.equal(locked.report.retryRecover.held[0].reason, 'execution_locked');
@@ -245,6 +271,27 @@ test('retry recover: Josh waits and open-task waits stay held like owner-closes-
   assert.equal(boardUserHold(editedIssue, [
     { id: 'w', createdAt: ago(4), body: 'Waiting for Josh to confirm the approach.' },
   ]), 'owner_closes_only');
+
+  assert.equal(boardUserHold(ownerIssue, [exhausted(ago(4)), wait,
+    { id: 'q', createdAt: ago(2), authorUserId: 'josh', body: 'Can you confirm which approach you mean?' }], 'josh'), 'owner_closes_only');
+
+  const noticeAfterWait = blocked({
+    blockedTransitionAt: ago(5),
+    unblockDescriptor: { action: 'press Retry to let the agent continue' },
+  });
+  assert.equal(boardUserHold(noticeAfterWait, [
+    { id: 'w', createdAt: ago(4), body: 'Waiting for Josh to confirm the approach.' },
+    exhausted(ago(3)),
+  ]), 'owner_closes_only');
+
+  const supersededWait = blocked({
+    blockedTransitionAt: ago(2),
+    unblockDescriptor: { action: 'press Retry to let the agent continue' },
+  });
+  assert.equal(boardUserHold(supersededWait, [
+    exhausted(ago(6)),
+    { id: 'w', createdAt: ago(4), body: 'Waiting for Josh to confirm the approach.' },
+  ]), null);
 
   const openIssue = blocked({ unblockDescriptor: { action: 'press Retry' } });
   const openWait = harness({

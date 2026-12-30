@@ -46,15 +46,42 @@ const UMRN_SEP = /[\s"'\u201c\u201d\u2018\u2019|,:;=#><\[\]{})(\-_\/]/;
 const UMRN_KEY = /^[A-Za-z_][A-Za-z0-9_]*/;
 const UMRN_PATTERN = String.raw`\b(?:umrn|mrn|urn)(?![A-Za-z])`;
 
+function structuredUmrnValue(text, from) {
+  let i = from;
+  while (i < text.length && UMRN_SEP.test(text[i]) && text[i] !== "{" && text[i] !== "[") i += 1;
+  if (text[i] !== "{" && text[i] !== "[") return null;
+  const stack = [];
+  let quote = null;
+  for (let j = i; j < text.length; j += 1) {
+    const ch = text[j];
+    if (quote) {
+      if (ch === "\\") { j += 1; continue; }
+      if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === "\"" || ch === "'") { quote = ch; continue; }
+    if (ch === "{" || ch === "[") stack.push(ch);
+    else if (ch === "}" || ch === "]") {
+      stack.pop();
+      if (!stack.length) return /[a-z]?\d{5,}/i.test(text.slice(i, j + 1));
+    }
+  }
+  // An unterminated structured value cannot be classified, so fail closed.
+  return true;
+}
+
 function umrnIdentifierAfter(text, from) {
-  const window = String(text).slice(from, from + 96);
-  let i = 0;
-  while (i < window.length) {
-    if (/^[a-z]?\d{5,}\b/i.test(window.slice(i))) return true;
-    if (UMRN_SEP.test(window[i])) { i += 1; continue; }
-    const key = window.slice(i).match(UMRN_KEY);
+  const input = String(text);
+  const structured = structuredUmrnValue(input, from);
+  if (structured !== null) return structured;
+  let i = from;
+  while (i < input.length) {
+    if (/^[a-z]?\d{5,}\b/i.test(input.slice(i))) return true;
+    if (input[i] === "." || input[i] === "?" || input[i] === "!" || input[i] === "\n") return false;
+    if (UMRN_SEP.test(input[i])) { i += 1; continue; }
+    const key = input.slice(i).match(UMRN_KEY);
     if (key) { i += key[0].length; continue; }
-    break;
+    return false;
   }
   return false;
 }

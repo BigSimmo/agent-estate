@@ -112,17 +112,22 @@ function unblockOwnerIsBoardUser(issue) {
   return Boolean(owner.userId) && !owner.agentId;
 }
 
-/** Comments from the current blocked episode: since the last recovery, mechanical strand, or blocked transition. */
+/** Comments from the current blocked episode: since the last recovery or the blocked transition. */
 function currentEpisodeComments(issue, comments) {
   const recoveredAt = lastRecoverAt(comments) ?? 0;
+  const blockedAt = Date.parse(issue?.blockedTransitionAt);
+  if (Number.isFinite(blockedAt) && blockedAt > 0) {
+    const since = Math.max(recoveredAt, blockedAt);
+    return liveComments(comments).filter((c) => commentMs(c) >= since);
+  }
   const marked = liveComments(comments).filter((c) => commentMs(c) >= recoveredAt && mechanicalNotice(c))
     .map(commentMs).filter(Number.isFinite);
-  const blockedAt = Date.parse(issue?.blockedTransitionAt) || 0;
-  const since = marked.length ? Math.max(recoveredAt, Math.max(...marked)) : Math.max(recoveredAt, blockedAt);
+  const since = marked.length ? Math.max(recoveredAt, Math.max(...marked)) : recoveredAt;
   return liveComments(comments).filter((c) => commentMs(c) >= since);
 }
 
-const WAIT_RESOLVED_RE = /\b(?:confirm(?:ed|s)?|approv(?:e|ed)|please continue|go ahead|unblocked|resolved)\b/i;
+const WAIT_RELEASE_RE = /^(?:confirmed|approved|unblocked|resolved)\b|\b(?:please continue|go ahead|you (?:can|may) continue)\b/i;
+const WAIT_ASK_RE = /\?|\b(?:can|could|would|will) you confirm\b|\bplease confirm\b|\bconfirm (?:which|whether|if)\b/i;
 const WAIT_KEPT_RE = /\b(?:keep(?:s|ing)?(?:\s+\w+){0,3}\s+blocked|stay(?:s|ing)?\s+blocked|do not (?:continue|proceed|requeue|confirm)|don't (?:continue|proceed|confirm)|not yet|not confirm)\b/i;
 
 function namedOwnerIds(issue, boardUserId) {
@@ -146,7 +151,7 @@ function joshResolvedWait(issue, comments, boardUserId) {
   const later = rows.filter((comment) => commentMs(comment) > lastWaitAt && owners.has(String(comment.authorUserId || '')));
   if (!later.length) return false;
   const last = later.at(-1);
-  return WAIT_RESOLVED_RE.test(last.body) && !WAIT_KEPT_RE.test(last.body) && !BOARD_WAIT_RE.test(last.body);
+  return WAIT_RELEASE_RE.test(last.body) && !WAIT_ASK_RE.test(last.body) && !WAIT_KEPT_RE.test(last.body) && !BOARD_WAIT_RE.test(last.body);
 }
 
 /** Josh / board-user waits stay blocked, same as owner-closes-only. Mechanical retry-cap text is not a Josh wait. */
@@ -293,6 +298,12 @@ export async function runRetryRecoverPass({ report, issues, call, dryRun, writer
         const activityRes = await call('GET', `/api/issues/${encodeURIComponent(current.id)}/activity`).catch(() => null);
         const activity = commentList(activityRes) ?? (activityRes?.statusCode === 200 && Array.isArray(activityRes.json) ? activityRes.json : null);
         proved = Boolean(activity && assignmentProved(current, commentsSinceCheckout(current, activity, freshComments)));
+      }
+      if (!proved && action === 'close_done') {
+        const freshCount = recoverCount(freshComments);
+        const freshSince = strandStartedAt(current, freshComments);
+        if (freshCount >= RETRY_RECOVER_MAX) { hold('recover_cap'); continue; }
+        if (nowMs - freshSince < recoverBackoffMs(freshCount)) { hold('backoff'); continue; }
       }
 
       if (proved) {
