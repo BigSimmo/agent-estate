@@ -67,7 +67,16 @@ async function register(signal) {
 
 async function main() {
   if (!runId || !token) { log("missing PAPERCLIP_RUN_ID or run token; refusing"); return 2; }
-  if (launchBlocked(process.env)) { log("availability_hold"); return 69; }
+  // Only a due recovery trial needs the authenticated run lookup. Pin it to
+  // the local board proxy and never forward this run's identity on redirects.
+  const blocked = await launchBlocked(process.env, async () => {
+    const res = await fetch("http://127.0.0.1:3101/api/heartbeat-runs/" + encodeURIComponent(runId), {
+      redirect: "error", signal: AbortSignal.timeout(15000),
+      headers: { authorization: "Bearer " + token, "X-Paperclip-Run-Id": runId },
+    });
+    return res.ok ? res.json() : null;
+  });
+  if (blocked) { log("availability_hold"); return 69; }
   const stop = new AbortController();
   const path = `/remote-runs/${encodeURIComponent(runId)}`;
   let cancellation;
