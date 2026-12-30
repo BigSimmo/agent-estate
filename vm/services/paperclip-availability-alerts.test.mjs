@@ -89,7 +89,7 @@ test('publish only a changed status comment without overwriting concurrent human
     [{name:'test',blocked,reason:blocked?'no_credit':'available',until}],async ()=>comments,()=>stop);
   assert.equal(await publish(true,true),'held');
   assert.equal(await publish(),'updated');
-  assert.match(comments[0].body,/Out of credits/);
+  assert.match(comments[0].body,/- test - Out of credits - expected reset/);
   assert.equal(card.description,cardHeader+' concurrent note');
   assert.equal(await publish(),'held');
   card.description=cardHeader;
