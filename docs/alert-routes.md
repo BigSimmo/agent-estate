@@ -53,7 +53,7 @@ Only when Josh explicitly asks for a shared setting across the VM, including the
 
 Change only the single line in `vm/services/paperclip-window-owner-approval.conf` through a PR to `review-base`. Absence means normal. The owner-approval filename requires independent review and Josh's own exact-head approval under [guard review](guard-review.md). Record the decision and expiry in Paperclip. Never infer an exception from a request to add this feature.
 
-Fetch the merged branch into a trusted checkout and run `bash vm/services/install-alert-routes.sh window` there immediately before relying on the shared setting. During restricted hours this reads the policy from the current remote commit using Git. Missing objects, unavailable Git access, expired or invalid settings keep the hold. A standalone installer without a checkout keeps the hold too. Recheck after a wait. This command checks timing only. Separate holds and safety checks still apply. It does not start jobs or restart services.
+Fetch the merged branch into a trusted checkout and run `bash vm/services/install-alert-routes.sh window` there immediately before relying on the shared setting. During restricted hours the installer asks GitHub directly for the reviewed branch head and reads the policy at that exact commit. Local Git mirrors can lag behind a revocation. A missing file, redirect, network error, rate limit, expired or invalid setting keeps the hold. Recheck after a wait. This command checks timing only. Separate holds and safety checks still apply. It does not start jobs or restart services.
 
 ## Install
 
