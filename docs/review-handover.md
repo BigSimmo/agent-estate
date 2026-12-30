@@ -4,6 +4,8 @@
 
 Merging this repository installs nothing. Once installed it only reports, until `SWEEPER_REVIEW_HANDOVER=on`.
 
+For example, a small review assigned to OpenClaw Cloud has a 30-minute start window. If it never starts, the sweeper checks for a late verdict and confirms that the previous run has stopped before it hands the task to another reviewer. The replacement must still review the exact commit.
+
 ## Asking for a review
 
 Create one Paperclip task per review. The older router and the 24-hour cadence leave these tasks alone.
