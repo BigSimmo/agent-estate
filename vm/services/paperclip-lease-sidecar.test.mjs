@@ -283,7 +283,7 @@ for (const stop of ['cancel', 'estop', 'shutdown']) {
 }
 
 test('upstream I/O times out even after headers and a partial response', async () => {
-  await withStalledIssue((options, hit) => withSidecar({ ...options, requestTimeoutMs: 35 }, async (call) => {
+  await withStalledIssue((options, hit) => withSidecar({ ...options, requestTimeoutMs: 35, boardReadTimeoutMs: 35 }, async (call) => {
     await register(call, 'codex', 'stall');
     const pending = poll(call, 'pc-key');
     const res = await hit;
@@ -1672,6 +1672,47 @@ test('a slow token check gets the longer upstream timeout; claim reads keep the 
   } finally { agentsMeDelayMs = 0; }
 });
 
+test('token-check timeout on register returns 503 upstream_timeout', async () => {
+  agentsMeDelayMs = 250;
+  try {
+    await withSidecar({ verifyRunToken: null, requestTimeoutMs: 100, upstreamTimeoutMs: 80 }, async (call) => {
+      registeredRuns.set('reg-timeout', 'codex');
+      const r = await call('POST', '/remote-runs', {
+        token: 'codex', body: { runId: 'reg-timeout', env: { PAPERCLIP_TASK_ID: 'issue-reg-timeout' } },
+      });
+      assert.equal(r.status, 503);
+      assert.equal(r.json.error, 'upstream_timeout');
+      assert.equal((await runStatus(call, 'reg-timeout')).status, 404);
+    });
+  } finally { agentsMeDelayMs = 0; }
+});
+
+test('Paperclip 5xx on register token check returns 503 upstream_timeout', async () => {
+  const upstream = createServer((req, res) => {
+    if (req.url === '/api/agents/me') {
+      res.writeHead(503, { 'content-type': 'application/json' });
+      return res.end('{"error":"busy"}');
+    }
+    res.writeHead(404, { 'content-type': 'application/json' });
+    res.end('{}');
+  });
+  await new Promise((resolve) => upstream.listen(0, '127.0.0.1', resolve));
+  try {
+    await runSidecar({
+      paperclipPort: upstream.address().port, verifyRunToken: null, remoteRunsOnly: true,
+    }, async (call) => {
+      const r = await call('POST', '/remote-runs', {
+        token: 'codex', body: { runId: 'reg-5xx', env: { PAPERCLIP_TASK_ID: 'issue-reg-5xx' } },
+      });
+      assert.equal(r.status, 503);
+      assert.equal(r.json.error, 'upstream_timeout');
+    });
+  } finally {
+    upstream.closeAllConnections();
+    await new Promise((resolve) => upstream.close(resolve));
+  }
+});
+
 test('a 5xx is logged with the route masked and secrets redacted', async () => {
   const logged = [];
   const orig = console.error;
@@ -2170,6 +2211,28 @@ test('a slow ownership read keeps the lease, holds up nothing, and settles when 
   });
 });
 
+test('ownership-unconfirmed complete returns 503 without revoking the lease', async () => {
+  await withFinishedRun(async ({ call, lease, beat, setOnRead }) => {
+    setOnRead(() => new Promise(() => {}));
+    const result = await completeLease(call, lease.leaseId);
+    unconfirmed(result);
+    assert.equal(result.json.leaseId, lease.leaseId);
+    assert.equal((await beat()).status, 200, 'the lease is still held');
+    assert.equal((await call('GET', '/remote-runs/oc-slow', { token: 'openclaw-cloud' })).json.status, 'leased');
+    assert.equal((await poll(call, 'cloud-key')).json.lease ?? null, null);
+  }, { ownershipReadMs: 80, ownershipWaitMs: 40 });
+});
+
+test('genuine not-owned complete still returns 409 and revokes the lease', async () => {
+  await withFinishedRun(async ({ call, lease, setOnRead }) => {
+    setOnRead((body) => ({ ...body, executionRunId: 'someone-else', assigneeAgentId: 'someone-else' }));
+    const result = await completeLease(call, lease.leaseId);
+    assert.equal(result.status, 409);
+    assert.equal(result.json.error, 'lease_revoked');
+    assert.equal((await call('GET', '/remote-runs/oc-slow', { token: 'openclaw-cloud' })).json.status, 'failed');
+  });
+});
+
 test('a failed ownership read is not a "no", but a definite other owner is fenced at once', async () => {
   await withFinishedRun(async ({ call, lease, setOnRead }) => {
     setOnRead(() => new Promise(() => {}));
@@ -2458,4 +2521,56 @@ test('a successful completion after lease expiry is kept when the run still hold
     const again = await completeLease(call, lease.leaseId);
     assert.equal(again.status, 200, 'a retried completion after success is idempotent');
   });
+});
+
+test('a retried late completion stays idempotent after the expired lease was revoked', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'paperclip-fixture-'));
+  let now = 1000;
+  const opts = { stateFile: join(dir, 'leases.json'), maxRemoteRuns: 1, ttlMs: 100, nowFn: () => now };
+  try {
+    await withSidecar(opts, async (call) => {
+      assert.equal((await register(call, 'codex', 'revoked-late')).status, 202);
+      const lease = (await poll(call, 'pc-key')).json.lease;
+      now += 100;
+      assert.equal((await register(call, 'codex', 'revoked-late-next')).status, 202);
+      const first = await call('POST', `/worker-leases/${lease.leaseId}/complete`, {
+        token: 'pc-key', body: { exitCode: 0 },
+      });
+      assert.equal(first.status, 200);
+      const again = await call('POST', `/worker-leases/${lease.leaseId}/complete`, {
+        token: 'pc-key', body: { exitCode: 0 },
+      });
+      assert.equal(again.status, 200, 'a retried success after revoke stays idempotent');
+      assert.equal(again.json.idempotent, true);
+      assert.equal((await runStatus(call, 'revoked-late')).json.status, 'done');
+    });
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('a late completion keeps the expired lease until the ledger rewrite succeeds', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'paperclip-fixture-'));
+  let now = 1000;
+  const opts = { stateFile: join(dir, 'leases.json'), maxRemoteRuns: 1, ttlMs: 100, nowFn: () => now };
+  try {
+    await withSidecar(opts, async (call) => {
+      assert.equal((await register(call, 'codex', 'late-ledger')).status, 202);
+      const lease = (await poll(call, 'pc-key')).json.lease;
+      now += 100;
+      assert.equal((await register(call, 'codex', 'late-ledger-next')).status, 202);
+      const blocker = new DatabaseSync(`${opts.stateFile}.runs.sqlite`);
+      try {
+        blocker.exec('BEGIN IMMEDIATE');
+        const failed = await call('POST', `/worker-leases/${lease.leaseId}/complete`, {
+          token: 'pc-key', body: { exitCode: 0 },
+        });
+        assert.equal(failed.status, 503);
+        assert.equal(failed.json.error, 'remote_run_state_unavailable');
+      } finally { blocker.close(); }
+      const done = await call('POST', `/worker-leases/${lease.leaseId}/complete`, {
+        token: 'pc-key', body: { exitCode: 0 },
+      });
+      assert.equal(done.status, 200, 'the same proven success settles after the ledger lock clears');
+      assert.equal((await runStatus(call, 'late-ledger')).json.status, 'done');
+    });
+  } finally { rmSync(dir, { recursive: true, force: true }); }
 });

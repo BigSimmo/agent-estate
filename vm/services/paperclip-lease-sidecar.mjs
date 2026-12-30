@@ -36,13 +36,16 @@ const envMs = (name, fallback) => {
 const DEFAULT_QUEUE_TTL_MS = envMs('PAPERCLIP_QUEUE_TTL_MS', 5 * 60_000);
 const DEFAULT_REQUEST_TIMEOUT_MS = 5_000;
 // Claim-loop board reads. 5 s matched requestTimeoutMs and aborted under VM load (4–37 s reads on 30 Dec), so
-// queued runs sat in board_not_ready until queue_unclaimed. Ownership already uses 45 s for the same board.
+// queued runs sat in board_not_ready until queue_unclaimed. A 15 s live hotfix still cut off the slowest reads.
+// Ownership already uses 45 s for the same board.
 const DEFAULT_CLAIM_BOARD_TIMEOUT_MS = 45_000;
 const CLAIM_BOARD_BACKOFF_MS = [5_000, 15_000, 30_000, 60_000];
 // The registration token check (GET /api/agents/me). 5 s was too short when the VM was busy: token checks took a
-// 1.8 s median and often over 5 s on 20 Dec, and every timeout refused a run with HTTP 500. Claim-loop reads keep
-// the short requestTimeoutMs. Keep this plus the roster refresh (2 x 5 s) under the launcher's 30 s cap.
-const DEFAULT_UPSTREAM_TIMEOUT_MS = 12_000;
+// 1.8 s median and often over 5 s on 20 Dec, and every timeout refused a run with HTTP 500. Raised to 20 s on
+// 30 Dec 2026 after live timeouts still produced 500s. Keep this plus the roster refresh (2 x 5 s) under the
+// launcher's 30 s cap. Board reads use the same 45 s budget as ownership so a slow Paperclip is not treated as "no".
+const DEFAULT_UPSTREAM_TIMEOUT_MS = 20_000;
+const DEFAULT_BOARD_READ_TIMEOUT_MS = 45_000;
 const MAX_REQUEST_BODY_BYTES = 256 * 1024;
 const MAX_REMOTE_RUNS = 1024;
 const MAX_REMOTE_RUN_FENCES = 65_536;
@@ -191,6 +194,13 @@ function requestJson(host, port, method, reqPath, headers, body, signal, socketT
     if (payload !== null) req.write(payload);
     req.end();
   });
+}
+
+// Token-check timeouts, connection failures and Paperclip 5xx/429 are upstream trouble, not a bad token.
+function isUpstreamTransient(err) {
+  return err?.name === 'AbortError' || err?.name === 'TimeoutError' || err?.code === 'upstream_unavailable' ||
+    err?.code === 'ABORT_ERR' || err?.message === 'board request timed out' ||
+    ['ECONNREFUSED', 'ECONNRESET', 'ETIMEDOUT', 'EPIPE', 'UND_ERR_CONNECT_TIMEOUT'].includes(err?.code);
 }
 
 function safeBearerMatch(authHeader, expectedToken) {
@@ -579,9 +589,12 @@ export function createLeaseSidecarServer(userOptions = {}) {
     requestTimeoutMs: userOptions.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS,
     // Tests that pin requestTimeoutMs keep the short claim budget unless they also set claimBoardTimeoutMs.
     claimBoardTimeoutMs: userOptions.claimBoardTimeoutMs ??
-      (userOptions.requestTimeoutMs != null ? userOptions.requestTimeoutMs : DEFAULT_CLAIM_BOARD_TIMEOUT_MS),
+      (userOptions.requestTimeoutMs != null ? userOptions.requestTimeoutMs
+        : userOptions.boardReadTimeoutMs ?? cfg.PAPERCLIP_SIDECAR_BOARD_READ_TIMEOUT_MS ?? DEFAULT_CLAIM_BOARD_TIMEOUT_MS),
     upstreamTimeoutMs: userOptions.upstreamTimeoutMs ?? userOptions.requestTimeoutMs ??
       cfg.PAPERCLIP_SIDECAR_UPSTREAM_TIMEOUT_MS ?? DEFAULT_UPSTREAM_TIMEOUT_MS,
+    boardReadTimeoutMs: userOptions.boardReadTimeoutMs ?? userOptions.requestTimeoutMs ??
+      cfg.PAPERCLIP_SIDECAR_BOARD_READ_TIMEOUT_MS ?? DEFAULT_BOARD_READ_TIMEOUT_MS,
     heartbeatIntervalMs: userOptions.heartbeatIntervalMs ?? DEFAULT_HEARTBEAT_INTERVAL_MS,
     pcAgents: userOptions.pcAgents ? new Set(userOptions.pcAgents) : DEFAULT_PC_AGENTS,
     remotePcAgents: userOptions.remotePcAgents
@@ -634,6 +647,7 @@ export function createLeaseSidecarServer(userOptions = {}) {
     PAPERCLIP_COMPANY_ID: opts.companyId,
     PAPERCLIP_ESTOP_FILE: opts.estopFile,
     PAPERCLIP_SIDECAR_UPSTREAM_TIMEOUT_MS: opts.upstreamTimeoutMs,
+    PAPERCLIP_SIDECAR_BOARD_READ_TIMEOUT_MS: opts.boardReadTimeoutMs,
     PAPERCLIP_SIDECAR_REMOTE_RUNS_ONLY: opts.remoteRunsOnly,
     PAPERCLIP_PC_CLAIMS_CLOUD_AGENTS: opts.pcClaimsCloudAgents,
     PAPERCLIP_PC_GLOBAL_WIP: opts.maxPcGlobalWip,
@@ -991,14 +1005,21 @@ export function createLeaseSidecarServer(userOptions = {}) {
   }
 
   function settleExpiredCompletion(leaseId) {
-    const { lease } = expiredLeases.get(leaseId);
-    expiredLeases.delete(leaseId);
+    const entry = expiredLeases.get(leaseId);
+    if (!entry) throw runStateUnavailable();
+    const { lease } = entry;
     const rec = remoteRuns.get(lease.runId);
     if (rec && rec.status === 'leased' && rec.leaseId === leaseId) {
       if (!archiveRun(rec, 'done', 0, 'worker', rec.summary || '')) throw runStateUnavailable();
-    } else if (!store.rewriteLostRemoteRun(lease.runId, 'done', 0, 'worker')) {
-      throw runStateUnavailable();
+    } else {
+      const saved = getRemoteRun(lease.runId);
+      // A previous attempt may have rewritten the ledger and then failed before the in-memory receipt was stored.
+      if (!(saved?.status === 'done' && saved.exitCode === 0) &&
+          !store.rewriteLostRemoteRun(lease.runId, 'done', 0, 'worker')) {
+        throw runStateUnavailable();
+      }
     }
+    expiredLeases.delete(leaseId);
     unservedTerminal.delete(lease.runId);
     completedLeases.set(leaseId, { lease: { ...lease }, completedAt: opts.nowFn() });
     opts.log(`[sidecar] lease ${leaseId} late completion accepted after expiry (agent=${lease.agentSlug || 'none'} issue=${lease.issueId || 'none'})`);
@@ -1090,8 +1111,8 @@ export function createLeaseSidecarServer(userOptions = {}) {
     };
   }
 
-  // Lock-held claim reads keep the short limit so one slow read cannot stall the claim loop; only the registration
-  // token check (outside the claim lock) passes the longer upstreamTimeoutMs.
+  // Token check (outside the claim lock) uses upstreamTimeoutMs. Board reads use boardReadTimeoutMs.
+  // Other lock-held reads keep the short requestTimeoutMs unless a caller passes a longer limit.
   function httpJson(host, port, method, reqPath, headers = {}, body = null, signal = shutdown.signal,
     timeoutMs = opts.requestTimeoutMs) {
     return requestJson(host, port, method, reqPath, headers, body,
@@ -1418,11 +1439,11 @@ export function createLeaseSidecarServer(userOptions = {}) {
     return candidates;
   }
 
-  async function boardRead(path, signal) {
+  async function boardRead(path, signal, timeoutMs = opts.claimBoardTimeoutMs) {
     lastBoardTimedOut = false;
     try {
       const response = await httpJson(opts.paperclipHost, opts.paperclipPort, 'GET', path, automationHeaders(), null,
-        signal, opts.claimBoardTimeoutMs);
+        signal, timeoutMs);
       return response?.statusCode === 200 ? response.json : null;
     } catch {
       lastBoardTimedOut = true;
@@ -1828,12 +1849,17 @@ export function createLeaseSidecarServer(userOptions = {}) {
                 ? opts.verifyRunToken(token, runId)
                 : httpJson(opts.paperclipHost, opts.paperclipPort, 'GET', '/api/agents/me',
                     { authorization: `Bearer ${token}`, 'x-paperclip-run-id': runId }, null, shutdown.signal,
-                    opts.upstreamTimeoutMs).then((r) =>
-                    r.statusCode === 200 && r.json?.id ? { agentId: r.json.id } : null));
+                    opts.upstreamTimeoutMs).then((r) => {
+                      if (r.statusCode === 200 && r.json?.id) return { agentId: r.json.id };
+                      if (r.statusCode >= 500 || r.statusCode === 429) {
+                        const err = new Error(`upstream_${r.statusCode}`);
+                        err.code = 'upstream_unavailable';
+                        throw err;
+                      }
+                      return null;
+                    }));
             } catch (err) {
-              const timedOut = err?.name === 'TimeoutError' || err?.name === 'AbortError' ||
-                err?.code === 'ETIMEDOUT' || err?.message === 'board request timed out';
-              if (timedOut) return sendJson(res, 503, { error: 'upstream_timeout' });
+              if (isUpstreamTransient(err)) return sendJson(res, 503, { error: 'upstream_timeout' });
               throw err;
             }
             if (!ident?.agentId) return sendJson(res, 401, { error: 'run_token_invalid' });
@@ -2200,7 +2226,11 @@ export function createLeaseSidecarServer(userOptions = {}) {
               const late = acceptLateCompletion(leaseId, worker, body, lateOwned);
               if (late === 'unknown') return unconfirmed();
               if (late) return sendJson(res, 200, late);
-              const saved = getRemoteRun(cancelledLeases.get(leaseId)?.lease?.runId || expiredLeases.get(leaseId)?.lease?.runId);
+              const done = completedLeases.get(leaseId);
+              if (done && body?.exitCode === 0 && workerMayUseLease(worker, done.lease)) {
+                return sendJson(res, 200, { ok: true, action: 'complete', lease: done.lease, idempotent: true });
+              }
+              const saved = getRemoteRun(cancelledLeases.get(leaseId)?.lease?.runId || expiredLeases.get(leaseId)?.lease?.runId || done?.lease?.runId);
               if (saved?.status === 'done' && saved.exitCode === 0) {
                 return sendJson(res, 200, { ok: true, action: 'complete', lease: { leaseId, runId: saved.runId }, idempotent: true });
               }
