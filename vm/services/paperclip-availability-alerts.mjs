@@ -69,8 +69,8 @@ export async function publishAllowanceStatus(call, id, rows, getComments, stoppe
   const lines = rows.map(row => {
     const reason = row.blocked ? OUTAGE_TITLES.get(row.reason) ?? 'Unavailable' :
       row.reason === 'low' ? 'Low allowance' : row.reason === 'available' ? 'Available' : 'No verified reading';
-    const reset = row.blocked && Number.isFinite(row.until) ? ' Â· expected reset ' + perthTime.format(row.until) + ' AWST' : '';
-    return '- ' + row.name + ' Â· ' + reason + reset;
+    const reset = row.blocked && Number.isFinite(row.until) ? ' - expected reset ' + perthTime.format(row.until) + ' AWST' : '';
+    return '- ' + row.name + ' - ' + reason + reset;
   }).sort();
   // Append only. Even a note added between the read and the write is preserved.
   const heading = '## Agent allowance update\n\n';
