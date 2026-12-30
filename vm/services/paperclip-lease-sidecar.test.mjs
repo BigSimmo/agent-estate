@@ -198,6 +198,111 @@ const register = (call, slug, runId) => {
 };
 const poll = (call, token) => call('GET', '/worker-leases/poll?wait=0&workerId=test', { token });
 const runStatus = (call, id) => call('GET', `/remote-runs/${id}`, { token: 'codex' });
+
+function availabilityFixture(t) {
+  const dir = mkdtempSync(join(tmpdir(), 'paperclip-availability-'));
+  const file = join(dir, 'availability.json');
+  const env = {
+    PAPERCLIP_AVAILABILITY: 'on',
+    PAPERCLIP_AVAILABILITY_FILE: file,
+  };
+  const previous = Object.fromEntries(Object.keys(env).map(key => [key, process.env[key]]));
+  Object.assign(process.env, env);
+  t.after(() => {
+    for (const [key, value] of Object.entries(previous)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+    rmSync(dir, { recursive: true, force: true });
+  });
+  return (blocked, nextCheck) => writeFileSync(file, JSON.stringify({
+    checkedAt: Date.now(),
+    agents: SEATS.map(name => ({
+      id: name, name, key: `agent:${name}`, availability: name === 'codex' && blocked
+        ? { blocked: true, reason: 'plan_limit', nextCheck }
+        : { blocked: false },
+    })),
+  }));
+}
+
+test('availability skips queued agents and preserves existing leases until the hold clears', async (t) => {
+  const setBlocked = availabilityFixture(t);
+  setBlocked(false);
+  await withSidecar({}, async (call) => {
+    await register(call, 'codex', 'active');
+    const { leaseId } = (await poll(call, 'pc-key')).json.lease;
+    setBlocked(true);
+    await register(call, 'codex', 'held');
+    assert.equal((await poll(call, 'pc-key')).json.lease, null);
+    assert.equal((await runStatus(call, 'held')).json.status, 'queued');
+    assert.equal((await leaseAction(call, leaseId, 'heartbeat')).status, 200);
+    assert.equal((await leaseAction(call, leaseId, 'complete', { exitCode: 0 })).status, 200);
+
+    await register(call, 'claude-cli', 'available');
+    assert.equal((await poll(call, 'pc-key')).json.lease.runId, 'available');
+    setBlocked(false);
+    assert.equal((await poll(call, 'pc-key')).json.lease.runId, 'held');
+  });
+});
+
+test('availability changes during a remote board read prevent a new lease', async (t) => {
+  const setBlocked = availabilityFixture(t);
+  setBlocked(false);
+  registeredRuns.clear();
+  await withFakePaperclip(paperclipPort => runSidecar({ paperclipPort }, async (call) => {
+    await register(call, 'codex', 'hold-during-read');
+    assert.equal((await poll(call, 'pc-key')).json.lease, null);
+    assert.equal((await runStatus(call, 'hold-during-read')).json.status, 'queued');
+  }), issue => {
+    setBlocked(true);
+    return issue;
+  });
+});
+
+test('an agent due for an availability trial gets only one new lease', async (t) => {
+  const setBlocked = availabilityFixture(t);
+  const now = Date.now();
+  setBlocked(true, now);
+  await withSidecar({ nowFn: () => now, maxPcGlobalWip: 2 }, async (call) => {
+    await register(call, 'codex', 'first-trial');
+    await register(call, 'codex', 'second-trial');
+    assert.equal((await poll(call, 'pc-key')).json.lease.runId, 'first-trial');
+    assert.equal((await poll(call, 'pc-key')).json.lease, null);
+    assert.equal((await runStatus(call, 'second-trial')).json.status, 'queued');
+  });
+});
+
+test('availability at queue expiry keeps the worker queue budget from charging a held attempt', async (t) => {
+  const setBlocked = availabilityFixture(t);
+  let now = Date.now();
+  const queueTtlMs = 30_000;
+  await withSidecar({ nowFn: () => now, queueTtlMs, maxQueueWaitMs: 2 * queueTtlMs }, async (call) => {
+    const registerForTask = (runId) => call('POST', '/remote-runs', {
+      token: 'codex', body: { runId, env: { PAPERCLIP_TASK_ID: 'same-task' } },
+    });
+    setBlocked(false);
+    assert.equal((await registerForTask('worker-wait-1')).status, 202);
+    now += queueTtlMs;
+    assert.equal((await runStatus(call, 'worker-wait-1')).json.reason, 'queue_unclaimed');
+
+    assert.equal((await registerForTask('availability-expiry')).status, 202);
+    setBlocked(true);
+    now += queueTtlMs - 1;
+    assert.equal((await runStatus(call, 'availability-expiry')).json.status, 'queued');
+    now++;
+    const held = (await runStatus(call, 'availability-expiry')).json;
+    assert.equal(held.status, 'failed');
+    assert.equal(held.reason, 'availability_hold');
+    assert.equal(held.exitCode, 69);
+    assert.deepEqual((await runStatus(call, 'availability-expiry')).json, held);
+
+    assert.equal((await registerForTask('worker-wait-2')).status, 202);
+    setBlocked(false);
+    now += queueTtlMs;
+    assert.equal((await runStatus(call, 'worker-wait-2')).json.reason, 'queue_wait_exceeded');
+  });
+});
+
 // Simulates a run leased by a sidecar that wrote no adoptable record (the version before adopt-on-boot), so the
 // restart genuinely loses the live record and the fence-and-settle path still applies.
 const forgetAdoptable = (stateFile) => {
@@ -1472,10 +1577,15 @@ for (const [name, stage, reply] of [
   });
 }
 
-test('legacy wakeup dispatches only after confirmed checkout and consume', async () => {
+test('legacy wakeup waits for availability and dispatches after confirmed checkout and consume', async (t) => {
+  const setBlocked = availabilityFixture(t);
+  setBlocked(true);
   await withLegacyUpstream({ wakeup: true, reply: (write) => {
     if (write.path === consumePath) return [200, { consumed: true }];
   } }, (opts, writes) => withSidecar(opts, async (call) => {
+    assert.equal((await poll(call, 'pc-key')).json.lease, null);
+    assert.deepEqual(writes, []);
+    setBlocked(false);
     const result = await poll(call, 'pc-key');
     assert.equal(result.status, 200);
     assert.equal(result.json.lease.wakeupId, legacyWakeup.id);

@@ -143,6 +143,7 @@ async function main() {
       }
       if (st === "done" || st === "failed" || st === "cancelled") {
         if (st === "failed" && code === 75 && ["queue_unclaimed", "queue_wait_exceeded"].includes(s.json.reason)) log("queue_unclaimed");
+        if (st === "failed" && code === 69 && s.json.reason === "availability_hold") log("availability_hold");
         // Process output becomes a durable log. Only the quota adapter's typed line belongs here.
         if (st === "failed" && code === 75 && !s.json.reason && typeof s.json.summary === "string") {
           const line = s.json.summary.trimEnd().split("\n").at(-1);

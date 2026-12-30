@@ -20,6 +20,7 @@ import {
   writeEstop,
 } from './paperclip-ops-common.mjs';
 import { loadPaperclipConfig } from './paperclip-config-schema.mjs';
+import { availabilityBlocked } from './paperclip-availability.mjs';
 
 const DEFAULT_HOST = '127.0.0.1';
 const DEFAULT_PORT = 3102;
@@ -71,9 +72,15 @@ const QUEUE_WAIT_EXCEEDED = {
   status: 'failed', exitCode: 75, reason: 'queue_wait_exceeded',
   summary: 'queue_wait_exceeded: no worker within the queue limit; not retrying (an alert task is raised once it is confirmed)',
 };
+const AVAILABILITY_HOLD = {
+  status: 'failed', exitCode: 69, reason: 'availability_hold',
+  summary: 'availability_hold: agent allowance unavailable before claim',
+};
+const REPORTED_RUN_REASONS = new Set([QUEUE_UNCLAIMED.reason, QUEUE_WAIT_EXCEEDED.reason, AVAILABILITY_HOLD.reason]);
 const FIXED_RUN_SUMMARIES = {
   queue_unclaimed: QUEUE_UNCLAIMED.summary,
   queue_wait_exceeded: QUEUE_WAIT_EXCEEDED.summary,
+  availability_hold: AVAILABILITY_HOLD.summary,
   cancelled: 'remote run cancelled',
   lease_lost: 'lease lost (worker stopped heartbeating or ESTOP)',
 };
@@ -792,12 +799,13 @@ export function createLeaseSidecarServer(userOptions = {}) {
   }
 
   function stopRun(rec, status, exitCode, outcomeKind, summary = FIXED_RUN_SUMMARIES[outcomeKind]) {
-    settleQueued(rec);
+    if (outcomeKind === AVAILABILITY_HOLD.reason) rec.queuedAt = null;
+    else settleQueued(rec);
     clearTimeout(rec.queueTimer);
     rec.queueFence.abort();
     delete rec.env;
     Object.assign(rec, { status, exitCode, summary, outcomeKind });
-    if (outcomeKind === QUEUE_UNCLAIMED.reason || outcomeKind === QUEUE_WAIT_EXCEEDED.reason) rec.reason = outcomeKind;
+    if (REPORTED_RUN_REASONS.has(outcomeKind)) rec.reason = outcomeKind;
   }
 
   const queueKey = (rec) => rec.issueId || `run:${rec.runId}`;
@@ -912,13 +920,17 @@ export function createLeaseSidecarServer(userOptions = {}) {
   function expireQueued(rec, now = opts.nowFn()) {
     if (shutdown.signal.aborted || remoteRuns.get(rec.runId) !== rec) return;
     if (rec.status === 'queued' && rec.queueDeadline <= now) {
-      const w = queueWaits.get(queueKey(rec));
-      const waited = w ? w.queuedMs + Math.max(0, Math.min(now, rec.queueDeadline) - (rec.queuedAt ?? now)) : 0;
-      if (w && waited >= opts.maxQueueWaitMs) {
-        stopRun(rec, QUEUE_WAIT_EXCEEDED.status, QUEUE_WAIT_EXCEEDED.exitCode, QUEUE_WAIT_EXCEEDED.reason);
-        raiseQueueAlert(rec, waited, now);
+      if (availabilityBlocked({ id: rec.agentId, name: rec.agentSlug }, opts.nowFn())) {
+        stopRun(rec, AVAILABILITY_HOLD.status, AVAILABILITY_HOLD.exitCode, AVAILABILITY_HOLD.reason);
       } else {
-        stopRun(rec, QUEUE_UNCLAIMED.status, QUEUE_UNCLAIMED.exitCode, QUEUE_UNCLAIMED.reason);
+        const w = queueWaits.get(queueKey(rec));
+        const waited = w ? w.queuedMs + Math.max(0, Math.min(now, rec.queueDeadline) - (rec.queuedAt ?? now)) : 0;
+        if (w && waited >= opts.maxQueueWaitMs) {
+          stopRun(rec, QUEUE_WAIT_EXCEEDED.status, QUEUE_WAIT_EXCEEDED.exitCode, QUEUE_WAIT_EXCEEDED.reason);
+          raiseQueueAlert(rec, waited, now);
+        } else {
+          stopRun(rec, QUEUE_UNCLAIMED.status, QUEUE_UNCLAIMED.exitCode, QUEUE_UNCLAIMED.reason);
+        }
       }
     }
     if (rec.outcomeKind) archiveRun(rec);
@@ -1046,7 +1058,7 @@ export function createLeaseSidecarServer(userOptions = {}) {
     // An admin disposition without a recoverable token is a fence, not a replayable result.
     if (saved?.status && saved.tokenHash) return {
       runId, ...saved, summary: terminalSummaries.get(key) ?? FIXED_RUN_SUMMARIES[saved.outcomeKind] ?? '',
-      reason: [QUEUE_UNCLAIMED.reason, QUEUE_WAIT_EXCEEDED.reason].includes(saved.outcomeKind) ? saved.outcomeKind : undefined,
+      reason: REPORTED_RUN_REASONS.has(saved.outcomeKind) ? saved.outcomeKind : undefined,
     };
   }
 
@@ -1518,6 +1530,7 @@ export function createLeaseSidecarServer(userOptions = {}) {
         // run, and refusing it here kept the agent stuck (each unclaimed run failed again). Paused, terminated
         // and pending-approval agents stay skipped.
         if (!agent || !['running','idle','active','error'].includes(agent.status)) { noteSkip('agent_not_ready'); continue; }
+        if (availabilityBlocked(agent, opts.nowFn())) { noteSkip('agent_unavailable'); continue; }
         checkPoll();
         if (rec.status !== 'queued') continue;
         const candidate = { ...rec, env: { ...rec.env } };
@@ -1553,6 +1566,7 @@ export function createLeaseSidecarServer(userOptions = {}) {
         const fullWip = canClaimUnderWip({projectId, resources, folderUnknown, workspaceKnown:true, targetAgentSlug:rec.agentSlug},
           agentFilterSlug, claimedAt, profile);
         if (!fullWip.ok) { noteSkip(fullWip.reason); continue; }
+        if (availabilityBlocked(agent, claimedAt, { claim: true })) { noteSkip('agent_unavailable'); continue; }
         const timeoutMs = Math.min(rec.timeoutMs || opts.maxExecutionMs, opts.maxExecutionMs);
         const leaseExpiresAt = claimedAt + Math.min(opts.ttlMs, timeoutMs);
         const lease = {
@@ -1605,6 +1619,7 @@ export function createLeaseSidecarServer(userOptions = {}) {
         checkPoll();
         if (Object.hasOwn(store.state.legacyClaimHolds, cand.issueId)) continue;
         if (issue?.status !== 'todo' || trackingOnly(issue)) continue;
+        if (availabilityBlocked({ id: cand.targetAgentId, name: cand.targetAgentSlug }, opts.nowFn(), { claim: true })) continue;
         const leaseId = randomUUID();
         attemptedIssues.add(cand.issueId);
         const hold = (stage, response) => {
@@ -1849,16 +1864,15 @@ export function createLeaseSidecarServer(userOptions = {}) {
               queueFence: new AbortController(),
             };
             remoteRuns.set(runId, rec);
+            // If the worker wait budget is already spent, settle immediately using the same rules as timer expiry.
+            if (rec.queueDeadline <= queuedAt) {
+              expireQueued(rec, queuedAt);
+              requireDurableOutcome(rec);
+              return sendJson(res, 200, { ok: true, status: rec.status });
+            }
             // After the one alert, retries fail fast for the hold window instead of queueing again.
             if (wait.alertedAt != null && queuedAt - wait.alertedAt < opts.queueAlertHoldMs) {
               stopRun(rec, QUEUE_WAIT_EXCEEDED.status, QUEUE_WAIT_EXCEEDED.exitCode, QUEUE_WAIT_EXCEEDED.reason);
-              if (!archiveRun(rec)) throw runStateUnavailable();
-              return sendJson(res, 200, { ok: true, status: rec.status });
-            }
-            // The queue allowance is spent (e.g. the alert was not confirmed last time): fail now, retry the alert.
-            if (wait.queuedMs >= opts.maxQueueWaitMs) {
-              stopRun(rec, QUEUE_WAIT_EXCEEDED.status, QUEUE_WAIT_EXCEEDED.exitCode, QUEUE_WAIT_EXCEEDED.reason);
-              raiseQueueAlert(rec, wait.queuedMs, queuedAt);
               if (!archiveRun(rec)) throw runStateUnavailable();
               return sendJson(res, 200, { ok: true, status: rec.status });
             }
