@@ -413,9 +413,11 @@ test('a stalled poll scan does not block an unrelated heartbeat or completion', 
     const { leaseId } = (await poll(call, 'cloud-key')).json.lease;
     for (const id of ['slow-1', 'slow-2', 'slow-3']) await register(call, 'hermes-cloud', id);
     const scanning = poll(call, 'cloud-key');
+    // The scan stays stalled until `finally`, so any finite deadline proves the mutation did not wait for it.
+    // 750 ms was too tight for slow Windows CI runners; 5 s keeps the proof and stops the false failure.
     const mutate = (action, body) => Promise.race([
       call('POST', `/worker-leases/${leaseId}/${action}`, { token: 'cloud-key', body }),
-      delay(750, null, { ref: false }),
+      delay(5000, null, { ref: false }),
     ]);
     try {
       await entered.promise;
