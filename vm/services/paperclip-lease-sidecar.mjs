@@ -968,6 +968,7 @@ export function createLeaseSidecarServer(userOptions = {}) {
     }
     const { lease } = entry;
     if (!workerMayUseLease(worker, lease)) return null;
+    if (expired && Number.isFinite(lease.deadlineAt) && lease.deadlineAt <= opts.nowFn()) return null;
     if (body?.exitCode !== 0 || shutdown.signal.aborted || readEstop(opts.estopFile).active) return null;
     if (owned === null) return 'unknown';
     // Cancel races need the run's own close. An expired lease may still hold the task, or have closed it.
@@ -2233,9 +2234,10 @@ export function createLeaseSidecarServer(userOptions = {}) {
             const validCode = Number.isInteger(code) && code >= -0x80000000 && code <= 0xffffffff;
             if (action === 'complete' && !validCode) return sendJson(res, 400, { error: 'invalid_exit_code' });
             if (shutdown.signal.aborted || readEstop(opts.estopFile).active) return rejectStale();
+            if (Number.isFinite(lease.deadlineAt) && lease.deadlineAt <= opts.nowFn()) return rejectStale();
             if (action === 'complete') {
               // Expiry during a slow ownership proof used to discard finished work (30 Dec lease_lost).
-              // A proven success still settles; an unanswered proof stays retryable.
+              // A proven success still settles; an unanswered proof stays retryable. The hard deadline still fences.
               if (owned === null) return unconfirmed();
               if (!owned) return rejectStale();
               if (lease.expiresAt <= opts.nowFn() && code !== 0) return rejectStale();

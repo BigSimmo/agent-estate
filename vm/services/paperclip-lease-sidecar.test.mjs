@@ -2195,8 +2195,13 @@ test('ESTOP and lease expiry during a slow ownership read still fence the comple
       assert.equal((await completeLease(call, lease.leaseId)).status, 409);
     }, { estopFile });
     await withFinishedRun(async ({ call, lease, setOnRead }) => {
+      setOnRead((body) => { now += 20 * 60_000; return body; });
+      assert.equal((await completeLease(call, lease.leaseId)).status, 200, 'TTL expiry during a slow proof still keeps a proven success');
+    }, { nowFn: () => now });
+    now = Date.now();
+    await withFinishedRun(async ({ call, lease, setOnRead }) => {
       setOnRead((body) => { now += 60 * 60_000; return body; });
-      assert.equal((await completeLease(call, lease.leaseId)).status, 200);
+      assert.equal((await completeLease(call, lease.leaseId)).status, 409, 'the hard deadline still fences');
     }, { nowFn: () => now });
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });

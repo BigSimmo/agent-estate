@@ -1411,6 +1411,10 @@ export class PaperclipPcWorker {
 
     let frozenDuringComplete = null;
     const retryUntil = Date.now() + this.completionRetryForMs;
+    const frozenBeforeComplete = checkFreezeMarker({ freezeDir: this.freezeDir });
+    if (frozenBeforeComplete.frozen) {
+      return { ...preserve("frozen", frozenBeforeComplete.reason), ...await this.frozenResult(frozenBeforeComplete) };
+    }
     // Keep the lease alive while Paperclip proves ownership; stopping heartbeats here is what
     // let a slow complete race expiresAt and discard finished work.
     if (!bodyTooLarge) {
