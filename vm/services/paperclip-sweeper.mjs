@@ -2171,12 +2171,13 @@ export async function runReviewRouterPass({ report, issues, call, dryRun, writer
       // Needs a (new) reviewer: no reviewer yet, author-as-reviewer, busy, out of usage, or no answer in 30 minutes.
       const askedNow = () => new Set(entry.asked.map((a) => a.agentId));
       const handoffs = entry.asked.length;
-      const fallbackReviewer = () => [...agentsById.values()]
+      const fallbackReviewers = () => [...agentsById.values()]
         .filter((a) => a?.id && !authors.has(a.id) && a.id !== current?.id &&
           !REVIEW_UNUSABLE_STATUSES.has(String(a.status || '').trim().toLowerCase()) &&
           !reviewerOutOfUsage(a, latestRunByAgent.get(a.id), nowMs) &&
+          ![...(activeRunIssuesByAgent.get(a.id) || [])].some((id) => id !== issue.id) &&
           !['switchboard', 'summarizer'].includes(String(a.name || '').trim().toLowerCase()))
-        .sort((a, b) => String(a.name || '').localeCompare(String(b.name || ''), 'en'))[0] ?? null;
+        .sort((a, b) => String(a.name || '').localeCompare(String(b.name || ''), 'en'));
       let candidates = rota.filter((a) => !authors.has(a.id) && !askedNow().has(a.id) && a.id !== current?.id);
       let usedFallback = false;
       if (entry.fallbackLocked) {
@@ -2189,9 +2190,9 @@ export async function runReviewRouterPass({ report, issues, call, dryRun, writer
         continue;
       }
       if ((!candidates.length || handoffs >= REVIEW_MAX_HANDOFFS) && !entry.fallbackLocked) {
-        const fallback = fallbackReviewer();
-        if (fallback) {
-          candidates = [fallback];
+        const fallbacks = fallbackReviewers();
+        if (fallbacks.length) {
+          candidates = fallbacks;
           usedFallback = true;
           rr.skipped.push({ issueId: issue.id, reason: handoffs >= REVIEW_MAX_HANDOFFS ? 'handoff_cap_fallback' : 'rota_fallback' });
         }
@@ -2233,8 +2234,7 @@ export async function runReviewRouterPass({ report, issues, call, dryRun, writer
       if (placed) continue;
       // Remaining rota agents were busy or out of usage: take a deterministic fallback instead of waiting to ping-pong.
       if (!usedFallback && !entry.fallbackLocked) {
-        const fallback = fallbackReviewer();
-        if (fallback) {
+        for (const fallback of fallbackReviewers()) {
           try {
             const result = await askReviewer({ reviewer: fallback, prLink: reviewPrLink(issue), issue, ...shared, comments: null,
               previousReviewer: current, reason: `review_${outcome}`, attempt: entry.asked.length + 1, maxAttempts: rota.length });
@@ -2244,13 +2244,17 @@ export async function runReviewRouterPass({ report, issues, call, dryRun, writer
               (current ? rr.reassigned : rr.asked).push({ issueId: issue.id, identifier, from: current?.name ?? null, to: fallback.name, reason: outcome, dryRun: dry || undefined });
               if (!dry) entry.fallbackLocked = true;
               rr.skipped.push({ issueId: issue.id, reason: 'rota_fallback' });
-              continue;
+              placed = true;
+              break;
             }
+            lastWhy = result;
           } catch (error) {
             noteAskFailure(error);
-            continue;
+            placed = true;
+            break;
           }
         }
+        if (placed) continue;
       }
       // Every remaining candidate was busy or out of usage: once the round is old enough, start a new one so
       // reviewers asked earlier are tried again on the next sweep. Never after a fallback lock.

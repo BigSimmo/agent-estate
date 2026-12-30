@@ -90,6 +90,10 @@ function assignmentProved(issue, comments) {
     Boolean(assignmentCompletionEvidence(c.body, issue)));
 }
 
+function revisionChanged(issue, current) {
+  return Boolean(issue?.updatedAt && current?.updatedAt && current.updatedAt !== issue.updatedAt);
+}
+
 function ownerHoldReason(issue) {
   if (ownerMarks(issue).length > 0) return 'owner_closes_only';
   if (String(issue?.kvLabels?.needs ?? '').toLowerCase() === 'josh') return 'owner_closes_only';
@@ -170,10 +174,15 @@ export async function runRetryRecoverPass({ report, issues, call, dryRun, writer
       const freshRes = await call('GET', route).catch(() => null);
       const current = freshRes?.json?.issue ?? freshRes?.json;
       if (freshRes?.statusCode !== 200 || current?.id !== issue.id) { out.failures.push({ issueId: issue.id, reason: 'issue_state_unavailable' }); continue; }
-      if (current.status !== 'blocked' || (current.assigneeAgentId ?? null) !== (issue.assigneeAgentId ?? null) || locked(current)) {
+      if (current.status !== 'blocked' || (current.assigneeAgentId ?? null) !== (issue.assigneeAgentId ?? null) || locked(current) ||
+          revisionChanged(issue, current)) {
         hold('issue_changed'); continue;
       }
       if (ownerHoldReason(current)) { hold('owner_closes_only'); continue; }
+      commentCache.delete(issue.id);
+      const freshComments = commentList(await readComments(call, current, commentCache));
+      if (!freshComments || !isRetryStrand(current, freshComments)) { hold('issue_changed'); continue; }
+      if (proved) proved = assignmentProved(current, freshComments);
 
       if (proved) {
         const closed = await call('PATCH', route, { status: 'done',
@@ -244,10 +253,16 @@ export async function runMissingProofPass({ report, issues, call, dryRun, writer
       const freshRes = await call('GET', route).catch(() => null);
       const current = freshRes?.json?.issue ?? freshRes?.json;
       if (freshRes?.statusCode !== 200 || current?.id !== issue.id) { out.failures.push({ issueId: issue.id, reason: 'issue_state_unavailable' }); continue; }
-      if (current.status !== 'blocked' || (current.assigneeAgentId ?? null) !== (issue.assigneeAgentId ?? null) || locked(current)) {
+      if (current.status !== 'blocked' || (current.assigneeAgentId ?? null) !== (issue.assigneeAgentId ?? null) || locked(current) ||
+          revisionChanged(issue, current)) {
         hold('issue_changed'); continue;
       }
       if (ownerHoldReason(current) || !missingProofBlock(current)) { hold(ownerHoldReason(current) || 'issue_changed'); continue; }
+      if (proved) {
+        commentCache.delete(issue.id);
+        const freshComments = commentList(await readComments(call, current, commentCache));
+        proved = Boolean(freshComments && assignmentProved(current, freshComments));
+      }
 
       if (proved) {
         const closed = await call('PATCH', route, { status: 'done',

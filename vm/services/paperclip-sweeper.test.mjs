@@ -4207,6 +4207,16 @@ test('review router: rota exhausted falls back to a deterministic non-author age
   assert.equal(m.patches().length, patches, 'locked fallback is not handed on again');
 });
 
+test('review router: a busy first fallback is skipped for the next idle agent', async (t) => {
+  const busy = { id: 'run-busy', agentId: 'id-antigravity', status: 'running', issueId: 'other-issue' };
+  const m = await routerSweep(t, { routerOptions: { reviewRota: 'hermes-cloud,claude-cli' }, runs: [busy] });
+  await m.sweep();
+  await m.sweep(31 * RR_MIN);
+  const exhausted = await m.sweep(62 * RR_MIN);
+  assert.equal(m.reviewerName(), 'claude-duet', 'busy antigravity is skipped; next idle fallback A–Z is claude-duet');
+  assert.equal(exhausted.reviewRouter.reassigned.length, 1);
+});
+
 test('review router report mode: the whole sweep never moves a "needs a reviewer" block (freshness stays read-only)', async (t) => {
   const blocked = rrIssue({ status: 'blocked', updatedAt: '2026-12-12T01:00:00Z', executionPolicy: null,
     unblockDescriptor: { owner: { agentId: 'id-codex' }, action: 'Needs a reviewer: assign one or give a review path before resuming.' } });

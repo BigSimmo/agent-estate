@@ -24,7 +24,7 @@ function blocked(over = {}) {
     assigneeUserId: null, createdAt: ago(10), updatedAt: ago(3), kvLabels: {}, ...over };
 }
 
-function harness({ issue = blocked(), comments = [exhausted()], activity = [], estop = false, options = {} } = {}) {
+function harness({ issue = blocked(), comments = [exhausted()], activity = [], estop = false, options = {}, fresh = null } = {}) {
   const writes = [];
   let current = { ...issue };
   const call = async (method, route, body) => {
@@ -32,7 +32,7 @@ function harness({ issue = blocked(), comments = [exhausted()], activity = [], e
     if (route.endsWith('/comments')) return { statusCode: 200, json: comments };
     if (route.endsWith('/activity')) return { statusCode: 200, json: activity };
     if (method === 'PATCH') { current = { ...current, ...body }; return { statusCode: 200, json: current }; }
-    return { statusCode: 200, json: current };
+    return { statusCode: 200, json: fresh ? { ...current, ...fresh } : current };
   };
   const dir = mkdtempSync(join(tmpdir(), 'friction-'));
   if (estop) writeFileSync(join(dir, 'estop'), JSON.stringify({ reason: 'test' }));
@@ -74,6 +74,14 @@ test('retry recover: after backoff a stranded blocked task is requeued once, unr
   assert.deepEqual(other.report.retryRecover.candidates, []);
   assert.deepEqual(other.writes, []);
   other.cleanup();
+
+  const raced = harness({
+    fresh: { updatedAt: ago(0.1), unblockDescriptor: { action: 'Waiting on external dependency' } },
+  });
+  await raced.recover();
+  assert.deepEqual(raced.writes, []);
+  assert.equal(raced.report.retryRecover.held[0].reason, 'issue_changed');
+  raced.cleanup();
 });
 
 test('retry recover: assignment-scoped proof closes; preflight proof does not; clinical stays held', async () => {
