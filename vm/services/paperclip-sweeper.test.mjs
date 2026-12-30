@@ -3262,21 +3262,33 @@ test('retry cap: below 3 notices does nothing', async (t) => {
   assert.deepEqual(m.capWrites(), []);
 });
 
-test('retry cap: 3 notices in 24 h blocks once with one comment that never asks for Retry', async (t) => {
+test('retry cap: 3 notices in 24 h requeues once with one comment that never asks for Retry; the flag off blocks', async (t) => {
   const m = await retryCapSweep(t);
   const report = await sweepOnce(m.options);
-  assert.deepEqual(report.retryCapped, ['JOSA-R1']);
-  assert.deepEqual(report.retryCap.capped, [{ issueId: 'R1', count: 3, priorStatus: 'in_progress' }]);
+  // With agent task ops allowed (the default) the task is put back to todo, never parked as blocked.
+  assert.deepEqual(report.retryCapped, []);
+  assert.deepEqual(report.retryCap.capped, []);
+  assert.deepEqual(report.retryCap.requeued, [{ issueId: 'R1', count: 3, priorStatus: 'in_progress' }]);
   assert.match(m.capWrites()[0][2].comment, /prior_status=in_progress/);
   const writes = m.capWrites();
   assert.equal(writes.length, 1);
   assert.equal(writes[0][0], 'PATCH');
-  assert.equal(writes[0][2].status, 'blocked');
-  assert.equal(writes[0][2].unblockDescriptor?.owner, 'board'); // naming the agent would wake it again
+  assert.equal(writes[0][2].status, 'todo');
+  assert.equal(writes[0][2].unblockDescriptor, null);
   assert.match(writes[0][2].comment, /\[retry-cap I87\]/);
   assert.match(writes[0][2].comment, /3 /);
   assert.match(writes[0][2].comment, /unchanged\\?_source/);
+  assert.match(writes[0][2].comment, /back to todo/);
   assert.doesNotMatch(writes[0][2].comment, /press retry|click retry/i);
+
+  // PAPERCLIP_GUARD_ALLOW_AGENT_TASK_OPS=0 restores the legacy park.
+  const strict = await retryCapSweep(t);
+  const strictReport = await sweepOnce({ ...strict.options, allowAgentTaskOps: false });
+  assert.deepEqual(strictReport.retryCapped, ['JOSA-R1']);
+  assert.deepEqual(strictReport.retryCap.capped, [{ issueId: 'R1', count: 3, priorStatus: 'in_progress' }]);
+  const strictWrites = strict.capWrites();
+  assert.equal(strictWrites[0][2].status, 'blocked');
+  assert.equal(strictWrites[0][2].unblockDescriptor?.owner, 'board'); // naming the agent would wake it again
 });
 
 test('retry cap: an already capped issue is left alone', async (t) => {
@@ -3331,7 +3343,9 @@ test('retry cap: blocked and backlog issues are skipped; todo, in_progress and i
     notify: async () => ({ sent: true }),
   });
   assert.equal(report.retryCap.scanned, 3);
-  assert.deepEqual(report.retryCapped.sort(), ['JOSA-INP', 'JOSA-REV', 'JOSA-TDO']);
+  // With agent task ops allowed (the default) these are requeued to todo, never parked as blocked.
+  assert.deepEqual(report.retryCapped, []);
+  assert.deepEqual(report.retryCap.requeued.map((r) => r.issueId).sort(), ['INP', 'REV', 'TDO']);
   assert.deepEqual(report.retryCap.candidates.map((c) => c.issueId).sort(), ['INP', 'REV', 'TDO']);
   const patches = mock.writes().filter(([m, , b]) => m === 'PATCH' && String(b?.comment || '').includes('[retry-cap I87]'));
   assert.deepEqual(patches.map(([, u]) => u).sort(), ['/api/issues/INP', '/api/issues/REV', '/api/issues/TDO']);
@@ -3449,14 +3463,19 @@ test('retry cap: apply mode blocks at most PAPERCLIP_RETRY_CAP_MAX_PER_RUN issue
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const base = { ...mock.options, retryCap: 'apply', writerKey: 'synthetic', estopFile: join(dir, 'estop'), notify: async () => ({ sent: true }) };
   const report = await sweepOnce({ ...base, retryCapMaxPerRun: 2 });
-  assert.equal(report.retryCapped.length, 2);
+  // With agent task ops allowed (the default) the per-run cap bounds requeues, and nothing is parked as blocked.
+  assert.deepEqual(report.retryCapped, []);
+  assert.equal(report.retryCap.requeued.length, 2);
   assert.equal(report.retryCap.count, 5);
   assert.equal(report.retryCap.held.filter((h) => h.reason === 'per_run_cap').length, 3);
   const patches = mock.writes().filter(([m]) => m === 'PATCH');
   assert.equal(patches.length, 2);
-  for (const [, , body] of patches) assert.match(body.comment, /\[retry-cap I87\] prior_status=(in_progress|todo) /);
+  for (const [, , body] of patches) {
+    assert.match(body.comment, /\[retry-cap I87\] prior_status=(in_progress|todo) /);
+    assert.equal(body.status, 'todo');
+  }
   const dflt = await sweepOnce({ ...base });
-  assert.equal(dflt.retryCapped.length, 3, 'default per-run cap is 3');
+  assert.equal(dflt.retryCap.requeued.length, 3, 'default per-run cap is 3');
 });
 
 test('retry cap: only issues updated in the last 24 h are read', async (t) => {
@@ -3569,7 +3588,9 @@ test('retry cap: deleted notices and a deleted marker are ignored', async (t) =>
   assert.deepEqual((await sweepOnce(m.options)).retryCapped, []);
   assert.deepEqual(m.capWrites(), []);
   const m2 = await retryCapSweep(t, { comments: [...rcRecent, { id: 'c1', authorType: 'user', body: '[retry-cap I87] old', deletedAt: '2026-12-12T04:20:00Z', createdAt: '2026-12-12T04:10:00Z' }] });
-  assert.deepEqual((await sweepOnce(m2.options)).retryCapped, ['JOSA-R1']);
+  const m2Report = await sweepOnce(m2.options);
+  assert.deepEqual(m2Report.retryCapped, []);
+  assert.deepEqual(m2Report.retryCap.requeued.map((r) => r.issueId), ['R1']);
 });
 
 test('retry cap: an issue with an execution lock or checkout run is held, not blocked', async (t) => {
@@ -5108,12 +5129,18 @@ test('agent drift: an agent out of credits is logged instead of announced, a bro
   }
 });
 
-test('default allowAgentTaskOps: holds clinical/waiting-on-Josh close requests, closes non-clinical close requests and retry-cap completed-proof tasks', async (t) => {
+test('default allowAgentTaskOps: closes clinical and non-clinical close requests alike; the flag off holds the clinical one', async (t) => {
   const clinIssue = { ...crIssue, labels: [{ name: 'Clinical' }], kvLabels: { needs: 'josh' } };
   const byClin = await closeSweep(t, { issue: clinIssue, comments: [crNote(`CLOSE-REQUEST: done\n${PROOF}`, { authorUserId: null, authorAgentId: 'a2' })] });
   const clinRes = await sweepOnce({ ...byClin.options, closeRequestAgentIds: 'a2' });
-  assert.deepEqual(clinRes.closeRequests.held, [{ issueId: 'C1', reason: 'owner_closes_only' }]);
-  assert.equal(clinRes.closeRequests.closed.length, 0);
+  assert.deepEqual(clinRes.closeRequests.held, []);
+  assert.equal(clinRes.closeRequests.closed.length, 1);
+
+  // PAPERCLIP_GUARD_ALLOW_AGENT_TASK_OPS=0 restores the legacy hold.
+  const strictClin = await closeSweep(t, { issue: clinIssue, comments: [crNote(`CLOSE-REQUEST: done\n${PROOF}`, { authorUserId: null, authorAgentId: 'a2' })] });
+  const strictRes = await sweepOnce({ ...strictClin.options, closeRequestAgentIds: 'a2', allowAgentTaskOps: false });
+  assert.deepEqual(strictRes.closeRequests.held, [{ issueId: 'C1', reason: 'owner_closes_only' }]);
+  assert.equal(strictRes.closeRequests.closed.length, 0);
 
   const nonClin = { ...crIssue, labels: [], kvLabels: {}, assigneeUserId: 'josh', assigneeAgentId: null };
   const byAgent = await closeSweep(t, { issue: nonClin, comments: [crNote(`CLOSE-REQUEST: done\n${PROOF}`, { authorUserId: null, authorAgentId: 'a2' })] });
@@ -5144,14 +5171,21 @@ function nb28RetryCall(issue, comments, activity = []) {
   return { call, patches };
 }
 const nb28Proof = (line) => ({ id: 'p1', authorType: 'agent', authorAgentId: 'a1', createdAt: '2026-12-12T05:15:00Z', body: line });
-test('retry cap (P1): a scope=preflight [PROOF] never auto-closes unfinished work; it stays visible as blocked', async () => {
+test('retry cap (P1): a scope=preflight [PROOF] never auto-closes unfinished work; the flag off leaves it blocked', async () => {
   const comments = [...rcRecent, nb28Proof('[PROOF] command=preflight exit_code=0 scope=preflight')];
   const { call, patches } = nb28RetryCall(rcIssue, comments);
   const report = {};
   await nb28.runRetryCapPass({ report, issues: [rcIssue], call, dryRun: false, writerKey: 'synthetic', estopFile: '/nonexistent-nb28', nowMs: at('05:20:00'), options: { retryCap: 'apply', allowAgentTaskOps: true } });
-  assert.ok(!patches.some((b) => b.status === 'done'));
-  assert.deepEqual(patches.map((b) => b.status), ['blocked']);
+  assert.ok(!patches.some((b) => b.status === 'done'), 'a preflight proof must never close a task');
+  // With agent task ops allowed (the default) the task is put back to todo, never parked as blocked.
+  assert.deepEqual(patches.map((b) => b.status), ['todo']);
   assert.equal(report.retryCap.closed, undefined);
+
+  const strict = nb28RetryCall(rcIssue, comments);
+  const strictReport = {};
+  await nb28.runRetryCapPass({ report: strictReport, issues: [rcIssue], call: strict.call, dryRun: false, writerKey: 'synthetic', estopFile: '/nonexistent-nb28', nowMs: at('05:20:00'), options: { retryCap: 'apply', allowAgentTaskOps: false } });
+  assert.ok(!strict.patches.some((b) => b.status === 'done'));
+  assert.deepEqual(strict.patches.map((b) => b.status), ['blocked']);
 });
 test('retry cap (P1): assignment-scoped completion proof closes the task as done', async () => {
   const comments = [...rcRecent, nb28Proof('[PROOF] command=npm-test exit_code=0 scope=assignment')];
@@ -5161,15 +5195,20 @@ test('retry cap (P1): assignment-scoped completion proof closes the task as done
   assert.deepEqual(patches.map((b) => b.status), ['done']);
   assert.equal(report.retryCap.closed.length, 1);
 });
-test('retry cap (P1): clinical/waiting-on-Josh marked task with valid proof is held owner_closes_only even with allowAgentTaskOps', async () => {
+test('retry cap (P1): a clinical/waiting-on-Josh task with valid proof closes when agent task ops are allowed and is held when they are not', async () => {
   const clinIssue = { ...rcIssue, labels: [{ name: 'Clinical' }], kvLabels: { needs: 'josh' } };
   const comments = [...rcRecent, nb28Proof('[PROOF] command=npm-test exit_code=0 scope=assignment')];
   const { call, patches } = nb28RetryCall(clinIssue, comments);
   const report = {};
   await nb28.runRetryCapPass({ report, issues: [clinIssue], call, dryRun: false, writerKey: 'synthetic', estopFile: '/nonexistent-nb28', nowMs: at('05:20:00'), options: { retryCap: 'apply', allowAgentTaskOps: true } });
-  assert.deepEqual(patches, []);
-  assert.deepEqual(report.retryCap.held, [{ issueId: clinIssue.id, reason: 'owner_closes_only' }]);
-  assert.equal(report.retryCap.closed, undefined);
+  assert.deepEqual(patches.map((b) => b.status), ['done']);
+  assert.equal(report.retryCap.closed.length, 1);
+
+  const strict = nb28RetryCall(clinIssue, comments);
+  const strictReport = {};
+  await nb28.runRetryCapPass({ report: strictReport, issues: [clinIssue], call: strict.call, dryRun: false, writerKey: 'synthetic', estopFile: '/nonexistent-nb28', nowMs: at('05:20:00'), options: { retryCap: 'apply', allowAgentTaskOps: false } });
+  assert.ok(!strict.patches.some((b) => b.status === 'done'), 'the flag off never closes a clinical task on proof');
+  assert.equal(strictReport.retryCap.closed, undefined);
 });
 test('retry cap: an actively running task is held, never written', async () => {
   const locked = { ...rcIssue, executionRunId: 'run-live' };
@@ -5226,25 +5265,27 @@ async function nb28Retry(issues, commentsById, { activity = [], options = {}, re
   return { report, patches, activityReads };
 }
 test('retry cap (antigravity): completion proof inside a fenced code block or before the latest checkout never auto-closes', async () => {
+  // With agent task ops allowed (the default) an unproven task goes back to todo, never parked as blocked.
+  // The safety property under test is unchanged: no fenced, stale or overtaken proof ever closes a task.
   const fenced = [...rcRecent, nb28Proof('Example of the expected line:\n' + '```' + '\n' + nb28Done + '\n' + '```')];
   const a = await nb28Retry(rcIssue, fenced);
-  assert.deepEqual(a.patches.map((b) => b.status), ['blocked']);
+  assert.deepEqual(a.patches.map((b) => b.status), ['todo']);
   assert.deepEqual(a.activityReads, [], 'no /activity fetch when no unfenced completion proof exists');
 
   const tilde = [...rcRecent, nb28Proof('~~~\n' + nb28Done + '\n~~~')];
-  assert.deepEqual((await nb28Retry(rcIssue, tilde)).patches.map((b) => b.status), ['blocked']);
+  assert.deepEqual((await nb28Retry(rcIssue, tilde)).patches.map((b) => b.status), ['todo']);
 
   // Indented tilde fence.
   const indentedTilde = [...rcRecent, nb28Proof('  ~~~\n  ' + nb28Done + '\n  ~~~')];
-  assert.deepEqual((await nb28Retry(rcIssue, indentedTilde)).patches.map((b) => b.status), ['blocked']);
+  assert.deepEqual((await nb28Retry(rcIssue, indentedTilde)).patches.map((b) => b.status), ['todo']);
 
   // Four-backtick fence containing an inner three-backtick fence.
   const fourTick = [...rcRecent, nb28Proof('````markdown\n```\n' + nb28Done + '\n````')];
-  assert.deepEqual((await nb28Retry(rcIssue, fourTick)).patches.map((b) => b.status), ['blocked']);
+  assert.deepEqual((await nb28Retry(rcIssue, fourTick)).patches.map((b) => b.status), ['todo']);
 
   // Closing fence with trailing text must not close the fence and expose quoted proof.
   const trailingClose = [...rcRecent, nb28Proof('```\nexample\n```end\n' + nb28Done + '\n```')];
-  assert.deepEqual((await nb28Retry(rcIssue, trailingClose)).patches.map((b) => b.status), ['blocked']);
+  assert.deepEqual((await nb28Retry(rcIssue, trailingClose)).patches.map((b) => b.status), ['todo']);
 
   // Inline backtick span at line start (CommonMark forbids backticks in backtick info strings) must not swallow real proof below.
   const inlineSpan = [...rcRecent, nb28Proof('```note```\n' + nb28Done)];
@@ -5253,13 +5294,13 @@ test('retry cap (antigravity): completion proof inside a fenced code block or be
   // Proof posted before a later checkout belongs to the earlier assignment.
   const stale = [...rcRecent, { ...nb28Proof(nb28Done), createdAt: '2026-12-12T04:30:00Z' }];
   const b = await nb28Retry(rcIssue, stale, { activity: [{ action: 'issue.checked_out', createdAt: '2026-12-12T05:00:00Z' }] });
-  assert.deepEqual(b.patches.map((p) => p.status), ['blocked']);
+  assert.deepEqual(b.patches.map((p) => p.status), ['todo']);
 
   // Proof posted before an assigneeAgentId change event belongs to the prior assignee.
   const reassigned = [{ action: 'issue.updated', createdAt: '2026-12-12T05:00:00Z',
     details: { changes: { assigneeAgentId: { from: 'a0', to: 'a1' } } } }];
   const rBefore = await nb28Retry(rcIssue, stale, { activity: reassigned });
-  assert.deepEqual(rBefore.patches.map((p) => p.status), ['blocked']);
+  assert.deepEqual(rBefore.patches.map((p) => p.status), ['todo']);
 
   // The same proof after that checkout or reassignment is current and closes the task.
   const fresh = [...rcRecent, { ...nb28Proof(nb28Done), createdAt: '2026-12-12T05:15:00Z' }];
@@ -5275,11 +5316,12 @@ test('retry cap (antigravity): completion proof inside a fenced code block or be
       body: 'Closed as done by the sweeper.' },
   ];
   const closedAfter = await nb28Retry(rcIssue, closeAfterProof, { activity: [{ action: 'issue.checked_out', createdAt: '2026-12-12T05:00:00Z' }] });
-  assert.deepEqual(closedAfter.patches.map((p) => p.status), ['blocked']);
+  assert.deepEqual(closedAfter.patches.map((p) => p.status), ['todo']);
 
-  // Without a readable activity feed, stale proof cannot be ruled out.
+  // Without a readable activity feed, stale proof cannot be ruled out: the task is held, never written.
   const d = await nb28Retry(rcIssue, fresh, { activity: null });
-  assert.deepEqual(d.patches.map((p) => p.status), ['blocked']);
+  assert.deepEqual(d.patches, []);
+  assert.deepEqual(d.report.retryCap.held, [{ issueId: rcIssue.id, reason: 'activity_unavailable' }]);
 
   // Re-read drift in executionLockedAt or updatedAt holds issue_changed without patching.
   const driftLock = await nb28Retry(rcIssue, fresh, { rereadOverride: (i) => ({ ...i, executionLockedAt: '2026-12-12T05:19:00Z' }) });

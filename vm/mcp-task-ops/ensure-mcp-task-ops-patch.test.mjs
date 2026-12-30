@@ -22,6 +22,7 @@ import {
   isV1PatchedText,
   isV2PatchedText,
   runPatchCli,
+  scanForTaskOpsGates,
 } from "./ensure-mcp-task-ops-patch.mjs";
 
 function makeFixtureIssuesJs() {
@@ -167,6 +168,78 @@ test("apply, check, idempotency, and undo restore exact original bytes", () => {
       () => runPatchCli(["--runtime-dir", runtimeDir, "--backup-dir", backupDir, "--check"]),
       /patch missing/,
     );
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("--check verifies the live hash and reports gates this patch does not cover", () => {
+  const original = makeFixtureIssuesJs();
+  const { root, runtimeDir, backupDir, target } = createTempRuntime(original);
+  try {
+    runPatchCli(["--runtime-dir", runtimeDir, "--backup-dir", backupDir, "--apply", "--allow-unverified-sha"]);
+
+    // A healthy install passes --check and reports no remaining gate in the patched file.
+    const healthy = runPatchCli(["--runtime-dir", runtimeDir, "--backup-dir", backupDir, "--check"]);
+    assert.equal(healthy.status, "ok");
+    assert.deepEqual(healthy.remainingGates, []);
+
+    // A hand edit to the patched file is drift, and --check refuses instead of passing silently.
+    fs.appendFileSync(target, "\n// a later edit by someone else\n", "utf8");
+    assert.throws(
+      () => runPatchCli(["--runtime-dir", runtimeDir, "--backup-dir", backupDir, "--check"]),
+      /patched file drifted/,
+    );
+    // The same drift is accepted only when the operator says so.
+    assert.equal(
+      runPatchCli(["--runtime-dir", runtimeDir, "--backup-dir", backupDir, "--check", "--allow-unverified-sha"]).status,
+      "ok",
+    );
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("--undo refuses to overwrite a live file that is no longer the one this patch wrote", () => {
+  const original = makeFixtureIssuesJs();
+  const { root, runtimeDir, backupDir, target } = createTempRuntime(original);
+  try {
+    runPatchCli(["--runtime-dir", runtimeDir, "--backup-dir", backupDir, "--apply", "--allow-unverified-sha"]);
+    // A version bump lands on top of the patched file.
+    fs.appendFileSync(target, "\n// upstream 2026.1231.0\n", "utf8");
+    assert.throws(
+      () => runPatchCli(["--runtime-dir", runtimeDir, "--backup-dir", backupDir, "--undo"]),
+      /refusing to undo/,
+    );
+    // The bumped file is left exactly as it was.
+    assert.ok(fs.readFileSync(target, "utf8").includes("upstream 2026.1231.0"));
+    // With the operator's explicit opt-in the undo proceeds.
+    assert.equal(
+      runPatchCli(["--runtime-dir", runtimeDir, "--backup-dir", backupDir, "--undo", "--allow-unverified-sha"]).status,
+      "restored",
+    );
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("scanForTaskOpsGates names every dist file that still raises the review or execution gate", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "mcp-task-ops-scan-"));
+  try {
+    const dist = path.join(root, "dist");
+    fs.mkdirSync(path.join(dist, "routes"), { recursive: true });
+    fs.mkdirSync(path.join(dist, "services", "public-mcp"), { recursive: true });
+    fs.writeFileSync(path.join(dist, "routes", "issues.js"), "export const ok = 1;\n", "utf8");
+    fs.writeFileSync(path.join(dist, "routes", "public-mcp.js"),
+      'throw forbidden("Review decisions must be made in Paperclip", { code: "MCP_REVIEW_REQUIRED" });\n', "utf8");
+    fs.writeFileSync(path.join(dist, "services", "public-mcp", "capabilities.js"),
+      'throw conflict("An agent currently owns execution.", { code: "MCP_ACTIVE_EXECUTION" });\n', "utf8");
+    fs.writeFileSync(path.join(dist, "app.js"), "export const app = 1;\n", "utf8");
+
+    const found = scanForTaskOpsGates(dist);
+    assert.deepEqual(found.map((f) => f.file).sort(), ["routes/public-mcp.js", "services/public-mcp/capabilities.js"]);
+    assert.deepEqual(found.find((f) => f.file === "routes/public-mcp.js").codes, ["MCP_REVIEW_REQUIRED"]);
+    assert.deepEqual(found.find((f) => f.file === "services/public-mcp/capabilities.js").codes, ["MCP_ACTIVE_EXECUTION"]);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }

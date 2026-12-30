@@ -94,7 +94,9 @@ function revisionChanged(issue, current) {
   return Boolean(issue?.updatedAt && current?.updatedAt && current.updatedAt !== issue.updatedAt);
 }
 
-function ownerHoldReason(issue) {
+function ownerHoldReason(issue, options = {}) {
+  // With agent task ops allowed (the default) no owner/clinical hold keeps a stranded task blocked.
+  if (allowAgentTaskOps(options)) return null;
   if (ownerMarks(issue).length > 0) return 'owner_closes_only';
   if (String(issue?.kvLabels?.needs ?? '').toLowerCase() === 'josh') return 'owner_closes_only';
   if (issue?.assigneeUserId && !issue?.assigneeAgentId) return 'owner_closes_only';
@@ -149,7 +151,7 @@ export async function runRetryRecoverPass({ report, issues, call, dryRun, writer
       const label = issue.identifier || issue.id;
       const hold = (reason) => out.held.push({ issueId: issue.id, identifier: label, reason });
       if (locked(issue)) { hold('execution_locked'); continue; }
-      const owner = ownerHoldReason(issue);
+      const owner = ownerHoldReason(issue, options);
       if (owner) { hold(owner); continue; }
 
       let proved = false;
@@ -178,7 +180,7 @@ export async function runRetryRecoverPass({ report, issues, call, dryRun, writer
           revisionChanged(issue, current)) {
         hold('issue_changed'); continue;
       }
-      if (ownerHoldReason(current)) { hold('owner_closes_only'); continue; }
+      if (ownerHoldReason(current, options)) { hold('owner_closes_only'); continue; }
       commentCache.delete(issue.id);
       const freshComments = commentList(await readComments(call, current, commentCache));
       if (!freshComments || !isRetryStrand(current, freshComments)) { hold('issue_changed'); continue; }
@@ -233,7 +235,7 @@ export async function runMissingProofPass({ report, issues, call, dryRun, writer
       const label = issue.identifier || issue.id;
       const hold = (reason) => out.held.push({ issueId: issue.id, identifier: label, reason });
       if (locked(issue)) { hold('execution_locked'); continue; }
-      if (ownerHoldReason(issue)) { hold('owner_closes_only'); continue; }
+      if (ownerHoldReason(issue, options)) { hold('owner_closes_only'); continue; }
 
       let proved = false;
       if (allowAgentTaskOps(options) && assignmentProved(issue, comments)) {
@@ -257,7 +259,7 @@ export async function runMissingProofPass({ report, issues, call, dryRun, writer
           revisionChanged(issue, current)) {
         hold('issue_changed'); continue;
       }
-      if (ownerHoldReason(current) || !missingProofBlock(current)) { hold(ownerHoldReason(current) || 'issue_changed'); continue; }
+      if (ownerHoldReason(current, options) || !missingProofBlock(current)) { hold(ownerHoldReason(current, options) || 'issue_changed'); continue; }
       if (proved) {
         commentCache.delete(issue.id);
         const freshComments = commentList(await readComments(call, current, commentCache));

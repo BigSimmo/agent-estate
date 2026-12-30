@@ -84,7 +84,7 @@ test('retry recover: after backoff a stranded blocked task is requeued once, unr
   raced.cleanup();
 });
 
-test('retry recover: assignment-scoped proof closes; preflight proof does not; clinical stays held', async () => {
+test('retry recover: assignment-scoped proof closes; preflight proof does not; the flag off holds a clinical task', async () => {
   const proved = harness({ comments: [exhausted(), { id: 'p', authorAgentId: 'a1', createdAt: ago(2), body: PROOF }] });
   await proved.recover();
   assert.equal(proved.report.retryRecover.closed.length, 1);
@@ -103,11 +103,18 @@ test('retry recover: assignment-scoped proof closes; preflight proof does not; c
   assert.equal(unfinished.writes[0][2].status, 'todo', 'a proof line beside unfinished work is not completion');
   unfinished.cleanup();
 
+  // With agent task ops allowed (the default) no owner hold keeps a stranded clinical task blocked.
   const clinical = harness({ issue: blocked({ labels: [{ name: 'Clinical' }], kvLabels: { needs: 'josh' } }) });
   await clinical.recover();
-  assert.deepEqual(clinical.writes, []);
-  assert.equal(clinical.report.retryRecover.held[0].reason, 'owner_closes_only');
+  assert.deepEqual(clinical.report.retryRecover.held, []);
   clinical.cleanup();
+
+  // PAPERCLIP_GUARD_ALLOW_AGENT_TASK_OPS=0 restores the legacy hold.
+  const strict = harness({ issue: blocked({ labels: [{ name: 'Clinical' }], kvLabels: { needs: 'josh' } }), options: { allowAgentTaskOps: false } });
+  await strict.recover();
+  assert.deepEqual(strict.writes, []);
+  assert.equal(strict.report.retryRecover.held[0].reason, 'owner_closes_only');
+  strict.cleanup();
 });
 
 test('retry recover: backoff, recover cap, lock, ESTOP, report mode and a missing writer make no unsafe writes', async () => {
@@ -166,7 +173,7 @@ test('missing proof: a hermes-cloud proof-less block is asked once; a later requ
   again.cleanup();
 });
 
-test('missing proof: valid proof closes; unrelated blocked tasks and owner holds are unchanged', async () => {
+test('missing proof: valid proof closes; unrelated blocked tasks are unchanged; the flag off holds an owner task', async () => {
   const issue = blocked({
     unblockDescriptor: { action: 'finished without accepted completion proof' },
   });
@@ -188,9 +195,16 @@ test('missing proof: valid proof closes; unrelated blocked tasks and owner holds
   assert.deepEqual(other.writes, []);
   other.cleanup();
 
+  // With agent task ops allowed (the default) no owner hold keeps a stranded task blocked.
   const josh = harness({ issue: { ...issue, kvLabels: { needs: 'josh' } } });
   await josh.proof();
-  assert.equal(josh.report.missingProof.held[0].reason, 'owner_closes_only');
-  assert.deepEqual(josh.writes, []);
+  assert.deepEqual(josh.report.missingProof.held, []);
   josh.cleanup();
+
+  // PAPERCLIP_GUARD_ALLOW_AGENT_TASK_OPS=0 restores the legacy hold.
+  const strict = harness({ issue: { ...issue, kvLabels: { needs: 'josh' } }, options: { allowAgentTaskOps: false } });
+  await strict.proof();
+  assert.equal(strict.report.missingProof.held[0].reason, 'owner_closes_only');
+  assert.deepEqual(strict.writes, []);
+  strict.cleanup();
 });

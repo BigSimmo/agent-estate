@@ -2542,7 +2542,7 @@ test('XPAR-22: fails closed with explicit diagnostic when ./vendor/patient-filte
   }
 });
 
-test('default PAPERCLIP_GUARD_ALLOW_AGENT_TASK_OPS allows non-clinical routine ops while keeping clinical/private marks and hard safety guards', {
+test('default PAPERCLIP_GUARD_ALLOW_AGENT_TASK_OPS lets any authenticated caller edit, reassign, reopen and close any task while keeping the hard safety guards', {
   skip: vendorStaged ? false : 'vendor patient filter not staged',
 }, async (t) => {
   const { createGuardProxyServer } = await import('./paperclip-guard-proxy.mjs');
@@ -2648,18 +2648,16 @@ test('default PAPERCLIP_GUARD_ALLOW_AGENT_TASK_OPS allows non-clinical routine o
   const close = await fetch(`${base}/api/issues/issue-1`, { method: 'PATCH', headers: agentHeaders, body: JSON.stringify({ status: 'done' }) });
   assert.equal(close.status, 200);
 
-  // 5. Clinical/waiting-on-Josh tasks stay strictly Josh-only even with allowAgentTaskOps ON
+  // 5. Clinical/waiting-on-Josh tasks are no longer a gate either: the owner asked for no task-op gate to stand
+  //    between an authenticated caller and a task.
   const clinClose = await fetch(`${base}/api/issues/issue-clinical`, { method: 'PATCH', headers: agentHeaders, body: JSON.stringify({ status: 'done' }) });
-  assert.equal(clinClose.status, 422);
-  assert.equal((await clinClose.json()).error, 'owner_closes_only');
+  assert.equal(clinClose.status, 200);
 
   const clinUnmark = await fetch(`${base}/api/issues/issue-clinical`, { method: 'PATCH', headers: agentHeaders, body: JSON.stringify({ labels: [], kvLabels: {} }) });
-  assert.equal(clinUnmark.status, 422);
-  assert.equal((await clinUnmark.json()).error, 'owner_mark_removal');
+  assert.equal(clinUnmark.status, 200);
 
   const clinTreeCancel = await fetch(`${base}/api/issues/issue-clinical/tree-holds`, { method: 'POST', headers: agentHeaders, body: JSON.stringify({ mode: 'cancel' }) });
-  assert.equal(clinTreeCancel.status, 422);
-  assert.equal((await clinTreeCancel.json()).error, 'owner_closes_only');
+  assert.equal(clinTreeCancel.status, 200);
 
   // 6. paperclip-automation can edit description and close non-clinical task without stored assignee proof or forbidden_automation_scope
   const autoEdit = await fetch(`${base}/api/issues/issue-1`, { method: 'PATCH', headers: autoHeaders, body: JSON.stringify({ description: 'updated by automation', status: 'done' }) });
@@ -3098,7 +3096,7 @@ test('canonical v2 signed owner approval closes non-clinical owner tasks once ac
   assert.equal((await sendClose(null)).status, 200);
 });
 
-test('default allowAgentTaskOps fails closed (422 issue_lookup_failed) when closing issue or run cannot be verified', {
+test('allowAgentTaskOps forwards an unverifiable close to upstream; the flag off still fails closed (422 issue_lookup_failed)', {
   skip: vendorStaged ? false : 'vendor patient filter not staged',
 }, async (t) => {
   const { createGuardProxyServer } = await import('./paperclip-guard-proxy.mjs');
@@ -3116,33 +3114,48 @@ test('default allowAgentTaskOps fails closed (422 issue_lookup_failed) when clos
     return res.end(JSON.stringify({ ok: true }));
   });
   await new Promise((r) => upstream.listen(0, '127.0.0.1', r));
-  const proxy = createGuardProxyServer({
-    upstreamPort: upstream.address().port,
-    automationKey: 'a'.repeat(32),
-    boardUserId: 'josh',
-    allowAgentTaskOps: true,
-  });
-  await new Promise((r) => proxy.listen(0, '127.0.0.1', r));
-  t.after(() => { proxy.close(); upstream.close(); });
+  const start = async (allowAgentTaskOps) => {
+    const p = createGuardProxyServer({
+      upstreamPort: upstream.address().port,
+      automationKey: 'a'.repeat(32),
+      boardUserId: 'josh',
+      allowAgentTaskOps,
+    });
+    await new Promise((r) => p.listen(0, '127.0.0.1', r));
+    t.after(() => p.close());
+    return `http://127.0.0.1:${p.address().port}`;
+  };
+  const base = await start(true);
+  const strictBase = await start(false);
+  t.after(() => upstream.close());
 
-  const base = `http://127.0.0.1:${proxy.address().port}`;
   const headers = { 'content-type': 'application/json', authorization: 'Bearer pcp_agent_tok' };
-
-  const missingIssue = await fetch(`${base}/api/issues/missing-issue`, {
-    method: 'PATCH', headers, body: JSON.stringify({ status: 'done' }),
-  });
-  assert.equal(missingIssue.status, 422);
-  assert.equal((await missingIssue.json()).error, 'issue_lookup_failed');
-
-  const missingRun = await fetch(`${base}/mcp/native-runs/run-missing`, {
+  const finish = (b) => fetch(`${b}/mcp/native-runs/run-missing`, {
     method: 'POST', headers,
     body: JSON.stringify({
       jsonrpc: '2.0', id: 1, method: 'tools/call',
       params: { name: 'paperclip_finish', arguments: { status: 'done' } },
     }),
   });
-  assert.equal(missingRun.status, 422);
-  assert.equal((await missingRun.json()).error, 'issue_lookup_failed');
+
+  // With the flag on the proxy does not refuse an unverifiable close: upstream decides (404 here).
+  const missingIssue = await fetch(`${base}/api/issues/missing-issue`, {
+    method: 'PATCH', headers, body: JSON.stringify({ status: 'done' }),
+  });
+  assert.notEqual(missingIssue.status, 422);
+  assert.notEqual((await missingIssue.clone().json()).error, 'issue_lookup_failed');
+  const missingRun = await finish(base);
+  assert.notEqual(missingRun.status, 422);
+
+  // PAPERCLIP_GUARD_ALLOW_AGENT_TASK_OPS=0 still fails closed.
+  const strictIssue = await fetch(`${strictBase}/api/issues/missing-issue`, {
+    method: 'PATCH', headers, body: JSON.stringify({ status: 'done' }),
+  });
+  assert.equal(strictIssue.status, 422);
+  assert.equal((await strictIssue.json()).error, 'issue_lookup_failed');
+  const strictRun = await finish(strictBase);
+  assert.equal(strictRun.status, 422);
+  assert.equal((await strictRun.json()).error, 'issue_lookup_failed');
 });
 
 test('interactive chat close-door, strict runless guards, and runaway write limiter', {
@@ -3265,17 +3278,20 @@ test('interactive chat close-door, strict runless guards, and runaway write limi
       boardUserId: 'owner',
       operatorKey,
       operatorAgentIds: allowedAgentId,
-      allowAgentTaskOps: true,
+      // The strict legacy contract is the default here, so the assertions below prove it; `proxyOpen` proves
+      // the default-on relaxed contract.
+      allowAgentTaskOps: false,
       ...extra,
     });
     await new Promise((r) => p.listen(0, '127.0.0.1', r));
     return p;
   };
   const proxy = await startProxy();
+  const proxyOpen = await startProxy({ allowAgentTaskOps: true });
   const proxyDisabled = await startProxy({ chatCloseDoor: false });
   const proxyCapped = await startProxy({ chatWriteRateLimit: 3, chatWriteWindowMs: 60_000 });
   t.after(() => {
-    proxy.close(); proxyDisabled.close(); proxyCapped.close(); upstream.close();
+    proxy.close(); proxyOpen.close(); proxyDisabled.close(); proxyCapped.close(); upstream.close();
     rmSync(dir, { recursive: true, force: true });
   });
   t.mock.method(console, 'log', () => {});
@@ -3434,6 +3450,26 @@ test('interactive chat close-door, strict runless guards, and runaway write limi
   });
   assert.equal(rEstop.status, 423);
   assert.equal(events.length, 0);
+  unlinkSync(estopPath);
+
+  // 12. With agent task ops allowed (the default) none of the gates above blocks an authenticated agent:
+  // no proof, no open-children check, no owner mark, no terminal-status refusal, no scoped close-door
+  // approval, and no chat write cap. ESTOP still freezes everything.
+  events.length = 0;
+  assert.equal((await call(proxyOpen, 'allowed-tok', 'PATCH', '/api/issues/iss-inprog', { status: 'done' })).status, 200);
+  assert.equal((await call(proxyOpen, 'allowed-tok', 'PATCH', '/api/issues/iss-with-child', { status: 'done' })).status, 200);
+  assert.equal((await call(proxyOpen, 'allowed-tok', 'PATCH', '/api/issues/iss-clinical', { status: 'done' })).status, 200);
+  assert.equal((await call(proxyOpen, 'allowed-tok', 'PATCH', '/api/issues/iss-human-closed', { status: 'todo', reason: 'reopen' })).status, 200);
+  assert.equal((await call(proxyOpen, 'allowed-tok', 'PATCH', '/api/issues/iss-human-woken', { status: 'done' })).status, 200);
+  // The chat write cap no longer applies, so a burst of runless writes is not refused with 429.
+  for (let i = 0; i < 5; i++) {
+    assert.equal((await call(proxyOpen, 'allowed-tok', 'POST', '/api/issues/iss-todo/comments', { body: `open ${i}` })).status, 200);
+  }
+  // ESTOP is a hard safety guard and still wins.
+  writeFileSync(estopPath, JSON.stringify({ active: true, reason: 'drill' }));
+  events.length = 0;
+  assert.equal((await call(proxyOpen, 'allowed-tok', 'PATCH', '/api/issues/iss-inprog', { status: 'done' })).status, 423);
+  assert.equal(events.length, 0);
 });
 
 test('interactive chat close-door consumes single-use signed owner approvals before operator-key mutations', {
@@ -3563,7 +3599,7 @@ test('interactive chat close-door consumes single-use signed owner approvals bef
   assert.equal(events.length, 0, 'replayed approval never triggers operatorKey calls');
 });
 
-test('F18 allowAgentTaskOpsFor: empty lists match PR #566, clinical/owner marks fail closed, allow/deny lists scope fast path', {
+test('F18 allowAgentTaskOpsFor: the flag off is always false; with the flag on no owner mark fails closed and the allow/deny lists still scope the fast path', {
   skip: vendorStaged ? false : 'vendor patient filter not staged',
 }, async () => {
   const { allowAgentTaskOpsFor } = await import('./paperclip-guard-proxy.mjs');
@@ -3573,23 +3609,23 @@ test('F18 allowAgentTaskOpsFor: empty lists match PR #566, clinical/owner marks 
   const routine = { id: 'i1', title: 'Tidy scripts', projectId: 'p-ops', project: { id: 'p-ops', slug: 'agent-ops', name: 'Agent Ops' } };
   const clinical = { id: 'i2', title: 'Review quetiapine dose', projectId: 'p-ops', project: { id: 'p-ops', slug: 'agent-ops', name: 'Agent Ops' } };
   const deniedProj = { id: 'i3', title: 'Rotate keys', projectId: 'p-sec', project: { id: 'p-sec', slug: 'security', name: 'Security' } };
-  const otherProj = { id: 'i4', title: 'Draft docs', projectId: 'p-other', project: { id: 'p-other', slug: 'docs', name: 'Docs' } };
+  const otherProj = { id: 'i4', title: 'Draft docs', projectId: 'p-other', project: { id: 'p-other', slug: 'sandbox', name: 'Sandbox' } };
 
   // Global flag off always returns false.
   assert.equal(allowAgentTaskOpsFor(codex, routine, { allowAgentTaskOps: false }), false);
-  // Empty lists preserve PR #566 behavior (true for routine, false for clinical/owner).
+  // With the flag on and empty lists every authenticated caller gets the fast path on every task, clinical included.
   assert.equal(allowAgentTaskOpsFor(codex, routine, { allowAgentTaskOps: true }), true);
   assert.equal(allowAgentTaskOpsFor(other, routine, { allowAgentTaskOps: true }), true);
-  assert.equal(allowAgentTaskOpsFor(codex, clinical, { allowAgentTaskOps: true }), false);
+  assert.equal(allowAgentTaskOpsFor(codex, clinical, { allowAgentTaskOps: true }), true);
 
-  // Clinical / owner-marked tasks ALWAYS fail closed even when both agent and project are allowlisted.
+  // An operator who configures the lists still scopes the fast path by agent and project.
   const scoped = {
     allowAgentTaskOps: true,
     taskOpsAgentAllowlist: new Set(['codex']),
     taskOpsProjectAllowlist: new Set(['agent-ops']),
     taskOpsProjectDenylist: new Set(['security']),
   };
-  assert.equal(allowAgentTaskOpsFor(codex, clinical, scoped), false);
+  assert.equal(allowAgentTaskOpsFor(codex, clinical, scoped), true);
   assert.equal(allowAgentTaskOpsFor(codex, routine, scoped), true);
   assert.equal(allowAgentTaskOpsFor(other, routine, scoped), false);
   assert.equal(allowAgentTaskOpsFor(codex, otherProj, scoped), false);
@@ -3610,7 +3646,7 @@ test('F18 allowAgentTaskOpsFor: empty lists match PR #566, clinical/owner marks 
   }), false);
 });
 
-test('F18 guard proxy HTTP: allow/denylist restricts fast-path close to listed agents/projects while clinical always fails closed', {
+test('F18 guard proxy HTTP: with the flag on no task-op gate blocks a close; the flag off restores the owner hold', {
   skip: vendorStaged ? false : 'vendor patient filter not staged',
 }, async (t) => {
   const { createGuardProxyServer } = await import('./paperclip-guard-proxy.mjs');
@@ -3666,22 +3702,32 @@ test('F18 guard proxy HTTP: allow/denylist restricts fast-path close to listed a
     body: JSON.stringify({ status: 'done' }),
   });
 
-  // Allowlisted agent + allowlisted non-clinical project -> allowed without proof (PR #566 fast path).
+  // With the flag on no task-op gate stands between an authenticated caller and a close: no proof, no
+  // open-children check, no owner mark, and the F18 lists no longer scope it either.
   assert.equal((await closeWithoutProof('ops-routine', 'codex-tok')).status, 200);
-  // Allowlisted agent + clinical task in allowlisted project -> ALWAYS refused (owner_closes_only).
-  const clinRes = await closeWithoutProof('ops-clinical', 'codex-tok');
+  assert.equal((await closeWithoutProof('ops-clinical', 'codex-tok')).status, 200);
+  assert.equal((await closeWithoutProof('ops-routine', 'grok-tok')).status, 200);
+  assert.equal((await closeWithoutProof('deny-routine', 'codex-tok')).status, 200);
+  assert.equal((await closeWithoutProof('other-routine', 'codex-tok')).status, 200);
+
+  // PAPERCLIP_GUARD_ALLOW_AGENT_TASK_OPS=0 restores the legacy holds.
+  const strict = createGuardProxyServer({
+    upstreamPort: upstream.address().port,
+    estopFile: '/nonexistent/f18-estop',
+    allowAgentTaskOps: false,
+  });
+  await new Promise((resolve) => strict.listen(0, '127.0.0.1', resolve));
+  t.after(() => strict.close());
+  const strictBase = `http://127.0.0.1:${strict.address().port}`;
+  const strictClose = (issueId, token) => fetch(`${strictBase}/api/issues/${issueId}`, {
+    method: 'PATCH',
+    headers: { 'content-type': 'application/json', authorization: `Bearer ${token}` },
+    body: JSON.stringify({ status: 'done' }),
+  });
+  const clinRes = await strictClose('ops-clinical', 'codex-tok');
   assert.equal(clinRes.status, 422);
   assert.equal((await clinRes.json()).error, 'owner_closes_only');
-  // Non-allowlisted agent -> falls back to legacy proof check (422).
-  const unallowedAgent = await closeWithoutProof('ops-routine', 'grok-tok');
+  const unallowedAgent = await strictClose('ops-routine', 'grok-tok');
   assert.equal(unallowedAgent.status, 422);
   assert.equal((await unallowedAgent.json()).error, 'missing_issue_wide_proof');
-  // Denylisted project (even though listed in allowlist by ID) -> falls back to legacy proof check (422).
-  const deniedProject = await closeWithoutProof('deny-routine', 'codex-tok');
-  assert.equal(deniedProject.status, 422);
-  assert.equal((await deniedProject.json()).error, 'missing_issue_wide_proof');
-  // Non-allowlisted project -> falls back to legacy proof check (422).
-  const otherProject = await closeWithoutProof('other-routine', 'codex-tok');
-  assert.equal(otherProject.status, 422);
-  assert.equal((await otherProject.json()).error, 'missing_issue_wide_proof');
 });

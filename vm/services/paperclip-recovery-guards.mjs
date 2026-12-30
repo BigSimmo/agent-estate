@@ -27,14 +27,18 @@ function parked(issue, nowMs) {
 }
 
 /** Why automatic recovery must not touch this task, or null. */
-export function handsOff(issue, nowMs) {
+export function handsOff(issue, nowMs, { enforceOwnerHold = true } = {}) {
   const kv = kvOf(issue);
-  if (issue?.visibility === 'private' || lower(kv.private) === 'true') return 'private';
-  if (ownerClosesOnly(issue) || issue?.assigneeUserId || lower(kv.owner_only) === 'true') return 'josh_or_clinical';
+  // The person/clinical/private/hold reasons are owner holds, not safety guards: with agent task ops allowed a
+  // caller passes enforceOwnerHold:false so a stranded task is not left blocked. Tracking-only and parked stay.
+  if (enforceOwnerHold) {
+    if (issue?.visibility === 'private' || lower(kv.private) === 'true') return 'private';
+    if (ownerClosesOnly(issue) || issue?.assigneeUserId || lower(kv.owner_only) === 'true') return 'josh_or_clinical';
+    // The self-assign rules already name holds and the clinical lane; a missing project is not a hold here.
+    const excluded = selfAssignExclusion({ ...issue, projectId: 'any' });
+    if (excluded) return excluded;
+  }
   if (lower(kv['tracking-only']) === 'true' || lower(kv.kind) === 'tracker' ||
       /tracking only, no automatic dispatch, retry or closure/i.test(issue?.description ?? '')) return 'tracking_only';
-  // The self-assign rules already name holds and the clinical lane; a missing project is not a hold here.
-  const excluded = selfAssignExclusion({ ...issue, projectId: 'any' });
-  if (excluded) return excluded;
   return parked(issue, nowMs) ? 'parked_until_later' : null;
 }

@@ -265,6 +265,39 @@ export function isPatchedText(src) {
   );
 }
 
+/**
+ * Every file under `dist` that still raises one of the two gates this patch exists to remove, with the codes it
+ * raises. `routes/issues.js` is expected to be empty once patched; anything else is a gate this patch does not
+ * cover, so `--check` reports it instead of passing silently.
+ */
+export function scanForTaskOpsGates(dist) {
+  const codes = ["MCP_REVIEW_REQUIRED", "MCP_ACTIVE_EXECUTION"];
+  const found = [];
+  const walk = (dir) => {
+    let entries;
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const entry of entries) {
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) { walk(full); continue; }
+      if (!entry.isFile() || !entry.name.endsWith(".js")) continue;
+      let text;
+      try {
+        text = fs.readFileSync(full, "utf8");
+      } catch {
+        continue;
+      }
+      const hits = codes.filter((code) => text.includes(`code: "${code}"`));
+      if (hits.length) found.push({ file: path.relative(dist, full), codes: hits });
+    }
+  };
+  walk(dist);
+  return found;
+}
+
 export function runPatchCli(argv = process.argv.slice(2), env = process.env) {
   const mode = argv.includes("--check") ? "check" : argv.includes("--undo") ? "undo" : "apply";
   const allowUnverifiedSha = argv.includes("--allow-unverified-sha");
@@ -286,7 +319,22 @@ export function runPatchCli(argv = process.argv.slice(2), env = process.env) {
     if (!isPatchedText(src)) {
       throw new Error("patch missing or incomplete");
     }
-    return { status: "ok", mode, target, sha256: currentSha };
+    // Verify the live file against the recorded patched hash, so a version bump or a hand edit is reported
+    // instead of passing as a healthy install.
+    if (fs.existsSync(recordPath)) {
+      const record = JSON.parse(fs.readFileSync(recordPath, "utf8"));
+      if (record.patchedSha256 && record.patchedSha256 !== currentSha && !allowUnverifiedSha) {
+        throw new Error(
+          `patched file drifted: ${TARGET_REL} is ${currentSha}, install record says ${record.patchedSha256} ` +
+          "(re-run apply, or pass --allow-unverified-sha to accept the difference)",
+        );
+      }
+    }
+    // Report any file in dist other than this patch's own target that still raises one of the two gates, so a
+    // deployment can prove no gate is left behind somewhere this patch does not cover. routes/issues.js keeps its
+    // MCP_ACTIVE_EXECUTION on purpose: an agent that is actively working a task still owns execution.
+    const remaining = scanForTaskOpsGates(dist).filter((hit) => hit.file !== TARGET_REL);
+    return { status: "ok", mode, target, sha256: currentSha, remainingGates: remaining };
   }
 
   if (mode === "undo") {
@@ -302,6 +350,13 @@ export function runPatchCli(argv = process.argv.slice(2), env = process.env) {
     const originalSha = sha256(original);
     if (record.originalSha256 && originalSha !== record.originalSha256) {
       throw new Error(`backup SHA-256 mismatch: expected ${record.originalSha256}, got ${originalSha}`);
+    }
+    // Never overwrite a live file that is no longer the one this patch wrote (a version bump, or a later edit).
+    if (record.patchedSha256 && record.patchedSha256 !== currentSha && !allowUnverifiedSha) {
+      throw new Error(
+        `refusing to undo: ${TARGET_REL} is ${currentSha}, install record says ${record.patchedSha256}. ` +
+        "The live file changed since this patch was applied; restore it by hand or pass --allow-unverified-sha.",
+      );
     }
     const st = fs.statSync(target);
     const tmp = target + `.mcp-task-ops-undo-${process.pid}.mjs`;

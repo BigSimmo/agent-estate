@@ -461,11 +461,19 @@ test('a verdict never closes a task an agent took from Josh, or one whose projec
   }
 });
 
-test('default allowAgentTaskOps holds clinical tasks while closing non-clinical Josh-assigned review handovers', async (t) => {
-  const clinical = board(t, { issue: job({}, { title: 'Review the clinical wording', labels: ['clinical'] }), comments: [note(`REVIEW: APPROVE ${HEAD}`)] });
+test('default allowAgentTaskOps closes a clinical review handover on its verdict; the flag off holds it', async (t) => {
+  const clinicalIssue = () => job({}, { title: 'Review the clinical wording', labels: ['clinical'] });
+  const clinical = board(t, { issue: clinicalIssue(), comments: [note(`REVIEW: APPROVE ${HEAD}`)] });
   const clinOut = await clinical.sweep(10);
-  assert.deepEqual(clinOut.held.map((h) => h.reason), ['josh_or_clinical']);
-  assert.notEqual(clinical.issue.status, 'done');
+  assert.deepEqual(clinOut.held, []);
+  assert.equal(clinOut.verdicts.length, 1);
+  assert.equal(clinical.issue.status, 'done');
+
+  // PAPERCLIP_GUARD_ALLOW_AGENT_TASK_OPS=0 restores the legacy hold.
+  const strict = board(t, { issue: clinicalIssue(), comments: [note(`REVIEW: APPROVE ${HEAD}`)] });
+  const strictOut = await strict.sweep(10, { reviewHandover: 'on', allowAgentTaskOps: false });
+  assert.deepEqual(strictOut.held.map((h) => h.reason), ['josh_or_clinical']);
+  assert.notEqual(strict.issue.status, 'done');
 
   const routine = board(t, { issue: job({}, { title: 'Review non-clinical ops docs', createdByUserId: 'josh', createdByAgentId: null }), comments: [note(`REVIEW: APPROVE ${HEAD}`)] });
   const routOut = await routine.sweep(10);
