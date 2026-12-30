@@ -15,11 +15,12 @@ function sample(reviewer = 'dot') {
     pr: { state: 'open', draft: false, merged: false, number, head: { sha: head }, user: { id: 1 },
       base: { ref: 'main', sha: 'b'.repeat(40), repo: { full_name: repo } } },
     issue: { id: issueId, companyId, assigneeAgentId: agentId, status: 'in_review', description,
-      assigneeUserId: null, executionBlocker: null, executionRunId: null, checkoutRunId: null, executionLockedAt: null },
-    run: { id: runId, issueId, companyId, agentId, status: 'succeeded',
+      responsibleUserId: null, assigneeUserId: null, executionBlocker: null, executionRunId: null, checkoutRunId: null, executionLockedAt: null },
+    run: { id: runId, issueId, companyId, agentId, status: 'succeeded', responsibleUserId: null,
       contextSnapshot: { issueId, executionIdentityRunId: runId, paperclipIssue: { id: issueId, description } },
       startedAt: '2026-12-19T01:00:00Z', finishedAt: '2026-12-19T01:02:00Z' },
     comment: { id: randomUUID(), issueId, companyId, authorType: 'agent', authorAgentId: agentId,
+      authorUserId: null, deletedAt: null, onBehalfOfUserId: null,
       createdByRunId: runId, createdAt, updatedAt: createdAt,
       body: 'REVIEW: APPROVE ' + head + '\nREVIEWER: ' + reviewer + '\nexample/repo#17 timeout matches worker.mjs:40.' },
   };
@@ -52,6 +53,16 @@ for (const field of ['assigneeUserId', 'executionBlocker', 'executionRunId', 'ch
     assert.throws(() => reviewReceipt(d), /assignment changed/);
   });
 }
+for (const name of ['dot', 'hermes-local', 'codex']) {
+  test('verify responsible user separately for ' + name, () => {
+    const d = sample(name);
+    d.issue.responsibleUserId = d.run.responsibleUserId = d.comment.onBehalfOfUserId = 'same-user';
+    if (name === 'hermes-local') d.comment.body = '[hermes-local] Run result:\nStatus: in_review\n' + d.comment.body;
+    assert.equal(reviewReceipt(d).reviewer, name);
+    d.run.responsibleUserId = 'different-user';
+    assert.throws(() => reviewReceipt(d), /responsible user/);
+  });
+}
 test('changes are never reported as approval', () => {
   const d = sample();
   d.comment.body = d.comment.body.replace('APPROVE', 'CHANGES');
@@ -63,6 +74,12 @@ for (const [reason, change] of Object.entries({
   'other issue': d => d.run.contextSnapshot.issueId = randomUUID(),
   'wrong reviewer': d => d.comment.authorAgentId = randomUUID(),
   'board actor': d => d.comment.authorUserId = 'owner',
+  'missing author user': d => delete d.comment.authorUserId,
+  'missing deletion field': d => delete d.comment.deletedAt,
+  'missing responsibility': d => delete d.issue.responsibleUserId,
+  'unmatched attribution': d => d.comment.onBehalfOfUserId = 'owner',
+  'missing run responsibility': d => delete d.run.responsibleUserId,
+  'wrong adapter': d => d.comment.body = '[hermes-local] Run result:\nStatus: in_review\n' + d.comment.body,
   'spoofed name': d => d.comment.body = d.comment.body.replace('dot', 'codex'),
   'disputed run': d => d.comment.derivedCreatedByRunId = randomUUID(),
   'missing run': d => delete d.comment.createdByRunId,

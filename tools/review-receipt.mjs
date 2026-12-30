@@ -43,8 +43,14 @@ export function reviewReceipt({ claim, issue, run, comment, pr }) {
     return urls.size === 1 && urls.has(url) && heads.size === 1 && heads.has(head);
   }
   requireMatch([issue.description, ctx.paperclipIssue?.description].every(targetMatches), 'assignment target mismatch');
+  // Paperclip records the responsible user separately from the native agent author.
+  // This field never supplies the agent identity or an owner's decision.
+  const responsible = issue.responsibleUserId;
+  requireMatch((responsible === null || (typeof responsible === 'string' && responsible.trim().length > 0)) &&
+    run.responsibleUserId === responsible && comment.onBehalfOfUserId === responsible,
+    'inconsistent responsible user');
   requireMatch(comment.issueId === issueId && comment.authorType === 'agent' &&
-    !comment.authorUserId && !comment.onBehalfOfUserId && !comment.deletedAt &&
+    comment.authorUserId === null && comment.deletedAt === null &&
     comment.authorAgentId === agentId && comment.createdByRunId === runId &&
     (comment.derivedAuthorAgentId == null || comment.derivedAuthorAgentId === agentId) &&
     (comment.derivedCreatedByRunId == null || comment.derivedCreatedByRunId === runId) &&
@@ -54,6 +60,8 @@ export function reviewReceipt({ claim, issue, run, comment, pr }) {
   const verdict = findVerdict([comment], { reviewerId: agentId, head });
   const lines = comment.body.trim().split(/\r?\n/);
   if (lines[0] === '[' + reviewer + '] Completed run:') lines.shift();
+  if (reviewer === 'hermes-local' && lines[0] === '[hermes-local] Run result:' &&
+      lines[1] === 'Status: in_review') lines.splice(0, 2);
   const [line, name, ...rest] = lines;
   requireMatch(verdict && line === 'REVIEW: ' + verdict.verdict.toUpperCase() + ' ' + head &&
     name === 'REVIEWER: ' + reviewer && rest.join(' ').trim() &&
