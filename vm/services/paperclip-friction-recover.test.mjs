@@ -52,6 +52,13 @@ test('retry strand matches Paperclip exhaustion comments and the sweeper retry-c
   assert.equal(isRetryStrand(blocked(), [{ id: 'm', body: '[retry-cap I87] prior_status=in_progress', createdAt: ago(3) }]), true);
   assert.equal(isRetryStrand(blocked(), [{ id: 'x', authorAgentId: 'a1', body: 'Status: blocked\nNeed a key.', createdAt: ago(1) }]), false);
   assert.equal(EXHAUSTED_NOTICE.test('automatic repair attempts exhausted'), true);
+  const recovered = [
+    exhausted(ago(8)),
+    { id: 'r', body: `${RETRY_RECOVER_MARKER} recovery 1/3`, createdAt: ago(5) },
+    { id: 'b', authorAgentId: 'a1', body: 'Status: blocked\nNeed a named key.', createdAt: ago(1) },
+  ];
+  assert.equal(isRetryStrand(blocked({ unblockDescriptor: { action: 'Need a named key from Josh.' } }), recovered), false,
+    'a later named blocker is not a retry strand');
 });
 
 test('retry recover: after backoff a stranded blocked task is requeued once, unrelated blocked tasks stay put', async () => {
@@ -82,6 +89,12 @@ test('retry recover: assignment-scoped proof closes; preflight proof does not; c
   assert.equal(preflight.writes[0][2].status, 'todo');
   preflight.cleanup();
 
+  const unfinished = harness({ comments: [exhausted(), { id: 'p', authorAgentId: 'a1', createdAt: ago(2),
+    body: `Status: done\nThe work is still unfinished.\n${PROOF}` }] });
+  await unfinished.recover();
+  assert.equal(unfinished.writes[0][2].status, 'todo', 'a proof line beside unfinished work is not completion');
+  unfinished.cleanup();
+
   const clinical = harness({ issue: blocked({ labels: [{ name: 'Clinical' }], kvLabels: { needs: 'josh' } }) });
   await clinical.recover();
   assert.deepEqual(clinical.writes, []);
@@ -99,7 +112,8 @@ test('retry recover: backoff, recover cap, lock, ESTOP, report mode and a missin
   const capped = harness({ comments: [exhausted(ago(20)),
     { id: 'r1', body: `${RETRY_RECOVER_MARKER} 1`, createdAt: ago(15) },
     { id: 'r2', body: `${RETRY_RECOVER_MARKER} 2`, createdAt: ago(8) },
-    { id: 'r3', body: `${RETRY_RECOVER_MARKER} 3`, createdAt: ago(3) }] });
+    { id: 'r3', body: `${RETRY_RECOVER_MARKER} 3`, createdAt: ago(4) },
+    exhausted(ago(3))] });
   await capped.recover();
   assert.equal(capped.report.retryRecover.held[0].reason, 'recover_cap');
   assert.deepEqual(capped.writes, []);
@@ -152,6 +166,12 @@ test('missing proof: valid proof closes; unrelated blocked tasks and owner holds
   await proved.proof();
   assert.equal(proved.writes[0][2].status, 'done');
   proved.cleanup();
+
+  const unfinished = harness({ issue, comments: [{ id: 'p', authorAgentId: 'a1', createdAt: ago(1),
+    body: `Status: done\nThe work is still unfinished.\n${PROOF}` }] });
+  await unfinished.proof();
+  assert.notEqual(unfinished.writes[0]?.[2]?.status, 'done');
+  unfinished.cleanup();
 
   const other = harness({ issue: blocked({ unblockDescriptor: { action: 'Needs a reviewer: assign one.' } }),
     comments: [{ id: 'c', body: 'Status: in_review', createdAt: ago(1) }] });

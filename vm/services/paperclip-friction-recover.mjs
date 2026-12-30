@@ -2,7 +2,8 @@
 // replies that finished without accepted completion proof. Never closes without assignment-scoped proof,
 // never touches clinical / waiting-on-Josh / tracking-only / locked / ESTOP tasks, and never requeues a
 // task a person marked needs=josh.
-import { allowAgentTaskOps, commentsSinceCheckout, isCompletionProof, ownerMarks, readEstop, textHasValidProof } from './paperclip-ops-common.mjs';
+import { allowAgentTaskOps, commentsSinceCheckout, ownerMarks, readEstop } from './paperclip-ops-common.mjs';
+import { assignmentCompletionEvidence } from './paperclip-completion-evidence.mjs';
 import { redactForStoreSend } from './paperclip-phi.mjs';
 
 const HOUR_MS = 60 * 60 * 1000;
@@ -27,11 +28,30 @@ function liveComments(comments) {
   return (Array.isArray(comments) ? comments : []).filter((c) => c && !c.deletedAt && typeof c.body === 'string');
 }
 
+const MECHANICAL_ACTION = /retry|repair exhaust|without accepted completion proof|Check what the task needs|press Retry|automatic repair/i;
+const AGENT_BLOCKED = /(?:^|\n)\s*(?:\[[\w-]+\]\s*)?Status:\s*blocked\b/i;
+
+function commentMs(comment) {
+  return Date.parse(comment?.createdAt) || 0;
+}
+
+function mechanicalNotice(comment) {
+  if (typeof comment?.body !== 'string') return false;
+  if (comment.body.includes(RETRY_CAP_MARKER)) return true;
+  return (comment.authorType === 'system' || (!comment.authorAgentId && !comment.authorUserId)) && EXHAUSTED_NOTICE.test(comment.body);
+}
+
+/** True only for the current blocked episode: a later named blocker is left alone. */
 export function isRetryStrand(issue, comments) {
   if (issue?.status !== 'blocked') return false;
-  const rows = liveComments(comments);
-  if (rows.some((c) => c.body.includes(RETRY_CAP_MARKER))) return true;
-  return rows.some((c) => (c.authorType === 'system' || (!c.authorAgentId && !c.authorUserId)) && EXHAUSTED_NOTICE.test(c.body));
+  const rows = liveComments(comments).slice().sort((a, b) => commentMs(a) - commentMs(b));
+  const recoveredAt = lastRecoverAt(comments) ?? 0;
+  const episode = rows.filter((c) => commentMs(c) >= recoveredAt && mechanicalNotice(c));
+  if (!episode.length) return false;
+  const episodeAt = commentMs(episode.at(-1));
+  const action = String(issue?.unblockDescriptor?.action ?? '');
+  if (action && !MECHANICAL_ACTION.test(action)) return false;
+  return !rows.some((c) => commentMs(c) > episodeAt && c.authorAgentId && c.authorAgentId === issue.assigneeAgentId && AGENT_BLOCKED.test(c.body));
 }
 
 export function recoverCount(comments) {
@@ -45,9 +65,9 @@ export function lastRecoverAt(comments) {
 }
 
 export function strandStartedAt(issue, comments) {
-  const rows = liveComments(comments);
-  const marked = rows.filter((c) => c.body.includes(RETRY_CAP_MARKER) || EXHAUSTED_NOTICE.test(c.body))
-    .map((c) => Date.parse(c.createdAt)).filter(Number.isFinite);
+  const recoveredAt = lastRecoverAt(comments) ?? 0;
+  const marked = liveComments(comments).filter((c) => commentMs(c) >= recoveredAt && mechanicalNotice(c))
+    .map(commentMs).filter(Number.isFinite);
   if (marked.length) return Math.max(...marked);
   return Date.parse(issue?.updatedAt || issue?.createdAt) || 0;
 }
@@ -65,22 +85,9 @@ export function missingProofBlock(issue) {
   return issue?.status === 'blocked' && MISSING_PROOF_ACTION.test(String(action));
 }
 
-function scopedProofOn(comments) {
-  return liveComments(comments).some((c) => {
-    let fence;
-    for (const line of c.body.split(/\r?\n/)) {
-      const marker = line.match(/^\s*(`{3,}|~{3,})/);
-      if (marker) {
-        if (!fence) fence = marker[1];
-        else if (marker[1][0] === fence[0] && marker[1].length >= fence.length) fence = undefined;
-        continue;
-      }
-      if (fence) continue;
-      const bare = line.replace(/^[ \t]*\[[\w-]+\][ \t]+(?=\[PROOF\])/, '').trim();
-      if (textHasValidProof(line).valid && isCompletionProof(bare)) return true;
-    }
-    return false;
-  });
+function assignmentProved(issue, comments) {
+  return liveComments(comments).some((c) => c.authorAgentId === issue?.assigneeAgentId &&
+    Boolean(assignmentCompletionEvidence(c.body, issue)));
 }
 
 function ownerHoldReason(issue) {
@@ -142,14 +149,14 @@ export async function runRetryRecoverPass({ report, issues, call, dryRun, writer
       if (owner) { hold(owner); continue; }
 
       let proved = false;
-      if (allowAgentTaskOps(options) && scopedProofOn(comments)) {
+      if (allowAgentTaskOps(options) && assignmentProved(issue, comments)) {
         const activityRes = await call('GET', `/api/issues/${encodeURIComponent(issue.id)}/activity`).catch(() => null);
         const activity = commentList(activityRes) ?? (activityRes?.statusCode === 200 && Array.isArray(activityRes.json) ? activityRes.json : null);
-        if (activity) proved = scopedProofOn(commentsSinceCheckout(issue, activity, comments));
+        if (activity) proved = assignmentProved(issue, commentsSinceCheckout(issue, activity, comments));
       }
 
       const count = recoverCount(comments);
-      const since = lastRecoverAt(comments) ?? strandStartedAt(issue, comments);
+      const since = strandStartedAt(issue, comments);
       const due = nowMs - since >= recoverBackoffMs(count);
       const action = proved ? 'close_done' : count >= RETRY_RECOVER_MAX ? 'exhausted' : due ? 'requeue' : 'backoff';
       out.candidates.push({ issueId: issue.id, identifier: label, action, recoveries: count });
@@ -220,10 +227,10 @@ export async function runMissingProofPass({ report, issues, call, dryRun, writer
       if (ownerHoldReason(issue)) { hold('owner_closes_only'); continue; }
 
       let proved = false;
-      if (allowAgentTaskOps(options) && scopedProofOn(comments)) {
+      if (allowAgentTaskOps(options) && assignmentProved(issue, comments)) {
         const activityRes = await call('GET', `/api/issues/${encodeURIComponent(issue.id)}/activity`).catch(() => null);
         const activity = commentList(activityRes) ?? (activityRes?.statusCode === 200 && Array.isArray(activityRes.json) ? activityRes.json : null);
-        if (activity) proved = scopedProofOn(commentsSinceCheckout(issue, activity, comments));
+        if (activity) proved = assignmentProved(issue, commentsSinceCheckout(issue, activity, comments));
       }
       const asked = hasProofRequest(comments);
       const action = proved ? 'close_done' : asked ? 'already_requested' : 'request_proof';

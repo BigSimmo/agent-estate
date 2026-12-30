@@ -4196,8 +4196,12 @@ test('review router: rota exhausted falls back to a deterministic non-author age
   assert.equal(m.reviewerName(), 'antigravity', 'fallback is the first other active agent A–Z');
   assert.equal(exhausted.reviewRouter.reassigned.length, 1);
   const patches = m.patches().length;
-  await m.sweep(5 * 60 * RR_MIN);
+  const locked = await m.sweep(5 * 60 * RR_MIN);
   assert.equal(m.patches().length, patches, 'fallback stays put; no 6-hour ping-pong');
+  assert.equal(locked.reviewRouter.noReviewer.some((row) => row.identifier === 'JOSA-1'), true,
+    'a silent locked fallback is still reported');
+  assert.equal(m.notes.some((text) => /no reviewer available/i.test(text)), true,
+    'a silent locked fallback still escalates once');
   await m.sweep(6 * 60 * RR_MIN + 62 * RR_MIN);
   assert.equal(m.reviewerName(), 'antigravity');
   assert.equal(m.patches().length, patches, 'locked fallback is not handed on again');

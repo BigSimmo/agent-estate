@@ -14,7 +14,7 @@ Cost bounds (no extra listing calls): only tasks updated in the last 24 hours ar
 
 When it blocks a task, the marker comment records the status it had: `[retry-cap I87] prior_status=in_progress ...`. The undo reads that.
 
-After that block (and after Paperclip's own "press Retry" repair-exhaustion comment), `runRetryRecoverPass` closes the task if assignment-scoped proof is already on it; otherwise it re-queues the assignee on a back-off (2 h, then 6 h, then 12 h, at most 3 times) instead of leaving the task blocked forever. Clinical, waiting-on-Josh, locked and ESTOP tasks stay held.
+After that block (and after Paperclip's own "press Retry" repair-exhaustion comment), `runRetryRecoverPass` closes the task if the whole assignment already has accepted completion evidence; otherwise it re-queues the assignee on a back-off (2 h, then 6 h, then 12 h, at most 3 times) instead of leaving the task blocked forever. A later named blocker is left blocked. Clinical, waiting-on-Josh, locked and ESTOP tasks stay held. Install `paperclip-friction-recover.mjs` beside the sweeper.
 
 ## Files to install
 

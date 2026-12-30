@@ -2181,7 +2181,11 @@ export async function runReviewRouterPass({ report, issues, call, dryRun, writer
       let usedFallback = false;
       if (entry.fallbackLocked) {
         rr.skipped.push({ issueId: issue.id, reason: 'fallback_locked' });
-        rr.noReviewer.push({ issueId: issue.id, identifier, reason: 'fallback_locked', rotaExhausted: true });
+        rr.noReviewer.push({ issueId: issue.id, identifier, reason: outcome === 'pending' ? 'fallback_locked' : outcome, rotaExhausted: true });
+        if (!dry && !readEstop(estopFile).active && (!entry.escalatedAt || nowMs - entry.escalatedAt >= DAY_MS)) {
+          newEscalations.push({ identifier, title: issue.title, reason: 'no reviewer available', firstAt: nowMs });
+          entry.escalatedAt = nowMs;
+        }
         continue;
       }
       if ((!candidates.length || handoffs >= REVIEW_MAX_HANDOFFS) && !entry.fallbackLocked) {

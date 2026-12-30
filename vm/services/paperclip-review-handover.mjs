@@ -158,10 +158,17 @@ export function chooseReviewer({ issue, agentsByName, outOfUsage, liveRuns, nowM
   const picked = usable.find((a) => !liveRuns.get(a.id)) ?? usable.find((a) => liveRuns.get(a.id) < 2) ?? null;
   if (picked) return picked;
   // No rota reviewer is free: fall back to any other active non-author agent, A–Z by name.
+  // Known REVIEWERS keep their route limits (pc=ok, size=small, Duet hours).
   const fallback = [...agentsByName.values()]
-    .filter((agent) => agent?.id && agent.id !== notId && lower(agent.name) !== lower(kv.author) &&
-      !UNUSABLE.has(lower(agent.status)) && !outOfUsage(agent) &&
-      !['switchboard', 'summarizer'].includes(lower(agent.name)))
+    .filter((agent) => {
+      const name = lower(agent?.name);
+      const limits = REVIEWERS[name];
+      return agent?.id && agent.id !== notId && name !== lower(kv.author) &&
+        !UNUSABLE.has(lower(agent.status)) && !outOfUsage(agent) &&
+        !['switchboard', 'summarizer'].includes(name) &&
+        (!limits?.needs || lower(kv[limits.needs[0]]) === limits.needs[1]) &&
+        (!limits?.hoursAwst || (hour >= limits.hoursAwst[0] && hour < limits.hoursAwst[1]));
+    })
     .sort((a, b) => lower(a.name).localeCompare(lower(b.name), 'en'));
   return fallback.find((a) => !liveRuns.get(a.id)) ?? fallback[0] ?? null;
 }
