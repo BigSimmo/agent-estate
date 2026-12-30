@@ -3538,14 +3538,26 @@ test('split owner guard: clinical/private stays hard-locked while non-clinical a
   for (const clinical of [
     { labels: [{ name: 'Clinical' }] },
     { labels: [{ name: 'clinical-review' }] },
+    { labels: [{ name: 'private' }] },
     { kvLabels: { lane: 'clinical' } },
+    { kvLabels: { lane: 'private' } },
+    { kvLabels: { private: 'true' } },
+    { kvLabels: { owner_only: 'clinical' } },
+    { kvLabels: { needs: 'josh-clinical' } },
+    { kvLabels: { kind: 'clinical-review' } },
+    { metadata: { lane: 'clinical' }, kvLabels: { lane: 'ops' } },
+    { metadata: { lane: 'clinical' }, kvLabels: { lane: 'false' } },
+    { visibility: 'private', project: { name: 'Agent Ops' }, title: 'Routine item' },
     { project: { name: 'Clinical Care' } },
     { project: { name: 'My Private Tasks' } },
     { project: { name: 'Agent Ops', personalOwnerUserId: 'josh' } },
     { title: 'Review suicide-risk flowchart' },
+    { title: 'clinical-review: verify wording' },
     { title: 'Check quetiapine dose wording' },
+    { title: 'Non-clinical check of lithium levels' },
     { description: 'Adjust lithium 400mg dosing note' },
     { title: 'Check ECT guideline' },
+    { kvLabels: { owner_only: 'true' }, labels: [{ name: 'clinical' }], project: { name: 'Agent Ops' } },
   ]) {
     assert.ok(clinicalOrPrivateMarks(clinical).length > 0, `expected clinical/private mark for ${JSON.stringify(clinical)}`);
     assert.ok(ownerMarks(clinical).length > 0, `expected ownerMarks to include clinical/private mark for ${JSON.stringify(clinical)}`);
@@ -3564,6 +3576,8 @@ test('split owner guard: clinical/private stays hard-locked while non-clinical a
   }
 
   // 2. HTTP proxy assertions with allowAgentTaskOps: true and allowAgentTaskOps: false
+  const dir = mkdtempSync(join(tmpdir(), 'guard-split-owner-'));
+  const estopPath = join(dir, 'ESTOP');
   const issues = {
     'admin-owner-only': {
       id: 'admin-owner-only', companyId: 'c1', status: 'in_review',
@@ -3578,7 +3592,7 @@ test('split owner guard: clinical/private stays hard-locked while non-clinical a
     'clin-label': {
       id: 'clin-label', companyId: 'c1', status: 'in_review',
       assigneeUserId: 'josh', projectId: 'p-ops', project: { id: 'p-ops', name: 'Agent Ops' },
-      title: 'General title', labels: [{ name: 'clinical' }], kvLabels: {},
+      title: 'General title', labels: [{ name: 'clinical' }], kvLabels: { owner_only: 'true' },
     },
     'clin-project': {
       id: 'clin-project', companyId: 'c1', status: 'todo',
@@ -3589,6 +3603,25 @@ test('split owner guard: clinical/private stays hard-locked while non-clinical a
       id: 'clin-dose', companyId: 'c1', status: 'in_review',
       projectId: 'p-ops', project: { id: 'p-ops', name: 'Agent Ops' },
       title: 'Read-only: is the dose block switched on here?', labels: [], kvLabels: {},
+    },
+    'clin-meta-shadow': {
+      id: 'clin-meta-shadow', companyId: 'c1', status: 'in_review',
+      projectId: 'p-ops', project: { id: 'p-ops', name: 'Agent Ops' },
+      title: 'General title', labels: [], metadata: { lane: 'clinical' }, kvLabels: { lane: 'ops' },
+    },
+    'clin-vis-priv': {
+      id: 'clin-vis-priv', companyId: 'c1', status: 'in_review',
+      projectId: 'p-ops', project: { id: 'p-ops', name: 'Agent Ops' },
+      title: 'General title', visibility: 'private', labels: [], kvLabels: {},
+    },
+    'clin-kv-downgrade': {
+      id: 'clin-kv-downgrade', companyId: 'c1', status: 'in_review',
+      projectId: 'p-ops', project: { id: 'p-ops', name: 'Agent Ops' },
+      title: 'General title', labels: [], kvLabels: { owner_only: 'clinical' },
+    },
+    'proj-lookup-fail': {
+      id: 'proj-lookup-fail', companyId: 'c1', status: 'in_review',
+      projectId: 'p-missing', labels: [], kvLabels: { owner_only: 'true' },
     },
   };
   const upstream = createServer(async (req, res) => {
@@ -3602,6 +3635,7 @@ test('split owner guard: clinical/private stays hard-locked while non-clinical a
     }
     if (req.method === 'GET' && url.pathname === '/api/projects/p-ops') return res.end(JSON.stringify({ id: 'p-ops', name: 'Agent Ops' }));
     if (req.method === 'GET' && url.pathname === '/api/projects/p-priv') return res.end(JSON.stringify({ id: 'p-priv', name: 'My Private Tasks' }));
+    if (req.method === 'GET' && url.pathname === '/api/projects/p-missing') { res.writeHead(500); return res.end('{}'); }
     const m = url.pathname.match(/^\/api\/issues\/([^/]+)$/);
     if (m && req.method === 'GET') {
       const it = issues[m[1]];
@@ -3620,38 +3654,63 @@ test('split owner guard: clinical/private stays hard-locked while non-clinical a
     res.end('{}');
   });
   await new Promise((r) => upstream.listen(0, '127.0.0.1', r));
-  const proxyOn = createGuardProxyServer({ upstreamPort: upstream.address().port, estopFile: null, boardUserId: 'josh', allowAgentTaskOps: true });
-  const proxyOff = createGuardProxyServer({ upstreamPort: upstream.address().port, estopFile: null, boardUserId: 'josh', allowAgentTaskOps: false });
+  const proxyOn = createGuardProxyServer({ upstreamPort: upstream.address().port, estopFile: estopPath, boardUserId: 'josh', allowAgentTaskOps: true });
+  const proxyOff = createGuardProxyServer({ upstreamPort: upstream.address().port, estopFile: estopPath, boardUserId: 'josh', allowAgentTaskOps: false });
   await new Promise((r) => proxyOn.listen(0, '127.0.0.1', r));
   await new Promise((r) => proxyOff.listen(0, '127.0.0.1', r));
-  t.after(() => { proxyOn.close(); proxyOff.close(); upstream.close(); });
+  t.after(() => { proxyOn.close(); proxyOff.close(); upstream.close(); rmSync(dir, { recursive: true, force: true }); });
 
   const patch = (proxy, id, body) => fetch(`http://127.0.0.1:${proxy.address().port}/api/issues/${id}`, {
     method: 'PATCH',
     headers: { 'content-type': 'application/json', authorization: 'Bearer ag-tok' },
     body: JSON.stringify(body),
   });
+  const mcpTool = (proxy, name, args) => fetch(`http://127.0.0.1:${proxy.address().port}/mcp/paperclip`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', authorization: 'Bearer ag-tok' },
+    body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } }),
+  });
 
-  // allowAgentTaskOps: true -> admin cards close/cancel cleanly
+  // allowAgentTaskOps: true -> admin cards close/cancel cleanly (REST and MCP)
   assert.equal((await patch(proxyOn, 'admin-owner-only', { status: 'done', comment: '[PROOF] command=verify exit_code=0' })).status, 200);
   assert.equal((await patch(proxyOn, 'admin-needs-josh', { status: 'cancelled' })).status, 200);
+  assert.equal((await mcpTool(proxyOn, 'paperclip_update_task', { taskId: 'admin-owner-only', changes: { status: 'cancelled' } })).status, 200);
 
-  // allowAgentTaskOps: true -> clinical/private/dose cards remain hard-locked (422 owner_closes_only)
-  for (const id of ['clin-label', 'clin-project', 'clin-dose']) {
+  // allowAgentTaskOps: true -> clinical/private/dose/shadowed-lane/visibility:private stay hard-locked (422 owner_closes_only)
+  for (const id of ['clin-label', 'clin-project', 'clin-dose', 'clin-meta-shadow', 'clin-vis-priv']) {
     const r = await patch(proxyOn, id, { status: 'done', comment: '[PROOF] command=verify exit_code=0' });
     assert.equal(r.status, 422, `${id} must stay locked`);
     assert.equal((await r.json()).error, 'owner_closes_only');
+    const rm = await mcpTool(proxyOn, 'paperclip_update_task', { taskId: id, changes: { status: 'done', comment: '[PROOF] command=verify exit_code=0' } });
+    assert.equal(rm.status, 422, `MCP ${id} must stay locked`);
+    assert.equal((await rm.json()).error, 'owner_closes_only');
   }
 
-  // allowAgentTaskOps: true -> removing owner_only/clinical marks still returns 422 owner_mark_removal
+  // allowAgentTaskOps: true -> failed project metadata lookup fails closed (422 issue_lookup_failed)
+  const rLookup = await patch(proxyOn, 'proj-lookup-fail', { status: 'done', comment: '[PROOF] command=verify exit_code=0' });
+  assert.equal(rLookup.status, 422);
+  assert.equal((await rLookup.json()).error, 'issue_lookup_failed');
+
+  // allowAgentTaskOps: true -> removing owner_only/clinical marks (standalone or combined with status: done) returns 422 owner_mark_removal
   const stripAdmin = await patch(proxyOn, 'admin-owner-only', { kvLabels: { owner_only: 'false' } });
   assert.equal(stripAdmin.status, 422);
   assert.equal((await stripAdmin.json()).error, 'owner_mark_removal');
+  const stripCombined = await patch(proxyOn, 'admin-owner-only', { status: 'done', kvLabels: { owner_only: 'false' } });
+  assert.equal(stripCombined.status, 422);
+  assert.equal((await stripCombined.json()).error, 'owner_mark_removal');
   const stripClin = await patch(proxyOn, 'clin-label', { labels: [] });
   assert.equal(stripClin.status, 422);
   assert.equal((await stripClin.json()).error, 'owner_mark_removal');
+  // Downgrading clinical kv value to admin value (owner_only: clinical -> true) MUST be blocked (Codex P1)
+  const downgradeKv = await patch(proxyOn, 'clin-kv-downgrade', { kvLabels: { owner_only: 'true' } });
+  assert.equal(downgradeKv.status, 422);
+  assert.equal((await downgradeKv.json()).error, 'owner_mark_removal');
+  // Changing visibility: private -> open MUST be blocked
+  const stripVis = await patch(proxyOn, 'clin-vis-priv', { visibility: 'open' });
+  assert.equal(stripVis.status, 422);
+  assert.equal((await stripVis.json()).error, 'owner_mark_removal');
 
-  // allowAgentTaskOps: false -> admin owner_only / needs:josh still locked (422 owner_closes_only)
+  // allowAgentTaskOps: false -> admin owner_only / needs:josh still hard-locked (422 owner_closes_only)
   for (const id of ['admin-owner-only', 'admin-needs-josh']) {
     const r = await patch(proxyOff, id, { status: 'done', comment: '[PROOF] command=verify exit_code=0' });
     assert.equal(r.status, 422, `${id} must stay locked when allowAgentTaskOps=false`);

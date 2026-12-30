@@ -152,7 +152,7 @@ function issueAfterChange(issue, tail, body) {
     touched = true;
   }
   // Other spellings of a mark. Paperclip may replace the whole field, so a mark the change leaves out counts as removed.
-  for (const key of tail === '' ? ['metadata', 'needsJosh'] : []) if (Object.hasOwn(body, key)) { after[key] = body[key]; touched = true; }
+  for (const key of tail === '' ? ['metadata', 'needsJosh', 'visibility'] : []) if (Object.hasOwn(body, key)) { after[key] = body[key]; touched = true; }
   if (tail === '' && Object.hasOwn(body, 'kvLabels') && !isObject(body.kvLabels)) { after.kvLabels = {}; touched = true; }
   if (tail === '' && Object.hasOwn(body, 'labels') && !isObject(body.labels)) { after.labels = body.labels; touched = true; }
   for (const set of [body.kvLabels, body.labels, body.set]) {
@@ -177,15 +177,17 @@ function keepsMarks(issue, tail, body) {
   const survives = (from, fields) => {
     const present = fields.filter((key) => Object.hasOwn(body, key));
     const marks = ownerMarks(from);
-    for (let mix = 1; marks.length && mix < 2 ** present.length; mix += 1) {
+    const clinMarks = clinicalOrPrivateMarks(from);
+    for (let mix = 1; (marks.length || clinMarks.length) && mix < 2 ** present.length; mix += 1) {
       const after = issueAfterChange(from, tail, Object.fromEntries(present.filter((_, i) => mix & (2 ** i)).map((key) => [key, body[key]])));
       if (!after) continue;
       const left = ownerMarks(after);
-      if (!marks.every((mark) => left.includes(mark))) return false;
+      const clinLeft = clinicalOrPrivateMarks(after);
+      if (!marks.every((mark) => left.includes(mark)) || !clinMarks.every((mark) => clinLeft.includes(mark))) return false;
     }
     return true;
   };
-  return survives(issue, TEXT_FIELDS) && survives(wordless, MARK_FIELDS) && survives(wordless, ['needsJosh']) && survives(wordless, ['projectId']);
+  return survives(issue, TEXT_FIELDS) && survives(wordless, MARK_FIELDS) && survives(wordless, ['needsJosh', 'visibility']) && survives(wordless, ['projectId']);
 }
 
 // Operator door (josh, 20 Dec 2026): named agents may cancel a heartbeat run or pause an agent, nothing else.
@@ -901,7 +903,8 @@ export function createGuardProxyServer(userOptions = {}) {
     strictRunlessClose: Boolean(strictRunlessClose),
     // Optional canonical v2 Ed25519 public keys + persistent single-use replay ledger for
     // owner-assigned NON-CLINICAL, NON-PRIVATE tasks when PAPERCLIP_GUARD_ALLOW_AGENT_TASK_OPS=0.
-    // Clinical, private, and waiting-on-Josh tasks (ownerMarks > 0) are ALWAYS refused regardless of flag or signature.
+    // Clinical and private tasks (clinicalOrPrivateMarks > 0) are ALWAYS refused regardless of flag or signature;
+    // when PAPERCLIP_GUARD_ALLOW_AGENT_TASK_OPS=0, all ownerMarks (including owner_only / needs:josh) are refused too.
     ownerApprovalPublicKeys: loadOwnerApprovalPublicKeys({
       publicKeys: userOptions.ownerApprovalPublicKeys,
       pubkeysPath: userOptions.ownerApprovalPubkeysPath,
@@ -1193,8 +1196,9 @@ export function createGuardProxyServer(userOptions = {}) {
     message: 'To set a task to blocked, say why in `comment`, and name who or what unblocks it in `unblockDescriptor` or `blockedByIssueIds`. Add a check date if there is one.' } };
 
   // A connector acts under Josh's login, so its calls get these checks whatever the role.
-  // Clinical/private/waiting-on-Josh marks (ownerMarks) are ALWAYS protected for non-board/connector callers,
-  // even when PAPERCLIP_GUARD_ALLOW_AGENT_TASK_OPS is on.
+  // Clinical/private marks (clinicalOrPrivateMarks) are ALWAYS protected for non-board/connector callers,
+  // even when PAPERCLIP_GUARD_ALLOW_AGENT_TASK_OPS is on. Non-clinical admin marks (owner_only / needs:josh)
+  // stay protected from removal (keepsMarks) and are close-locked whenever allowAgentTaskOps is off.
   const actorNeedsOwnerGuard = (caller) => caller.role !== 'board' || Boolean(caller.connector);
   const ownerRulesApply = (caller) => !opts.allowAgentTaskOps && actorNeedsOwnerGuard(caller);
 
@@ -1242,6 +1246,8 @@ export function createGuardProxyServer(userOptions = {}) {
     // Non-clinical, non-private tasks (including admin owner_only / needs:josh / in_review cards)
     // may be closed/cancelled by authenticated agents when allowAgentTaskOps is on.
     if (opts.allowAgentTaskOps) return null;
+    // Preserve legacy strictness when allowAgentTaskOps is off: ownerMarks are never overridable by signed approval.
+    if (ownerMarks(fullIssue).length > 0) return OWNER_CLOSES_REFUSAL;
     // His login also makes the connector's own tasks, so there only the marks and who holds it now decide. A run session is an agent.
     const marksOnly = caller.connector && !caller.runSession && caller.role !== 'agent';
     const his = marksOnly ? (it) => ownerMarks(it).length > 0 || Boolean(it.assigneeUserId && !it.assigneeAgentId) : ownerClosesOnly;

@@ -497,25 +497,37 @@ export function storedAssigneeProofRefusal(issue, currentComments, allComments =
 // josh, 23 Dec 2026: clinical tasks and his own cannot close themselves; an agent's proof moves them to review.
 // Word lists follow pc/bridges/paperclip-review-autoclose.py. A product project (PsychSift, Ward Flow) alone does not
 // count, or every code job in it would wait for him.
-const OWNER_LABEL_RE = /(^|-)(clinical|josh|owner|hold|held)(-|$)/;
-const CLINICAL_LABEL_RE = /(^|-)clinical(-|$)/;
-const OWNER_KV_RE = /(^|-)clinical(-|$)|^owner-only-|^hold-|^(needs|waiting|awaiting|blocked)-(.*-)?(josh|owner|hold|held)(-|$)/;
-const CLINICAL_KV_RE = /(^|-)clinical(-|$)/;
+const OWNER_LABEL_RE = /(^|-)(clinical|private|josh|owner|hold|held)(-|$)/;
+const CLINICAL_OR_PRIVATE_LABEL_RE = /(^|-)(clinical|private)(-|$)/;
+const OWNER_KV_RE = /(^|-)(clinical|private)(-|$)|^owner-only-|^hold-|^(needs|waiting|awaiting|blocked)-(.*-)?(josh|owner|hold|held)(-|$)/;
+const CLINICAL_OR_PRIVATE_KV_RE = /(^|-)(clinical|private)(-|$)/;
 const DRUGS = String.raw`quetiapine|amisulpride|zuclopenthixol|flupenti?xol|droperidol|(?:chlor)?promazine|promethazine|bupropion|zopiclone|zolpidem|pregabalin|gabapentin|naltrexone|acamprosate|buprenorphine|naloxone|methylphenidate|(?:lis)?dexamfetamine|propranolol|lithium|clozapine|valproate|lamotrigine|ketamine|methadone|sertraline|(?:es)?citalopram|haloperidol|\w{2,}(?:azepam|azolam|zapine|idone|piprazole|oxetine|triptyline|azodone|faxine)`;
 const DRUG_RE = new RegExp(String.raw`\b(?:${DRUGS})\b|\b\d+(?:\.\d+)?\s?(?:mg|mcg|microg(?:ram)?s?)\b`, 'i');
-const CLINICAL_TITLE_RE = /\boverdos|\belectroconvulsive\b|\brisk\s+(assessment|formulation)|\bseclusion\b|\brestraints?\b|\binvoluntary\b|\bmental\s+health\s+act\b|\bligature\b|\b(clinical|treatment)\s+(content|wording|text|sign[\s-]?off|approval|review|decision|guideline)|\bsign[\s-]?off\b.*\bclinical|\bprescri|\bdos(es?|ed|ing|ages?)\b|\bmedicat|\bmedicines?\b|\btitrat|\bcontraindicat|\bpsychotropic|\bantidepress|\bantipsychotic|\bbenzodiazepine|\bflowcharts?\b(?!\s+of\s+(the\s+)?(agents?|bots?|code|scripts?|services?|servers?|pipelines?|builds?|workflows?|system)\b)|\bpatients?\b|\bsuicid|\bself[\s-]?harm|\bcrisis\s+(line|wording|plan|contact)/i;
+const CLINICAL_TITLE_RE = /\boverdos|\belectroconvulsive\b|\brisk[\s-]+(assessment|formulation)|\bseclusion\b|\brestraints?\b|\binvoluntary\b|\bmental[\s-]+health[\s-]+act\b|\bligature\b|\b(clinical|treatment)[\s-]+(content|wording|text|sign[\s-]?off|approval|review|decision|guideline|audit|note|safety)|\bsign[\s-]?off\b.*\bclinical|\bprescri|\bdos(es?|ed|ing|ages?)\b|\bmedicat|\bmedicines?\b|\btitrat|\bcontraindicat|\bpsychotropic|\bantidepress|\bantipsychotic|\bbenzodiazepine|\bflowcharts?\b(?!\s+of\s+(the\s+)?(agents?|bots?|code|scripts?|services?|servers?|pipelines?|builds?|workflows?|system)\b)|\bpatients?\b|\bsuicid|\bself[\s-]?harm|\bcrisis[\s-]+(line|wording|plan|contact)/i;
 // Lower case, every run of spaces or punctuation one dash. "non-clinical" is not "clinical".
 const markWords = (value) => String(value ?? '').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '').replace(/\bnon-?clinical\b/g, '');
+const INACTIVE_MARK_VALUES = new Set(['', 'false', '0', 'no', 'none', 'null']);
 
-/** Clinical or private marks only (hard-locked to Josh, never overridable by allowAgentTaskOps or signed approval). */
-export function clinicalOrPrivateMarks(issue) {
+function collectOwnerMarks(issue, { includeAdmin }) {
+  const labelRe = includeAdmin ? OWNER_LABEL_RE : CLINICAL_OR_PRIVATE_LABEL_RE;
+  const kvRe = includeAdmin ? OWNER_KV_RE : CLINICAL_OR_PRIVATE_KV_RE;
   const kv = issue?.kvLabels && typeof issue.kvLabels === 'object' ? issue.kvLabels : {};
   const marks = (Array.isArray(issue?.labels) ? issue.labels : []).map((label) => markWords(label?.name ?? label))
-    .filter((label) => CLINICAL_LABEL_RE.test(label)).map((label) => `label:${label}`);
-  for (const [key, value] of Object.entries({ lane: issue?.metadata?.lane, ...kv })) {
-    if (['', 'false', '0', 'no', 'none', 'null'].includes(String(value ?? '').trim().toLowerCase())) continue;
-    if (CLINICAL_KV_RE.test(markWords(`${key}-${value}`))) marks.push(`kv:${key}`);
+    .filter((label) => labelRe.test(label)).map((label) => `label:${label}`);
+  // Check metadata.lane independently so kvLabels.lane cannot shadow metadata.lane: 'clinical'/'private'.
+  const metaLane = issue?.metadata?.lane;
+  if (!INACTIVE_MARK_VALUES.has(String(metaLane ?? '').trim().toLowerCase()) && kvRe.test(markWords(`lane-${metaLane}`))) {
+    marks.push('kv:lane');
   }
+  for (const [key, value] of Object.entries(kv)) {
+    if (INACTIVE_MARK_VALUES.has(String(value ?? '').trim().toLowerCase())) continue;
+    if (kvRe.test(markWords(`${key}-${value}`))) {
+      const mark = `kv:${key}`;
+      if (!marks.includes(mark)) marks.push(mark);
+    }
+  }
+  if (includeAdmin && issue?.needsJosh === true) marks.push('needsJosh');
+  if (String(issue?.visibility ?? '').trim().toLowerCase() === 'private') marks.push('visibility:private');
   const project = markWords(issue?.project?.name);
   if (/(^|-)(clinical|private)(-|$)/.test(project) || project.replaceAll('-', '').startsWith('myprivate') || issue?.project?.personalOwnerUserId) marks.push('project');
   const text = (value) => String(value ?? '').replaceAll('_', ' ');
@@ -524,22 +536,14 @@ export function clinicalOrPrivateMarks(issue) {
   return marks;
 }
 
+/** Clinical or private marks only (hard-locked to Josh, never overridable by allowAgentTaskOps or signed approval). */
+export function clinicalOrPrivateMarks(issue) {
+  return collectOwnerMarks(issue, { includeAdmin: false });
+}
+
 /** What marks a task as clinical, private or waiting on Josh. Descriptions count only for drug names and doses. */
 export function ownerMarks(issue) {
-  const kv = issue?.kvLabels && typeof issue.kvLabels === 'object' ? issue.kvLabels : {};
-  const marks = (Array.isArray(issue?.labels) ? issue.labels : []).map((label) => markWords(label?.name ?? label))
-    .filter((label) => OWNER_LABEL_RE.test(label)).map((label) => `label:${label}`);
-  for (const [key, value] of Object.entries({ lane: issue?.metadata?.lane, ...kv })) {
-    if (['', 'false', '0', 'no', 'none', 'null'].includes(String(value ?? '').trim().toLowerCase())) continue;
-    if (OWNER_KV_RE.test(markWords(`${key}-${value}`))) marks.push(`kv:${key}`);
-  }
-  if (issue?.needsJosh === true) marks.push('needsJosh');
-  const project = markWords(issue?.project?.name);
-  if (/(^|-)(clinical|private)(-|$)/.test(project) || project.replaceAll('-', '').startsWith('myprivate') || issue?.project?.personalOwnerUserId) marks.push('project');
-  const text = (value) => String(value ?? '').replaceAll('_', ' ');
-  const title = text(issue?.title).replace(/\bpatient[\s-]+((details?|data)[\s-]+)?filter\w*/gi, ' ');
-  if (CLINICAL_TITLE_RE.test(title) || /\bECT\b/.test(title) || DRUG_RE.test(title) || DRUG_RE.test(text(issue?.description))) marks.push('text');
-  return marks;
+  return collectOwnerMarks(issue, { includeAdmin: true });
 }
 
 /**
