@@ -3377,14 +3377,26 @@ export async function sweepOnce(options = {}) {
           : issue.executionLockedAt || issue.executionRunId || issue.checkoutRunId ? 'execution_locked'
           : issue.activeRecoveryAction ? 'recovery_hold' : null;
         if (allowAgentTaskOps(options) && !holdReason && !dryRun && writerKey && !readEstop(options.estopFile).active) {
-          const closed = await call('PATCH', issuePath, { status: 'done',
-            comment: 'Closed as done by the sweeper: stored assignee proof for this assignment is bound to the latest run, so the task is no longer left blocked.' }).catch(() => null);
-          if (closed && closed.statusCode >= 200 && closed.statusCode < 300) {
-            (report.provenClosed ??= []).push(identifier);
-            continue;
+          // Every other sweeper write re-reads the lease list immediately before it, because the snapshot taken at
+          // the start of the sweep can be stale by the time a worker attaches. A lease, or lease state that cannot
+          // be read, stops this close.
+          const freshLeases = await readLeases().catch(() => null);
+          if (!freshLeases) {
+            (report.provenCloseFailures ??= []).push({ identifier, reason: 'lease_state_unavailable' });
+          } else if (freshLeases.some((lease) => lease?.issueId === issue.id)) {
+            (report.provenCloseFailures ??= []).push({ identifier, reason: 'lease_present' });
+          } else if (readEstop(options.estopFile).active) {
+            (report.provenCloseFailures ??= []).push({ identifier, reason: 'estop_active' });
+          } else {
+            const closed = await call('PATCH', issuePath, { status: 'done',
+              comment: 'Closed as done by the sweeper: stored assignee proof for this assignment is bound to the latest run, so the task is no longer left blocked.' }).catch(() => null);
+            if (closed && closed.statusCode >= 200 && closed.statusCode < 300) {
+              (report.provenClosed ??= []).push(identifier);
+              continue;
+            }
+            report.provenCloseFailures ??= [];
+            report.provenCloseFailures.push({ identifier, reason: closed ? `HTTP ${closed.statusCode}` : 'request failed' });
           }
-          report.provenCloseFailures ??= [];
-          report.provenCloseFailures.push({ identifier, reason: closed ? `HTTP ${closed.statusCode}` : 'request failed' });
         } else if (applyProvenClose) {
           // Stored proof cannot fence a concurrent checkout. No atomic close API is available.
           reconcileWake(issue, 'proven_close', null, holdReason ?? 'atomic_close_unavailable');
