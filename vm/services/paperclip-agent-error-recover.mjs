@@ -514,13 +514,26 @@ export async function runAgentErrorRecoverPass({ report, issues, agentsById, com
     }
   }
   if (plan.recovering) {
-    memory.configFaultIssues = (memory.configFaultIssues || []).filter((id) => !requeuedIds.has(id));
-    if (memory.configFaultIssues.length === 0) {
-      memory.configFault = false;
-      memory.configFaultAgents = [];
-    } else {
-      memory.configFault = true;
+    // A recorded hold can leave the re-queue list when the task is no longer blocked.
+    // Re-read each remaining id. An absent board row, or a failed read, is not proof the hold ended.
+    const pending = [];
+    for (const id of memory.configFaultIssues || []) {
+      if (requeuedIds.has(id)) continue;
+      let current = null;
+      try {
+        const read = await call('GET', `/api/issues/${encodeURIComponent(id)}`);
+        if (read?.statusCode === 200 && read.json?.id === id) current = read.json;
+      } catch {
+        current = null;
+      }
+      if (!current) { pending.push(id); continue; }
+      const hold = skipRequeue(current, nowMs);
+      if (!hold || !requeueHoldEnds(hold)) pending.push(id);
     }
+    memory.configFaultIssues = pending;
+    // Confirmed config health comes from the preflight, not from leftover hold ids.
+    memory.configFault = plan.configFault.active;
+    if (pending.length === 0) memory.configFaultAgents = [];
   }
 
   const projectId = options.agentOpsProjectId ?? process.env.PAPERCLIP_AGENT_OPS_PROJECT_ID;
