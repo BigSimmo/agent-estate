@@ -300,6 +300,10 @@ test('availability at queue expiry keeps the worker queue budget from charging a
     setBlocked(false);
     now += queueTtlMs;
     assert.equal((await runStatus(call, 'worker-wait-2')).json.reason, 'queue_wait_exceeded');
+
+    setBlocked(true);
+    assert.equal((await registerForTask('hold-after-worker-budget')).status, 200);
+    assert.equal((await runStatus(call, 'hold-after-worker-budget')).json.reason, 'availability_hold');
   });
 });
 
