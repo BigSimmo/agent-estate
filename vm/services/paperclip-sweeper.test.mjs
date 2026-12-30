@@ -4186,23 +4186,21 @@ async function routerSweepWithRuns(t, m, runs) {
   return second.sweep(40 * RR_MIN);
 }
 
-test('review router: rota exhausted reports no reviewer and starts a new round at most every 6 hours', async (t) => {
+test('review router: rota exhausted falls back to a deterministic non-author agent and does not ping-pong', async (t) => {
   const m = await routerSweep(t, { routerOptions: { reviewRota: 'hermes-cloud,claude-cli' } });
   await m.sweep();
   assert.equal(m.reviewerName(), 'hermes-cloud');
   await m.sweep(31 * RR_MIN);
   assert.equal(m.reviewerName(), 'claude-cli');
   const exhausted = await m.sweep(62 * RR_MIN);
-  assert.equal(exhausted.reviewRouter.noReviewer.length, 1);
-  assert.equal(exhausted.reviewRouter.noReviewer[0].rotaExhausted, true);
-  assert.deepEqual(m.notes.filter((n) => /no reviewer available/.test(n)).length, 1);
+  assert.equal(m.reviewerName(), 'antigravity', 'fallback is the first other active agent A–Z');
+  assert.equal(exhausted.reviewRouter.reassigned.length, 1);
   const patches = m.patches().length;
   await m.sweep(5 * 60 * RR_MIN);
-  assert.equal(m.patches().length, patches, 'no new round inside 6 hours of the round start');
-  const next = await m.sweep(6 * 60 * RR_MIN + RR_MIN);
-  assert.equal(m.patches().length, patches + 1, 'a new round re-asks');
-  assert.equal(next.reviewRouter.reassigned.length, 1);
-  assert.equal(m.reviewerName(), 'hermes-cloud');
+  assert.equal(m.patches().length, patches, 'fallback stays put; no 6-hour ping-pong');
+  await m.sweep(6 * 60 * RR_MIN + 62 * RR_MIN);
+  assert.equal(m.reviewerName(), 'antigravity');
+  assert.equal(m.patches().length, patches, 'locked fallback is not handed on again');
 });
 
 test('review router report mode: the whole sweep never moves a "needs a reviewer" block (freshness stays read-only)', async (t) => {
@@ -4218,17 +4216,18 @@ test('review router report mode: the whole sweep never moves a "needs a reviewer
   assert.equal(on.issue().status, 'in_review', 'with the router on the block is moved into review');
 });
 
-test('review router: with one non-author reviewer in the rota, a new round re-asks that reviewer', async (t) => {
+test('review router: with one non-author reviewer in the rota, silence falls back instead of re-asking forever', async (t) => {
   const m = await routerSweep(t, { routerOptions: { reviewRota: 'codex,hermes-cloud' } });
   await m.sweep();
   assert.equal(m.reviewerName(), 'hermes-cloud');
   const first = m.patches().length;
   await m.sweep(31 * RR_MIN);
-  await m.sweep(3 * 60 * RR_MIN);
-  assert.equal(m.patches().length, first, 'no re-ask inside the round');
+  assert.equal(m.patches().length, first + 1, 'silence hands the job to a fallback reviewer');
+  assert.equal(m.reviewerName(), 'antigravity');
+  const locked = m.patches().length;
   await m.sweep(6 * 60 * RR_MIN + RR_MIN);
-  assert.equal(m.patches().length, first + 1, 'the same reviewer gets a fresh request in the new round');
-  assert.equal(m.reviewerName(), 'hermes-cloud');
+  assert.equal(m.patches().length, locked, 'the fallback reviewer is not rotated away');
+  assert.equal(m.reviewerName(), 'antigravity');
 });
 
 test('freshness review writes: report mode holds the legacy no-PR-link path too; ESTOP set mid-read stops the move', async (t) => {
@@ -4414,10 +4413,12 @@ test('review router: a new round starts when the only unasked agents are unavail
   assert.equal(m.reviewerName(), 'claude-cli');
   agents.find((a) => a.id === 'id-antigravity').status = 'paused';
   await m.sweep(62 * RR_MIN); // antigravity is unasked but paused
+  assert.equal(m.reviewerName(), 'claude-duet', 'unavailable remaining rota agent falls back to the next active non-author');
   const patches = m.patches().length;
-  await m.sweep(6 * 60 * RR_MIN + RR_MIN); // round reset
+  await m.sweep(6 * 60 * RR_MIN + RR_MIN);
   await m.sweep(6 * 60 * RR_MIN + 2 * RR_MIN);
-  assert.ok(m.patches().length > patches, 'a reviewer asked earlier is tried again');
+  assert.equal(m.patches().length, patches, 'fallback lock stops another hand-off');
+  assert.equal(m.reviewerName(), 'claude-duet');
 });
 
 test('review router: the fresh assignee is never asked to review (fresh author check)', async (t) => {

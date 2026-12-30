@@ -155,7 +155,15 @@ export function chooseReviewer({ issue, agentsByName, outOfUsage, liveRuns, nowM
     return agent && agent.id !== notId && name !== lower(kv.author) && !UNUSABLE.has(lower(agent.status)) && !outOfUsage(agent) &&
       (!r.needs || lower(kv[r.needs[0]]) === r.needs[1]) && (!r.hoursAwst || (hour >= r.hoursAwst[0] && hour < r.hoursAwst[1]));
   }).map(([name]) => agentsByName.get(name));
-  return usable.find((a) => !liveRuns.get(a.id)) ?? usable.find((a) => liveRuns.get(a.id) < 2) ?? null;
+  const picked = usable.find((a) => !liveRuns.get(a.id)) ?? usable.find((a) => liveRuns.get(a.id) < 2) ?? null;
+  if (picked) return picked;
+  // No rota reviewer is free: fall back to any other active non-author agent, A–Z by name.
+  const fallback = [...agentsByName.values()]
+    .filter((agent) => agent?.id && agent.id !== notId && lower(agent.name) !== lower(kv.author) &&
+      !UNUSABLE.has(lower(agent.status)) && !outOfUsage(agent) &&
+      !['switchboard', 'summarizer'].includes(lower(agent.name)))
+    .sort((a, b) => lower(a.name).localeCompare(lower(b.name), 'en'));
+  return fallback.find((a) => !liveRuns.get(a.id)) ?? fallback[0] ?? null;
 }
 
 export async function runReviewHandoverPass({ report, issues, call, readLeases, dryRun, writerKey, estopFile, nowMs, state,

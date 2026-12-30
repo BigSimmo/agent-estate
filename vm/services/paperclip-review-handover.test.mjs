@@ -246,7 +246,8 @@ test('reviewer choice: author excluded, PC and small-only agents need a label, D
     outOfUsage: () => false, liveRuns: over.live ?? new Map(), nowMs: over.nowMs ?? T0, notId: over.notId })?.name ?? null;
   assert.equal(pick({ author: 'hermes-cloud' }), 'openclaw-cloud');
   assert.equal(pick({ author: 'hermes-cloud', size: '' }), 'claude-duet');
-  assert.equal(pick({ author: 'hermes-cloud', size: '' }, { nowMs: T0 + 12 * 60 * MIN }), null);
+  assert.equal(pick({ author: 'hermes-cloud', size: '' }, { nowMs: T0 + 12 * 60 * MIN }), 'claude-cli',
+    'usual list empty at night: first other active agent A–Z');
   assert.equal(pick({ author: 'hermes-cloud', size: '', pc: 'ok' }, { nowMs: T0 + 12 * 60 * MIN }), 'codex');
   assert.equal(pick({}, { live: new Map([['id-hermes-cloud', 1]]) }), 'openclaw-cloud');
 });

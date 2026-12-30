@@ -36,6 +36,7 @@ import { runDailyCheckJobPass } from './paperclip-daily-check-job.mjs';
 import { runSecondCheckPass } from './paperclip-second-check.mjs';
 import { runProofClosePass } from './paperclip-proof-close.mjs';
 import { runBlockedSortPass, runBlockedSortUndo } from './paperclip-blocked-sort.mjs';
+import { runMissingProofPass, runRetryRecoverPass } from './paperclip-friction-recover.mjs';
 import { runSeenBeforePass } from './paperclip-seen-before.mjs';
 import { collectSpend, JOB_ID as SPEND_JOB_ID, publishSpend } from './paperclip-spend-meter.mjs';
 import { spendReaders } from './paperclip-spend-readers.mjs';
@@ -1625,6 +1626,8 @@ export async function runRetryCapUndo({ report, issues, call, apply, writerKey, 
 export const REVIEW_ACK_MS = 30 * 60 * 1000;
 export const REVIEW_ROUND_MS = 6 * HOUR_MS;
 export const REVIEW_MAX_ASKS_PER_SWEEP = 5;
+// After this many review_no_answer hand-offs, stop cycling the rota (JOSA-1629 ping-pong).
+export const REVIEW_MAX_HANDOFFS = 5;
 // Cheapest or cloud first. Override with SWEEPER_REVIEW_ROTA (comma list of agent names).
 export const REVIEW_ROTA_DEFAULT = Object.freeze(['hermes-cloud', 'codex', 'claude-cli', 'antigravity', 'openclaw-cloud', 'claude-duet']);
 // pending_approval agents cannot run yet (freshness agentRunnable() excludes them too).
@@ -2167,10 +2170,31 @@ export async function runReviewRouterPass({ report, issues, call, dryRun, writer
 
       // Needs a (new) reviewer: no reviewer yet, author-as-reviewer, busy, out of usage, or no answer in 30 minutes.
       const askedNow = () => new Set(entry.asked.map((a) => a.agentId));
+      const handoffs = entry.asked.length;
+      const fallbackReviewer = () => [...agentsById.values()]
+        .filter((a) => a?.id && !authors.has(a.id) && a.id !== current?.id &&
+          !REVIEW_UNUSABLE_STATUSES.has(String(a.status || '').trim().toLowerCase()) &&
+          !reviewerOutOfUsage(a, latestRunByAgent.get(a.id), nowMs) &&
+          !['switchboard', 'summarizer'].includes(String(a.name || '').trim().toLowerCase()))
+        .sort((a, b) => String(a.name || '').localeCompare(String(b.name || ''), 'en'))[0] ?? null;
       let candidates = rota.filter((a) => !authors.has(a.id) && !askedNow().has(a.id) && a.id !== current?.id);
-      if (!candidates.length && nowMs - entry.roundStartedAt >= REVIEW_ROUND_MS && rota.some((a) => !authors.has(a.id))) {
-        // A new round forgets every earlier ask, so each non-author (the current reviewer too, last) gets a fresh request;
-        // with only one non-author reviewer in the rota, that reviewer is re-asked instead of being stuck on no_answer.
+      let usedFallback = false;
+      if (entry.fallbackLocked) {
+        rr.skipped.push({ issueId: issue.id, reason: 'fallback_locked' });
+        rr.noReviewer.push({ issueId: issue.id, identifier, reason: 'fallback_locked', rotaExhausted: true });
+        continue;
+      }
+      if ((!candidates.length || handoffs >= REVIEW_MAX_HANDOFFS) && !entry.fallbackLocked) {
+        const fallback = fallbackReviewer();
+        if (fallback) {
+          candidates = [fallback];
+          usedFallback = true;
+          rr.skipped.push({ issueId: issue.id, reason: handoffs >= REVIEW_MAX_HANDOFFS ? 'handoff_cap_fallback' : 'rota_fallback' });
+        }
+      }
+      // One extra round only when no fallback agent exists; never restart the ping-pong after a fallback lock.
+      if (!candidates.length && nowMs - entry.roundStartedAt >= REVIEW_ROUND_MS && rota.some((a) => !authors.has(a.id)) &&
+          (entry.round || 1) < 2) {
         if (!dry) { entry.round += 1; entry.roundStartedAt = nowMs; entry.asked = []; entry.acceptedBy = null; entry.reportedAt = null; }
         candidates = rota.filter((a) => !authors.has(a.id))
           .sort((a, b) => Number(a.id === current?.id) - Number(b.id === current?.id));
@@ -2196,15 +2220,37 @@ export async function runReviewRouterPass({ report, issues, call, dryRun, writer
         if (result === 'pending') {
           asks += 1;
           (current ? rr.reassigned : rr.asked).push({ issueId: issue.id, identifier, from: current?.name ?? null, to: candidate.name, reason: outcome, dryRun: dry || undefined });
+          if (!dry && usedFallback) entry.fallbackLocked = true;
           placed = true;
           break;
         }
         lastWhy = result; // busy or out_of_usage: try the next agent in the rota
       }
       if (placed) continue;
+      // Remaining rota agents were busy or out of usage: take a deterministic fallback instead of waiting to ping-pong.
+      if (!usedFallback && !entry.fallbackLocked) {
+        const fallback = fallbackReviewer();
+        if (fallback) {
+          try {
+            const result = await askReviewer({ reviewer: fallback, prLink: reviewPrLink(issue), issue, ...shared, comments: null,
+              previousReviewer: current, reason: `review_${outcome}`, attempt: entry.asked.length + 1, maxAttempts: rota.length });
+            noteCommentFailure();
+            if (result === 'pending') {
+              asks += 1;
+              (current ? rr.reassigned : rr.asked).push({ issueId: issue.id, identifier, from: current?.name ?? null, to: fallback.name, reason: outcome, dryRun: dry || undefined });
+              if (!dry) entry.fallbackLocked = true;
+              rr.skipped.push({ issueId: issue.id, reason: 'rota_fallback' });
+              continue;
+            }
+          } catch (error) {
+            noteAskFailure(error);
+            continue;
+          }
+        }
+      }
       // Every remaining candidate was busy or out of usage: once the round is old enough, start a new one so
-      // reviewers asked earlier are tried again on the next sweep.
-      if (candidates.length && !dry && nowMs - entry.roundStartedAt >= REVIEW_ROUND_MS) {
+      // reviewers asked earlier are tried again on the next sweep. Never after a fallback lock.
+      if (candidates.length && !dry && !entry.fallbackLocked && nowMs - entry.roundStartedAt >= REVIEW_ROUND_MS) {
         entry.round += 1; entry.roundStartedAt = nowMs; entry.asked = current ? entry.asked.slice(-1) : []; entry.reportedAt = null;
       }
       // Nobody left: report, and escalate once per day per issue through the existing alert path.
@@ -2945,6 +2991,8 @@ export async function sweepOnce(options = {}) {
     doneIssues: doneIssues ?? [], queuedIds });
   if (!doneIssues) report.queuedHolds.failures.push({ reason: 'done_issues_unavailable' });
   await runRetryCapPass({ report, issues, call, dryRun, writerKey, estopFile: options.estopFile, nowMs, options, commentCache });
+  await runRetryRecoverPass({ report, issues, call, dryRun, writerKey, estopFile: options.estopFile, nowMs, options, commentCache });
+  await runMissingProofPass({ report, issues, call, dryRun, writerKey, estopFile: options.estopFile, nowMs, options, commentCache });
   await runCloseRequestPass({ report, issues, call, dryRun, writerKey, estopFile: options.estopFile, nowMs, options, commentCache });
   await runHubClearedAlertsPass({ report, issues, call, dryRun, writerKey, estopActive: () => readEstop(options.estopFile).active, nowMs, options,
     openStatuses: OPEN_STATUSES, replayHold: issueReplayHold, trackingOnly, ownerCloseHold: (fresh, c) => ownerCloseHold(fresh, c, markedOrHeldByPerson, options), readLeases, completeList: completeProofList,
