@@ -279,7 +279,7 @@ for (const stop of ['cancel', 'estop', 'shutdown']) {
 }
 
 test('upstream I/O times out even after headers and a partial response', async () => {
-  await withStalledIssue((options, hit) => withSidecar({ ...options, requestTimeoutMs: 35 }, async (call) => {
+  await withStalledIssue((options, hit) => withSidecar({ ...options, requestTimeoutMs: 35, boardReadTimeoutMs: 35 }, async (call) => {
     await register(call, 'codex', 'stall');
     const pending = poll(call, 'pc-key');
     const res = await hit;
@@ -1638,9 +1638,51 @@ test('a slow token check gets the longer upstream timeout; claim reads keep the 
     await withSidecar({ verifyRunToken: null, requestTimeoutMs: 100, upstreamTimeoutMs: 120 }, async (call) => {
       registeredRuns.set('too-slow', 'codex');
       const r = await call('POST', '/remote-runs', { token: 'codex', body: { runId: 'too-slow', env: { PAPERCLIP_TASK_ID: 'issue-too-slow' } } });
-      assert.equal(r.status, 500);
+      assert.equal(r.status, 503);
+      assert.equal(r.json.error, 'upstream_timeout');
     });
   } finally { agentsMeDelayMs = 0; }
+});
+
+test('token-check timeout on register returns 503 upstream_timeout', async () => {
+  agentsMeDelayMs = 250;
+  try {
+    await withSidecar({ verifyRunToken: null, requestTimeoutMs: 100, upstreamTimeoutMs: 80 }, async (call) => {
+      registeredRuns.set('reg-timeout', 'codex');
+      const r = await call('POST', '/remote-runs', {
+        token: 'codex', body: { runId: 'reg-timeout', env: { PAPERCLIP_TASK_ID: 'issue-reg-timeout' } },
+      });
+      assert.equal(r.status, 503);
+      assert.equal(r.json.error, 'upstream_timeout');
+      assert.equal((await runStatus(call, 'reg-timeout')).status, 404);
+    });
+  } finally { agentsMeDelayMs = 0; }
+});
+
+test('Paperclip 5xx on register token check returns 503 upstream_timeout', async () => {
+  const upstream = createServer((req, res) => {
+    if (req.url === '/api/agents/me') {
+      res.writeHead(503, { 'content-type': 'application/json' });
+      return res.end('{"error":"busy"}');
+    }
+    res.writeHead(404, { 'content-type': 'application/json' });
+    res.end('{}');
+  });
+  await new Promise((resolve) => upstream.listen(0, '127.0.0.1', resolve));
+  try {
+    await runSidecar({
+      paperclipPort: upstream.address().port, verifyRunToken: null, remoteRunsOnly: true,
+    }, async (call) => {
+      const r = await call('POST', '/remote-runs', {
+        token: 'codex', body: { runId: 'reg-5xx', env: { PAPERCLIP_TASK_ID: 'issue-reg-5xx' } },
+      });
+      assert.equal(r.status, 503);
+      assert.equal(r.json.error, 'upstream_timeout');
+    });
+  } finally {
+    upstream.closeAllConnections();
+    await new Promise((resolve) => upstream.close(resolve));
+  }
 });
 
 test('a 5xx is logged with the route masked and secrets redacted', async () => {
@@ -2138,6 +2180,28 @@ test('a slow ownership read keeps the lease, holds up nothing, and settles when 
     assert.equal(reads(), 1);
     assert.equal((await call('GET', '/remote-runs/oc-slow', { token: 'openclaw-cloud' })).json.status, 'done');
     assert.equal((await completeLease(call, lease.leaseId)).status, 410, 'settled once');
+  });
+});
+
+test('ownership-unconfirmed complete returns 503 without revoking the lease', async () => {
+  await withFinishedRun(async ({ call, lease, beat, setOnRead }) => {
+    setOnRead(() => new Promise(() => {}));
+    const result = await completeLease(call, lease.leaseId);
+    unconfirmed(result);
+    assert.equal(result.json.leaseId, lease.leaseId);
+    assert.equal((await beat()).status, 200, 'the lease is still held');
+    assert.equal((await call('GET', '/remote-runs/oc-slow', { token: 'openclaw-cloud' })).json.status, 'leased');
+    assert.equal((await poll(call, 'cloud-key')).json.lease ?? null, null);
+  }, { ownershipReadMs: 80, ownershipWaitMs: 40 });
+});
+
+test('genuine not-owned complete still returns 409 and revokes the lease', async () => {
+  await withFinishedRun(async ({ call, lease, setOnRead }) => {
+    setOnRead((body) => ({ ...body, executionRunId: 'someone-else', assigneeAgentId: 'someone-else' }));
+    const result = await completeLease(call, lease.leaseId);
+    assert.equal(result.status, 409);
+    assert.equal(result.json.error, 'lease_revoked');
+    assert.equal((await call('GET', '/remote-runs/oc-slow', { token: 'openclaw-cloud' })).json.status, 'failed');
   });
 });
 
