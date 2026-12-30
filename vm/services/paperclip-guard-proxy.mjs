@@ -2072,8 +2072,8 @@ export function createGuardProxyServer(userOptions = {}) {
           // runs read. Never infer authority from a stale snapshot. The owner
           // must authorise interruption of this task at the time of closure.
           if (scopedClose) {
-            const approved = validateSignedOwnerCloseApproval(
-              req.headers, currentIssue, requestedCloseStatus, pendingApprovals);
+            const approved = await validateSignedOwnerCloseApproval(
+              req.headers, currentIssue, requestedCloseStatus, pendingApprovals, lookupHeaders(caller, req.headers));
             // Inspect only the same signed bytes accepted by the v2 verifier.
             const scope = approved && JSON.parse(Buffer.from(
               req.headers['x-paperclip-owner-approval'], 'base64').toString('utf8')).scope;
