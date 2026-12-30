@@ -189,7 +189,23 @@ export async function runExport({ fetch, token, outDir = "registry/cloudflare", 
   const accounts = (await c.list("/accounts")).map((a) => ({ id: a.id, name: a.name }));
   const zones = (await c.list("/zones")).map((z) => ({ id: z.id, name: z.name, accountId: z.account?.id ?? null }));
 
-  const extras = {}; // relative path -> text (opt-in)
+  const extras = {}; // relative path -> bytes or text (opt-in)
+  const extraPaths = new Set();
+  const extraOwners = new Map();
+  const registerExtraOwner = (root, accountId, hasOutput = false) => {
+    const ownerKey = root.toLowerCase();
+    const owner = extraOwners.get(ownerKey);
+    if (owner && owner.accountId !== accountId) throw new Error("Cloudflare export has an ambiguous account directory");
+    extraOwners.set(ownerKey, { root, accountId, hasOutput: hasOutput || owner?.hasOutput || false });
+  };
+  const addExtra = (relative, content, accountId) => {
+    const root = path.join(...relative.split(path.sep).slice(0, 2));
+    registerExtraOwner(root, accountId, true);
+    const key = relative.toLowerCase();
+    if (extraPaths.has(key)) throw new Error("Cloudflare export has a duplicate output path");
+    extraPaths.add(key);
+    extras[relative] = content;
+  };
   const dns = [], routesByScript = {}, access = [], workers = [], pages = [], r2 = [];
   for (const z of zones) {
     for (const r of await c.list(`/zones/${z.id}/dns_records`)) {
@@ -201,10 +217,10 @@ export async function runExport({ fetch, token, outDir = "registry/cloudflare", 
       if (r.script) (routesByScript[r.script] ||= []).push(r.pattern);
     }
   }
-  const nameCounts = {};
-  for (const a of accounts) nameCounts[a.name] = (nameCounts[a.name] || 0) + 1;
   for (const a of accounts) {
-    const acctDir = safeFile(nameCounts[a.name] > 1 || !a.name ? `${a.name || "account"}-${a.id}` : a.name);
+    const acctDir = safeFile(a.id);
+    if (workerSource) registerExtraOwner(path.join("workers", acctDir), a.id);
+    if (d1Schema) registerExtraOwner(path.join("d1", acctDir), a.id);
     for (const app of await c.list(`/accounts/${a.id}/access/apps`)) {
       const policies = (await c.list(`/accounts/${a.id}/access/apps/${app.id}/policies`)).map((p) =>
         ({ name: p.name, decision: p.decision, include: redactAccessRules(p.include), exclude: redactAccessRules(p.exclude), require: redactAccessRules(p.require) })
@@ -220,10 +236,10 @@ export async function runExport({ fetch, token, outDir = "registry/cloudflare", 
           const form = await new Response(src.buffer, { headers: { "content-type": src.contentType } }).formData();
           for (const [key, part] of form.entries()) {
             const bytes = typeof part === "string" ? Buffer.from(part, "utf8") : Buffer.from(await part.arrayBuffer());
-            extras[path.join("workers", acctDir, safeFile(name), safePartPath(typeof part === "string" ? key : part.name || key))] = bytes;
+            addExtra(path.join("workers", acctDir, safeFile(name), safePartPath(typeof part === "string" ? key : part.name || key)), bytes, a.id);
           }
         } else if (src) {
-          extras[path.join("workers", acctDir, `${safeFile(name)}.js`)] = src.buffer;
+          addExtra(path.join("workers", acctDir, `${safeFile(name)}.js`), src.buffer, a.id);
         }
       }
     }
@@ -231,7 +247,7 @@ export async function runExport({ fetch, token, outDir = "registry/cloudflare", 
       for (const db of await c.list(`/accounts/${a.id}/d1/database`)) {
         const rows = await c.d1Query(a.id, db.uuid || db.id, D1_SCHEMA_SQL);
         const ddl = rows.map((r) => String(r.sql).replace(/;?\s*$/, ";")).join("\n\n");
-        extras[path.join("d1", acctDir, `${safeFile(db.name)}.sql`)] = `-- D1 schema only (no data): ${db.name}\n${ddl}\n`;
+        addExtra(path.join("d1", acctDir, `${safeFile(db.name)}.sql`), `-- D1 schema only (no data): ${db.name}\n${ddl}\n`, a.id);
       }
     }
     for (const p of await c.list(`/accounts/${a.id}/pages/projects`, {}, (r) => r, PAGES_PER_PAGE)) {
@@ -262,8 +278,31 @@ export async function runExport({ fetch, token, outDir = "registry/cloudflare", 
   }
   i71.sort(byKey("kind", "account", "name"));
 
+  // Ownership of existing optional export directories cannot be inferred from a legacy name.
+  const newOwners = [];
+  for (const { root, accountId, hasOutput } of extraOwners.values()) {
+    const dir = path.join(outDir, root);
+    const marker = path.join(dir, ".account-id");
+    const expected = JSON.stringify({ accountId }) + "\n";
+    if (fs.existsSync(marker)) {
+      if (fs.readFileSync(marker, "utf8") !== expected) throw new Error("Cloudflare export has an ambiguous account directory; use a fresh --out-dir");
+    } else {
+      if (fs.existsSync(dir) && fs.readdirSync(dir).length) throw new Error("Cloudflare export has an unmarked existing account directory; use a fresh --out-dir");
+      if (hasOutput) newOwners.push({ dir, marker, expected });
+    }
+  }
+
   const written = [];
   if (!dryRun) {
+    for (const { dir, marker, expected } of newOwners) {
+      fs.mkdirSync(dir, { recursive: true });
+      try {
+        fs.writeFileSync(marker, expected, { flag: "wx" });
+      } catch (err) {
+        if (err.code !== "EEXIST" || fs.readFileSync(marker, "utf8") !== expected) throw err;
+      }
+      written.push(marker);
+    }
     fs.mkdirSync(outDir, { recursive: true });
     for (const [f, data] of Object.entries(files)) {
       const text = render(data);

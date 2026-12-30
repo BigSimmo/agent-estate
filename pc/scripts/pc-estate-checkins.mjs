@@ -242,13 +242,70 @@ export function parsePcHealthLastRun(text) {
   return { tsMs: Number.isFinite(tsMs) ? tsMs : null, exitCode: Number(m[2]) };
 }
 
+/** Parses Antigravity status from either legacy `- antigravity (...): OAUTH (...)` or current section/drift/OAuth format. */
+export function parseAntigravityAuthWatch(text) {
+  if (!text) return null;
+  const hasAgySection = /^===\s*Antigravity\b[^=]*===/im.test(text);
+  const driftMatch = /^\s*STATIC DRIFT CHECK:\s*(PASS|FAIL)\b/im.exec(text);
+  const driftStatus = driftMatch ? driftMatch[1].toUpperCase() : null;
+
+  const oauthHeader = /^===\s*OAUTH HEALTH\s*&\s*EXPIRY\s*===/im.exec(text);
+  const oauthScope = oauthHeader
+    ? text.slice(oauthHeader.index + oauthHeader[0].length).split(/^===\s*[^=\r\n]+===/m)[0]
+    : text;
+
+  const reds = [];
+  const ambers = [];
+  const issueRe = /^\s*-\s*\[(RED|AMBER)\]\s*([^:\r\n]+):\s*([^\r\n]+)/gim;
+  let m;
+  while ((m = issueRe.exec(oauthScope)) !== null) {
+    const level = m[1].toUpperCase();
+    const target = m[2].trim();
+    if (!/\bantigravity\b/i.test(target)) continue;
+    const cleanTarget = target.split('/')[0].trim();
+    const cleanDetail = m[3].split('|')[0].trim();
+    const formatted = /missing refresh_token/i.test(cleanDetail)
+      ? `${cleanTarget} missing refresh_token`
+      : `${cleanTarget}: ${cleanDetail}`;
+    if (level === 'RED') reds.push(formatted);
+    else ambers.push(formatted);
+  }
+
+  if (hasAgySection || driftStatus || reds.length > 0 || ambers.length > 0) {
+    if (driftStatus === 'FAIL' && reds.length > 0) {
+      return { status: 'fail', summary: `static drift fail; oauth red: ${reds.join('; ')}`, legacy: false };
+    }
+    if (driftStatus === 'FAIL') {
+      return { status: 'fail', summary: 'static drift check fail', legacy: false };
+    }
+    if (reds.length > 0) {
+      return { status: 'fail', summary: `oauth red: ${reds.join('; ')}`, legacy: false };
+    }
+    if (ambers.length > 0) {
+      return { status: 'warn', summary: `oauth amber: ${ambers.join('; ')}`, legacy: false };
+    }
+    if (hasAgySection && driftStatus === 'PASS') {
+      return { status: 'ok', summary: 'static drift pass', legacy: false };
+    }
+    return { status: 'warn', summary: 'static drift check missing', legacy: false };
+  }
+
+  const agy = /^\s*-\s*antigravity\s*\([^)]*\):\s*OAUTH\s*\(([^)]*)\)/im.exec(text);
+  if (!agy) return null;
+  const raw = agy[1].trim();
+  if (/^valid\b/i.test(raw)) return { status: 'ok', summary: raw, legacy: true };
+  if (/refresh\s*=\s*true/i.test(raw)) return { status: 'warn', summary: raw, legacy: true };
+  return { status: 'fail', summary: raw, legacy: true };
+}
+
 /** Parses mcp-auth-watch-latest.txt for antigravity OAuth freshness & sentry HTTP status only. */
 export function parseMcpAuthWatch(text) {
   if (!text) return { antigravity: null, sentry: null };
-  const agy = /^\s*-\s*antigravity\s*\([^)]*\):\s*OAUTH\s*\(([^)]*)\)/im.exec(text);
+  const agyLegacy = /^\s*-\s*antigravity\s*\([^)]*\):\s*OAUTH\s*\(([^)]*)\)/im.exec(text);
+  const agy = agyLegacy ? agyLegacy[1].trim() : (parseAntigravityAuthWatch(text)?.summary ?? null);
   const sentry = /^\s*-\s*sentry:\s*OAUTH\s*\(([^)]*)\)/im.exec(text);
   return {
-    antigravity: agy ? agy[1].trim() : null,
+    antigravity: agy,
     sentry: sentry ? sentry[1].trim() : null,
   };
 }
@@ -563,21 +620,32 @@ export async function gatherEstateCheckins(deps = {}) {
     skip('local-chats', 'stdio worker idle (running:false)');
   }
 
-  // 15. antigravity (Estate_MCP_Auth_Watch OAuth/refresh freshness metadata)
+  // 15. antigravity (Estate_MCP_Auth_Watch OAuth/refresh/static-drift freshness metadata)
   const authText = readTextSafe(paths.mcpAuthWatch, read);
   const authMtime = mtimeMsSafe(paths.mcpAuthWatch, stat);
   const authAgeH = authMtime !== null ? Math.max(0, Math.round((nowMs - authMtime) / 3600000)) : null;
   const authParsed = parseMcpAuthWatch(authText);
-  if (!authParsed.antigravity) {
+  const agyWatch = parseAntigravityAuthWatch(authText);
+  if (!agyWatch) {
     skip('antigravity', 'no oauth metadata in mcp-auth-watch');
+  } else if (agyWatch.legacy) {
+    if (authAgeH !== null && authAgeH > 36) {
+      add({ agent: 'antigravity', kind: 'agent', host: 'windows-pc', status: 'warn', interval_min: 720, note: `auth-watch stale (${authAgeH}h old)` });
+    } else if (/^valid\b/i.test(agyWatch.summary)) {
+      add({ agent: 'antigravity', kind: 'agent', host: 'windows-pc', status: 'ok', interval_min: 720, note: `oauth valid (watch ${authAgeH ?? '?'}h ago)` });
+    } else if (/refresh\s*=\s*true/i.test(agyWatch.summary)) {
+      add({ agent: 'antigravity', kind: 'agent', host: 'windows-pc', status: 'warn', interval_min: 720, note: `oauth expired with refresh (watch ${authAgeH ?? '?'}h ago)` });
+    } else {
+      add({ agent: 'antigravity', kind: 'agent', host: 'windows-pc', status: 'fail', interval_min: 720, note: `oauth expired no refresh (watch ${authAgeH ?? '?'}h ago)` });
+    }
+  } else if (agyWatch.status === 'fail') {
+    add({ agent: 'antigravity', kind: 'agent', host: 'windows-pc', status: 'fail', interval_min: 720, note: `${agyWatch.summary} (watch ${authAgeH ?? '?'}h ago)` });
   } else if (authAgeH !== null && authAgeH > 36) {
     add({ agent: 'antigravity', kind: 'agent', host: 'windows-pc', status: 'warn', interval_min: 720, note: `auth-watch stale (${authAgeH}h old)` });
-  } else if (/^valid\b/i.test(authParsed.antigravity)) {
-    add({ agent: 'antigravity', kind: 'agent', host: 'windows-pc', status: 'ok', interval_min: 720, note: `oauth valid (watch ${authAgeH ?? '?'}h ago)` });
-  } else if (/refresh\s*=\s*true/i.test(authParsed.antigravity)) {
-    add({ agent: 'antigravity', kind: 'agent', host: 'windows-pc', status: 'warn', interval_min: 720, note: `oauth expired with refresh (watch ${authAgeH ?? '?'}h ago)` });
+  } else if (agyWatch.status === 'warn') {
+    add({ agent: 'antigravity', kind: 'agent', host: 'windows-pc', status: 'warn', interval_min: 720, note: `${agyWatch.summary} (watch ${authAgeH ?? '?'}h ago)` });
   } else {
-    add({ agent: 'antigravity', kind: 'agent', host: 'windows-pc', status: 'fail', interval_min: 720, note: `oauth expired no refresh (watch ${authAgeH ?? '?'}h ago)` });
+    add({ agent: 'antigravity', kind: 'agent', host: 'windows-pc', status: 'ok', interval_min: 720, note: `oauth & static drift ok (watch ${authAgeH ?? '?'}h ago)` });
   }
 
   // 16. joshmail (STRICT HARD LINE: process/gateway metadata ONLY — zero mail text, zero WA Health labels!)

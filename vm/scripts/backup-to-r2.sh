@@ -51,11 +51,18 @@ echo "=== [3/4] Creating Age-Encrypted Archive ==="
 tar -C "${STAGE_DIR}" -czf "${STAGE_DIR}/${ARCHIVE_NAME}" paperclip.pgdump instance
 age -r "${AGE_RECIPIENT}" ${AGE_RECIPIENT_2:+-r "${AGE_RECIPIENT_2}"} -o "${STAGE_DIR}/${ENCRYPTED_NAME}" "${STAGE_DIR}/${ARCHIVE_NAME}"
 rm -f "${STAGE_DIR}/${ARCHIVE_NAME}" "${STAGE_DIR}/paperclip.pgdump"
+LOCAL_SHA256="$(sha256sum "${STAGE_DIR}/${ENCRYPTED_NAME}" | awk '{print $1}')"
+if [[ ! "${LOCAL_SHA256}" =~ ^[0-9a-f]{64}$ ]]; then
+  echo "ERROR: failed to compute SHA-256 for ${ENCRYPTED_NAME}" >&2; exit 1
+fi
+printf '%s  %s\n' "${LOCAL_SHA256}" "${ENCRYPTED_NAME}" > "${STAGE_DIR}/${ENCRYPTED_NAME}.sha256"
 
 echo "=== [4/4] Uploading to Dedicated R2 Bucket (${R2_REMOTE}:${R2_BUCKET}) ==="
 # R2 occasionally answers the first PUT with 501 NotImplemented; retry generously.
-rclone copyto --retries 5 --low-level-retries 10 --retries-sleep 10s   "${STAGE_DIR}/${ENCRYPTED_NAME}" "${R2_REMOTE}:${R2_BUCKET}/daily/${ENCRYPTED_NAME}"
-# Verify the upload: remote size must match and the object must carry the age header.
+RCLONE_RETRY_FLAGS=(--retries 5 --low-level-retries 10 --retries-sleep 10s)
+rclone copyto "${RCLONE_RETRY_FLAGS[@]}" "${STAGE_DIR}/${ENCRYPTED_NAME}" "${R2_REMOTE}:${R2_BUCKET}/daily/${ENCRYPTED_NAME}"
+rclone copyto "${RCLONE_RETRY_FLAGS[@]}" "${STAGE_DIR}/${ENCRYPTED_NAME}.sha256" "${R2_REMOTE}:${R2_BUCKET}/daily/${ENCRYPTED_NAME}.sha256"
+# Verify the upload: remote size must match, object must carry the age header, and sidecar SHA-256 must match.
 LOCAL_SIZE="$(stat -c %s "${STAGE_DIR}/${ENCRYPTED_NAME}")"
 REMOTE_SIZE="$(rclone size --json "${R2_REMOTE}:${R2_BUCKET}/daily/${ENCRYPTED_NAME}" | python3 -c 'import json,sys;print(json.load(sys.stdin)["bytes"])')"
 if [[ "${LOCAL_SIZE}" != "${REMOTE_SIZE}" ]]; then
@@ -64,7 +71,13 @@ fi
 if [[ "$(rclone cat --count 21 "${R2_REMOTE}:${R2_BUCKET}/daily/${ENCRYPTED_NAME}")" != "age-encryption.org/v1" ]]; then
   echo "ERROR: uploaded object lacks the age header" >&2; exit 1
 fi
-echo "Verified upload: ${REMOTE_SIZE} bytes, age header OK"
+REMOTE_SIDECAR="$(rclone cat "${R2_REMOTE}:${R2_BUCKET}/daily/${ENCRYPTED_NAME}.sha256")"
+REMOTE_SHA256="$(printf '%s\n' "${REMOTE_SIDECAR}" | awk 'NR==1{print $1}')"
+REMOTE_SHA256_FILE="$(printf '%s\n' "${REMOTE_SIDECAR}" | sed -n '1{s/^[0-9a-f]\{64\}[[:space:]]\+\*\?//;p}')"
+if [[ ! "${REMOTE_SHA256}" =~ ^[0-9a-f]{64}$ ]] || [[ "${REMOTE_SHA256}" != "${LOCAL_SHA256}" ]] || [[ "${REMOTE_SHA256_FILE}" != "${ENCRYPTED_NAME}" ]]; then
+  echo "ERROR: R2 sidecar SHA-256 mismatch (local ${LOCAL_SHA256}, remote ${REMOTE_SHA256:-missing})" >&2; exit 1
+fi
+echo "Verified upload: ${REMOTE_SIZE} bytes, age header OK, sha256=${LOCAL_SHA256}"
 # Prune >30d backups from R2 (backup-retention lifecycle backstop). A prune failure is a warning,
 # not a backup failure: the bucket's 30-day lifecycle rule is the primary expiry.
 if ! rclone delete --min-age 30d "${R2_REMOTE}:${R2_BUCKET}/daily"; then
@@ -76,7 +89,7 @@ if [[ -n "${DEADMAN_HEARTBEAT_URL:-}" ]]; then
     -H "CF-Access-Client-Id: ${DEADMAN_CF_ACCESS_CLIENT_ID:-}" \
     -H "CF-Access-Client-Secret: ${DEADMAN_CF_ACCESS_CLIENT_SECRET:-}" \
     -H "Content-Type: application/json" \
-    -d "{\"job\":\"paperclip-r2-backup\",\"status\":\"ok\",\"artifact\":\"${ENCRYPTED_NAME}\",\"ts\":\"$(date -Iseconds)\"}" >/dev/null || \
+    -d "{\"job\":\"paperclip-r2-backup\",\"status\":\"ok\",\"artifact\":\"${ENCRYPTED_NAME}\",\"sha256\":\"${LOCAL_SHA256}\",\"ts\":\"$(date -Iseconds)\"}" >/dev/null || \
     echo "WARNING: Dead-man heartbeat POST failed (backup itself succeeded)." >&2
 fi
 

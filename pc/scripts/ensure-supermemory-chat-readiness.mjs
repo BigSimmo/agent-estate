@@ -250,11 +250,10 @@ function checkCodexPaperclipAndSupermemory(apply) {
   const hasApiKeyEnv = /\benv_vars\s*=.*PAPERCLIP_API_KEY/.test(pclipSec);
   const usesMcpHub = /\burl\s*=\s*["']http:\/\/127\.0\.0\.1:8746\/paperclip(?:\/codex)?["']/.test(pclipSec);
   const launcherPath = "C:\\Users\\joshs\\.gemini\\config\\launch-paperclip-mcp.mjs";
-  const dynamicRunBridgeOk =
-    usesMcpHub &&
-    fs.existsSync(launcherPath) &&
-    fs.readFileSync(launcherPath, "utf8").includes("resolveDynamicRunId");
-  const envPassthroughOk = (hasRunIdEnv && hasApiKeyEnv) || dynamicRunBridgeOk;
+  const launcher = usesMcpHub && fs.existsSync(launcherPath) ? fs.readFileSync(launcherPath, "utf8") : "";
+  // A shared URL has no caller-specific environment. Only dedicated clients can pass a run.
+  const sharedHubOk = /\brunId:\s*null\b/.test(launcher) && !launcher.includes("resolveDynamicRunId");
+  const envPassthroughOk = usesMcpHub ? sharedHubOk : hasRunIdEnv && hasApiKeyEnv;
 
   const smCfg = readJson(PATHS.codexSupermemoryConfig);
   const smCfgOk = smCfg?.captureEveryNTurns === 0 && smCfg?.recallMode === "direct";
@@ -283,7 +282,7 @@ function checkCodexPaperclipAndSupermemory(apply) {
 
   const ok = envPassthroughOk && smCfgOk && nativeOk && policyOk;
   const problems = [];
-  if (!envPassthroughOk) problems.push("codex config.toml [mcp_servers.paperclip] missing env_vars passthrough or :8746/paperclip/codex dynamic-run bridge");
+  if (!envPassthroughOk) problems.push("codex config.toml [mcp_servers.paperclip] requires dedicated env_vars passthrough or a shared hub without run inference");
   if (!smCfgOk) problems.push("codex supermemory.json captureEveryNTurns/recallMode mismatch");
   if (!nativeOk) problems.push("codex native-process-mode.py missing (?:codex|bin)/codex.exe matcher");
   if (!policyOk) problems.push("codex privacy-policy.cjs missing stripInjectedWrappers or hasPrivateTag guard");
@@ -292,7 +291,7 @@ function checkCodexPaperclipAndSupermemory(apply) {
     name: "codex_paperclip_env_passthrough",
     ok,
     healed: nativeHealed,
-    detail: ok ? "env_vars passthrough + direct recall + native process/privacy guards ready" : problems.join("; "),
+    detail: ok ? (usesMcpHub ? "shared hub without run attribution" : "env_vars passthrough") + " + direct recall + native process/privacy guards ready" : problems.join("; "),
   };
 }
 

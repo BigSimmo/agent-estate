@@ -116,7 +116,7 @@ def load_category(kind, category):
             "data-map": {"location", "infoKind", "privacyClass", "owner"},
             "browser-routes": {"order", "testCadence", "lastTest"},
             "mailboxes": {"dashboard", "owner", "backupCandidate", "backup"},
-            "automations": {"checker", "checkerOrder", "host", "cadence", "dashboard"},
+            "automations": {"checker", "checkerOrder", "host", "cadence", "dashboard", "scheduled"},
         }.get(kind, set())
         if item.keys() - allowed:
             raise ValueError(f"{path}: unknown fields")
@@ -155,6 +155,8 @@ def load_category(kind, category):
             paperclip_ids.add(value)
         if (kind == "mailboxes" or "dashboard" in item) and not isinstance(item.get("dashboard"), bool):
             raise ValueError(f"{path}: explicitly set dashboard visibility")
+        if "scheduled" in item and not isinstance(item["scheduled"], bool):
+            raise ValueError(f"{path}: scheduled must be true or false")
         if kind == "mailboxes":
             checked = item.get("checkedOn")
             if (item.get("owner") != "hermes-cloud" or item.get("backupCandidate") != "dot"
@@ -380,17 +382,28 @@ def credential_alerts(records, as_of):
     return alerts
 
 
+HUB_CHECK_BROWSER_ROUTES = frozenset({"page-fetch"})
+
+
 def hub_checks(registry):
     # Only metadata needed by the Hub scheduler crosses the repository boundary.
+    connections = [connection["id"] for connection in registry["connections"]]
+    seen_connections = set(connections)
+    for route_item in registry.get("browser-routes", ()):
+        route_id = route_item["id"]
+        if route_id in HUB_CHECK_BROWSER_ROUTES and route_id not in seen_connections:
+            connections.append(route_id)
+            seen_connections.add(route_id)
     return {
         "agents": [
             {"id": agent["id"], "expectedVersion": agent["expectedVersion"]}
             for agent in registry["agents"] if "expectedVersion" in agent
         ],
-        "connections": [connection["id"] for connection in registry["connections"]],
+        "connections": connections,
         "expiries": [
+            # Personal/billing renewals belong in Todoist + Google Calendar Subscriptions, never Paperclip (29 Dec 2026).
             {"id": f"{category}:{item['id']}", "expiresOn": item["expiresOn"]}
-            for category in ("credentials", "connections", "renewals")
+            for category in ("credentials", "connections")
             for item in registry[category] if item["expiresOn"] is not None
         ],
     }
@@ -519,8 +532,13 @@ def known_jobs(records, hosts):
     for item in sorted(records, key=lambda item: item["id"]):
         job = item.get("checker", {})
         if job.get("host", item.get("host")) in hosts:
+            expected = (
+                job.get("status") not in ("paused", "retired")
+                and item.get("deletion") != "already-removed"
+                and item.get("scheduled", True) is not False
+            )
             rows.append({"labels": [item["id"], *job.get("aliases", [])], "name": " ".join(item["name"].split()).lower(),
-                         "expected": job.get("status") not in ("paused", "retired"), "checked": bool(job)})
+                         "expected": expected, "checked": bool(job)})
     return rows
 
 

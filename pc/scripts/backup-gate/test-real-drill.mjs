@@ -401,3 +401,37 @@ test('CLI/config: repeated --ocenc, JSON array, hermes/openclaw keys, single str
   fs.writeFileSync(cfg, JSON.stringify({ ocenc: '/legacy' }));
   assert.equal(parseArgs(['--config', cfg]).locations.ocenc, q('/legacy'));
 });
+
+test('hermes-full target expands, parses via CLI/--config, restores with shared ocenc key, and wipes temp', async (t) => {
+  const names = (l) => expandTargets(l).map((x) => x.name);
+  assert.deepEqual(
+    names({ hermes: '/h', 'hermes-full': '/hf', openclaw: '/o' }),
+    ['paperclip', 'hermes', 'hermes-full', 'openclaw', 'browsernode', 'wardflow-bundle'],
+  );
+  assert.equal(hubKind('hermes-full'), 'real-hermes-full');
+
+  const d = mk(t);
+  const cfg = path.join(d, 'c-full.json');
+  const q = (x) => path.resolve(x);
+  assert.deepEqual(parseArgs(['--hermes-full', '/hf']).locations, { 'hermes-full': q('/hf') });
+  fs.writeFileSync(cfg, JSON.stringify({ 'hermes-full': '/hf' }));
+  assert.deepEqual(parseArgs(['--config', cfg]).locations, { 'hermes-full': q('/hf') });
+  assert.equal(parseArgs(['--config', cfg, '--hermes-full', '/hf-override']).locations['hermes-full'], q('/hf-override'));
+
+  const dir = mk(t);
+  const tmpRoot = mk(t);
+  fs.writeFileSync(path.join(dir, 'hermes-full-20261228T000000Z.enc'), makeOcenc({ a: Buffer.from('1'), b: Buffer.from('2'), c: Buffer.from('3') }));
+  const asked = [];
+  const r = await runDrill({
+    locations: { 'hermes-full': dir },
+    apply: true,
+    tmpRoot,
+    keyProvider: async (k) => { asked.push(k); return PEM; },
+  });
+  tmpClean(tmpRoot);
+  const entry = r.kinds.find((k) => k.kind === 'hermes-full');
+  assert.equal(entry.ok, true);
+  assert.equal(entry.files, 3);
+  assert.deepEqual(asked, ['ocenc']);
+  hubAccepts(realHubBody(r));
+});

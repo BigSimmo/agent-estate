@@ -1,4 +1,7 @@
 # Export verifier hashes only. Reuses the installed reader identities and restores disabled actions.
+# LEGACY TRIAL-ONLY (owner-v3 / install-elevated-v2.ps1 / install-start-v2.ps1).
+# Not used or pinned by the everyday host (pc/scripts/switchboard-service.ps1).
+# Kept in place until the v2 trial installers and release-files.test.mjs manifest/pin checks are retired together.
 [CmdletBinding()]
 param([ValidateSet('Preview','Digest','RestoreDigest','Stage','RestoreSession','Preflight','RestorePreflight','Permit','RestorePermit','Pair','RestorePair','TrialStart','TrialStop')][string]$CheckAction='Preview',
       [long]$PairStartMs=0,[long]$TrialStartMs=0,[switch]$Apply)

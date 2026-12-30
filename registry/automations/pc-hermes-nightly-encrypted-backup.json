@@ -1,6 +1,6 @@
 {
   "name": "Hermes_Nightly_Encrypted_Backup",
-  "source": "Windows Task Scheduler, 2026-12-19 AWST",
+  "source": "Windows Task Scheduler, 2026-12-19 AWST; run-nightly-backup-unified.ps1 with RestartCount=1 RestartInterval=PT10M verified 2026-12-27 (EE-20261223-132600nv, EE-20261227-173122lg); trigger hour not recorded in repo",
   "host": "pc",
   "cadence": "unknown"
 }

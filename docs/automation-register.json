@@ -508,9 +508,9 @@
       "purpose": "Library cloud sync (task 'Library cloud sync')",
       "maxGapMinutes": 11640,
       "evidence": "unknown",
-      "status": "active",
+      "status": "paused",
       "undo": "Unregister-ScheduledTask 'Library cloud sync'",
-      "source": "ai-rules mcp/library-cloud-sync/install-schedule.ps1; installed, weekly Sunday 03:30 (seen 20 Dec 2026)"
+      "source": "ai-rules mcp/library-cloud-sync/install-schedule.ps1; paused on PC per Josh 2026-12-27 20:07 AWST approval (EE-20261227-201300qu, JOSA-2110)"
     },
     {
       "id": "pc-search-everywhere-saved-alerts",
@@ -540,15 +540,15 @@
       "owner": "unknown",
       "host": "pc",
       "schedule": {
-        "cron": "unknown",
-        "tz": "unknown"
+        "cron": "15 4 * * *",
+        "tz": "Australia/Perth"
       },
-      "purpose": "Paperclip backup prune and R2 backup pull scripts: whether they are scheduled is unknown",
+      "purpose": "Paperclip R2 backup pull runs daily at 04:15 AWST (Priority=4); prune script schedule remains unverified",
       "maxGapMinutes": "unknown",
       "evidence": "unknown",
       "status": "active",
       "undo": "unknown",
-      "source": "agent-estate pc/scripts/prune-paperclip-backups.ps1, pull-r2-backup-pc.ps1"
+      "source": "agent-estate pc/scripts/prune-paperclip-backups.ps1, pull-r2-backup-pc.ps1 (pull daily 04:15 AWST Priority=4 per EE-20261218-013004wy, EE-20261223-132600uy; prune schedule unverified)"
     },
     {
       "id": "openclaw-cloud-cron-jobs",
@@ -1063,6 +1063,14 @@
         "name": "subscriptions 648 \u2014 register and calendar shadow",
         "expected": true,
         "checked": false
+      },
+      {
+        "labels": [
+          "hermes-cloud-pc-route-health"
+        ],
+        "name": "pc route health check (pc_route_health.py)",
+        "expected": true,
+        "checked": false
       }
     ],
     "openclaw-cloud": [
@@ -1384,6 +1392,22 @@
       },
       {
         "labels": [
+          "pc-agentsshtunnel-bootretry"
+        ],
+        "name": "agentsshtunnel_bootretry",
+        "expected": true,
+        "checked": false
+      },
+      {
+        "labels": [
+          "pc-agentsshtunnel-windows-service"
+        ],
+        "name": "agentsshtunnel (windows service)",
+        "expected": false,
+        "checked": false
+      },
+      {
+        "labels": [
           "pc-ai-setup-backups-drive-sync"
         ],
         "name": "ai_setup_backups_drive_sync",
@@ -1572,6 +1596,14 @@
           "pc-estate-mcp-auth-watch"
         ],
         "name": "estate_mcp_auth_watch",
+        "expected": true,
+        "checked": false
+      },
+      {
+        "labels": [
+          "pc-estate-monthly-real-restore-drill"
+        ],
+        "name": "estate monthly real restore drill",
         "expected": true,
         "checked": false
       },
@@ -1772,7 +1804,7 @@
           "pc-hermes-nightly-backup"
         ],
         "name": "hermes nightly backup",
-        "expected": true,
+        "expected": false,
         "checked": false
       },
       {
@@ -1896,7 +1928,7 @@
           "pc-library-cloud-sync"
         ],
         "name": "library cloud sync (task 'library cloud sync')",
-        "expected": true,
+        "expected": false,
         "checked": true
       },
       {

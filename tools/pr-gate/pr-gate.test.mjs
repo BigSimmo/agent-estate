@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { commandsIn, namesPr, replay, decide, labelChanges, checksState, processPr, loadConfig, modeFor, STATES } from './pr-gate.mjs';
+import { teamChanges, commandsIn, namesPr, replay, decide, labelChanges, checksState, processPr, loadConfig, modeFor, STATES } from './pr-gate.mjs';
 import { loadConfig as loadReviewConfig } from '../guard-review/guard-review.mjs';
 
 const config = { ...loadConfig(), since: '2026-12-22T00:00:00Z' };
@@ -294,4 +294,45 @@ test('a comment edit that also changes a protected file\'s mode never shows read
   assert.ok(!(await show('100755')).includes(STATES.ready));
   // Item 14: a comment-only edit to an owner-words file (ESTOP here) still needs JOSH-WORDS, so it never shows ready.
   assert.ok(!(await show('100644', 'pc/adapters/estop-guard.mjs')).includes(STATES.ready));
+});
+
+test('parallel sessions finish independently, expire and ignore untrusted or quoted commands', () => {
+  const comments = [
+    say(T(11), 'TEAM: reviewing codex-a'), say(T(12), 'TEAM: reviewing codex-b'),
+    say(T(12), 'TEAM: reviewing codex-a done'), say(T(12), 'TEAM: testing hermes'),
+    say(T(12), 'TEAM: testing hermes done', { author_association: 'NONE' }),
+    say(T(12), '> TEAM: reviewing codex-b done'),
+  ];
+  const labels = ['team: reviewing', 'team: testing'];
+  assert.deepEqual(teamChanges(comments, [], Date.parse(T(13)), 4).add, labels);
+  comments.push(say(T(13), 'TEAM: reviewing codex-b done'));
+  assert.deepEqual(teamChanges(comments, [...labels, 'team: other', 'hold'], Date.parse(T(13)), 4).remove, [labels[0]]);
+  assert.deepEqual(teamChanges(comments, labels, Date.parse(T(16)), 4).remove, labels);
+});
+
+test('a second session cannot release the writer and helpers cannot change the gate', () => {
+  const comments = [say(T(11), 'CLAIM: codex-a | project: AI System'),
+    say(T(12), 'CLAIM: codex-b | project: AI System'), say(T(12), 'RELEASE: codex-b | project: AI System')];
+  const before = decide(facts({ comments }));
+  assert.ok(before.labels.includes('working: codex-a'));
+  assert.deepEqual(decide(facts({ comments: [...comments, say(T(13), 'TEAM: testing codex-b')] })), before);
+});
+
+test('optional label failure leaves the existing status intact, including holds', async () => {
+  for (const held of [true, false]) {
+    const api = fakeApi();
+    const { paged, call } = api;
+    api.paged = async path => path.endsWith('/comments') ? [say(T(12), 'TEAM: testing codex-b'),
+      ...(held ? [say(T(11), 'HOLD: claude | waiting')] : [])] : paged(path);
+    let attempted = false;
+    api.call = async (...args) => {
+      if (args[3]?.labels?.includes('team: testing')) { attempted = true; throw new Error('offline'); }
+      return call(...args);
+    };
+    await go(api, 'report');
+    assert.equal(api.writes.length, 0);
+    await go(api, 'on');
+    assert.ok(attempted);
+    assert.deepEqual(api.writes.filter(w => w[1].includes('/statuses/')).map(w => w[2].state), [held ? 'failure' : 'success']);
+  }
 });

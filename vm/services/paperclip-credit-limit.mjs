@@ -11,7 +11,7 @@
 import { fileURLToPath } from 'node:url';
 import { readFileSync } from 'node:fs';
 import { readEstop } from './paperclip-ops-common.mjs';
-import { saveState } from './paperclip-runaway-stop.mjs';
+import { saveState } from './paperclip-runaway-stop.mjs'; // paperclip-runaway-stop.mjs:211 writes 0o644 via PID-temp atomic rename; single-process timer assumption
 
 export const DEFAULT_STATE_FILE = '/var/lib/paperclip-credit-limit/state.json';
 const BALANCE_FILE = '/var/lib/paperclip-credit/balance.json'; // written by paperclip-credit-balance.service just before each pass

@@ -14,6 +14,9 @@ BASE="${CLOUD_START_BASE_SEC:-15}"
 CAP="${CLOUD_START_CAP_SEC:-900}"
 NOTIFY_ENV="${CLOUD_START_NOTIFY_ENV:-/etc/paperclip/notify.env}"
 API="${CLOUD_START_NOTIFY_API:-https://api.telegram.org}"
+DEFAULT_IMPACT="Hermes Cloud and OpenClaw Cloud can't take new Paperclip jobs until it is started."
+LABEL="${CLOUD_START_LABEL:-The cloud job runner}"
+IMPACT="${CLOUD_START_IMPACT:-$DEFAULT_IMPACT}"
 
 setting() { sed -n "s/^[[:space:]]*$1=//p" "$NOTIFY_ENV" 2>/dev/null | tail -1 | tr -d "\"'\r"; }
 
@@ -21,7 +24,7 @@ alert() {
   local token chat text i
   token="$(setting PAPERCLIP_NOTIFY_TELEGRAM_TOKEN)"; chat="$(setting PAPERCLIP_NOTIFY_TELEGRAM_CHAT)"
   [ -n "$token" ] && [ -n "$chat" ] || { echo "start-gate: no alert sent, Telegram is not set up in $NOTIFY_ENV" >&2; return 1; }
-  text="🔴 The cloud job runner has stopped. It failed to start $MAX times in a row, so it won't try again by itself. Hermes Cloud and OpenClaw Cloud can't take new Paperclip jobs until it is started. An agent should read its log first: a likely cause is the daily 1Password limit."
+  text="🔴 ${LABEL} has stopped. It failed to start $MAX times in a row, so it won't try again by itself. ${IMPACT} An agent should read its log first: a likely cause is the daily 1Password limit."
   for i in 1 2 3; do
     # The address holds the bot token, so it goes in on stdin and never on the command line.
     printf 'url = "%s/bot%s/sendMessage"\n' "$API" "$token" |

@@ -141,9 +141,32 @@ class RegistryTests(unittest.TestCase):
             "expiries": [
                 {"id": "credentials:example", "expiresOn": "2027-01-02"},
                 {"id": "connections:example", "expiresOn": "2027-01-02"},
-                {"id": "renewals:example", "expiresOn": "2027-01-02"},
             ],
         })
+
+    def test_hub_checks_allowlists_page_fetch_and_excludes_category_d_browser_routes(self):
+        item = {"id": "example", "name": "Example", "owner": "example", "expiresOn": "2027-01-02"}
+        actual = build.hub_checks({
+            "agents": [],
+            "credentials": [],
+            "connections": [item],
+            "renewals": [],
+            "browser-routes": [
+                {"id": "tool-door", "order": 1, "testCadence": "daily", "monitoring": "live"},
+                {"id": "page-fetch", "order": 2, "testCadence": "daily", "monitoring": "live"},
+                {"id": "cloud-browser", "order": 3, "testCadence": "daily", "monitoring": "paid-unprobed"},
+                {"id": "pc-agent-browser", "order": 4, "testCadence": "daily", "monitoring": "live"},
+                {"id": "screen-control", "order": 5, "testCadence": "daily", "monitoring": "passive"},
+            ],
+        })
+        self.assertEqual(actual["connections"], ["example", "page-fetch"])
+        self.assertNotIn("cloud-browser", actual["connections"])
+        self.assertNotIn("screen-control", actual["connections"])
+
+        live_checks = build.hub_checks(build.load_registry())
+        self.assertIn("page-fetch", live_checks["connections"])
+        self.assertNotIn("cloud-browser", live_checks["connections"])
+        self.assertNotIn("screen-control", live_checks["connections"])
 
     def test_lifecycle(self):
         records = build.load_registry()
@@ -438,6 +461,45 @@ class RegistryTests(unittest.TestCase):
         self.assertNotIn("Secret name", manual)
         self.assertNotIn("secret-id", manual)
         self.assertIn("## incidents\n\nNo records.", manual)
+
+    def test_non_scheduled_and_removed_automations_are_not_expected_in_known_jobs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cat = Path(tmp)
+            svc = {
+                "name": "ExampleSvc (Windows service)",
+                "source": "test",
+                "host": "pc",
+                "cadence": "Windows service (delayed start)",
+                "scheduled": False,
+            }
+            (cat / "pc-example-svc.json").write_text(json.dumps(svc), encoding="utf-8")
+            task = {"name": "ExampleTask", "source": "test", "host": "pc", "cadence": "daily"}
+            (cat / "pc-example-task.json").write_text(json.dumps(task), encoding="utf-8")
+            removed = {
+                "name": "OldTask",
+                "source": "test",
+                "host": "pc",
+                "cadence": "retired",
+                "owner": "hermes-local",
+                "removeOn": "2026-12-27",
+                "deletion": "already-removed",
+            }
+            (cat / "pc-old-task.json").write_text(json.dumps(removed), encoding="utf-8")
+            loaded = build.load_category("automations", cat)
+            by_id = {row["labels"][0]: row for row in build.known_jobs(loaded, build.LISTING_HOSTS["pc"])}
+            self.assertFalse(by_id["pc-example-svc"]["expected"])
+            self.assertFalse(by_id["pc-old-task"]["expected"])
+            self.assertTrue(by_id["pc-example-task"]["expected"])
+            for bad in ("false", 0, None):
+                (cat / "pc-example-svc.json").write_text(json.dumps({**svc, "scheduled": bad}), encoding="utf-8")
+                with self.assertRaises(ValueError):
+                    build.load_category("automations", cat)
+
+        register = build.build("automation-register", build.load_registry())
+        pc_known = {row["labels"][0]: row for row in register["known"]["pc"]}
+        self.assertFalse(pc_known["pc-agentsshtunnel-windows-service"]["expected"])
+        self.assertFalse(pc_known["pc-hermes-nightly-backup"]["expected"])
+        self.assertTrue(pc_known["pc-agentsshtunnel-bootretry"]["expected"])
 
 
 if __name__ == "__main__":

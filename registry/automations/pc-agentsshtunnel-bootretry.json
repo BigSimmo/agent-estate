@@ -1,0 +1,6 @@
+{
+  "name": "AgentSshTunnel_BootRetry",
+  "source": "Startup-only retry task added 2026-12-25 AWST after AgentSshTunnel restart timeout (EE-20261225-233907km)",
+  "host": "pc",
+  "cadence": "startup-only (boot retry)"
+}

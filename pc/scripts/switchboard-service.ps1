@@ -43,10 +43,11 @@ $pins=@{
     'protect-ward-flow.mjs'='71BD8380E1E1CF2F4CC5AF36A04E52EF6E5704F6C2E2A107F17396517CFAC155'
     'save-before-delete.mjs'='B20A56A001FC1D3D07125A68F227202AEA4AE23EF7957237AE07BE4E33E84DBE'
 }
-# The next shared rules, delete guard e4fe155f. Their stop checks are the same. Start accepts them beside the locked
-# copies of the version above; Install doesn't, because they need two more files.
+# The next shared rules, ai-rules bca4d0a6. Their stop checks are the same. Start and Update accept them beside the
+# locked copies of the version above; Install doesn't, because they need two more files.
 $laterPins=@{
-    'protect-ward-flow.mjs'='C7D6C43515AE6513D39B6E42C613174992128A780C0029FF1179F8456F9EE7AA'
+    'hardstops.mjs'='1390945B80BFBEB04B4070A70D7C41890B68253345B02716584E3B9283A9C9D2'
+    'protect-ward-flow.mjs'='A02F0D3A5827C83551A6FE5949E148F1D10C2918912B4BB1ED16036CD12E46C7'
     'save-before-delete.mjs'='A0A0A78BC87DC7017B600C95E23DDAA274E6ECF5C17B97BC2364C12AE44109CD'
 }
 $SourcePins=[ordered]@{
@@ -64,7 +65,7 @@ $SourcePins=[ordered]@{
     'release1\vm\switchboard\pc-send.mjs'='C8E9AB00535F3709289F37D930DC97F64C9B162364C3CA06ECB9E6CE265E3205'
     'release1\vm\switchboard\trial-sender.mjs'='2555934C25ED1F04556A5145227FE952AB561F9FD7E76D6C8CBB2AEB5E3DBE4B'
     'release1\vm\switchboard\trial.mjs'='7723246461D21A9730D0391FA61A23A841CB68EBD83A362D01DE375CD14EFF4A'
-    'release1\pc\worker\vendor\patient-filter.mjs'='B70F914B5E5A05C5A8CE4908DA045991A6725B2B597AB19CE21ED9E480A340F8'
+    'release1\pc\worker\vendor\patient-filter.mjs'='2359232E5C967434E2FDF036DD3C4C03CEDB5685C22BDA58F11BF06422D8BEE9'
     'release1\pc\worker\vendor\sensitive-patterns.json'='239560081FA3505E54B12ED05B603EE0D8E4618177E355D00F5FCD8538ECB6AA'
     'release1\vm\switchboard\openclaw-line.mjs'='5D3205ADE298CEFC78D9BF4879555DFC5082C8113BCD29339A47055B6624F0FD'
     'release1\vm\switchboard\openclaw-pair.mjs'='49F173C111EB1E8016462BBE84320BEE618E3817F53D1A63BDE905475A805ED9'

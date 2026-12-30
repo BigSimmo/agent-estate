@@ -10,15 +10,15 @@
     "owner": "unknown",
     "host": "pc",
     "schedule": {
-      "cron": "unknown",
-      "tz": "unknown"
+      "cron": "15 4 * * *",
+      "tz": "Australia/Perth"
     },
-    "purpose": "Paperclip backup prune and R2 backup pull scripts: whether they are scheduled is unknown",
+    "purpose": "Paperclip R2 backup pull runs daily at 04:15 AWST (Priority=4); prune script schedule remains unverified",
     "maxGapMinutes": "unknown",
     "evidence": "unknown",
     "status": "active",
     "undo": "unknown",
-    "source": "agent-estate pc/scripts/prune-paperclip-backups.ps1, pull-r2-backup-pc.ps1"
+    "source": "agent-estate pc/scripts/prune-paperclip-backups.ps1, pull-r2-backup-pc.ps1 (pull daily 04:15 AWST Priority=4 per EE-20261218-013004wy, EE-20261223-132600uy; prune schedule unverified)"
   },
   "checkerOrder": 30
 }

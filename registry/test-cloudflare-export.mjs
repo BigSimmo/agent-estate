@@ -234,17 +234,17 @@ test("extras are off by default: no content or D1 requests, no extra files", asy
 test("workerSource downloads each script to workers/<name>.js via GET only; 204 is skipped", async () => {
   const dir = tmp(), log = [];
   const r = await runExport({ fetch: extrasFetch(log), token: TOKEN, outDir: dir, workerSource: true });
-  assert.ok(fs.readFileSync(path.join(dir, "workers", "Acct", "with-repo.js"), "utf8").includes("export default"));
-  assert.ok(!fs.existsSync(path.join(dir, "workers", "Acct", "orphan.js")));
+  assert.ok(fs.readFileSync(path.join(dir, "workers", "a1", "with-repo.js"), "utf8").includes("export default"));
+  assert.ok(!fs.existsSync(path.join(dir, "workers", "a1", "orphan.js")));
   assert.equal(r.summary.extras, 1);
   assert.ok(log.filter((l) => l.path.includes("/content/v2")).every((l) => l.method === "GET"));
-  assert.ok(!fs.readFileSync(path.join(dir, "workers", "Acct", "with-repo.js"), "utf8").includes(TOKEN));
+  assert.ok(!fs.readFileSync(path.join(dir, "workers", "a1", "with-repo.js"), "utf8").includes(TOKEN));
 });
 
 test("d1Schema writes schema SQL only, with a single fixed SELECT as the only non-GET call", async () => {
   const dir = tmp(), log = [];
   await runExport({ fetch: extrasFetch(log), token: TOKEN, outDir: dir, d1Schema: true });
-  const sql = fs.readFileSync(path.join(dir, "d1", "Acct", `my_db-${shortHash("my/db")}.sql`), "utf8");
+  const sql = fs.readFileSync(path.join(dir, "d1", "a1", `my_db-${shortHash("my/db")}.sql`), "utf8");
   assert.ok(sql.includes("CREATE TABLE t") && sql.includes("CREATE INDEX i"));
   assert.ok(sql.indexOf("CREATE TABLE") < sql.indexOf("CREATE INDEX"));
   assert.match(D1_SCHEMA_SQL, /ORDER BY CASE type WHEN 'table' THEN 0 WHEN 'index' THEN 1/);
@@ -289,7 +289,7 @@ test("multipart Worker content is split per part, bytes preserved, filenames san
     return base(url, init);
   };
   await runExport({ fetch: fetchMock, token: TOKEN, outDir: dir, workerSource: true });
-  const wdir = path.join(dir, "workers", "Acct", "with-repo");
+  const wdir = path.join(dir, "workers", "a1", "with-repo");
   assert.equal(fs.readFileSync(path.join(wdir, "index.js"), "utf8"), "export default {};");
   const wasmRel = fs.readdirSync(wdir, { recursive: true }).find((f) => f.endsWith("mod.wasm"));
   assert.ok(wasmRel, "wasm part written inside the worker folder");
@@ -297,25 +297,97 @@ test("multipart Worker content is split per part, bytes preserved, filenames san
   assert.ok(!fs.existsSync(path.join(dir, "evil")) && !fs.existsSync(path.join(dir, "workers", "evil")));
 });
 
-test("same Worker name in two accounts yields two files; empty/odd names get safe fallbacks", async () => {
+test("Worker and D1 exports keep matching names in different accounts separate", async () => {
   const dir = tmp();
   const fetchMock = async (url) => {
     const u = new URL(url);
     const p = u.pathname.replace(/^\/client\/v4/, "");
     const ok = (r) => new Response(JSON.stringify(page(r)), { status: 200 });
-    if (p === "/accounts") return ok([{ id: "a1", name: "Acct One" }, { id: "a2", name: "Acct/Two" }]);
+    if (p === "/accounts") return ok([{ id: "a1", name: "Acct" }, { id: "a2", name: "Acct" }, { id: "a3", name: "Acct-a1" }]);
     if (p === "/zones") return ok([]);
     if (p.endsWith("/workers/scripts")) return ok([{ id: "same" }, { id: "a/b" }, { id: "a_b" }]);
     if (p.endsWith("/content/v2")) return new Response("// " + p, { status: 200, headers: { "content-type": "application/javascript" } });
     if (p.endsWith("/r2/buckets")) return ok({ buckets: [] });
+    if (p.endsWith("/d1/database")) return ok([{ uuid: "db1", name: "same" }]);
+    if (p.endsWith("/db1/query")) return ok([{ results: [{ sql: `CREATE TABLE ${p.split("/")[2]} (id INTEGER)` }] }]);
     return ok([]);
   };
-  const r = await runExport({ fetch: fetchMock, token: TOKEN, outDir: dir, workerSource: true });
+  const r = await runExport({ fetch: fetchMock, token: TOKEN, outDir: dir, workerSource: true, d1Schema: true });
   const all = fs.readdirSync(path.join(dir, "workers"), { recursive: true }).filter((f) => f.endsWith(".js"));
-  assert.equal(all.length, 6, all.join(","));
-  assert.equal(new Set(all).size, 6);
-  assert.ok(all.some((f) => f.includes("Acct_Two-") && f.endsWith("same.js")));
-  assert.equal(r.summary.extras, 6);
+  assert.equal(all.length, 9, all.join(","));
+  for (const id of ["a1", "a2", "a3"]) {
+    assert.match(fs.readFileSync(path.join(dir, "workers", id, "same.js"), "utf8"), new RegExp(`/accounts/${id}/`));
+    assert.match(fs.readFileSync(path.join(dir, "d1", id, "same.sql"), "utf8"), new RegExp(`CREATE TABLE ${id}`));
+  }
+  assert.equal(r.summary.extras, 12);
+});
+
+test("legacy extras in an account-id destination refuse migration without writing or deleting", async () => {
+  for (const kind of ["workers", "d1"]) {
+    const dir = tmp(), legacyDir = path.join(dir, kind, "a1");
+    fs.mkdirSync(legacyDir, { recursive: true });
+    const legacy = path.join(legacyDir, kind === "workers" ? "legacy-only.js" : "legacy-only.sql");
+    fs.writeFileSync(legacy, "historical synthetic data");
+    const opts = { fetch: extrasFetch([]), token: TOKEN, outDir: dir, workerSource: true, d1Schema: true };
+    await assert.rejects(runExport(opts), /unmarked existing account directory/);
+    assert.equal(fs.readFileSync(legacy, "utf8"), "historical synthetic data");
+    assert.deepEqual(fs.readdirSync(legacyDir), [path.basename(legacy)]);
+    assert.ok(!fs.existsSync(path.join(dir, "accounts.json")));
+    await assert.rejects(runExport({ ...opts, dryRun: true }), /unmarked existing account directory/);
+    assert.ok(!fs.existsSync(path.join(dir, "accounts.json")));
+  }
+});
+
+test("empty optional exports still check legacy destinations without creating empty markers", async () => {
+  const base = extrasFetch([]);
+  const emptyFetch = async (url, init = {}) => {
+    const p = new URL(url).pathname.replace(/^\/client\/v4/, "");
+    if (p.endsWith("/workers/scripts") || p.endsWith("/d1/database"))
+      return new Response(JSON.stringify(page([])), { status: 200 });
+    return base(url, init);
+  };
+  for (const kind of ["workers", "d1"]) {
+    const dir = tmp(), legacyDir = path.join(dir, kind, "a1");
+    fs.mkdirSync(legacyDir, { recursive: true });
+    const legacy = path.join(legacyDir, "legacy-only.txt");
+    fs.writeFileSync(legacy, "historical synthetic data");
+    const opts = { fetch: emptyFetch, token: TOKEN, outDir: dir, workerSource: kind === "workers", d1Schema: kind === "d1" };
+    await assert.rejects(runExport(opts), /unmarked existing account directory/);
+    assert.equal(fs.readFileSync(legacy, "utf8"), "historical synthetic data");
+    assert.ok(!fs.existsSync(path.join(dir, "accounts.json")));
+    const fresh = tmp();
+    await runExport({ ...opts, outDir: fresh });
+    assert.ok(!fs.existsSync(path.join(fresh, kind)), "no directory or marker for a genuinely empty export");
+  }
+});
+
+test("marked account-id destinations allow same-account reruns, but not mismatched ownership", async () => {
+  const dir = tmp(), opts = { fetch: extrasFetch([]), token: TOKEN, outDir: dir, workerSource: true, d1Schema: true };
+  await runExport(opts);
+  const marker = kind => path.join(dir, kind, "a1", ".account-id");
+  for (const kind of ["workers", "d1"]) {
+    assert.deepEqual(JSON.parse(fs.readFileSync(marker(kind), "utf8")), { accountId: "a1" });
+  }
+  await runExport(opts);
+  assert.ok(fs.existsSync(path.join(dir, "workers", "a1", "with-repo.js")));
+  const originalAccounts = fs.readFileSync(path.join(dir, "accounts.json"), "utf8");
+  fs.writeFileSync(marker("d1"), JSON.stringify({ accountId: "other-account" }) + "\n");
+  await assert.rejects(runExport(opts), /ambiguous account directory/);
+  assert.equal(fs.readFileSync(path.join(dir, "accounts.json"), "utf8"), originalAccounts);
+  assert.deepEqual(JSON.parse(fs.readFileSync(marker("d1"), "utf8")), { accountId: "other-account" });
+});
+
+test("duplicate sanitised output paths refuse the export", async () => {
+  const fetchMock = async (url, init) => {
+    const p = new URL(url).pathname;
+    if (p.endsWith("/workers/scripts")) {
+      return new Response(JSON.stringify(page([{ id: "a/b" }, { id: `a_b-${shortHash("a/b")}` }])));
+    }
+    if (p.endsWith("/content/v2")) return new Response("// Worker");
+    return base(url, init);
+  };
+  const base = extrasFetch([]);
+  await assert.rejects(runExport({ fetch: fetchMock, token: TOKEN, outDir: tmp(), workerSource: true }), /duplicate output path/);
 });
 
 test("D1_SCHEMA_SQL replays cleanly: tables, then indexes, views, then triggers (INSTEAD OF trigger sorting before its view)", async (t) => {

@@ -1,6 +1,9 @@
 {
   "name": "Hermes Nightly Backup",
-  "source": "Windows Task Scheduler, 2026-12-19 AWST",
+  "source": "Windows Task Scheduler, 2026-12-19 AWST; disabled 2026-12-09 (EE-20261209-21) and unregistered 2026-12-27 (EE-20261227-173122e5)",
   "host": "pc",
-  "cadence": "unknown"
+  "cadence": "retired (unregistered 2026-12-27)",
+  "owner": "hermes-local",
+  "removeOn": "2026-12-27",
+  "deletion": "already-removed"
 }

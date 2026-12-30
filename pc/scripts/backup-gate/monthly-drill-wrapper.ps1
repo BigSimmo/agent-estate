@@ -19,7 +19,8 @@ function Complete-Drill([int]$Code) {
   if ($AlertOnFailure -and $Code -ne 0) {
     try {
       $ErrorActionPreference = 'Stop'
-      $notify = Join-Path $PSScriptRoot '..\notify-josh.ps1'
+      # The installed copy, not this checkout's: its ward, clinic and off mode, queue and log live beside it.
+      $notify = Join-Path $env:LOCALAPPDATA 'hermes\pc-control\notify-josh.ps1'
       $global:LASTEXITCODE = 0
       & $notify -Note "RED Monthly real restore drill failed (exit $Code). Check the task and local receipt." | Out-Null
       # Check the notifier's exit code too: $? alone may not reflect a script's nonzero exit.

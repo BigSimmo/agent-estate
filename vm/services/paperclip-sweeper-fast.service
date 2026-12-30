@@ -1,0 +1,18 @@
+[Unit]
+Description=Paperclip fast recovery sweep (5-minute time-critical passes, F17)
+After=network-online.target paperclip-lease-sidecar.service paperclip-guard-proxy.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+EnvironmentFile=/etc/paperclip/paperclip.env
+# Share /var/lib/paperclip-control/paperclip-sweeper.lock with the 30-min full sweep to prevent overlap.
+# -E 0 exits cleanly when the full sweep already holds the lock.
+ExecStart=/usr/bin/flock -n -E 0 /var/lib/paperclip-control/paperclip-sweeper.lock /usr/bin/node /opt/paperclip/services/paperclip-sweeper.mjs --apply-usage-retry --fast-passes
+User=paperclip-auto
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ReadWritePaths=/var/lib/paperclip-control
+TimeoutStartSec=180

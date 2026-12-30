@@ -59,11 +59,13 @@ This repository is the reviewable source snapshot. Merging a pull request update
 | `vm/services/paperclip-me-cache.mjs` | `/opt/paperclip/services/paperclip-me-cache.mjs` (imported by the guard proxy) |
 | `vm/services/paperclip-lease-sidecar.mjs` | `/opt/paperclip/services/paperclip-lease-sidecar.mjs` |
 | `vm/services/paperclip-ops-common.mjs` | `/opt/paperclip/services/paperclip-ops-common.mjs` |
+| `vm/services/paperclip-config-schema.mjs` | `/opt/paperclip/services/paperclip-config-schema.mjs` (imported by the sweeper and sidecar; install it first) |
 | `vm/services/paperclip-orphan-reconciler.mjs` | `/opt/paperclip/services/paperclip-orphan-reconciler.mjs` |
 | `vm/services/paperclip-phi.mjs` | `/opt/paperclip/services/paperclip-phi.mjs` |
 | `vm/services/filter-switches.mjs` | `/opt/paperclip/services/filter-switches.mjs` (imported by `paperclip-phi.mjs`; install it first) |
 | `vm/services/paperclip-remote-run.mjs` | `/opt/paperclip/services/paperclip-remote-run.mjs` |
 | `vm/services/paperclip-sweeper.mjs` | `/opt/paperclip/services/paperclip-sweeper.mjs` |
+| `vm/services/paperclip-friction-recover.mjs` | `/opt/paperclip/services/paperclip-friction-recover.mjs` (imported by the sweeper; install it first) |
 | `vm/services/paperclip-recovery-guards.mjs` | `/opt/paperclip/services/paperclip-recovery-guards.mjs` (imported by the three files below; install it first) |
 | `vm/services/paperclip-fallback-chooser.mjs` | `/opt/paperclip/services/paperclip-fallback-chooser.mjs` (imported by the sweeper; install it first) |
 | `vm/services/paperclip-repeat-block.mjs` | `/opt/paperclip/services/paperclip-repeat-block.mjs` (imported by the sweeper; install it first) |
@@ -124,6 +126,8 @@ Two parts, both alert only. Nothing here stops or blocks an agent.
 Create the `paperclip-sweeper` check in Healthchecks.io. Set the period to the sweeper timer's interval on the VM (30 minutes as of 26 Dec 2026) and the grace period to a little over one more interval (35 minutes). Route alerts to Josh's existing Telegram integration.
 
 Set `HEALTHCHECKS_SWEEPER_PING_URL` in the sweeper service's private environment to the check's HTTPS ping URL on `hc-ping.com`. Keep the URL out of git. When set, completed CLI sweeps, including previews, send a success ping, or a `/fail` ping if the pass throws. Leave the variable unset to disable pings.
+
+If the first open-issues read fails because Paperclip is still starting after a restart (connection error, HTTP 5xx, or a non-JSON reply), the sweeper retries for up to 60 seconds before it throws and sends `/fail`. A 4xx reply still fails immediately.
 
 A sweep also needs a recent complete automation check (the schedule directory read, every write landed). When none has finished for three hours, including when the check is switched off, the sweeper sends `/log` instead of a success ping. Healthchecks.io records it without counting it, so the check runs out and alerts. To test it, set `PAPERCLIP_AUTOMATION_CHECK=off` for just over three hours, confirm the alert arrives, then remove the setting.
 

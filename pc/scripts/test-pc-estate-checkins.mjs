@@ -3,7 +3,7 @@ import { join } from 'node:path';
 import test from 'node:test';
 import {
   AGENT_RE, FORBIDDEN_IDS, MAX_CHECKIN_IDS, NOTE_MAX, PAPERCLIP_WATCHDOG_URL, SHORT_RE, VALID_KINDS, VALID_LANES, VALID_STATUSES,
-  buildCheckin, evaluateStdioWorker, gatherEstateCheckins, main, parseDriveDoctor,
+  buildCheckin, evaluateStdioWorker, gatherEstateCheckins, main, parseAntigravityAuthWatch, parseDriveDoctor,
   parseEstateHealLog, parseMcpAuthWatch, parsePaperclipWatchdog, parsePaperclipWatchState, parsePcHealthLastRun,
   sanitizeNote, sendCheckins,
 } from './pc-estate-checkins.mjs';
@@ -345,4 +345,106 @@ test('zero-PowerShell runner runs both scripts in-process, writes both logs, and
     runEstate: async () => { throw new Error('must not run'); },
   });
   assert.equal(missingTok, 4);
+});
+
+const CURRENT_AUTH_WATCH_AMBER = [
+  '=== Antigravity (~/.gemini/config/mcp_config.json) ===',
+  '  - hermes: STATIC (Codex Local MCP Hub / CredMan) [http://127.0.0.1:8746/hermes]',
+  '',
+  '=== Hermes Local (%LOCALAPPDATA%/hermes/config.yaml) ===',
+  '  - sentry: OAUTH (valid, 89.2h left, refresh=True, HTTP 200) [https://mcp.sentry.dev/mcp]',
+  '',
+  '=== STATIC DRIFT CHECK ===',
+  'STATIC DRIFT CHECK: PASS',
+  '',
+  '=== OAUTH HEALTH & EXPIRY ===',
+  "  - [AMBER] Claude Code / mcp-needs-auth-cache: 1 cached auth prompt(s): plugin:playwright:playwright | Reconnect: In Claude Code run '/mcp'",
+  '  - [AMBER] Antigravity Plugin / gcalendar,gdocs,gdrive,gmail,gsheets,gslides: 1 Google Workspace OAuth2 token slot(s) missing refresh_token | Reconnect: Antigravity -> Plugins Manager -> Reconnect Google Workspace account',
+  'OAUTH HEALTH CHECK: AMBER',
+].join('\n');
+
+const CURRENT_AUTH_WATCH_CLEAN = [
+  '=== Antigravity (~/.gemini/config/mcp_config.json) ===',
+  '  - hermes: STATIC (Codex Local MCP Hub / CredMan) [http://127.0.0.1:8746/hermes]',
+  '',
+  '=== Hermes Local (%LOCALAPPDATA%/hermes/config.yaml) ===',
+  '  - sentry: OAUTH (valid, 89.2h left, refresh=True, HTTP 200) [https://mcp.sentry.dev/mcp]',
+  '',
+  '=== STATIC DRIFT CHECK ===',
+  'STATIC DRIFT CHECK: PASS',
+  '',
+  '=== OAUTH HEALTH & EXPIRY ===',
+  "  - [AMBER] Claude Code / mcp-needs-auth-cache: 1 cached auth prompt(s): plugin:playwright:playwright | Reconnect: In Claude Code run '/mcp'",
+  'OAUTH HEALTH CHECK: AMBER',
+].join('\n');
+
+const CURRENT_AUTH_WATCH_DRIFT_FAIL = [
+  '=== Antigravity (~/.gemini/config/mcp_config.json) ===',
+  '  - hermes: STATIC (Codex Local MCP Hub / CredMan) [http://127.0.0.1:8746/hermes]',
+  '',
+  '=== STATIC DRIFT CHECK ===',
+  'STATIC DRIFT CHECK: FAIL',
+  '',
+  '=== OAUTH HEALTH & EXPIRY ===',
+  'OAUTH HEALTH CHECK: PASS',
+].join('\n');
+
+const CURRENT_AUTH_WATCH_RED = [
+  '=== Antigravity (~/.gemini/config/mcp_config.json) ===',
+  '  - hermes: STATIC (Codex Local MCP Hub / CredMan) [http://127.0.0.1:8746/hermes]',
+  '',
+  '=== STATIC DRIFT CHECK ===',
+  'STATIC DRIFT CHECK: PASS',
+  '',
+  '=== OAUTH HEALTH & EXPIRY ===',
+  '  - [RED] Antigravity Plugin / gdrive: OAuth token expired and cannot refresh | Reconnect: Antigravity -> Plugins Manager',
+  'OAUTH HEALTH CHECK: RED',
+].join('\n');
+
+test('mcp-auth-watch current format: PASS + [AMBER] Antigravity Plugin emits warn, clean PASS emits ok, drift FAIL / [RED] emits fail', async () => {
+  // 1. Current format with STATIC DRIFT CHECK: PASS + [AMBER] Antigravity Plugin -> honest warn
+  const amberParsed = parseMcpAuthWatch(CURRENT_AUTH_WATCH_AMBER);
+  assert.equal(amberParsed.antigravity, 'oauth amber: Antigravity Plugin missing refresh_token');
+  assert.equal(amberParsed.sentry, 'valid, 89.2h left, refresh=True, HTTP 200');
+
+  const amberRes = await gatherEstateCheckins(makeStubDeps({
+    files: { 'mcp-auth-watch-latest.txt': CURRENT_AUTH_WATCH_AMBER },
+  }));
+  const amberAgy = amberRes.checkins.find((c) => c.agent === 'antigravity');
+  assert.equal(amberAgy?.status, 'warn');
+  assert.equal(amberAgy?.note, 'oauth amber: Antigravity Plugin missing refresh_token (watch 0h ago)');
+  assert.equal(amberRes.checkins.find((c) => c.agent === 'sentry')?.status, 'ok');
+
+  // 2. Clean PASS (Claude Code amber does NOT taint Antigravity) -> ok when fresh, warn when stale
+  const cleanRes = await gatherEstateCheckins(makeStubDeps({
+    files: { 'mcp-auth-watch-latest.txt': CURRENT_AUTH_WATCH_CLEAN },
+  }));
+  const cleanAgy = cleanRes.checkins.find((c) => c.agent === 'antigravity');
+  assert.equal(cleanAgy?.status, 'ok');
+  assert.match(cleanAgy?.note ?? '', /^oauth & static drift ok \(watch 0h ago\)$/);
+
+  const staleRes = await gatherEstateCheckins(makeStubDeps({
+    files: { 'mcp-auth-watch-latest.txt': CURRENT_AUTH_WATCH_CLEAN },
+    extra: { stat: () => ({ mtimeMs: NOW - 40 * 3600_000 }) },
+  }));
+  assert.equal(staleRes.checkins.find((c) => c.agent === 'antigravity')?.status, 'warn');
+  assert.match(staleRes.checkins.find((c) => c.agent === 'antigravity')?.note ?? '', /^auth-watch stale \(40h old\)$/);
+
+  // 3. STATIC DRIFT CHECK: FAIL -> fail (even if watch is stale)
+  const driftFailRes = await gatherEstateCheckins(makeStubDeps({
+    files: { 'mcp-auth-watch-latest.txt': CURRENT_AUTH_WATCH_DRIFT_FAIL },
+    extra: { stat: () => ({ mtimeMs: NOW - 40 * 3600_000 }) },
+  }));
+  const driftFailAgy = driftFailRes.checkins.find((c) => c.agent === 'antigravity');
+  assert.equal(driftFailAgy?.status, 'fail');
+  assert.match(driftFailAgy?.note ?? '', /static drift check fail/i);
+
+  // 4. [RED] Antigravity OAuth issue -> fail
+  const redRes = await gatherEstateCheckins(makeStubDeps({
+    files: { 'mcp-auth-watch-latest.txt': CURRENT_AUTH_WATCH_RED },
+  }));
+  const redAgy = redRes.checkins.find((c) => c.agent === 'antigravity');
+  assert.equal(redAgy?.status, 'fail');
+  assert.match(redAgy?.note ?? '', /oauth red: Antigravity Plugin/i);
+  assert.equal(parseAntigravityAuthWatch('') , null);
 });

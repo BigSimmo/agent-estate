@@ -210,5 +210,34 @@ class HeldAlertTests(unittest.TestCase):
         self.assertTrue(self.queue.exists())
 
 
+class BoardStatusTests(unittest.TestCase):
+    def test_new_alert_assigns_ops_agent_not_josh_user(self):
+        posted = []
+        fake_sync = mock.Mock()
+        fake_sync.resolve_paperclip_config.return_value = ("https://example.invalid", "tok", "co")
+        fake_sync.resolve_company_id.return_value = "co"
+        fake_sync.fetch_paperclip_issues.return_value = []
+
+        def capture(u, k, method, path, body):
+            posted.append((method, path, body))
+            return {"identifier": "JOSA-TEST"}
+
+        fake_sync.paperclip_request.side_effect = capture
+        fake_spec = mock.Mock(loader=mock.Mock(exec_module=lambda m: m.__dict__.update(
+            resolve_paperclip_config=fake_sync.resolve_paperclip_config,
+            resolve_company_id=fake_sync.resolve_company_id,
+            fetch_paperclip_issues=fake_sync.fetch_paperclip_issues,
+            paperclip_request=fake_sync.paperclip_request,
+        )))
+        with mock.patch.object(probe.importlib.util, "spec_from_file_location", return_value=fake_spec):
+            out = probe.board_status(True, "gateway down", False)
+        self.assertEqual(out, "opened JOSA-TEST")
+        self.assertEqual(len(posted), 1)
+        method, path, body = posted[0]
+        self.assertEqual((method, path), ("POST", "/companies/co/issues"))
+        self.assertEqual(body.get("assigneeAgentId"), probe.OPS_AGENT_ID)
+        self.assertNotIn("assigneeUserId", body)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -1,15 +1,15 @@
 {
-  "generatedAt": "2026-12-27",
+  "generatedAt": "2026-12-30",
   "counts": {
-    "total": 630,
-    "expiring30": 9,
-    "expiring14": 5,
-    "expired": 0,
+    "total": 634,
+    "expiring30": 8,
+    "expiring14": 6,
+    "expired": 2,
     "retired": 1,
-    "stale": 564,
-    "renewOverdue": 60,
-    "renewDue14": 130,
-    "renewDue30": 189
+    "stale": 568,
+    "renewOverdue": 86,
+    "renewDue14": 131,
+    "renewDue30": 163
   },
   "items": [
     {
@@ -97,6 +97,15 @@
       "id": "automations:paperclip-morning-brief",
       "kind": "automations",
       "owner": "paperclip-ops",
+      "expectedVersion": null,
+      "expiresOn": null,
+      "checkedOn": null,
+      "stale": true
+    },
+    {
+      "id": "automations:pc-hermes-nightly-backup",
+      "kind": "automations",
+      "owner": "hermes-local",
       "expectedVersion": null,
       "expiresOn": null,
       "checkedOn": null,
@@ -616,38 +625,11 @@
       "stale": true
     },
     {
-      "id": "renewals:cloudflare-ai-search-edit-library-sync",
-      "kind": "renewals",
-      "owner": "josh",
-      "expectedVersion": null,
-      "expiresOn": "2027-03-21",
-      "checkedOn": null,
-      "stale": true
-    },
-    {
       "id": "renewals:github-copilot-pro-plan",
       "kind": "renewals",
       "owner": "josh",
       "expectedVersion": null,
       "expiresOn": "2027-01-12",
-      "checkedOn": null,
-      "stale": true
-    },
-    {
-      "id": "renewals:github-docs-check-read",
-      "kind": "renewals",
-      "owner": "josh",
-      "expectedVersion": null,
-      "expiresOn": "2027-03-21",
-      "checkedOn": null,
-      "stale": true
-    },
-    {
-      "id": "renewals:github-edge-hub-read-rules-ledger",
-      "kind": "renewals",
-      "owner": "josh",
-      "expectedVersion": null,
-      "expiresOn": "2027-03-21",
       "checkedOn": null,
       "stale": true
     },
@@ -746,7 +728,7 @@
       "kind": "renewals",
       "owner": "josh",
       "expectedVersion": null,
-      "expiresOn": null,
+      "expiresOn": "2027-08-22",
       "checkedOn": null,
       "stale": true
     },
@@ -755,7 +737,7 @@
       "kind": "renewals",
       "owner": "josh",
       "expectedVersion": null,
-      "expiresOn": null,
+      "expiresOn": "2027-01-17",
       "checkedOn": null,
       "stale": true
     },

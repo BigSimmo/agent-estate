@@ -9,6 +9,11 @@ import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { applyItem8RoutePolicy, redactForStoreSend } from "./phi-filter.mjs";
 
+const localLeaseClient = new URL("./paperclip-lease-client.mjs", import.meta.url);
+const { createLeaseClient } = await import(
+  existsSync(localLeaseClient) ? localLeaseClient.href : new URL("../../vm/services/paperclip-lease-client.mjs", import.meta.url).href
+);
+
 // Per-worker key file (written once from the cloud key store; user-only ACL). Never logged.
 export const DEFAULT_WORKER_TOKEN_FILE = path.join(os.homedir(), ".paperclip", "secrets", "pc-worker.key");
 
@@ -995,6 +1000,16 @@ export class PaperclipPcWorker {
     return promise;
   }
 
+  _leaseClient() {
+    return createLeaseClient({
+      sidecarUrl: this.sidecarUrl,
+      workerToken: this.workerToken,
+      workerId: this.workerId,
+      fetchFn: (...args) => this.fetchFn(...args),
+      timeoutMs: HEARTBEAT_TIMEOUT_MS,
+    });
+  }
+
   _headers() {
     const h = { "content-type": "application/json" };
     if (this.workerToken) {
@@ -1062,75 +1077,29 @@ export class PaperclipPcWorker {
     // The standby check can await slow OS work. Re-read capacity before sending a claim.
     if (!canClaim()) return { status: "waiting_for_capacity" };
 
-    const laneParam = lane === "cloud" || lane === "pc" ? `&lane=${lane}` : "";
-    const pollUrl = `${this.sidecarUrl}/worker-leases/poll?wait=${this.pollWaitSec}s&workerId=${encodeURIComponent(this.workerId)}${laneParam}`;
-    // A long-poll must still end: the wait plus headroom bounds the request.
-    const pollTimeoutMs = Math.max(15_000, (Number(this.pollWaitSec) || DEFAULT_POLL_WAIT_SEC) * 1000 + 15_000);
-    const res = await this.fetchFn(pollUrl, {
-      method: "GET",
-      headers: this._headers(),
-      signal: AbortSignal.timeout(pollTimeoutMs),
-    });
-
-    if (res.status === 204) {
-      return { status: "idle" };
+    const polled = await this._leaseClient().poll({ waitSec: this.pollWaitSec, lane });
+    if (polled.status === "poll_error") {
+      const pollLane = lane === "cloud" || lane === "pc" ? lane : "default";
+      this.logFn(`[pc-worker] Poll returned HTTP ${polled.statusCode} (lane ${pollLane})`);
+      return { status: "poll_error", statusCode: polled.statusCode };
     }
-    if (!res.ok) {
-      return { status: "poll_error", statusCode: res.status };
-    }
-
-    const payload = await res.json();
-    const lease = payload?.lease ?? (payload?.leaseId ? payload : null);
-    const issue = payload?.issue ?? null;
-    if (!lease || !lease.leaseId) {
+    if (polled.status !== "leased") {
       return { status: "idle" };
     }
 
-    return await this.executeLease(lease, { issue, runnerOverride, running });
+    return await this.executeLease(polled.lease, { issue: polled.issue, runnerOverride, running });
   }
 
   async sendHeartbeat(leaseId, { deadline = Date.now() + HEARTBEAT_TIMEOUT_MS, stopSignal } = {}) {
-    const url = `${this.sidecarUrl}/worker-leases/${encodeURIComponent(leaseId)}/heartbeat`;
-    const timeout = new AbortController();
-    const signal = stopSignal ? AbortSignal.any([stopSignal, timeout.signal]) : timeout.signal;
-    const unavailable = { status: null, reason: "heartbeat_unavailable" };
-    const remaining = deadline - Date.now();
-    if (signal.aborted || remaining <= 0) return unavailable;
-    const timer = setTimeout(() => timeout.abort(), remaining);
-    let onAbort;
-    try {
-      return await Promise.race([
-        new Promise((resolve) => {
-          onAbort = () => resolve(unavailable);
-          signal.addEventListener("abort", onAbort, { once: true });
-        }),
-        (async () => {
-          const res = await this.fetchFn(url, {
-            method: "POST",
-            headers: this._headers(),
-            body: JSON.stringify({ workerId: this.workerId, ts: new Date().toISOString() }),
-            redirect: "error",
-            signal,
-          });
-          if (res.status !== 200) {
-            void res.body?.cancel().catch(() => {});
-            return { status: res.status, reason: "heartbeat_http_error" };
-          }
-          const receipt = await res.json();
-          const expiresAt = receipt?.lease?.expiresAt;
-          const now = Date.now();
-          if (signal.aborted || now >= deadline) return unavailable;
-          return receipt?.ok === true && receipt.lease?.leaseId === leaseId && Number.isFinite(expiresAt) && expiresAt > now
-            ? { status: 200, expiresAt, callerAuth: receipt.lease.verifiedCallerAuth }
-            : { status: 200, reason: "unverified_heartbeat" };
-        })(),
-      ]);
-    } catch {
-      return unavailable;
-    } finally {
-      clearTimeout(timer);
-      signal.removeEventListener("abort", onAbort);
-    }
+    const hb = await this._leaseClient().heartbeat(leaseId, {
+      deadline,
+      stopSignal,
+      timeoutMs: HEARTBEAT_TIMEOUT_MS,
+      strictExpiry: false,
+      raceAbort: true,
+    });
+    if (hb.expiresAt) return { status: 200, expiresAt: hb.expiresAt, callerAuth: hb.callerAuth };
+    return { status: hb.status, reason: hb.reason };
   }
 
   async prepareWorktree(lease, issue = null) {
@@ -1377,32 +1346,15 @@ export class PaperclipPcWorker {
       if (!running()) return outcome("stopped", "worker_stopped");
       const stopped = checkFreezeMarker({ freezeDir: this.freezeDir });
       if (stopped.frozen) return { ...outcome("frozen", stopped.reason), ...await this.frozenResult(stopped) };
-      let statusCode = null;
-      try {
-        const res = await this.fetchFn(`${this.sidecarUrl}/worker-leases/${encodeURIComponent(leaseId)}/release`, {
-          method: "POST",
-          headers: this._headers(),
-          body: JSON.stringify({ workerId: this.workerId }),
-          redirect: "error",
-          signal: AbortSignal.timeout(COMPLETION_TIMEOUT_MS),
-        });
-        statusCode = res.status;
-        if (statusCode === 200) {
-          const receipt = await res.json();
-          if (receipt?.ok === true && receipt.action === "release" && receipt.lease?.leaseId === leaseId &&
-              receipt.lease.issueId === lease.issueId && receipt.disposition?.issueId === lease.issueId &&
-              receipt.disposition.unlocked === true &&
-              typeof receipt.disposition.status === "string" && receipt.disposition.status.trim()) {
-            return outcome("handed_back", "legacy_release_verified", statusCode);
-          }
-        } else {
-          await res.body?.cancel();
-        }
-      } catch {
-        // Receipt loss is ambiguous; never repeat the request or fall back to completion.
-      }
+      const rel = await this._leaseClient().release(
+        leaseId,
+        {},
+        { expectedIssueId: lease.issueId, requireDisposition: true, timeoutMs: COMPLETION_TIMEOUT_MS },
+      );
+      if (rel.ok) return outcome("handed_back", "legacy_release_verified", rel.statusCode);
+      const statusCode = rel.statusCode;
       const reason = statusCode === null ? "no_http_response" : statusCode === 200 ? "unverified_receipt" : "completion_http_error";
-      return outcome(statusCode === 409 || statusCode === 410 ? "fenced" : "completion_unresolved", reason, statusCode);
+      return outcome(rel.fenced ? "fenced" : "completion_unresolved", reason, statusCode);
     }
 
     // Validate Paperclip deliverable with Option A `paperclip` PHI tier (preserve WA Health prose!)
@@ -1431,7 +1383,6 @@ export class PaperclipPcWorker {
     }
     const finalExitCode = outputWithheld ? 1 : runResult?.exitCode ?? 1;
 
-    const completeUrl = `${this.sidecarUrl}/worker-leases/${encodeURIComponent(leaseId)}/complete`;
     const completion = {
       workerId: this.workerId,
       exitCode: finalExitCode,
@@ -1448,45 +1399,37 @@ export class PaperclipPcWorker {
     }
     const bodyTooLarge = withheldForSize && Buffer.byteLength(body, "utf8") > MAX_COMPLETION_BYTES;
 
-    let statusCode = null;
-    let receipt;
+    let frozenDuringComplete = null;
     const retryUntil = Date.now() + this.completionRetryForMs;
-    for (let retry = !bodyTooLarge; retry;) {
-      retry = false;
-      statusCode = null;
-      const stopped = checkFreezeMarker({ freezeDir: this.freezeDir });
-      if (stopped.frozen) return { ...preserve("frozen", stopped.reason), ...await this.frozenResult(stopped) };
-      const askedAt = Date.now();
-      try {
-        const res = await this.fetchFn(completeUrl, {
-          method: "POST",
-          headers: this._headers(),
-          body,
-          redirect: "error",
-          signal: AbortSignal.timeout(COMPLETION_TIMEOUT_MS),
-        });
-        statusCode = res.status;
-        if (statusCode === 200) receipt = await res.json();
-        // Sent again only on this one answer: the sidecar has settled nothing, Paperclip is just slow to say who owns the task.
-        else if (statusCode === 503) retry = (await res.json())?.error === "ownership_unconfirmed";
-        else await res.body?.cancel();
-      } catch {
-        // The sidecar may have committed before the response was lost. Do not replay or release.
-      }
-      if (retry) {
-        // Ask again almost at once after a long wait: the sidecar keeps an answer for only 1 s while nobody is waiting.
-        await realSleep(Math.max(Math.min(100, this.completionRetryMs), this.completionRetryMs - (Date.now() - askedAt)));
-        retry = Date.now() < retryUntil;
-      }
+    const completed = bodyTooLarge ? null : await this._leaseClient().complete(leaseId, body, {
+      expectedRunId: lease.runId,
+      expectedIssueId: lease.issueId,
+      timeoutMs: COMPLETION_TIMEOUT_MS,
+      retryMs: this.completionRetryMs,
+      retryForMs: this.completionRetryForMs,
+      retryUntil,
+      sleepFn: realSleep,
+      requireRetryLeaseId: true,
+      beforeAttempt: () => {
+        const stopped = checkFreezeMarker({ freezeDir: this.freezeDir });
+        if (stopped.frozen) {
+          frozenDuringComplete = stopped;
+          return false;
+        }
+        return true;
+      },
+    });
+    if (frozenDuringComplete) {
+      return { ...preserve("frozen", frozenDuringComplete.reason), ...await this.frozenResult(frozenDuringComplete) };
     }
-    if (receipt?.ok !== true || receipt.action !== "complete" || receipt.lease?.leaseId !== leaseId) {
+    if (!completed?.ok) {
       this.preservedWorktrees.push(worktreePath);
-      const reason = bodyTooLarge ? "completion_body_too_large" : statusCode === null ? "no_http_response"
-        : statusCode === 200 ? "unverified_receipt" : "completion_http_error";
+      const statusCode = completed?.statusCode ?? null;
+      const reason = bodyTooLarge ? "completion_body_too_large" : completed.reason;
       this.logFn(`[pc-worker] Lease ${leaseId}: completion unresolved (${reason}${statusCode === null ? "" : `; HTTP ${statusCode}`}); preserving ${worktreePath}`);
       const outcome = { statusCode, reason, leaseId, worktreePath, exitCode: finalExitCode,
         worktreePreserved: true, pushed: false, closed: false };
-      return statusCode === 409 || statusCode === 410
+      return completed?.fenced
         ? { ...outcome, status: "fenced", fencedStatus: statusCode }
         : { ...outcome, status: "completion_unresolved" };
     }

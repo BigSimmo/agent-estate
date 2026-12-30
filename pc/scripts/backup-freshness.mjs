@@ -11,13 +11,22 @@ const sources = [
     private: true,
     // Set retired: true after the JOSA-1048 cutover is verified.
   },
-  { name: 'hermes-r2', check: 'r2', bucket: 'paperclip-backups', prefix: 'hermes/', maxAgeHours: 26 },
+  {
+    name: 'hermes-r2',
+    check: 'r2',
+    bucket: 'paperclip-backups',
+    prefix: 'hermes/',
+    keyPattern: /^hermes\/hermes-daily-\d{8}T\d{6}Z\.enc$/,
+    // Reject empty, truncated, or .sha256-sized stubs.
+    minBytes: 1024,
+    maxAgeHours: 26,
+  },
   {
     name: 'hermes-full-r2',
     check: 'r2',
     bucket: 'paperclip-backups',
-    prefix: 'hermes-full/',
-    keyPattern: /^hermes-full\/hermes-full-\d{8}T\d{6}Z\.enc$/,
+    prefix: 'hermes/',
+    keyPattern: /^hermes\/hermes-(?:monthly|full|weekly)-\d{8}T\d{6}Z\.enc$/,
     // Reject empty, truncated, or .sha256-sized stubs.
     minBytes: 1024,
     maxAgeHours: 192,

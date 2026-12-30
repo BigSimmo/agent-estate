@@ -279,9 +279,10 @@ async function main() {
   try { cfg = parseArgs(process.argv.slice(2)); } catch (err) {
     if (!(err instanceof InputError)) throw err;
     console.error(`[PROOF] doors_gate status=REFUSED reason=${JSON.stringify(err.message)}`);
-    process.exit(2);
+    process.exitCode = 2;
+    return;
   }
-  if (cfg.help) { process.stdout.write(USAGE); process.exit(0); }
+  if (cfg.help) { process.stdout.write(USAGE); process.exitCode = 0; return; }
   const { exitCode, report, lines, redact } = await runGate(cfg);
   const json = redact(JSON.stringify(report, null, 2));
   if (cfg.out) {
@@ -290,10 +291,10 @@ async function main() {
   }
   console.log(json);
   for (const l of lines) console.log(redact(l));
-  process.exit(exitCode);
+  process.exitCode = exitCode;
 }
 
 import { fileURLToPath } from "node:url";
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  main().catch((err) => { console.error("Fatal error in doors gate"); process.exit(1); });
+  main().catch((err) => { console.error("Fatal error in doors gate"); process.exitCode = 1; });
 }

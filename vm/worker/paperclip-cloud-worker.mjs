@@ -20,6 +20,11 @@ import { HubCheckin } from "./hub-checkin.mjs";
 import { estopFile, readEstop } from "../services/paperclip-ops-common.mjs";
 import { checkPaperclipPhi, redactForStoreSend } from "../services/paperclip-phi.mjs";
 
+const localLeaseClient = new URL("./paperclip-lease-client.mjs", import.meta.url);
+const { createLeaseClient } = await import(
+  existsSync(localLeaseClient) ? localLeaseClient.href : new URL("../services/paperclip-lease-client.mjs", import.meta.url).href
+);
+
 export const DEFAULT_SIDECAR_URL = "http://127.0.0.1:3102";
 export const DEFAULT_API_URL = "http://127.0.0.1:3101"; // guard proxy: the adapters' Paperclip API
 export const DEFAULT_TOKEN_FILE = "/run/paperclip-secrets/cloud-worker.key";
@@ -292,6 +297,16 @@ export class PaperclipCloudWorker {
     this.preservedRunDirs = [];
   }
 
+  _leaseClient() {
+    return createLeaseClient({
+      sidecarUrl: this.sidecarUrl,
+      workerToken: this.workerToken,
+      workerId: this.workerId,
+      fetchFn: (...args) => this.fetchFn(...args),
+      timeoutMs: HEARTBEAT_TIMEOUT_MS,
+    });
+  }
+
   _headers() {
     const h = { "content-type": "application/json" };
     if (this.workerToken) h.authorization = `Bearer ${this.workerToken}`;
@@ -326,76 +341,36 @@ export class PaperclipCloudWorker {
       this.logFn(`[cloud-worker] Poll skipped: ESTOP active (${estop.reason})`);
       return { status: "frozen", reason: "estop_freeze_active", estop };
     }
-    const pollUrl = `${this.sidecarUrl}/worker-leases/poll?wait=${this.pollWaitSec}s&workerId=${encodeURIComponent(this.workerId)}`;
-    const res = await this.fetchFn(pollUrl, { method: "GET", headers: this._headers() });
-    if (res.status === 204) return { status: "idle" };
-    if (!res.ok) return { status: "poll_error", statusCode: res.status };
-    const payload = await res.json();
-    const lease = payload?.lease ?? (payload?.leaseId ? payload : null);
-    const issue = payload?.issue ?? null;
-    if (!lease || !lease.leaseId) return { status: "idle" };
-    return await this._executeLease(lease, { issue, runnerOverride });
+    const polled = await this._leaseClient().poll({ waitSec: this.pollWaitSec });
+    if (polled.status === "poll_error") return { status: "poll_error", statusCode: polled.statusCode };
+    if (polled.status !== "leased") return { status: "idle" };
+    return await this._executeLease(polled.lease, { issue: polled.issue, runnerOverride });
   }
 
   async sendHeartbeat(leaseId, stopSignal) {
-    const timeout = AbortSignal.timeout(HEARTBEAT_TIMEOUT_MS);
-    const signal = stopSignal ? AbortSignal.any([stopSignal, timeout]) : timeout;
-    let status = null;
-    try {
-      const res = await this.fetchFn(`${this.sidecarUrl}/worker-leases/${encodeURIComponent(leaseId)}/heartbeat`, {
-        method: "POST",
-        headers: this._headers(),
-        body: JSON.stringify({ workerId: this.workerId, ts: new Date().toISOString() }),
-        redirect: "error",
-        signal,
-      });
-      status = res.status;
-      if (status === 200) {
-        const receipt = await res.json();
-        const expiresAt = receipt?.lease?.expiresAt;
-        if (!signal.aborted && receipt?.ok === true && receipt.lease?.leaseId === leaseId &&
-            Number.isSafeInteger(expiresAt) && expiresAt > Date.now()) {
-          this.checkin.touchPoll();
-          return { status, expiresAt };
-        }
-      } else {
-        // Don't parse or log heartbeat bodies on failure; they can carry private data.
-        void res.body?.cancel().catch(() => {});
-      }
-    } catch {
-      // A transport or body-read failure is not proof of ownership.
+    const hb = await this._leaseClient().heartbeat(leaseId, {
+      stopSignal,
+      timeoutMs: HEARTBEAT_TIMEOUT_MS,
+      strictExpiry: true,
+      raceAbort: false,
+    });
+    if (hb.expiresAt) {
+      this.checkin.touchPoll();
+      return { status: hb.status, expiresAt: hb.expiresAt };
     }
-    return { status, fenced: status === 409 || status === 410 };
+    return { status: hb.status, fenced: hb.fenced };
   }
 
   async _release({ leaseId, runId, issueId }, { exitCode, reason }, runDir) {
-    let statusCode = null;
-    let receipt;
-    const signal = AbortSignal.timeout(RELEASE_TIMEOUT_MS);
-    try {
-      const res = await this.fetchFn(`${this.sidecarUrl}/worker-leases/${encodeURIComponent(leaseId)}/release`, {
-        method: "POST",
-        headers: this._headers(),
-        body: JSON.stringify({ workerId: this.workerId, exitCode, reason }),
-        redirect: "error",
-        signal,
-      });
-      statusCode = res.status;
-      if (statusCode === 200) receipt = await res.json();
-      else void res.body?.cancel().catch(() => {});
-    } catch {
-      // A disconnect can happen after settlement. Never retry or send a completion instead.
-    }
+    const rel = await this._leaseClient().release(
+      leaseId,
+      { exitCode, reason },
+      { expectedRunId: runId, expectedIssueId: issueId, requireDisposition: false, timeoutMs: RELEASE_TIMEOUT_MS },
+    );
+    const statusCode = rel.statusCode;
     const outcome = { reason, leaseId, ...(runDir && { runDir, runDirPreserved: true }) };
     if (runDir) this.preservedRunDirs.push(runDir);
-    if (!signal.aborted && statusCode === 200 && receipt?.ok === true && receipt.action === "release" &&
-        receipt.lease?.leaseId === leaseId &&
-        (receipt.lease.runId === undefined || receipt.lease.runId === runId) &&
-        (receipt.lease.issueId === undefined || receipt.lease.issueId === issueId) &&
-        (receipt.disposition?.issueId === undefined || receipt.disposition.issueId === issueId) &&
-        (receipt.disposition?.unlocked === undefined || receipt.disposition.unlocked === true)) {
-      return { ...outcome, status: "released", closed: true };
-    }
+    if (rel.ok) return { ...outcome, status: "released", closed: true };
     // An unverified release stays unresolved for the life of the worker: a later drain must
     // still report it rather than claim the seat is idle.
     this.unresolvedReleases += 1;
@@ -566,62 +541,37 @@ export class PaperclipCloudWorker {
       completion.summary = "[cloud-worker] Result withheld: the completion exceeded the sidecar size limit.";
       body = JSON.stringify(completion);
     }
-    let statusCode = null;
-    let receipt;
     const bodyTooLarge = withheldForSize && Buffer.byteLength(body) > MAX_COMPLETION_BYTES;
     // Heartbeats have stopped. A retry must fit inside the last confirmed lease.
     const retryUntil = Math.min(expiresAt, Date.now() + this.completionRetryForMs);
-    for (let retry = !bodyTooLarge; retry;) {
-      retry = false;
-      statusCode = null;
-      const askedAt = Date.now();
-      try {
-        const res = await this.fetchFn(`${this.sidecarUrl}/worker-leases/${encodeURIComponent(leaseId)}/complete`, {
-          method: "POST",
-          headers: this._headers(),
-          body,
-          redirect: "error",
-          signal: AbortSignal.timeout(COMPLETION_TIMEOUT_MS),
-        });
-        statusCode = res.status;
-        if (statusCode === 200) receipt = await res.json();
-        // Sent again only on this one answer: the sidecar has settled nothing, Paperclip is just slow to say who owns the task.
-        else if (statusCode === 503) {
-          const pending = await res.json();
-          retry = pending?.error === "ownership_unconfirmed" && pending.leaseId === leaseId;
-        } else await res.body?.cancel();
-      } catch {
-        // The sidecar may have committed before the response was lost. Do not replay or release.
-      }
-      if (retry) {
-        // Ask again almost at once after a long wait: the sidecar keeps an answer for only 1 s while nobody is waiting.
-        const pause = Math.max(Math.min(100, this.completionRetryMs), this.completionRetryMs - (Date.now() - askedAt));
-        if (this.stopping || Date.now() + pause >= retryUntil || this.estopActive().active) break;
-        await new Promise((resolve) => setTimeout(resolve, pause));
-        // The heartbeat's stop check has ended by now, so look at the stop again before every resend.
-        retry = !this.stopping && !this.estopActive().active && Date.now() < retryUntil;
-      }
-    }
-    if (receipt?.ok !== true || receipt.action !== "complete" || receipt.lease?.leaseId !== leaseId ||
-        (receipt.lease?.runId !== undefined && receipt.lease.runId !== lease.runId) ||
-        (receipt.lease?.issueId !== undefined && receipt.lease.issueId !== lease.issueId) ||
-        (receipt.disposition?.issueId !== undefined && receipt.disposition.issueId !== lease.issueId)) {
+    const completed = bodyTooLarge ? null : await this._leaseClient().complete(leaseId, body, {
+      expectedRunId: lease.runId,
+      expectedIssueId: lease.issueId,
+      timeoutMs: COMPLETION_TIMEOUT_MS,
+      retryMs: this.completionRetryMs,
+      retryForMs: this.completionRetryForMs,
+      retryUntil,
+      canContinueRetry: () => !this.stopping && !this.estopActive().active,
+      requireRetryLeaseId: true,
+    });
+    if (!completed?.ok) {
       this.preservedRunDirs.push(runDir);
       try {
         writeFileSync(path.join(runDir, UNRESOLVED_COMPLETION_MARKER), "", { flag: "wx" });
       } catch (err) {
         if (err.code !== "EEXIST") this.logFn(`[cloud-worker] Lease ${leaseId}: could not mark ${runDir} to survive boot housekeeping`);
       }
-      const reason = bodyTooLarge ? "completion_body_too_large" : statusCode === null ? "no_http_response"
-        : statusCode === 200 ? "unverified_receipt" : "completion_http_error";
+      const statusCode = completed?.statusCode ?? null;
+      const reason = bodyTooLarge ? "completion_body_too_large" : completed.reason;
       this.logFn(`[cloud-worker] Lease ${leaseId}: completion unresolved (${reason}${statusCode === null ? "" : `; HTTP ${statusCode}`}); keeping ${runDir}`);
       const outcome = { statusCode, reason, leaseId, runDir, exitCode, runDirPreserved: true, closed: false };
-      if (statusCode === 409 || statusCode === 410) return { ...outcome, status: "fenced", fencedStatus: statusCode };
+      if (completed?.fenced) return { ...outcome, status: "fenced", fencedStatus: statusCode };
       // An unconfirmed settlement stays unresolved for the life of the worker: a later drain
       // must still report it rather than claim the seat is idle.
       this.unresolvedCompletions += 1;
       return { ...outcome, status: "completion_unresolved" };
     }
+    const receipt = completed.receipt;
     // The sidecar acknowledged this completion although Paperclip had already cancelled the run (the run's own
     // terminal write closed the task first). The work is done; say so, because the board shows the run cancelled.
     if (receipt.lateAfterCancel === true) {

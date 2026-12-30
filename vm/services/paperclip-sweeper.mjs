@@ -14,7 +14,8 @@ import https from 'node:https';
 import fs from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { commentsSinceCheckout, findStoredAssigneeProof, hasStalledClosure, latestHumanStatusChange, ownerClosesOnly, ownerMarks, readEstop, storedAssigneeProofRefusal, takenFromOwner, textHasValidProof, WorkerKeyStore } from './paperclip-ops-common.mjs';
+import { allowAgentTaskOps, commentsSinceCheckout, isCompletionProof, findStoredAssigneeProof, hasStalledClosure, latestHumanStatusChange, ownerClosesOnly, ownerMarks, readEstop, storedAssigneeProofRefusal, takenFromOwner, textHasValidProof, WorkerKeyStore } from './paperclip-ops-common.mjs';
+import { loadPaperclipConfig } from './paperclip-config-schema.mjs';
 import { redactForStoreSend } from './paperclip-phi.mjs';
 import { reconcileShadow } from './paperclip-shadow.mjs';
 import { completeCheckOverdue, DEFAULT_CHECK_INTERVAL_MS, DEFAULT_REGISTER_PATH, ensureHubOpen, loadRegister, parseDocKeys, resolveRegister, runAutomationCheck, STALE_TITLE_PREFIX } from './paperclip-automation-checker.mjs';
@@ -36,6 +37,7 @@ import { runDailyCheckJobPass } from './paperclip-daily-check-job.mjs';
 import { runSecondCheckPass } from './paperclip-second-check.mjs';
 import { runProofClosePass } from './paperclip-proof-close.mjs';
 import { runBlockedSortPass, runBlockedSortUndo } from './paperclip-blocked-sort.mjs';
+import { runMissingProofPass, runRetryRecoverPass } from './paperclip-friction-recover.mjs';
 import { runSeenBeforePass } from './paperclip-seen-before.mjs';
 import { collectSpend, JOB_ID as SPEND_JOB_ID, publishSpend } from './paperclip-spend-meter.mjs';
 import { spendReaders } from './paperclip-spend-readers.mjs';
@@ -56,6 +58,15 @@ const REQUEST_TIMEOUT_MS = 15_000;
 // The board computes blocker, review and recovery details for every open issue before it answers, so a
 // whole-list read takes longer than any other call (15.5 and 17.9 s live on 22 Dec 2026).
 const ISSUE_LIST_TIMEOUT_MS = 60_000;
+// paperclip.service recovery after a restart is about 30–40 s, while the guard proxy on 3101 is already
+// listening and answers 502. Retry the first open-issues read across that window before failing closed.
+export const OPEN_ISSUES_RETRY_WINDOW_MS = 60_000;
+export const OPEN_ISSUES_RETRY_INTERVAL_MS = 5_000;
+const TRANSIENT_PAPERCLIP_ERROR_CODES = new Set([
+  'ECONNREFUSED', 'ECONNRESET', 'ETIMEDOUT', 'EPIPE', 'ECONNABORTED', 'EAI_AGAIN',
+  'UND_ERR_SOCKET', 'UND_ERR_CONNECT_TIMEOUT', 'UND_ERR_HEADERS_TIMEOUT',
+  'TimeoutError', 'AbortError',
+]);
 // How far the board's clock may be behind this one when judging whether a stop happened during this sweep.
 const EXPIRY_CLOCK_SKEW_MS = 60_000;
 
@@ -818,6 +829,26 @@ export function sendTelegram(text, env = process.env) {
   });
 }
 
+function retryMs(value, fallback) {
+  return Number.isFinite(value) ? Math.max(0, value) : fallback;
+}
+
+function isTransientPaperclipError(error) {
+  const codes = [error?.code, error?.cause?.code, error?.name, error?.cause?.name];
+  if (codes.some((code) => TRANSIENT_PAPERCLIP_ERROR_CODES.has(code))) return true;
+  return /ECONNREFUSED|ECONNRESET|ETIMEDOUT|socket hang up|network|timeout/i.test(error?.message ?? '');
+}
+
+// 4xx is a real refusal (auth, missing route) and must fail immediately. 5xx, a missing body, or a
+// 2xx/3xx reply that is not an issue list is treated as Paperclip still starting or the proxy upstream
+// being down.
+function isTransientIssuesResponse(res) {
+  if (!res) return true;
+  if (res.statusCode >= 500) return true;
+  if (res.statusCode >= 400) return false;
+  return !(Array.isArray(res.json) || Array.isArray(res.json?.issues));
+}
+
 function httpJson(host, port, method, reqPath, headers, body, timeoutMs) {
   return new Promise((resolve, reject) => {
     const payload = body !== null ? JSON.stringify(body) : null;
@@ -1203,9 +1234,12 @@ export function latestCloseRequest(comments, allowedAgents = new Set()) {
  * His login also makes the test, alert and weekly lounge tasks, so for those only the marks and who holds it decide.
  */
 const markedOrHeldByPerson = (issue) => ownerMarks(issue).length > 0 || Boolean(issue.assigneeUserId && !issue.assigneeAgentId);
-async function ownerCloseHold(fresh, call, his = markedOrHeldByPerson) {
-  if (his(fresh)) return 'owner_closes_only';
+async function ownerCloseHold(fresh, call, his = markedOrHeldByPerson, options = {}) {
+  // Clinical, private, and waiting-on-Josh marks (ownerMarks) are ALWAYS held for Josh even when allowAgentTaskOps is on.
   if (fresh.projectId && !fresh.project?.name) return 'project_unavailable';
+  if (ownerMarks(fresh).length > 0) return 'owner_closes_only';
+  if (allowAgentTaskOps(options)) return null;
+  if (his(fresh)) return 'owner_closes_only';
   const activity = completeProofList(
     await call('GET', `/api/issues/${encodeURIComponent(fresh.id)}/activity`).catch(() => null), 'activity');
   if (!activity) return 'activity_unavailable';
@@ -1217,12 +1251,43 @@ const AUTOMATION_NOTE = /^\s*(?:Closed (?:as (?:done|cancelled) )?by the (?:swee
 const PROOF_START = /^[ \t]*(?:\[[\w-]+\][ \t]+)?\[PROOF\]/;
 
 // A real [PROOF] line written by someone else since the automation last closed this task.
-function hasProofForClose(rows) {
-  const live = rows.filter((c) => !c?.deletedAt && typeof c?.body === 'string');
-  const lastClose = Math.max(-Infinity, ...live.filter((c) => AUTOMATION_NOTE.test(c.body) && /^\s*Closed /.test(c.body))
+// A [PROOF] line quoted inside a fenced code block is an example, not proof.
+function unfencedLines(body) {
+  const out = [];
+  let fence = null;
+  for (const line of String(body).split(/\r?\n/)) {
+    const marker = /^\s*(`{3,}|~{3,})(.*)$/.exec(line);
+    if (marker) {
+      const [, ticks, rest] = marker;
+      if (!fence) {
+        // CommonMark: backtick info strings cannot contain backticks (skips inline ```note``` at line start).
+        if (ticks[0] === '`' && rest.includes('`')) { out.push(line); continue; }
+        fence = ticks;
+        continue;
+      }
+      if (ticks[0] === fence[0] && ticks.length >= fence.length && !rest.trim()) {
+        fence = null;
+        continue;
+      }
+      continue;
+    }
+    if (!fence) out.push(line);
+  }
+  return out;
+}
+function hasProofForClose(rows, accept = (line) => textHasValidProof(line).valid, allRows = rows) {
+  const liveAll = allRows.filter((c) => !c?.deletedAt && typeof c?.body === 'string');
+  const lastClose = Math.max(-Infinity, ...liveAll.filter((c) => AUTOMATION_NOTE.test(c.body) && /^\s*Closed /.test(c.body))
     .map((c) => Date.parse(c.createdAt)).filter(Number.isFinite));
-  return live.some((c) => !AUTOMATION_NOTE.test(c.body) && Date.parse(c.createdAt) > lastClose &&
-    c.body.split(/\r?\n/).some((line) => PROOF_START.test(line) && textHasValidProof(line).valid));
+  return rows.filter((c) => !c?.deletedAt && typeof c?.body === 'string')
+    .some((c) => !AUTOMATION_NOTE.test(c.body) && Date.parse(c.createdAt) > lastClose &&
+      unfencedLines(c.body).some((line) => PROOF_START.test(line) && accept(line)));
+}
+// Retry-cap auto-closure has no explicit finish request, so it needs assignment-scoped completion proof
+// (a preflight, dry-run or diagnostic [PROOF] line keeps the unfinished task visible instead).
+function hasCompletionProofForClose(rows, allRows = rows) {
+  if (!Array.isArray(rows) || !Array.isArray(allRows)) return false;
+  return hasProofForClose(rows, (line) => textHasValidProof(line).valid && isCompletionProof(line.replace(/^[ \t]*\[[\w-]+\][ \t]+(?=\[PROOF\])/, '').trim()), allRows);
 }
 
 export async function runCloseRequestPass({ report, issues, call, dryRun, writerKey, estopFile, nowMs, options = {}, commentCache = null }) {
@@ -1273,16 +1338,18 @@ export async function runCloseRequestPass({ report, issues, call, dryRun, writer
       if (trackingOnly(fresh)) { held(issue, 'tracking_only'); continue; }
       // josh, 23 Dec 2026: an agent cannot close a clinical task or one that waits on him. Agents share his login
       // through the connector, so a request from a board login is held too: he closes those himself in Paperclip.
-      const ownerHold = await ownerCloseHold(fresh, call, ownerClosesOnly);
+      const ownerHold = await ownerCloseHold(fresh, call, ownerClosesOnly, options);
       if (ownerHold) { held(issue, ownerHold); continue; }
       // The sweeper's own proof line below passes the board's check, so a real one must already be on the task.
-      if (request.status === 'done' && !hasProofForClose(rows)) { held(issue, 'proof_missing'); continue; }
+      // With agent task ops allowed, a proof-free close is accepted (as the guard proxy accepts it).
+      const hasProof = hasProofForClose(rows);
+      if (request.status === 'done' && !allowAgentTaskOps(options) && !hasProof) { held(issue, 'proof_missing'); continue; }
       if (readEstop(estopFile).active) { fail(issue, 'estop_active'); stopped = true; continue; }
       attempted += 1;
       const baseNote = `Closed as ${request.status} by the sweeper on a close request ` +
         `(comment ${request.commentId ?? 'unknown'}, ${request.createdAt}). Any run still active on this task was stopped.`;
       const safeCommentId = String(request.commentId ?? 'unknown').replace(/\s+/g, '_') || 'unknown';
-      const proofLine = request.status === 'done' && request.board
+      const proofLine = request.status === 'done' && request.board && hasProof
         ? `\n\n[PROOF] command=paperclip-sweeper-close-request comment=${safeCommentId} verified_at=${new Date(nowMs).toISOString()}`
         : '';
       const note = redactForStoreSend(baseNote + proofLine);
@@ -1433,11 +1500,23 @@ export async function runRetryCapPass({ report, issues, call, dryRun, writerKey,
       if (retryCapHasMarker(comments)) continue;
       const locked = (i) => Boolean(i?.executionLockedAt || i?.checkoutRunId || i?.executionRunId);
       if (locked(issue)) { rc.held.push({ issueId: issue.id, reason: 'execution_locked' }); continue; }
+      let completedWork = false;
+      if (allowAgentTaskOps(options) && hasCompletionProofForClose(comments)) {
+        // Reassignment is recorded in the activity feed; without it, stale proof cannot be ruled out.
+        const activity = completeProofList(
+          await call('GET', `/api/issues/${encodeURIComponent(issue.id)}/activity`).catch(() => null), 'activity');
+        if (activity) {
+          completedWork = hasCompletionProofForClose(commentsSinceCheckout(issue, activity, comments), comments);
+        }
+      }
       const latest = events.reduce((a, b) => (Date.parse(b.createdAt) > Date.parse(a.createdAt) ? b : a));
-      rc.candidates.push({ issueId: issue.id, identifier: label, status: issue.status, count: events.length });
+      // Report mode lists auto-close candidates too, so it shows everything apply mode will act on.
+      rc.candidates.push({ issueId: issue.id, identifier: label, status: issue.status, count: events.length,
+        ...(completedWork ? { action: 'close_done' } : {}) });
       rc.count = rc.candidates.length;
       if (!write) continue;
-      if (rc.capped.length >= cfg.maxPerRun) { rc.held.push({ issueId: issue.id, reason: 'per_run_cap' }); continue; }
+      // Auto-closes count against the per-run cap like blocks do.
+      if (rc.capped.length + (rc.closed?.length ?? 0) >= cfg.maxPerRun) { rc.held.push({ issueId: issue.id, reason: 'per_run_cap' }); continue; }
       const fail = (reason) => rc.failures.push({ issueId: issue.id, reason });
       if (!writerKey) {
         if (!keyReported) { fail('writer credential required'); keyReported = true; }
@@ -1448,10 +1527,26 @@ export async function runRetryCapPass({ report, issues, call, dryRun, writerKey,
       const fresh = await call('GET', route).catch(() => null);
       const current = fresh?.json?.issue ?? fresh?.json;
       if (fresh?.statusCode !== 200 || current?.id !== issue.id) { fail('issue_state_unavailable'); continue; }
-      if (!RETRY_CAP_ELIGIBLE_STATUSES.includes(current.status) || (current.assigneeAgentId ?? null) !== (issue.assigneeAgentId ?? null)) {
+      if (!RETRY_CAP_ELIGIBLE_STATUSES.includes(current.status) ||
+          (current.assigneeAgentId ?? null) !== (issue.assigneeAgentId ?? null) ||
+          (current.executionLockedAt ?? null) !== (issue.executionLockedAt ?? null) ||
+          (current.updatedAt ?? null) !== (issue.updatedAt ?? null)) {
         rc.held.push({ issueId: issue.id, reason: 'issue_changed' }); continue;
       }
       if (locked(current)) { rc.held.push({ issueId: issue.id, reason: 'execution_locked' }); continue; }
+      if (completedWork) {
+        const ownerHold = await ownerCloseHold(current, call, ownerClosesOnly, options);
+        if (ownerHold) { rc.held.push({ issueId: issue.id, reason: ownerHold }); continue; }
+        const closed = await call('PATCH', route, { status: 'done',
+          comment: `Closed as done by the sweeper: valid completion proof is already on this task, avoiding a blocked retry-cap dead-end (${events.length} disposition-repair notices).` }).catch(() => null);
+        if (!closed || closed.statusCode < 200 || closed.statusCode >= 300) {
+          fail(closed ? `HTTP ${closed.statusCode}` : 'request failed');
+          if (closed?.statusCode === 401 || closed?.statusCode === 403) stopped = true;
+          continue;
+        }
+        (rc.closed ??= []).push({ issueId: issue.id, count: events.length, priorStatus: current.status });
+        continue;
+      }
       // 'board', not the agent: naming the agent wakes it again, which is the loop this ends.
       const patched = await call('PATCH', route, { status: 'blocked',
         unblockDescriptor: { owner: 'board', action: 'Check what the task needs, then finish it with proof or name the missing input.' },
@@ -1532,6 +1627,8 @@ export async function runRetryCapUndo({ report, issues, call, apply, writerKey, 
 export const REVIEW_ACK_MS = 30 * 60 * 1000;
 export const REVIEW_ROUND_MS = 6 * HOUR_MS;
 export const REVIEW_MAX_ASKS_PER_SWEEP = 5;
+// After this many review_no_answer hand-offs, stop cycling the rota (JOSA-1629 ping-pong).
+export const REVIEW_MAX_HANDOFFS = 5;
 // Cheapest or cloud first. Override with SWEEPER_REVIEW_ROTA (comma list of agent names).
 export const REVIEW_ROTA_DEFAULT = Object.freeze(['hermes-cloud', 'codex', 'claude-cli', 'antigravity', 'openclaw-cloud', 'claude-duet']);
 // pending_approval agents cannot run yet (freshness agentRunnable() excludes them too).
@@ -2074,10 +2171,36 @@ export async function runReviewRouterPass({ report, issues, call, dryRun, writer
 
       // Needs a (new) reviewer: no reviewer yet, author-as-reviewer, busy, out of usage, or no answer in 30 minutes.
       const askedNow = () => new Set(entry.asked.map((a) => a.agentId));
+      const handoffs = entry.asked.length;
+      const fallbackReviewers = () => [...agentsById.values()]
+        .filter((a) => a?.id && !authors.has(a.id) && a.id !== current?.id &&
+          !REVIEW_UNUSABLE_STATUSES.has(String(a.status || '').trim().toLowerCase()) &&
+          !reviewerOutOfUsage(a, latestRunByAgent.get(a.id), nowMs) &&
+          ![...(activeRunIssuesByAgent.get(a.id) || [])].some((id) => id !== issue.id) &&
+          !['switchboard', 'summarizer'].includes(String(a.name || '').trim().toLowerCase()))
+        .sort((a, b) => String(a.name || '').localeCompare(String(b.name || ''), 'en'));
       let candidates = rota.filter((a) => !authors.has(a.id) && !askedNow().has(a.id) && a.id !== current?.id);
-      if (!candidates.length && nowMs - entry.roundStartedAt >= REVIEW_ROUND_MS && rota.some((a) => !authors.has(a.id))) {
-        // A new round forgets every earlier ask, so each non-author (the current reviewer too, last) gets a fresh request;
-        // with only one non-author reviewer in the rota, that reviewer is re-asked instead of being stuck on no_answer.
+      let usedFallback = false;
+      if (entry.fallbackLocked) {
+        rr.skipped.push({ issueId: issue.id, reason: 'fallback_locked' });
+        rr.noReviewer.push({ issueId: issue.id, identifier, reason: outcome === 'pending' ? 'fallback_locked' : outcome, rotaExhausted: true });
+        if (!dry && !readEstop(estopFile).active && (!entry.escalatedAt || nowMs - entry.escalatedAt >= DAY_MS)) {
+          newEscalations.push({ identifier, title: issue.title, reason: 'no reviewer available', firstAt: nowMs });
+          entry.escalatedAt = nowMs;
+        }
+        continue;
+      }
+      if ((!candidates.length || handoffs >= REVIEW_MAX_HANDOFFS) && !entry.fallbackLocked) {
+        const fallbacks = fallbackReviewers();
+        if (fallbacks.length) {
+          candidates = fallbacks;
+          usedFallback = true;
+          rr.skipped.push({ issueId: issue.id, reason: handoffs >= REVIEW_MAX_HANDOFFS ? 'handoff_cap_fallback' : 'rota_fallback' });
+        }
+      }
+      // One extra round only when no fallback agent exists; never restart the ping-pong after a fallback lock.
+      if (!candidates.length && nowMs - entry.roundStartedAt >= REVIEW_ROUND_MS && rota.some((a) => !authors.has(a.id)) &&
+          (entry.round || 1) < 2) {
         if (!dry) { entry.round += 1; entry.roundStartedAt = nowMs; entry.asked = []; entry.acceptedBy = null; entry.reportedAt = null; }
         candidates = rota.filter((a) => !authors.has(a.id))
           .sort((a, b) => Number(a.id === current?.id) - Number(b.id === current?.id));
@@ -2103,15 +2226,40 @@ export async function runReviewRouterPass({ report, issues, call, dryRun, writer
         if (result === 'pending') {
           asks += 1;
           (current ? rr.reassigned : rr.asked).push({ issueId: issue.id, identifier, from: current?.name ?? null, to: candidate.name, reason: outcome, dryRun: dry || undefined });
+          if (!dry && usedFallback) entry.fallbackLocked = true;
           placed = true;
           break;
         }
         lastWhy = result; // busy or out_of_usage: try the next agent in the rota
       }
       if (placed) continue;
+      // Remaining rota agents were busy or out of usage: take a deterministic fallback instead of waiting to ping-pong.
+      if (!usedFallback && !entry.fallbackLocked) {
+        for (const fallback of fallbackReviewers()) {
+          try {
+            const result = await askReviewer({ reviewer: fallback, prLink: reviewPrLink(issue), issue, ...shared, comments: null,
+              previousReviewer: current, reason: `review_${outcome}`, attempt: entry.asked.length + 1, maxAttempts: rota.length });
+            noteCommentFailure();
+            if (result === 'pending') {
+              asks += 1;
+              (current ? rr.reassigned : rr.asked).push({ issueId: issue.id, identifier, from: current?.name ?? null, to: fallback.name, reason: outcome, dryRun: dry || undefined });
+              if (!dry) entry.fallbackLocked = true;
+              rr.skipped.push({ issueId: issue.id, reason: 'rota_fallback' });
+              placed = true;
+              break;
+            }
+            lastWhy = result;
+          } catch (error) {
+            noteAskFailure(error);
+            placed = true;
+            break;
+          }
+        }
+        if (placed) continue;
+      }
       // Every remaining candidate was busy or out of usage: once the round is old enough, start a new one so
-      // reviewers asked earlier are tried again on the next sweep.
-      if (candidates.length && !dry && nowMs - entry.roundStartedAt >= REVIEW_ROUND_MS) {
+      // reviewers asked earlier are tried again on the next sweep. Never after a fallback lock.
+      if (candidates.length && !dry && !entry.fallbackLocked && nowMs - entry.roundStartedAt >= REVIEW_ROUND_MS) {
         entry.round += 1; entry.roundStartedAt = nowMs; entry.asked = current ? entry.asked.slice(-1) : []; entry.reportedAt = null;
       }
       // Nobody left: report, and escalate once per day per issue through the existing alert path.
@@ -2174,7 +2322,10 @@ export const NO_PROOF_ONCE_KEEP_MS = 60 * DAY_MS;
 export const NO_PROOF_MAX_REOPENS_PER_SWEEP = 5;
 export const NO_PROOF_MARKER = '[sweeper:no-proof-reopen]';
 // PAPERCLIP_PROOF_REOPEN: off|0|false|no disables the pass; report|dry only lists candidates; anything else reopens.
-export function proofReopenMode(env = process.env) {
+// When agent task ops are allowed (the default), an agent's proof-free done is accepted by the guard, so the sweeper
+// must not undo it; PAPERCLIP_GUARD_ALLOW_AGENT_TASK_OPS=0 restores the legacy reopen.
+export function proofReopenMode(env = process.env, options = {}) {
+  if (allowAgentTaskOps(options, env)) return 'off';
   const v = String(env?.PAPERCLIP_PROOF_REOPEN ?? '').trim().toLowerCase();
   if (/^(off|0|false|no)$/.test(v)) return 'off';
   if (/^(report|dry|dry-run)$/.test(v)) return 'report';
@@ -2187,7 +2338,8 @@ export function completedByPerson(activity) {
 export function hasPriorNoProofReopen(comments = []) {
   return comments.some((c) => !c.deletedAt && String(c.body || '').includes(NO_PROOF_MARKER));
 }
-export function doneWithoutProofCandidates(doneIssues, state, nowMs) {
+export function doneWithoutProofCandidates(doneIssues, state, nowMs, options = {}, env = process.env) {
+  if (allowAgentTaskOps(options, env)) return [];
   const seen = state?.noProofReopened ?? {};
   return doneIssues.filter((issue) => {
     const completed = Date.parse(issue.completedAt);
@@ -2472,6 +2624,7 @@ export async function sweepOnce(options = {}) {
     httpJson(paperclipHost, paperclipPort, method, route, headers, body,
       isIssueList(method, route) ? issueListTimeoutMs : timeoutMs);
   const dryRun = Boolean(options.dryRun) || options.closeOnly === true;
+  const fastPasses = options.fastPasses === true;
   const applyProvenClose = !options.dryRun && options.applyProvenClose === true;
   const reassignMode = stuckReassignMode(options);
 
@@ -2539,14 +2692,41 @@ export async function sweepOnce(options = {}) {
   const asList = (res) => (Array.isArray(res?.json) ? res.json : Array.isArray(res?.json?.issues) ? res.json.issues : []);
   let issuesRes = null;
   try {
-    if (companyId && companyId !== 'default') {
-      issuesRes = await paperclip('GET', `/api/companies/${encodeURIComponent(companyId)}/issues${openQuery}`, authHeaders);
+    const retryWindowMs = retryMs(options.openIssuesRetryWindowMs, OPEN_ISSUES_RETRY_WINDOW_MS);
+    const retryIntervalMs = retryMs(options.openIssuesRetryIntervalMs, OPEN_ISSUES_RETRY_INTERVAL_MS);
+    const wait = options.openIssuesRetrySleep ?? ((ms) => new Promise((resolve) => setTimeout(resolve, ms)));
+    const clock = options.openIssuesRetryClock ?? Date.now;
+    const deadline = clock() + retryWindowMs;
+    const readOpenIssuesOnce = async () => {
+      let result = null;
+      if (companyId && companyId !== 'default') {
+        result = await paperclip('GET', `/api/companies/${encodeURIComponent(companyId)}/issues${openQuery}`, authHeaders);
+      }
+      if (!hasValidIssuesShape(result)) {
+        result = await paperclip('GET', `/api/issues${openQuery}`, authHeaders);
+      }
+      return result;
+    };
+    for (;;) {
+      let thrown = null;
+      try {
+        issuesRes = await readOpenIssuesOnce();
+      } catch (error) {
+        thrown = error;
+        issuesRes = null;
+      }
+      // Filter client-side too, in case a server ignores the status query.
+      if (!thrown && hasValidIssuesShape(issuesRes)) break;
+      const transient = thrown ? isTransientPaperclipError(thrown) : isTransientIssuesResponse(issuesRes);
+      const remaining = deadline - clock();
+      if (!transient || remaining <= 0 || retryWindowMs <= 0) {
+        if (thrown) throw thrown;
+        throw new Error('Could not read open Paperclip issues');
+      }
+      const waitMs = Math.min(retryIntervalMs, remaining);
+      console.warn(`[paperclip-sweeper] open Paperclip issues unavailable; retrying in ${waitMs}ms`);
+      await wait(waitMs);
     }
-    if (!hasValidIssuesShape(issuesRes)) {
-      issuesRes = await paperclip('GET', `/api/issues${openQuery}`, authHeaders);
-    }
-    // Filter client-side too, in case a server ignores the status query.
-    if (!hasValidIssuesShape(issuesRes)) throw new Error('Could not read open Paperclip issues');
   } catch (error) {
     const writerKey = options.writerKey ?? process.env.PAPERCLIP_SWEEPER_WRITER_KEY;
     const issueId = options.briefIssueId ?? process.env.PAPERCLIP_DAILY_BRIEF_ISSUE_ID;
@@ -2648,7 +2828,7 @@ export async function sweepOnce(options = {}) {
         recordFailure('execution_locked');
         continue;
       }
-      const ownerHold = await ownerCloseHold(current.json, call);
+      const ownerHold = await ownerCloseHold(current.json, call, markedOrHeldByPerson, options);
       if (ownerHold) {
         recordFailure(ownerHold);
         continue;
@@ -2821,9 +3001,11 @@ export async function sweepOnce(options = {}) {
     doneIssues: doneIssues ?? [], queuedIds });
   if (!doneIssues) report.queuedHolds.failures.push({ reason: 'done_issues_unavailable' });
   await runRetryCapPass({ report, issues, call, dryRun, writerKey, estopFile: options.estopFile, nowMs, options, commentCache });
+  await runRetryRecoverPass({ report, issues, call, dryRun, writerKey, estopFile: options.estopFile, nowMs, options, commentCache });
+  await runMissingProofPass({ report, issues, call, dryRun, writerKey, estopFile: options.estopFile, nowMs, options, commentCache });
   await runCloseRequestPass({ report, issues, call, dryRun, writerKey, estopFile: options.estopFile, nowMs, options, commentCache });
   await runHubClearedAlertsPass({ report, issues, call, dryRun, writerKey, estopActive: () => readEstop(options.estopFile).active, nowMs, options,
-    openStatuses: OPEN_STATUSES, replayHold: issueReplayHold, trackingOnly, ownerCloseHold, readLeases, completeList: completeProofList,
+    openStatuses: OPEN_STATUSES, replayHold: issueReplayHold, trackingOnly, ownerCloseHold: (fresh, c) => ownerCloseHold(fresh, c, markedOrHeldByPerson, options), readLeases, completeList: completeProofList,
     terminalRuns: STALE_LOCK_TERMINAL });
 
   const issuePath = (id) => `/api/issues/${encodeURIComponent(id)}`;
@@ -2923,7 +3105,7 @@ export async function sweepOnce(options = {}) {
       const current = await call('GET', route);
       if (current.statusCode !== 200) throw new Error(`HTTP ${current.statusCode}`);
       if (current.json?.id !== issue.id || !OPEN_STATUSES.includes(current.json.status) || trackingOnly(current.json)) continue;
-      const ownerHold = await ownerCloseHold(current.json, call);
+      const ownerHold = await ownerCloseHold(current.json, call, markedOrHeldByPerson, options);
       if (ownerHold) {
         report.alertAutoCloseFailures.push({ id: issue.id, reason: ownerHold });
         continue;
@@ -2962,15 +3144,16 @@ export async function sweepOnce(options = {}) {
   for (const [id, at] of Object.entries(state.noProofReopenedOnce)) {
     if (nowMs - Number(at) > NO_PROOF_ONCE_KEEP_MS) delete state.noProofReopenedOnce[id];
   }
-  const proofMode = proofReopenMode(process.env);
+  const proofMode = proofReopenMode(process.env, options);
   report.doneWithoutProofSkipped = [];
   let proofReopens = 0;
   for (const [id, completedAt] of Object.entries(state.noProofReopened)) {
     if (nowMs - Date.parse(completedAt) > NO_PROOF_STATE_KEEP_MS) delete state.noProofReopened[id];
   }
-  if (writerKey && proofMode !== 'off') {
+  if (fastPasses) report.fastPasses = true;
+  if (writerKey && proofMode !== 'off' && !fastPasses) {
     try {
-      for (const issue of doneWithoutProofCandidates(await readIssues('done'), state, nowMs)) {
+      for (const issue of doneWithoutProofCandidates(await readIssues('done'), state, nowMs, options)) {
         if (trackingOnly(issue)) continue;
         const comments = await call('GET', `/api/issues/${encodeURIComponent(issue.id)}/comments`);
         // Fail closed: an unreadable comment list never reopens anything.
@@ -3026,7 +3209,7 @@ export async function sweepOnce(options = {}) {
 
   // Blocked-issue proof reads (activity + comments) are read-only: fetch them in bounded parallel up front.
   // Lease reads that gate writes are not touched here.
-  const blockedToRead = issues.filter((issue) => issue.status === 'blocked' && issue.assigneeAgentId &&
+  const blockedToRead = fastPasses ? [] : issues.filter((issue) => issue.status === 'blocked' && issue.assigneeAgentId &&
     !held.has(issue.id) && !alertClosed.has(issue.id) &&
     !(issue.id === briefIssueId || (staleCanaryIds.has(issue.id) && !isB10StuckCanary(issue))));
   const proofEndpoints = ['activity', 'comments'];
@@ -3076,7 +3259,7 @@ export async function sweepOnce(options = {}) {
       }
     }
 
-    if (issue.status === 'blocked' && issue.assigneeAgentId) {
+    if (!fastPasses && issue.status === 'blocked' && issue.assigneeAgentId) {
       const issuePath = `/api/issues/${encodeURIComponent(issue.id)}`;
       const [activity, comments] = blockedProofReads.get(issue.id) ?? [null, null];
       const identifier = issue.identifier || issue.id;
@@ -3187,6 +3370,8 @@ export async function sweepOnce(options = {}) {
         if (usage) continue;
       }
     }
+
+    if (fastPasses) continue;
 
     const labels = Array.isArray(issue.labels) ? issue.labels.map((l) => (typeof l === 'string' ? l : l?.name)).filter(Boolean) : [];
 
@@ -3414,6 +3599,18 @@ export async function sweepOnce(options = {}) {
     }
   }
 
+  if (fastPasses) {
+    if (!dryRun) {
+      state.lastFastSweepAt = new Date(nowMs).toISOString();
+      try {
+        saveSweeperState(stateFile, state);
+      } catch (e) {
+        console.error('[paperclip-sweeper] could not save state:', e.message);
+      }
+    }
+    return report;
+  }
+
   // 2c-quater. Review router: any agent but the author reviews; a silent reviewer is replaced after 30 minutes.
   // Runs before the freshness pass so its fixed-table review path only fills cases the router left empty.
   await runReviewRouterPass({ report, issues, call, dryRun, writerKey, estopFile: options.estopFile, nowMs, state, agentsById,
@@ -3597,7 +3794,7 @@ export async function sweepOnce(options = {}) {
           if (readEstop(options.estopFile).active) { report.lounge.failures.push({ issueId: old.id, reason: 'estop_active' }); break; }
           const route = `/api/issues/${encodeURIComponent(old.id)}`;
           const fresh = await call('GET', route).catch(() => null);
-          const ownerHold = fresh?.statusCode === 200 && fresh.json?.id === old.id ? await ownerCloseHold(fresh.json, call) : 'issue_state_unavailable';
+          const ownerHold = fresh?.statusCode === 200 && fresh.json?.id === old.id ? await ownerCloseHold(fresh.json, call, markedOrHeldByPerson, options) : 'issue_state_unavailable';
           if (ownerHold) { report.lounge.failures.push({ issueId: old.id, reason: ownerHold }); continue; }
           const closed = await call('PATCH', route, { status: 'cancelled' }).catch(() => null);
           if (closed?.statusCode >= 200 && closed.statusCode < 300) report.lounge.closed.push(old.identifier || old.id);
@@ -4064,6 +4261,7 @@ export function parseSweeperArgs(argv) {
   const apply = argv.includes('--apply');
   const applyUsageRetry = argv.includes('--apply-usage-retry');
   const explicitDry = argv.includes('--dry-run');
+  const fastPasses = argv.includes('--fast-passes');
   const defaultedToPreview = !explicitDry && !daemon && !apply && !applyUsageRetry;
   const dryRun = explicitDry || defaultedToPreview;
   if (argv.includes('--retry-cap-undo')) {
@@ -4086,12 +4284,17 @@ export function parseSweeperArgs(argv) {
     applyUsageRetry,
     applyProvenClose: apply,
     closeOnly: apply && !daemon && !applyUsageRetry,
+    ...(fastPasses ? { fastPasses: true } : {}),
   };
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   const intervalMs = 5 * 60 * 1000;
   const daemon = process.argv.includes('--daemon');
+  const configReport = loadPaperclipConfig(process.env, { service: 'sweeper' });
+  for (const w of configReport.warnings) {
+    console.warn(`[paperclip-sweeper] config warning: ${w.message}`);
+  }
   const run = () => {
     const estop = readEstop();
     if (estop.active) {
@@ -4116,14 +4319,14 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
       .then((r) => { withheld = r.automationCheckOverdue === true; return r; })
       .then((r) => {
         logQueuedHolds(r.queuedHolds);
-        console.log(`[paperclip-sweeper] ${JSON.stringify({ dryRun: dry, defaultedToPreview, outOfCredits: r.outOfCredits, usageRetries: r.usageRetries, usageRetryReconciliation: r.usageRetryReconciliation, usageRetryExhausted: r.usageRetryExhausted, usageChecksUnavailable: r.usageChecksUnavailable, stale48h: r.stale48h, stale72h: r.stale72h, stale7d: r.stale7d, provenButBlocked: r.provenButBlocked, provenCloseCandidates: r.provenCloseCandidates, provenClosed: r.provenClosed, provenCloseRefused: r.provenCloseRefused, provenCloseIneligible: r.provenCloseIneligible, proofChecksUnavailable: r.proofChecksUnavailable, runsChecked: r.runsChecked, keyWarnings: r.keyWarnings, agentDrift: (r.agentDrift || []).map((c) => `${c.identifier}:${c.reason}`), rewoken: r.rewoken, escalated: r.escalated.length, newNotify: r.notified, released: r.forceReleased.length, expiredLeaseCandidates: r.expiredLeaseCandidates, leaseCheckUnavailable: r.leaseCheckUnavailable, replayHeld: r.replayHeld, unconfirmedWrites: r.unconfirmedWrites, pendingReconciliation: r.pendingReconciliation, morningBrief: Boolean(r.morningBrief), morningBriefError: r.morningBriefError, morningBriefSkipped: r.morningBriefSkipped, spendPublished: Boolean(r.spendSummary), spendError: r.spendError, spendSkipped: r.spendSkipped, staleCanaryCandidates: r.staleCanaryCandidates, expiredTests: r.expiredTests, testExpiryFailures: r.testExpiryFailures, testExpiryStoppedRuns: r.testExpiryStoppedRuns, alertAutoClosed: r.alertAutoClosed, alertAutoCloseFailures: r.alertAutoCloseFailures, hubClearedAlerts: r.hubClearedAlerts, staleLocks: r.staleLocks ? { enabled: r.staleLocks.enabled, candidates: r.staleLocks.candidates.map((c) => c.identifier), released: r.staleLocks.released.map((c) => c.identifier), held: r.staleLocks.held.length, failures: r.staleLocks.failures, error: r.staleLocks.error } : undefined, stuckReassign: r.stuckReassign ? { enabled: r.stuckReassign.enabled, write: r.stuckReassign.write, candidates: r.stuckReassign.candidates.map((c) => `${c.identifier}:${c.fromAgentName}->${c.toAgentName}`), reassigned: r.stuckReassign.reassigned.map((c) => `${c.identifier}:${c.fromAgentName}->${c.toAgentName}`), refused: r.stuckReassign.refused, held: r.stuckReassign.held.length, failures: r.stuckReassign.failures } : undefined, automation: r.automationCheck ? { stale: r.automationCheck.stale, created: r.automationCheck.created, closed: r.automationCheck.closed, skipped: r.automationCheck.skipped, failures: r.automationCheck.failures, failed: r.automationCheck.failed, unreadable: r.automationCheck.unreadable, paused: r.automationCheck.paused, complete: r.automationCheck.complete, hub: r.automationCheck.hub, registerCheck: r.automationCheck.registerCheck } : undefined, automationCheckError: r.automationCheckError, automationCheckOverdue: r.automationCheckOverdue, taskHygiene: r.taskHygiene, ownerSuggestions: r.ownerSuggestions, backlogDigest: r.backlogDigest, ...(r.selfAssign ? { selfAssign: { planned: r.selfAssign.planned.length, assigned: r.selfAssign.assigned.length, failures: r.selfAssign.failures.length } } : {}), ...(r.repairSelfcheck ? { repairSelfcheck: { recorded: r.repairSelfcheck.recorded.length, checked: r.repairSelfcheck.checked, escalated: r.repairSelfcheck.escalated } } : {}), ...(r.nightShift ? { nightShift: { held: r.nightShift.held.length } } : {}), repeatBlock: r.repeatBlock, failedRunNotes: r.failedRunNotes, retryCap: r.retryCap && { mode: r.retryCap.mode, count: r.retryCap.count, capped: r.retryCapped, candidates: (r.retryCap.candidates || []).map((c) => c.identifier), scanned: r.retryCap.scanned, commentReads: r.retryCap.commentReads, readLimitHit: r.retryCap.readLimitHit, timeBudgetHit: r.retryCap.timeBudgetHit, failures: r.retryCap.failures.length }, closeRequests: r.closeRequests && { enabled: r.closeRequests.enabled, requested: r.closeRequests.requested.length, closed: r.closeRequests.closed.map((c) => `${c.issueId}:${c.status}`), held: r.closeRequests.held, failures: r.closeRequests.failures, error: r.closeRequests.error }, freshness: r.freshness && { planned: r.freshness.planned, applied: r.freshness.applied, skipped: r.freshness.skipped, failed: r.freshness.failed, escalations: r.freshness.escalations }, reviewRouter: reviewRouterLog(r.reviewRouter), reviewHandover: r.reviewHandover, boardCadence: r.boardCadence, proofClose: r.proofClose, secondCheck: r.secondCheck, paidPause: r.paidPause, nightSafe: r.nightSafe, dailyCheckJob: r.dailyCheckJob, blockedSort: r.blockedSort, seenBefore: r.seenBefore, openclawGuards: r.openclawGuards, openclawVersion: r.openclawVersion })}`);
+        console.log(`[paperclip-sweeper] ${JSON.stringify({ dryRun: dry, defaultedToPreview, ...(r.fastPasses ? { fastPasses: true } : {}), outOfCredits: r.outOfCredits, usageRetries: r.usageRetries, usageRetryReconciliation: r.usageRetryReconciliation, usageRetryExhausted: r.usageRetryExhausted, usageChecksUnavailable: r.usageChecksUnavailable, stale48h: r.stale48h, stale72h: r.stale72h, stale7d: r.stale7d, provenButBlocked: r.provenButBlocked, provenCloseCandidates: r.provenCloseCandidates, provenClosed: r.provenClosed, provenCloseRefused: r.provenCloseRefused, provenCloseIneligible: r.provenCloseIneligible, proofChecksUnavailable: r.proofChecksUnavailable, runsChecked: r.runsChecked, keyWarnings: r.keyWarnings, agentDrift: (r.agentDrift || []).map((c) => `${c.identifier}:${c.reason}`), rewoken: r.rewoken, escalated: r.escalated.length, newNotify: r.notified, released: r.forceReleased.length, expiredLeaseCandidates: r.expiredLeaseCandidates, leaseCheckUnavailable: r.leaseCheckUnavailable, replayHeld: r.replayHeld, unconfirmedWrites: r.unconfirmedWrites, pendingReconciliation: r.pendingReconciliation, morningBrief: Boolean(r.morningBrief), morningBriefError: r.morningBriefError, morningBriefSkipped: r.morningBriefSkipped, spendPublished: Boolean(r.spendSummary), spendError: r.spendError, spendSkipped: r.spendSkipped, staleCanaryCandidates: r.staleCanaryCandidates, expiredTests: r.expiredTests, testExpiryFailures: r.testExpiryFailures, testExpiryStoppedRuns: r.testExpiryStoppedRuns, alertAutoClosed: r.alertAutoClosed, alertAutoCloseFailures: r.alertAutoCloseFailures, hubClearedAlerts: r.hubClearedAlerts, staleLocks: r.staleLocks ? { enabled: r.staleLocks.enabled, candidates: r.staleLocks.candidates.map((c) => c.identifier), released: r.staleLocks.released.map((c) => c.identifier), held: r.staleLocks.held.length, failures: r.staleLocks.failures, error: r.staleLocks.error } : undefined, stuckReassign: r.stuckReassign ? { enabled: r.stuckReassign.enabled, write: r.stuckReassign.write, candidates: r.stuckReassign.candidates.map((c) => `${c.identifier}:${c.fromAgentName}->${c.toAgentName}`), reassigned: r.stuckReassign.reassigned.map((c) => `${c.identifier}:${c.fromAgentName}->${c.toAgentName}`), refused: r.stuckReassign.refused, held: r.stuckReassign.held.length, failures: r.stuckReassign.failures } : undefined, automation: r.automationCheck ? { stale: r.automationCheck.stale, created: r.automationCheck.created, closed: r.automationCheck.closed, skipped: r.automationCheck.skipped, failures: r.automationCheck.failures, failed: r.automationCheck.failed, unreadable: r.automationCheck.unreadable, paused: r.automationCheck.paused, complete: r.automationCheck.complete, hub: r.automationCheck.hub, registerCheck: r.automationCheck.registerCheck } : undefined, automationCheckError: r.automationCheckError, automationCheckOverdue: r.automationCheckOverdue, taskHygiene: r.taskHygiene, ownerSuggestions: r.ownerSuggestions, backlogDigest: r.backlogDigest, ...(r.selfAssign ? { selfAssign: { planned: r.selfAssign.planned.length, assigned: r.selfAssign.assigned.length, failures: r.selfAssign.failures.length } } : {}), ...(r.repairSelfcheck ? { repairSelfcheck: { recorded: r.repairSelfcheck.recorded.length, checked: r.repairSelfcheck.checked, escalated: r.repairSelfcheck.escalated } } : {}), ...(r.nightShift ? { nightShift: { held: r.nightShift.held.length } } : {}), repeatBlock: r.repeatBlock, failedRunNotes: r.failedRunNotes, retryCap: r.retryCap && { mode: r.retryCap.mode, count: r.retryCap.count, capped: r.retryCapped, candidates: (r.retryCap.candidates || []).map((c) => c.identifier), scanned: r.retryCap.scanned, commentReads: r.retryCap.commentReads, readLimitHit: r.retryCap.readLimitHit, timeBudgetHit: r.retryCap.timeBudgetHit, failures: r.retryCap.failures.length }, closeRequests: r.closeRequests && { enabled: r.closeRequests.enabled, requested: r.closeRequests.requested.length, closed: r.closeRequests.closed.map((c) => `${c.issueId}:${c.status}`), held: r.closeRequests.held, failures: r.closeRequests.failures, error: r.closeRequests.error }, freshness: r.freshness && { planned: r.freshness.planned, applied: r.freshness.applied, skipped: r.freshness.skipped, failed: r.freshness.failed, escalations: r.freshness.escalations }, reviewRouter: reviewRouterLog(r.reviewRouter), reviewHandover: r.reviewHandover, boardCadence: r.boardCadence, proofClose: r.proofClose, secondCheck: r.secondCheck, paidPause: r.paidPause, nightSafe: r.nightSafe, dailyCheckJob: r.dailyCheckJob, blockedSort: r.blockedSort, seenBefore: r.seenBefore, openclawGuards: r.openclawGuards, openclawVersion: r.openclawVersion })}`);
       })
       .catch((err) => {
         failed = true;
         console.error('[paperclip-sweeper] error:', err.message);
         if (!daemon) process.exitCode = 1;
       })
-      .finally(() => pingSweeperHealthcheck({ failed, withheld }));
+      .finally(() => { if (!sweepOptions.fastPasses) return pingSweeperHealthcheck({ failed, withheld }); });
   };
   await run();
   if (daemon) {

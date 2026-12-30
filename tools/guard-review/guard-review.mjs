@@ -909,11 +909,14 @@ export async function processPr({ repo, number, token, config, api, onlyIfChange
   const pr = await api.call('GET', `/repos/${repo}/pulls/${number}`, token);
   const head = pr.head?.sha;
   if (!head) throw new Error(`PR #${number} has no head sha`);
+  const readCurrent = async () => {
+    const combined = await api.call('GET', `/repos/${repo}/commits/${head}/status`, token);
+    return (combined.statuses || []).find((st) => st.context === CONTEXT) || null;
+  };
   try {
     let current = null;
     if (onlyIfChanged) {
-      const combined = await api.call('GET', `/repos/${repo}/commits/${head}/status`, token);
-      current = (combined.statuses || []).find((st) => st.context === CONTEXT) || null;
+      current = await readCurrent();
     } else {
       await post(head, 'pending', 'evaluating');
     }
@@ -943,7 +946,12 @@ export async function processPr({ repo, number, token, config, api, onlyIfChange
     await post(head, result.state, result.description);
     return result;
   } catch (e) {
-    try { await post(head, 'failure', 'guard-review evaluation error; re-run or re-comment'); } catch { /* already failing */ }
+    const description = 'guard-review evaluation error; re-run or re-comment';
+    // An unchanged scheduled error uses no new status, but an unreadable status still requires a failure write.
+    const current = onlyIfChanged ? await readCurrent().catch(() => null) : null;
+    if (current?.state !== 'failure' || current.description !== description) {
+      try { await post(head, 'failure', description); } catch { /* continue surfacing the evaluation error */ }
+    }
     throw e;
   }
 }

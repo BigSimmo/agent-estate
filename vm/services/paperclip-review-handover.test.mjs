@@ -19,7 +19,7 @@ const run = (status, startMin, extra = {}) => ({ id: 'r1', agentId: 'id-hermes-c
   startedAt: status === 'queued' ? null : iso(T0 + startMin * MIN), ...extra });
 const note = (body, extra = {}) => ({ id: 'c1', authorAgentId: 'id-hermes-cloud', createdAt: iso(T0 + 5 * MIN), body, ...extra });
 
-function board(t, { issue = job(), runs = [], comments = [], agents = allAgents(), leases = [], cancel, onCall, outOfUsage } = {}) {
+function board(t, { issue = job(), runs = [], comments = [], agents = allAgents(), leases = [], cancel, onCall, outOfUsage, options: defaultOptions = {} } = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'handover-'));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const b = { issue, runs, comments, leases, writes: [], state: {}, alerts: [], estop: path.join(dir, 'ESTOP') };
@@ -39,7 +39,7 @@ function board(t, { issue = job(), runs = [], comments = [], agents = allAgents(
     if (method === 'PATCH') { const { comment, ...rest } = body; b.issue = { ...b.issue, ...rest }; }
     return ok(b.issue);
   };
-  b.sweep = async (min, options = { reviewHandover: 'on' }, extra = {}) => {
+  b.sweep = async (min, options = { reviewHandover: 'on', ...defaultOptions }, extra = {}) => {
     b.now = T0 + min * MIN;
     const report = {};
     await runReviewHandoverPass({ report, issues: [structuredClone(b.issue)], call, readLeases: async () => b.leases, dryRun: false, writerKey: 'k',
@@ -246,8 +246,14 @@ test('reviewer choice: author excluded, PC and small-only agents need a label, D
     outOfUsage: () => false, liveRuns: over.live ?? new Map(), nowMs: over.nowMs ?? T0, notId: over.notId })?.name ?? null;
   assert.equal(pick({ author: 'hermes-cloud' }), 'openclaw-cloud');
   assert.equal(pick({ author: 'hermes-cloud', size: '' }), 'claude-duet');
-  assert.equal(pick({ author: 'hermes-cloud', size: '' }, { nowMs: T0 + 12 * 60 * MIN }), null);
+  assert.equal(pick({ author: 'hermes-cloud', size: '' }, { nowMs: T0 + 12 * 60 * MIN }), 'claude-cli',
+    'usual list empty at night: first other active agent A–Z');
   assert.equal(pick({ author: 'hermes-cloud', size: '', pc: 'ok' }, { nowMs: T0 + 12 * 60 * MIN }), 'codex');
+  assert.equal(chooseReviewer({
+    issue: job({ author: 'hermes-cloud', size: '', pc: '' }),
+    agentsByName: new Map([['codex', agent('codex')]]),
+    outOfUsage: () => false, liveRuns: new Map(), nowMs: T0 + 12 * 60 * MIN,
+  }), null, 'fallback still needs pc=ok for Codex');
   assert.equal(pick({}, { live: new Map([['id-hermes-cloud', 1]]) }), 'openclaw-cloud');
 });
 
@@ -333,17 +339,17 @@ test('without the labels, nothing closes on a loose, foreign or ambiguous verdic
   assert.deepEqual([...busy.writes, ...stopped.writes], []);
 });
 
-test("a verdict never closes a clinical task or one of Josh's, with or without the labels", async (t) => {
+test("a verdict never closes a clinical task or one of Josh's when allowAgentTaskOps=false", async (t) => {
   for (const mark of [{ title: 'Review the clinical wording' }, { labels: ['clinical'] }, { project: { name: 'Clinical library' } }]) {
     for (const issue of [job({}, mark), plain(mark)]) {
-      const b = board(t, { issue, comments: [note(`REVIEW: APPROVE ${HEAD}`)] });
+      const b = board(t, { issue, comments: [note(`REVIEW: APPROVE ${HEAD}`)], options: { allowAgentTaskOps: false } });
       const out = await b.sweep(10);
       assert.deepEqual(out.held, [{ id: 'JOSA-1', reason: 'josh_or_clinical' }]);
       assert.deepEqual([out.verdicts, b.writes], [[], []]);
     }
   }
   // Marked between the list and the write.
-  const late = board(t, { comments: [note(`REVIEW: APPROVE ${HEAD}`)],
+  const late = board(t, { comments: [note(`REVIEW: APPROVE ${HEAD}`)], options: { allowAgentTaskOps: false },
     onCall: (m, r, body, b) => (m === 'GET' && r.endsWith('/i1') ? { statusCode: 200, json: { ...b.issue, labels: ['clinical'] } } : null) });
   assert.equal((await late.sweep(10)).held[0].reason, 'josh_or_clinical');
   assert.deepEqual(late.writes, []);
@@ -448,9 +454,22 @@ test('a verdict never closes a task an agent took from Josh, or one whose projec
   const ordinary = board(t, { comments, runs: [run('succeeded', 1)] });
   assert.equal((await ordinary.sweep(10)).verdicts.length, 1);
   for (const [extra, activity, reason] of [[{}, taken, 'josh_or_clinical'], [{ projectId: 'p' }, [], 'project_unavailable']]) {
-    const b = board(t, { issue: job({}, extra), comments, runs: [run('succeeded', 1)] });
+    const b = board(t, { issue: job({}, extra), comments, runs: [run('succeeded', 1)], options: { allowAgentTaskOps: false } });
     b.activity = activity;
     assert.equal((await b.sweep(10)).held[0].reason, reason);
     assert.equal(b.issue.status, 'todo');
   }
+});
+
+test('default allowAgentTaskOps holds clinical tasks while closing non-clinical Josh-assigned review handovers', async (t) => {
+  const clinical = board(t, { issue: job({}, { title: 'Review the clinical wording', labels: ['clinical'] }), comments: [note(`REVIEW: APPROVE ${HEAD}`)] });
+  const clinOut = await clinical.sweep(10);
+  assert.deepEqual(clinOut.held.map((h) => h.reason), ['josh_or_clinical']);
+  assert.notEqual(clinical.issue.status, 'done');
+
+  const routine = board(t, { issue: job({}, { title: 'Review non-clinical ops docs', createdByUserId: 'josh', createdByAgentId: null }), comments: [note(`REVIEW: APPROVE ${HEAD}`)] });
+  const routOut = await routine.sweep(10);
+  assert.deepEqual(routOut.held, []);
+  assert.equal(routOut.verdicts.length, 1);
+  assert.equal(routine.issue.status, 'done');
 });

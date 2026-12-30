@@ -16,7 +16,7 @@ const workerKeys = { hasKeys: () => true, match: (t) => keys[t] || { ok: false, 
 async function harness(options, fn) {
   const runs = new Map(); // runId -> { slug, taskId }
   const posted = [];
-  const ctl = { failPosts: 0, dropAfterCreate: 0, hits: [] }; // 503 the next N alert posts / create then reset the connection
+  const ctl = { failPosts: 0, dropAfterCreate: 0, gatewayErrorAfterCreate: 0, hits: [] };
   const paperclip = createServer(async (req, res) => {
     const url = new URL(req.url, 'http://127.0.0.1');
     ctl.hits.push(`${req.method} ${url.pathname}`);
@@ -28,9 +28,15 @@ async function harness(options, fn) {
     }
     if (req.method === 'POST' && url.pathname.endsWith('/issues')) {
       let raw = ''; for await (const c of req) raw += c;
+      ctl.beforePost?.();
       if (ctl.failPosts > 0) { ctl.failPosts--; res.writeHead(503); return res.end('{}'); }
       if (ctl.dropAfterCreate > 0) { ctl.dropAfterCreate--; posted.push(JSON.parse(raw)); return req.socket.destroy(); }
       posted.push(JSON.parse(raw));
+      if (ctl.gatewayErrorAfterCreate) {
+        res.writeHead(ctl.gatewayErrorAfterCreate);
+        ctl.gatewayErrorAfterCreate = 0;
+        return res.end('{}');
+      }
       body = { id: `alert-${posted.length}` };
       res.writeHead(201, { 'content-type': 'application/json' });
       return res.end(JSON.stringify(body));
@@ -247,9 +253,27 @@ test('(P1) an ambiguous post (created, connection reset) is reconciled, not dupl
   });
 });
 
+for (const status of [502, 503]) {
+  test(`reconciles a queue alert created before an HTTP ${status} response`, async () => {
+    await harness({ maxQueueWaitMs: 120_000 }, async ({ register, poll, clock, posted, ctl }) => {
+      ctl.gatewayErrorAfterCreate = status;
+      await register('codex', 'g-1', 'task-gateway');
+      clock.now += 121_000;
+      await poll('cloud-key');
+      await settle();
+      assert.equal(posted.length, 1);
+
+      await register('codex', 'g-2', 'task-gateway');
+      await settle();
+      assert.ok(ctl.hits.includes('GET /api/companies/co/issues'), 'retry checked for the first alert');
+      assert.equal(posted.length, 1, 'retry reused the first alert');
+    });
+  });
+}
+
 test('(P1) an alert that is never confirmed does not block the task forever', async () => {
   await harness({ maxQueueWaitMs: 120_000 }, async ({ register, poll, status, clock, posted, ctl }) => {
-    ctl.failPosts = 1000; // Paperclip rejects every alert post (a plain 503, not ambiguous)
+    ctl.failPosts = 1000; // Paperclip rejects every alert post without creating a task
     await register('codex', 'n-1', 'task-n');
     clock.now += 121_000;
     await poll('cloud-key');
@@ -374,6 +398,25 @@ test('(P2) an alert post in flight at restart is reconciled after reload, not po
       await register('codex', 'x-2', 'task-x');
       await settle();
       assert.equal(posted.length, 1, 'confirmed by reconciliation, so nothing more is raised');
+    });
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('the pending alert marker reaches disk before POST even when queue writes are throttled', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'josa996-pending-'));
+  const stateFile = join(dir, 'leases.json');
+  try {
+    await harness({ stateFile, maxQueueWaitMs: 120_000, queueWaitsFlushMs: 60_000 }, async ({ register, poll, clock, ctl, posted }) => {
+      let saved;
+      ctl.beforePost = () => { saved = JSON.parse(readFileSync(`${stateFile}.queue-waits.json`, 'utf8')); };
+      await register('codex', 'pending-1', 'task-pending');
+      clock.now += 121_000;
+      await poll('cloud-key');
+      await settle();
+      assert.equal(posted.length, 1);
+      assert.equal(saved.find(([key]) => key === 'task-pending')[1].alertPending, true);
     });
   } finally {
     rmSync(dir, { recursive: true, force: true });

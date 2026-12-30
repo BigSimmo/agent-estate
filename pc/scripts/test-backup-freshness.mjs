@@ -249,23 +249,30 @@ test('the run is red for a stale, failed or wholly unchecked result, and an unch
   assert.equal(exitCodeFor(results), 1);
 });
 
-test('hermes-full-r2 excludes .sha256 companions, unrelated keys, and undersized stubs with a 192h limit', async () => {
+test('hermes-full-r2 excludes .sha256 companions, daily keys, and undersized stubs under hermes/ with a 192h limit', async () => {
   const xml = `<?xml version="1.0"?><ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">
     <IsTruncated>false</IsTruncated>
-    <Contents><Key>hermes-full%2Fhermes-full-20261219T000000Z.enc.sha256</Key><Size>100</Size><LastModified>2026-12-19T23:00:00Z</LastModified></Contents>
-    <Contents><Key>hermes-full/hermes-full-20261219T120000Z.enc</Key><Size>512</Size><LastModified>2026-12-19T22:00:00Z</LastModified></Contents>
-    <Contents><Key>hermes-full/hermes-daily-20261219T120000Z.enc</Key><Size>4096</Size><LastModified>2026-12-19T21:00:00Z</LastModified></Contents>
-    <Contents><Key>hermes-full%2Fhermes-full-20261213T000000Z.enc</Key><Size>2048</Size><LastModified>2026-12-13T00:00:00Z</LastModified></Contents>
+    <Contents><Key>hermes%2Fhermes-monthly-20261219T000000Z.enc.sha256</Key><Size>100</Size><LastModified>2026-12-19T23:00:00Z</LastModified></Contents>
+    <Contents><Key>hermes/hermes-monthly-20261219T120000Z.enc</Key><Size>512</Size><LastModified>2026-12-19T22:00:00Z</LastModified></Contents>
+    <Contents><Key>hermes/hermes-daily-20261219T120000Z.enc</Key><Size>4096</Size><LastModified>2026-12-19T21:00:00Z</LastModified></Contents>
+    <Contents><Key>hermes%2Fhermes-monthly-20261213T000000Z.enc</Key><Size>2048</Size><LastModified>2026-12-13T00:00:00Z</LastModified></Contents>
   </ListBucketResult>`;
+  const r2Urls = [];
   const results = await monitorBackups({
     issueRepo, issueToken: 'mock-issues-token', now, env: r2Env,
     fetch: async url => {
-      if (url.startsWith(r2Origin)) return new Response(xml);
+      if (url.startsWith(r2Origin)) {
+        r2Urls.push(url);
+        return new Response(xml);
+      }
       return Response.json([]);
     },
   });
   const full = results.find(r => r.source === 'hermes-full-r2');
   assert.ok(full, 'hermes-full-r2 source missing');
+  assert.equal(full.prefix, 'hermes/');
+  assert.equal(r2Urls.length, 2);
+  assert.ok(r2Urls.every(u => u.includes('prefix=hermes%2F')), 'R2 list must query hermes/ prefix');
   assert.equal(full.maxAgeHours, 192);
   assert.equal(full.newestAt, '2026-12-13T00:00:00.000Z');
   assert.equal(full.ageHours, 168);
@@ -282,4 +289,85 @@ test('hermes-full-r2 excludes .sha256 companions, unrelated keys, and undersized
   const fullStale = staleRes.find(r => r.source === 'hermes-full-r2');
   assert.equal(fullStale.status, 'stale');
   assert.equal(fullStale.issue, 77);
+
+  // Daily archives alone must never satisfy hermes-full-r2.
+  const dailyOnlyXml = xml.replace(/<Contents><Key>hermes%2Fhermes-monthly-20261213T000000Z\.enc<\/Key>[\s\S]*?<\/Contents>/, '');
+  const dailyOnlyRes = await monitorBackups({
+    issueRepo, issueToken: 'mock-issues-token', now, env: r2Env,
+    fetch: async (url, opts) => {
+      if (url.startsWith(r2Origin)) return new Response(dailyOnlyXml);
+      return Response.json(opts?.method === 'POST' ? { number: 78 } : []);
+    },
+  });
+  const fullMissing = dailyOnlyRes.find(r => r.source === 'hermes-full-r2');
+  assert.equal(fullMissing.newestAt, null);
+  assert.equal(fullMissing.status, 'stale');
+  assert.equal(fullMissing.issue, 78);
+
+  // Forward compatibility: hermes-full-* and hermes-weekly-* under hermes/ also satisfy hermes-full-r2.
+  for (const variant of ['hermes-full-20261213T000000Z.enc', 'hermes-weekly-20261213T000000Z.enc']) {
+    const variantXml = xml.replace('hermes%2Fhermes-monthly-20261213T000000Z.enc', `hermes/${variant}`);
+    const variantRes = await monitorBackups({
+      issueRepo, issueToken: 'mock-issues-token', now, env: r2Env,
+      fetch: async url => url.startsWith(r2Origin) ? new Response(variantXml) : Response.json([]),
+    });
+    const fullVariant = variantRes.find(r => r.source === 'hermes-full-r2');
+    assert.equal(fullVariant.status, 'fresh', variant);
+    assert.equal(fullVariant.newestAt, '2026-12-13T00:00:00.000Z', variant);
+    assert.equal(fullVariant.ageHours, 168, variant);
+  }
 });
+
+test('hermes-r2 excludes .sha256 sidecars, monthly/full/weekly archives, and <1024B stubs while accepting >=1024B daily archives', async () => {
+  const xml = `<?xml version="1.0"?><ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">
+    <IsTruncated>false</IsTruncated>
+    <Contents><Key>hermes%2Fhermes-daily-20261219T230000Z.enc.sha256</Key><Size>2048</Size><LastModified>2026-12-19T23:00:00Z</LastModified></Contents>
+    <Contents><Key>hermes/hermes-monthly-20261219T223000Z.enc</Key><Size>4096</Size><LastModified>2026-12-19T22:30:00Z</LastModified></Contents>
+    <Contents><Key>hermes/hermes-full-20261219T221500Z.enc</Key><Size>4096</Size><LastModified>2026-12-19T22:15:00Z</LastModified></Contents>
+    <Contents><Key>hermes/hermes-weekly-20261219T220500Z.enc</Key><Size>4096</Size><LastModified>2026-12-19T22:05:00Z</LastModified></Contents>
+    <Contents><Key>hermes/hermes-daily-20261219T220000Z.enc</Key><Size>1023</Size><LastModified>2026-12-19T22:00:00Z</LastModified></Contents>
+    <Contents><Key>hermes/hermes-daily-20261219T213000Z.enc</Key><Size>0</Size><LastModified>2026-12-19T21:30:00Z</LastModified></Contents>
+    <Contents><Key>hermes%2Fhermes-daily-20261219T120000Z.enc</Key><Size>1024</Size><LastModified>2026-12-19T12:00:00Z</LastModified></Contents>
+  </ListBucketResult>`;
+  const results = await monitorBackups({
+    issueRepo, issueToken: 'mock-issues-token', now, env: r2Env,
+    fetch: async url => url.startsWith(r2Origin) ? new Response(xml) : Response.json([]),
+  });
+  const daily = results.find(r => r.source === 'hermes-r2');
+  assert.ok(daily, 'hermes-r2 source missing');
+  assert.equal(daily.prefix, 'hermes/');
+  assert.equal(daily.maxAgeHours, 26);
+  assert.equal(daily.newestAt, '2026-12-19T12:00:00.000Z');
+  assert.equal(daily.ageHours, 12);
+  assert.equal(daily.status, 'fresh');
+
+  // An old daily archive must still alert even when fresher sidecars, monthly/full archives, or <1024B stubs exist.
+  const staleXml = xml.replace('2026-12-19T12:00:00Z', '2026-12-18T18:00:00Z');
+  const staleRes = await monitorBackups({
+    issueRepo, issueToken: 'mock-issues-token', now, env: r2Env,
+    fetch: async (url, opts) => {
+      if (url.startsWith(r2Origin)) return new Response(staleXml);
+      return Response.json(opts?.method === 'POST' ? { number: 79 } : []);
+    },
+  });
+  const dailyStale = staleRes.find(r => r.source === 'hermes-r2');
+  assert.equal(dailyStale.newestAt, '2026-12-18T18:00:00.000Z');
+  assert.equal(dailyStale.ageHours, 30);
+  assert.equal(dailyStale.status, 'stale');
+  assert.equal(dailyStale.issue, 79);
+
+  // Sidecars, monthly/full/weekly archives, and <1024B stubs alone must never satisfy hermes-r2.
+  const noValidDailyXml = xml.replace(/<Contents><Key>hermes%2Fhermes-daily-20261219T120000Z\.enc<\/Key>[\s\S]*?<\/Contents>/, '');
+  const noValidDailyRes = await monitorBackups({
+    issueRepo, issueToken: 'mock-issues-token', now, env: r2Env,
+    fetch: async (url, opts) => {
+      if (url.startsWith(r2Origin)) return new Response(noValidDailyXml);
+      return Response.json(opts?.method === 'POST' ? { number: 80 } : []);
+    },
+  });
+  const dailyMissing = noValidDailyRes.find(r => r.source === 'hermes-r2');
+  assert.equal(dailyMissing.newestAt, null);
+  assert.equal(dailyMissing.status, 'stale');
+  assert.equal(dailyMissing.issue, 80);
+});
+

@@ -35,3 +35,18 @@ It is **off** unless both `PAPERCLIP_OPERATOR_AGENT_IDS` (comma-separated full a
 3. Undo: remove that line (or restore the backup) and restart the guard proxy. Nothing else changes.
 
 Check: `journalctl -u <guard proxy unit> | grep operator` lists every use.
+
+## Interactive chat close-door & runaway cap (30 Dec 2026)
+
+For runless interactive agent chats (no `X-Paperclip-Run-Id`):
+
+- Non-`in_progress` writes pass straight through under the agent's own native Paperclip identity (via `ensure-mcp-task-ops-patch.mjs` V3).
+- When an allowlisted agent (`PAPERCLIP_OPERATOR_AGENT_IDS`) closes (`done`/`cancelled`) an `in_progress` or checkout-locked task from a runless chat, the proxy cancels its live runs and forwards the close with `PAPERCLIP_SWEEPER_WRITER_KEY`, stamping `[via <agent> chat-door]` onto the comment and logging each step to the journal (`grep chat-close-door`).
+- Every runless interactive agent close requires `[PROOF]` and 0 open children on `done`, respects `human_terminal_status`, and never touches clinical/private/`owner_only` tasks or ESTOP when strict runless mode is active (default on whenever `PAPERCLIP_CHAT_CLOSE_DOOR` is enabled and `PAPERCLIP_OPERATOR_AGENT_IDS` is non-empty, or set explicitly with `PAPERCLIP_GUARD_STRICT_RUNLESS_CLOSE`). Clinical/private/`owner_only` marks and ESTOP always apply regardless of flag.
+
+Settings (all optional):
+
+- `PAPERCLIP_CHAT_CLOSE_DOOR=0` — disables the stuck/`in_progress` chat close-door immediately after restarting `paperclip-guard-proxy`.
+- `PAPERCLIP_CHAT_WRITE_RATE_LIMIT` — max runless interactive writes per agent per window (default `20`; `0` disables).
+- `PAPERCLIP_CHAT_WRITE_WINDOW_MS` — sliding window in milliseconds (default `600000`, 10 minutes).
+- `PAPERCLIP_GUARD_STRICT_RUNLESS_CLOSE` — enforces `[PROOF]`, open-children, and `human_terminal_status` on runless agent closes (defaults on when `PAPERCLIP_CHAT_CLOSE_DOOR` is on and `PAPERCLIP_OPERATOR_AGENT_IDS` is non-empty; set `0` to disable).

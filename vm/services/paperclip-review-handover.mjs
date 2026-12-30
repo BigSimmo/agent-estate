@@ -14,7 +14,7 @@
 // A verdict counts only when the agent currently assigned wrote it, for the exact commit.
 // A verdict never closes a clinical task or one of Josh's: that is held, with the reason in the report.
 // It never posts to GitHub, approves, merges, or moves a job marked for one agent or mentioning private material.
-import { ownerClosesOnly, readEstop, takenFromOwner } from './paperclip-ops-common.mjs';
+import { allowAgentTaskOps, ownerClosesOnly, ownerMarks, readEstop, takenFromOwner } from './paperclip-ops-common.mjs';
 import { handsOff } from './paperclip-recovery-guards.mjs';
 
 const MIN = 60_000;
@@ -155,7 +155,22 @@ export function chooseReviewer({ issue, agentsByName, outOfUsage, liveRuns, nowM
     return agent && agent.id !== notId && name !== lower(kv.author) && !UNUSABLE.has(lower(agent.status)) && !outOfUsage(agent) &&
       (!r.needs || lower(kv[r.needs[0]]) === r.needs[1]) && (!r.hoursAwst || (hour >= r.hoursAwst[0] && hour < r.hoursAwst[1]));
   }).map(([name]) => agentsByName.get(name));
-  return usable.find((a) => !liveRuns.get(a.id)) ?? usable.find((a) => liveRuns.get(a.id) < 2) ?? null;
+  const picked = usable.find((a) => !liveRuns.get(a.id)) ?? usable.find((a) => liveRuns.get(a.id) < 2) ?? null;
+  if (picked) return picked;
+  // No rota reviewer is free: fall back to any other active non-author agent, A–Z by name.
+  // Known REVIEWERS keep their route limits (pc=ok, size=small, Duet hours).
+  const fallback = [...agentsByName.values()]
+    .filter((agent) => {
+      const name = lower(agent?.name);
+      const limits = REVIEWERS[name];
+      return agent?.id && agent.id !== notId && name !== lower(kv.author) &&
+        !UNUSABLE.has(lower(agent.status)) && !outOfUsage(agent) &&
+        !['switchboard', 'summarizer'].includes(name) &&
+        (!limits?.needs || lower(kv[limits.needs[0]]) === limits.needs[1]) &&
+        (!limits?.hoursAwst || (hour >= limits.hoursAwst[0] && hour < limits.hoursAwst[1]));
+    })
+    .sort((a, b) => lower(a.name).localeCompare(lower(b.name), 'en'));
+  return fallback.find((a) => !liveRuns.get(a.id)) ?? fallback[0] ?? null;
 }
 
 export async function runReviewHandoverPass({ report, issues, call, readLeases, dryRun, writerKey, estopFile, nowMs, state,
@@ -213,13 +228,15 @@ export async function runReviewHandoverPass({ report, issues, call, readLeases, 
   };
   /** Write the verdict on the task and close it. Returns why not, or null. */
   const record = async ({ issue, route, head, verdict, by, extra = '' }) => {
-    if (ownerClosesOnly(issue)) return 'josh_or_clinical';
+    const enforceOwnerHold = !allowAgentTaskOps(options);
+    // Clinical, private, and waiting-on-Josh marks (ownerMarks) are ALWAYS held for Josh even when allowAgentTaskOps is on.
+    if (ownerMarks(issue).length > 0 || (enforceOwnerHold && ownerClosesOnly(issue))) return 'josh_or_clinical';
     if (write) {
       const fresh = await read(route, 'issue');
-      if (ownerClosesOnly(fresh)) return 'josh_or_clinical';
-      if (!sameJob(issue, fresh)) return 'changed';
       if (fresh.projectId && !fresh.project?.name) return 'project_unavailable';
-      if (takenFromOwner(fresh, await read(`${route}/activity`, 'activity'))) return 'josh_or_clinical';
+      if (ownerMarks(fresh).length > 0 || (enforceOwnerHold && ownerClosesOnly(fresh))) return 'josh_or_clinical';
+      if (!sameJob(issue, fresh)) return 'changed';
+      if (enforceOwnerHold && takenFromOwner(fresh, await read(`${route}/activity`, 'activity'))) return 'josh_or_clinical';
       await send('PATCH', route, { status: 'done', kvLabels: { ...labelsOf(fresh), verdict: verdict.verdict, verdict_head: head },
         comment: `Review verdict recorded: ${verdict.verdict} for ${head}, by ${by} (comment ${verdict.commentId}).${extra}\n` +
           `[PROOF] command=review-handover-verdict-check verified_at=${new Date(nowMs).toISOString()}` });

@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync } from "node:fs";
 import path from "node:path";
 import vm from "node:vm";
 
@@ -56,73 +56,30 @@ test("run-hermes-local.mjs --dry-run returns expected config and leaves no activ
   assert.equal(created.length, 0, `Expected --dry-run to create no active-run files, found: ${created.join(", ")}`);
 });
 
-test("launch-paperclip-mcp.mjs dynamic runId resolves newest live PID, prunes dead PIDs, and respects static override", () => {
+test("shared MCP never borrows a running job, dedicated runs retain their own context", async () => {
   const src = readFileSync(LAUNCHER_PATH, "utf8");
-  const mNormalize = src.match(/function normalizeApiUrl\([\s\S]*?\n\}/);
-  const mAlive = src.match(/function isPidAlive\([\s\S]*?\n\}/);
-  const mResolve = src.match(/function resolveDynamicRunId\([\s\S]*?\n\}/);
-  assert.ok(mNormalize, "normalizeApiUrl helper must exist");
-  assert.ok(mAlive, "isPidAlive helper must exist");
-  assert.ok(mResolve, "resolveDynamicRunId helper must exist");
-
-  const ctx = {
-    existsSync,
-    readdirSync,
-    readFileSync,
-    unlinkSync,
-    path,
-    process,
-    ACTIVE_RUNS_ROOT,
-    ACTIVE_RUN_MAX_AGE_MS: 30 * 60 * 1000,
-    UUID_RE: /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i,
-  };
-  vm.runInNewContext(`${mNormalize[0]}\n${mAlive[0]}\n${mResolve[0]}`, ctx);
-
-  assert.equal(ctx.normalizeApiUrl("http://127.0.0.1:3100"), "http://127.0.0.1:3100/api");
-  assert.equal(ctx.normalizeApiUrl("http://127.0.0.1:3100/api/"), "http://127.0.0.1:3100/api");
-
-  const testAgent = "00000000-0000-4000-8000-000000000098";
-  const testDir = path.join(ACTIVE_RUNS_ROOT, testAgent);
-  mkdirSync(testDir, { recursive: true });
-  try {
-    assert.equal(ctx.resolveDynamicRunId("", testAgent), null);
-
-    const deadRun = "11111111-1111-4111-8111-111111111111";
-    const badPidRun = "55555555-5555-4555-8555-555555555555";
-    const liveOlder = "22222222-2222-4222-8222-222222222222";
-    const liveNewer = "33333333-3333-4333-8333-333333333333";
-
-    writeFileSync(
-      path.join(testDir, `${deadRun}.json`),
-      JSON.stringify({ runId: deadRun, agentId: testAgent, pid: 9999999, startedAt: new Date().toISOString() }),
-    );
-    writeFileSync(
-      path.join(testDir, `${badPidRun}.json`),
-      JSON.stringify({ runId: badPidRun, agentId: testAgent, pid: 1, startedAt: new Date().toISOString() }),
-    );
-    writeFileSync(
-      path.join(testDir, `${liveOlder}.json`),
-      JSON.stringify({
-        runId: liveOlder,
-        agentId: testAgent,
-        pid: process.pid,
-        startedAt: new Date(Date.now() - 5000).toISOString(),
-      }),
-    );
-    writeFileSync(
-      path.join(testDir, `${liveNewer}.json`),
-      JSON.stringify({ runId: liveNewer, agentId: testAgent, pid: process.pid, startedAt: new Date().toISOString() }),
-    );
-
-    const resolved = ctx.resolveDynamicRunId("", testAgent);
-    assert.equal(resolved, liveNewer);
-    assert.equal(existsSync(path.join(testDir, `${deadRun}.json`)), false);
-    assert.equal(existsSync(path.join(testDir, `${badPidRun}.json`)), false);
-    assert.equal(
-      ctx.resolveDynamicRunId("44444444-4444-4444-8444-444444444444", testAgent),
-      "44444444-4444-4444-8444-444444444444",
-    );
-  } finally {
-    rmSync(testDir, { recursive: true, force: true });
+  assert.doesNotMatch(src, /resolveDynamicRunId|\.active-runs/);
+  const start = src.indexOf("  if (activeRunId && activeApiKey)", src.indexOf("const { runServer }"));
+  const end = src.lastIndexOf("} catch (err)");
+  assert.ok(start >= 0 && end > start);
+  for (const activeRunId of ["", "synthetic-run"]) {
+    for (const activeApiKey of ["", "synthetic-key"]) {
+      const calls = [];
+      await vm.runInNewContext("(async () => {" + src.slice(start, end) + "})()", {
+        activeRunId, activeApiKey,
+        process: { env: { PAPERCLIP_AGENT_ID: "test", PAPERCLIP_COMPANY_ID: "test-company" } },
+        normalizeApiUrl: () => "https://example.invalid",
+        runServer: (...args) => calls.push(args),
+      });
+      assert.equal(calls.length, 1);
+      if (activeRunId && activeApiKey) {
+        assert.equal(calls[0].length, 0, "dedicated launcher delegates to native environment reader");
+      } else {
+        const [config] = calls[0];
+        assert.equal(config.runId, null);
+        assert.equal(config.agentId, "test");
+        assert.equal(config.companyId, "test-company");
+      }
+    }
   }
 });
