@@ -26,11 +26,24 @@ Undo: restore `heartbeat_runs` from the latest backup. The trim cannot be revers
 
 ## Session polling
 
-`GET /api/auth/get-session` is the Paperclip sign-in check. At 8:27 PM AWST on 30 Dec 2026 there was no Paperclip browser tab on Josh's PC. The only Chrome was the Hermes Colab profile, with a Colab notebook and `about:blank`. A Windows browser user-agent therefore does not by itself mean a tab.
+There is no Windows browser poller. A read-only VM log check at 8:33 PM AWST on 30 Dec 2026 counted 544 `GET /api/auth/get-session` calls in 15 minutes:
 
-The caller has to be named from the VM access log: source IP, user-agent, and the session matched to a user or agent. This cloud checkout cannot read that log. SSH to `paperclip-cloud` closes, and the diagnostics port returns an empty reply. Until that log is read, the process stays unidentified.
+- 533 came from `127.0.0.1` with no user-agent, from pid 138310, `/opt/paperclip/services/paperclip-guard-proxy.mjs` (`paperclip-guard-proxy.service`).
+- 10 came from the Antigravity desktop app (`Antigravity/2.43.1`) with JOSA-1931 open.
+- 1 came from `paperclip-estate-readonly-check`.
 
-Proposed fix, not applied: once the log names the caller, cache a successful `get-session` answer on the VM for about 15 seconds, keyed by a hash of the session cookie, and do not change Josh's PC. The guard proxy already caches its own lookup for 10 seconds, but only for requests that pass through it. Putting a new limit in the guard proxy is a guard change and needs Josh's exact words. Do not deploy between 20:30 and 03:30 AWST.
+The guard proxy looks up identity itself: `GET /api/auth/get-session`, then `GET /api/agents/me` if the session is not a user. Results are cached for 10 seconds, keyed by the authorization header and cookie. About 35 lookups a minute across many credentials miss that short cache. That is why the access log shows a steady `get-session` stream from localhost.
+
+This load is not material next to the database scans. About 35 session lookups a minute is small beside about 5.0 million sequential scans of `issues` and `activity_log` sequential scans that have read about 5.7 billion rows. The scans and the large `heartbeat_runs.context_snapshot` reads are the load that matters.
+
+Proposed reduction, not in the guard code, not deployed, and off unless a flag is set:
+
+- Flag, default off: `PAPERCLIP_GUARD_AGENT_ME_FIRST=1`.
+- When the request has a bearer token and no session cookie, call `GET /api/agents/me` first and skip `get-session`.
+- Keep `get-session` for cookie sessions.
+- A longer cache TTL, or a short cache of failed lookups, is a later option. It is not the first change.
+
+Changing the guard proxy needs Josh's own typed words before it ships. This note does not change `paperclip-guard-proxy.mjs`. Do not deploy between 20:30 and 03:30 AWST.
 
 ## VM size
 
