@@ -44,6 +44,8 @@ const BEARER = "Bear" + "er";
 // JSON arrays and nested objects sit between a field name and its value: {"umrn":{"value":"1234567"}}.
 const UMRN_SEP = /[\s"'\u201c\u201d\u2018\u2019|,:;=#><\[\]{})(\-_\/]/;
 const UMRN_KEY = /^[A-Za-z_][A-Za-z0-9_]*/;
+// Label abbreviations whose own period must not be read as a sentence boundary ("UMRN No.", "MRN Nr.").
+const UMRN_LABEL_ABBREV = /^(?:no|nos|nr|num|nbr)$/i;
 const UMRN_PATTERN = String.raw`\b(?:umrn|mrn|urn)(?![A-Za-z])`;
 
 function structuredFieldStart(text, from) {
@@ -96,7 +98,12 @@ function umrnIdentifierAfter(text, from) {
     if (input[i] === "\n" && !allowBreaks) return false;
     if (UMRN_SEP.test(input[i])) { i += 1; continue; }
     const key = input.slice(i).match(UMRN_KEY);
-    if (key) { i += key[0].length; continue; }
+    if (key) {
+      i += key[0].length;
+      // "UMRN No. A1234567": the period closes a label abbreviation, not the sentence.
+      if (UMRN_LABEL_ABBREV.test(key[0]) && input[i] === ".") i += 1;
+      continue;
+    }
     return allowBreaks;
   }
   // An unclosed quoted field cannot be classified, so fail closed.

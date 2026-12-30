@@ -226,6 +226,28 @@ test("flow: a reply carrying a secret marker is redacted before it is returned",
   } finally { h.done(); }
 });
 
+test("guard: a labelled UMRN No. identifier is not split at the label's period", () => {
+  for (const record of ["Patient: Jane Citizen, UMRN No. A1234567, DOB 01/02/1960", "UMRN No. 1234567", "UMRN no.: A1234567",
+    "MRN Nr. 7654321", "URN Num. A7654321", "UMRN Nbr. 1234567", "UMRN Nos. 1234567"]) {
+    assert.equal(checkSensitive(record), "patient_umrn", record);
+  }
+  // A real sentence boundary right after the label word still ends the clause.
+  assert.equal(checkSensitive("Never include a UMRN. 1234567 is a ticket number."), null);
+  assert.equal(checkSensitive("Do not paste the UMRN number. See ticket 1234567 later."), null);
+});
+
+test("flow: a status reply holding a labelled UMRN No. record is redacted", async () => {
+  const run_id = "run_" + "f".repeat(32);
+  const h = harness({
+    runSsh: async () => ({ lines: [JSON.stringify({ ok: true, status: "completed", run_id,
+      reply: "Patient: Jane Citizen, UMRN No. A1234567, DOB 01/02/1960" })], stderr: "", accepted: null, rc: 0 }),
+  });
+  try {
+    const { result } = await dispatch({ status: run_id, json: true }, h.opts);
+    assert.match(result.reply, /^\[redacted by local secret\/PHI guard \(patient_umrn\)\]$/);
+  } finally { h.done(); }
+});
+
 test("flow: after RUN_ACCEPTED a dropped ssh reports the run as still running and never falls back", async () => {
   const dir = keyDir();
   const receipt = join(dir, "receipt.json");
