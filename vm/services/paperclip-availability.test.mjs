@@ -19,7 +19,10 @@ test('typed refusal propagates only to configured siblings, persists, and cannot
   const success = {agentId:'hermes-local', status:'succeeded', startedAt:iso(-90000), finishedAt:iso(-5000)};
   assert.deepEqual(first(run([success,failed], {prior})),first(prior));
   assert.equal(first(run([{...success,startedAt:iso(-20000)}],{prior})).blocked,true);
-  assert.equal(first(run([{...success,startedAt:iso(61000),finishedAt:iso(62000)}],{prior,nowMs:nowMs+63000})).blocked,false);
+  const later = {...success,startedAt:iso(61000),finishedAt:iso(62000)};
+  for (const usageJson of [undefined, {inputTokens:0,outputTokens:0}])
+    assert.equal(first(run([{...later,usageJson}],{prior,nowMs:nowMs+63000})).blocked,true);
+  assert.equal(first(run([{...later,usageJson:{outputTokens:1}}],{prior,nowMs:nowMs+63000})).blocked,false);
   assert.equal(first(run([{...failed,status:'cancelled'}],{prior})).blocked,true);
 });
 
@@ -66,7 +69,7 @@ test('only one due claim per shared pool, including after file reload and with m
   refreshAvailability({agents,runs:[],nowMs:due});
   assert.equal(availabilityBlocked(agents[1],due,{claim:true}),true);
   assert.equal(availabilityBlocked(agents[2],due),false);
-  assert.equal(availabilityBlocked(agents[2],due+16*60000),true);
+  assert.equal(availabilityBlocked(agents[2],due+46*60000),true);
   const balanceFile = join(dir,'balance.json');
   writeFileSync(path+'.groups',JSON.stringify({codex:'chatgpt-credits'}));
   const balance = credits => {

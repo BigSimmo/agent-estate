@@ -47,7 +47,8 @@ export function snapshot({ agents, runs, prior = {}, nowMs, groups = {}, reading
     if (r.status === 'failed') {
       const failure = refusal(r, at);
       if (failure) events.push({ key, at, ...failure });
-    } else if (['succeeded','completed'].includes(r.status) && Date.parse(r.startedAt) <= at) {
+    } else if (['succeeded','completed'].includes(r.status) && Date.parse(r.startedAt) <= at &&
+        [r.usageJson?.inputTokens, r.usageJson?.outputTokens, r.inputTokens, r.outputTokens].some(v => Number.isSafeInteger(v) && v > 0)) {
       events.push({ key, at, started: Date.parse(r.startedAt), reason: 'available' });
     }
   }
@@ -138,7 +139,7 @@ export function availabilityBlocked(agent, nowMs, { claim = false } = {}) {
   try {
     const path = file();
     const data = read(path, null);
-    if (!Number.isFinite(data?.checkedAt) || Math.abs(nowMs - data.checkedAt) > 15 * minute) return true;
+    if (!Number.isFinite(data?.checkedAt) || Math.abs(nowMs - data.checkedAt) > 45 * minute) return true;
     const rows = data.agents;
     if (!Array.isArray(rows)) return true;
     const row = rows.find(a => a.id === agent.id && agent.id) ?? rows.find(a => agent.name && lower(a.name) === lower(agent.name));
