@@ -15,6 +15,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { allowAgentTaskOps, commentsSinceCheckout, isCompletionProof, findStoredAssigneeProof, hasStalledClosure, latestHumanStatusChange, ownerClosesOnly, ownerMarks, readEstop, storedAssigneeProofRefusal, takenFromOwner, textHasValidProof, WorkerKeyStore } from './paperclip-ops-common.mjs';
+import { loadPaperclipConfig } from './paperclip-config-schema.mjs';
 import { redactForStoreSend } from './paperclip-phi.mjs';
 import { reconcileShadow } from './paperclip-shadow.mjs';
 import { completeCheckOverdue, DEFAULT_CHECK_INTERVAL_MS, DEFAULT_REGISTER_PATH, ensureHubOpen, loadRegister, parseDocKeys, resolveRegister, runAutomationCheck, STALE_TITLE_PREFIX } from './paperclip-automation-checker.mjs';
@@ -4272,6 +4273,10 @@ export function parseSweeperArgs(argv) {
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   const intervalMs = 5 * 60 * 1000;
   const daemon = process.argv.includes('--daemon');
+  const configReport = loadPaperclipConfig(process.env, { service: 'sweeper' });
+  for (const w of configReport.warnings) {
+    console.warn(`[paperclip-sweeper] config warning: ${w.message}`);
+  }
   const run = () => {
     const estop = readEstop();
     if (estop.active) {

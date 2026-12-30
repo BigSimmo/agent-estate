@@ -19,6 +19,7 @@ import {
   requireStrongSecret,
   writeEstop,
 } from './paperclip-ops-common.mjs';
+import { loadPaperclipConfig } from './paperclip-config-schema.mjs';
 
 const DEFAULT_HOST = '127.0.0.1';
 const DEFAULT_PORT = 3102;
@@ -534,22 +535,25 @@ export function workspaceResources(project, issue = null) {
 }
 
 export function createLeaseSidecarServer(userOptions = {}) {
+  const env = userOptions.env ?? process.env;
+  const configReport = loadPaperclipConfig(env, { service: 'sidecar' });
+  const cfg = configReport.config;
   const opts = {
     host: userOptions.host ?? DEFAULT_HOST,
     port: userOptions.port ?? DEFAULT_PORT,
     paperclipHost: userOptions.paperclipHost ?? DEFAULT_PAPERCLIP_HOST,
     paperclipPort: userOptions.paperclipPort ?? DEFAULT_PAPERCLIP_PORT,
-    automationKey: userOptions.automationKey ?? process.env.PAPERCLIP_AUTOMATION_KEY ?? '',
-    workerToken: userOptions.workerToken ?? process.env.PAPERCLIP_WORKER_TOKEN ?? '',
+    automationKey: userOptions.automationKey ?? env.PAPERCLIP_AUTOMATION_KEY ?? '',
+    workerToken: userOptions.workerToken ?? env.PAPERCLIP_WORKER_TOKEN ?? '',
     // Optional expiry for the legacy shared worker token (ISO). Unset => no expiry (legacy behaviour).
     workerTokenExpiresAt:
-      userOptions.workerTokenExpiresAt ?? process.env.PAPERCLIP_WORKER_TOKEN_EXPIRES_AT ?? '',
+      userOptions.workerTokenExpiresAt ?? cfg.PAPERCLIP_WORKER_TOKEN_EXPIRES_AT ?? '',
     // Set PAPERCLIP_WORKER_TOKEN_DISABLED=1 once every PC worker uses a per-agent key.
     workerTokenDisabled:
-      userOptions.workerTokenDisabled ?? process.env.PAPERCLIP_WORKER_TOKEN_DISABLED === '1',
+      userOptions.workerTokenDisabled ?? cfg.PAPERCLIP_WORKER_TOKEN_DISABLED,
     workerKeys: userOptions.workerKeys ?? new WorkerKeyStore(userOptions.workerKeysFile),
     estopFile: userOptions.estopFile ?? estopFile(),
-    companyId: userOptions.companyId ?? process.env.PAPERCLIP_COMPANY_ID ?? 'default',
+    companyId: userOptions.companyId ?? cfg.PAPERCLIP_COMPANY_ID ?? 'default',
     stateFile: userOptions.stateFile ?? null,
     maxRemoteRuns: userOptions.maxRemoteRuns ?? MAX_REMOTE_RUNS,
     // How long after Paperclip cancels a leased run the worker's successful completion for that lease is still
@@ -557,11 +561,10 @@ export function createLeaseSidecarServer(userOptions = {}) {
     lateCompletionGraceMs: userOptions.lateCompletionGraceMs ?? 5 * 60 * 1000,
     maxRemoteRunFences: Math.min(userOptions.maxRemoteRunFences ?? MAX_REMOTE_RUN_FENCES, MAX_REMOTE_RUN_FENCES),
     ttlMs: userOptions.ttlMs ?? DEFAULT_TTL_MS,
-    queueTtlMs: Math.min(userOptions.queueTtlMs ?? DEFAULT_QUEUE_TTL_MS, userOptions.maxQueueMs ?? 5 * 60_000),
+    queueTtlMs: Math.min(userOptions.queueTtlMs ?? cfg.PAPERCLIP_QUEUE_TTL_MS ?? DEFAULT_QUEUE_TTL_MS, userOptions.maxQueueMs ?? 5 * 60_000),
     requestTimeoutMs: userOptions.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS,
     upstreamTimeoutMs: userOptions.upstreamTimeoutMs ?? userOptions.requestTimeoutMs ??
-      (Number(process.env.PAPERCLIP_SIDECAR_UPSTREAM_TIMEOUT_MS) > 0
-        ? Number(process.env.PAPERCLIP_SIDECAR_UPSTREAM_TIMEOUT_MS) : DEFAULT_UPSTREAM_TIMEOUT_MS),
+      cfg.PAPERCLIP_SIDECAR_UPSTREAM_TIMEOUT_MS ?? DEFAULT_UPSTREAM_TIMEOUT_MS,
     heartbeatIntervalMs: userOptions.heartbeatIntervalMs ?? DEFAULT_HEARTBEAT_INTERVAL_MS,
     pcAgents: userOptions.pcAgents ? new Set(userOptions.pcAgents) : DEFAULT_PC_AGENTS,
     remotePcAgents: userOptions.remotePcAgents
@@ -573,34 +576,30 @@ export function createLeaseSidecarServer(userOptions = {}) {
     // before the cloud worker existed. Set PAPERCLIP_PC_CLAIMS_CLOUD_AGENTS=0 once the cloud worker is live, so
     // the PC worker no longer takes them. Setting it back to 1 is the whole rollback.
     pcClaimsCloudAgents:
-      userOptions.pcClaimsCloudAgents ?? process.env.PAPERCLIP_PC_CLAIMS_CLOUD_AGENTS !== '0',
+      userOptions.pcClaimsCloudAgents ?? cfg.PAPERCLIP_PC_CLAIMS_CLOUD_AGENTS,
     // PC jobs at once across all PC agents. Env PAPERCLIP_PC_GLOBAL_WIP (whole number >= 1) overrides the code default
     // of 2 (live VM override is 4 as of 20 Dec 2026; see docs/money-and-limits.md), so the limit can match the PC worker's own slot count without a code change.
-    maxPcGlobalWip: userOptions.maxPcGlobalWip ??
-      (Number.isInteger(Number(process.env.PAPERCLIP_PC_GLOBAL_WIP)) && Number(process.env.PAPERCLIP_PC_GLOBAL_WIP) >= 1
-        ? Number(process.env.PAPERCLIP_PC_GLOBAL_WIP) : 2),
+    maxPcGlobalWip: userOptions.maxPcGlobalWip ?? cfg.PAPERCLIP_PC_GLOBAL_WIP,
     // JOSA-996 (interim until the JOSA-925 cutover): cloud-to-cloud runs claimed by a PC worker do not count
     // against, or wait for, the PC slots above. They have their own small cap instead.
-    maxCloudLaneWip: userOptions.maxCloudLaneWip ?? Number(process.env.PAPERCLIP_CLOUD_LANE_WIP || 2),
-    maxQueueWaitMs: userOptions.maxQueueWaitMs ?? DEFAULT_MAX_QUEUE_WAIT_MS,
+    maxCloudLaneWip: userOptions.maxCloudLaneWip ?? cfg.PAPERCLIP_CLOUD_LANE_WIP,
+    maxQueueWaitMs: userOptions.maxQueueWaitMs ?? cfg.PAPERCLIP_MAX_QUEUE_WAIT_MS ?? DEFAULT_MAX_QUEUE_WAIT_MS,
     queueAlertHoldMs: userOptions.queueAlertHoldMs ?? DEFAULT_QUEUE_ALERT_HOLD_MS,
     maxQueueMs: userOptions.maxQueueMs ?? 5 * 60_000,
     maxExecutionMs: userOptions.maxExecutionMs ?? 30 * 60_000,
     // openclaw-local jobs at once. Env PAPERCLIP_OPENCLAW_LOCAL_WIP (whole number >= 1) overrides the default of 1.
-    maxOpenclawLocalWip: userOptions.maxOpenclawLocalWip ??
-      (Number.isInteger(Number(process.env.PAPERCLIP_OPENCLAW_LOCAL_WIP)) && Number(process.env.PAPERCLIP_OPENCLAW_LOCAL_WIP) >= 1
-        ? Number(process.env.PAPERCLIP_OPENCLAW_LOCAL_WIP) : 1),
+    maxOpenclawLocalWip: userOptions.maxOpenclawLocalWip ?? cfg.PAPERCLIP_OPENCLAW_LOCAL_WIP,
     maxRepoWip: userOptions.maxRepoWip ?? 1,
     candidateRecheckMs: userOptions.candidateRecheckMs ?? 5000,
     // Project limit, separate from the repo limit: one Paperclip project (e.g. Agent Ops) holds many
     // independent tasks, so allow two at once by code default (env PAPERCLIP_PROJECT_WIP; live VM override is 4 as of
     // 20 Dec 2026; see docs/money-and-limits.md). Repo (one per checkout) and issue (one per task) limits still apply on their own.
-    maxProjectWip: userOptions.maxProjectWip ?? (Number(process.env.PAPERCLIP_PROJECT_WIP) > 0 ? Number(process.env.PAPERCLIP_PROJECT_WIP) : 2),
+    maxProjectWip: userOptions.maxProjectWip ?? cfg.PAPERCLIP_PROJECT_WIP,
     nowFn: userOptions.nowFn ?? (() => Date.now()),
     // Remote-run mode: Paperclip itself creates the heartbeat run (process adapter -> paperclip-remote-run.mjs
     // shim), the shim registers it here, and the PC worker executes it with that run's identity.
     // When on, the sidecar no longer self-claims todo issues (the server's run owns the checkout).
-    remoteRunsOnly: userOptions.remoteRunsOnly ?? process.env.PAPERCLIP_SIDECAR_REMOTE_RUNS_ONLY === '1',
+    remoteRunsOnly: userOptions.remoteRunsOnly ?? cfg.PAPERCLIP_SIDECAR_REMOTE_RUNS_ONLY,
     verifyRunToken: userOptions.verifyRunToken ?? null,
     log: userOptions.log ?? ((line) => console.log(line)),
     skipLogIntervalMs: userOptions.skipLogIntervalMs ?? 60_000,
@@ -611,6 +610,26 @@ export function createLeaseSidecarServer(userOptions = {}) {
     ownershipWaitMs: userOptions.ownershipWaitMs ?? 10_000,
     ownershipFreshMs: userOptions.ownershipFreshMs ?? 1_000, // The oldest answer that may settle a run, checked inside the lease lock.
   };
+  const effectivePublicConfig = () => ({
+    ...configReport.effectivePublic,
+    PAPERCLIP_SIDECAR_HOST: opts.host,
+    PAPERCLIP_SIDECAR_PORT: opts.port,
+    PAPERCLIP_COMPANY_ID: opts.companyId,
+    PAPERCLIP_ESTOP_FILE: opts.estopFile,
+    PAPERCLIP_SIDECAR_UPSTREAM_TIMEOUT_MS: opts.upstreamTimeoutMs,
+    PAPERCLIP_SIDECAR_REMOTE_RUNS_ONLY: opts.remoteRunsOnly,
+    PAPERCLIP_PC_CLAIMS_CLOUD_AGENTS: opts.pcClaimsCloudAgents,
+    PAPERCLIP_PC_GLOBAL_WIP: opts.maxPcGlobalWip,
+    PAPERCLIP_CLOUD_LANE_WIP: opts.maxCloudLaneWip,
+    PAPERCLIP_OPENCLAW_LOCAL_WIP: opts.maxOpenclawLocalWip,
+    PAPERCLIP_PROJECT_WIP: opts.maxProjectWip,
+    PAPERCLIP_QUEUE_TTL_MS: opts.queueTtlMs,
+    PAPERCLIP_MAX_QUEUE_WAIT_MS: opts.maxQueueWaitMs,
+    PAPERCLIP_WORKER_TOKEN_DISABLED: opts.workerTokenDisabled,
+    PAPERCLIP_WORKER_TOKEN_EXPIRES_AT: opts.workerTokenExpiresAt,
+    PAPERCLIP_AUTOMATION_KEY: opts.automationKey ? '[set]' : '[unset]',
+    PAPERCLIP_WORKER_TOKEN: opts.workerToken ? '[set]' : '[unset]',
+  });
   const ownershipProofs = new Map(); // leaseId -> { done } while a completion is being proven
   // Raw env and recent worker summaries stay in memory, separately from active run capacity.
   const preferRecovery = new Set();
@@ -1844,14 +1863,23 @@ export function createLeaseSidecarServer(userOptions = {}) {
         return sendJson(res, 405, { error: 'method_not_allowed' });
       }
 
-      // Require a worker credential on /worker-leases/* and /admin/*:
+      // Require a worker credential on /worker-leases/*, /admin/*, /estop, and /ops/config:
       // per-agent key (hashed, with expiry) or the legacy shared token (optionally expiring).
       let worker = null;
-      if (pathname.startsWith('/worker-leases') || pathname.startsWith('/admin/') || pathname === '/estop') {
+      if (pathname.startsWith('/worker-leases') || pathname.startsWith('/admin/') || pathname === '/estop' || pathname === '/ops/config') {
         worker = authenticateWorker(req.headers.authorization);
         if (!worker.ok) {
           return sendJson(res, 401, { error: 'unauthorized_worker_token', reason: worker.reason });
         }
+      }
+
+      if (method === 'GET' && pathname === '/ops/config') {
+        res.setHeader('Cache-Control', 'no-store');
+        return sendJson(res, 200, {
+          ok: true,
+          config: effectivePublicConfig(),
+          warnings: configReport.warnings,
+        });
       }
 
       if (method === 'GET' && pathname === '/estop') {
@@ -2186,9 +2214,13 @@ export function createLeaseSidecarServer(userOptions = {}) {
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
-  const port = Number(process.env.PAPERCLIP_SIDECAR_PORT || DEFAULT_PORT);
-  const host = process.env.PAPERCLIP_SIDECAR_HOST || DEFAULT_HOST;
-  const stateFile = process.env.PAPERCLIP_SIDECAR_STATE_FILE;
+  const cliConfig = loadPaperclipConfig(process.env, { service: 'sidecar' });
+  for (const w of cliConfig.warnings) {
+    console.warn(`[paperclip-lease-sidecar] config warning: ${w.message}`);
+  }
+  const port = Number(cliConfig.config.PAPERCLIP_SIDECAR_PORT ?? DEFAULT_PORT);
+  const host = cliConfig.config.PAPERCLIP_SIDECAR_HOST || DEFAULT_HOST;
+  const stateFile = cliConfig.config.PAPERCLIP_SIDECAR_STATE_FILE;
   try {
     if (!stateFile?.trim()) throw new Error('PAPERCLIP_SIDECAR_STATE_FILE is required; refusing to start.');
     requireStrongSecret('PAPERCLIP_AUTOMATION_KEY', process.env.PAPERCLIP_AUTOMATION_KEY);
