@@ -536,16 +536,19 @@ export function localDispatchFailure({ res, receipt, localReceipt, planId, isWin
   return null;
 }
 
-export async function confirmUnsentBlock({ issue, wakeReason, planId, reason,
+export async function confirmUnsentBlock({ issue, wakeReason, planId, reason, runStartedAtMs,
   report = reportRunResult, request = paperclipFetch,
 }) {
   if (!issue?.id || !issue.assigneeAgentId || !Number.isSafeInteger(issue.statusVersion) ||
       !/^[A-Za-z0-9-]+$/.test(planId ?? "") || isMentionWakeReason(wakeReason)) return false;
   const launcher = reason === "ssh_spawn_failed" ? "the local SSH process" : "the local dispatch launcher";
-  const action = `Restore ${launcher}, then resume plan ${planId}.`;
+  const action = `Restore ${launcher}, then resume the Paperclip issue. Unsent plan reference: ${planId}.`;
+  // Include decisions since the earlier board run start, keeping the process-start guard on missing data.
+  const runStartedAt = Number.isFinite(runStartedAtMs) && runStartedAtMs > 0
+    ? Math.min(runStartedAtMs, Date.now() - Math.ceil(process.uptime() * 1000)) : undefined;
   const recorded = await report(issue,
     `[hermes-cloud] Plan ${planId} was not sent because ${launcher} could not start. ${action}`,
-    "blocked", { wakeReason, agentName: "hermes-cloud", unblockAction: action, suppressFallbackComment: true });
+    "blocked", { wakeReason, runStartedAt, agentName: "hermes-cloud", unblockAction: action, suppressFallbackComment: true });
   if (!recorded) return false;
 
   // The reporter can return success after a comment-only or skipped write. Verify the board kept this block.
@@ -1159,7 +1162,7 @@ export async function runHermesCloud() {
 
   if (unsentReason) {
     const confirmed = !reviewWake && brief.issue?.id && releaseReservation &&
-      await confirmUnsentBlock({ issue: brief.issue, wakeReason: brief.wakeReason, planId, reason: unsentReason });
+      await confirmUnsentBlock({ issue: brief.issue, wakeReason: brief.wakeReason, planId, reason: unsentReason, runStartedAtMs: brief.runStartedAtMs });
     if (confirmed) {
       try { releaseReservation(); } catch { park(); }
     } else {

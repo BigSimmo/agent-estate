@@ -27,10 +27,13 @@ test("only local pre-spawn evidence identifies an unsent dispatch", () => {
 test("only a confirmed board block settles a locally unsent dispatch", async () => {
   const issue = { id: "issue", statusVersion: 7, assigneeAgentId: ME };
   let recordedAction;
-  const args = { issue, planId: PLAN, reason: "ssh_spawn_failed",
+  const args = { issue, planId: PLAN, reason: "ssh_spawn_failed", runStartedAtMs: 12345,
     report: async (_issue, note, status, options) => {
       assert.equal(status, "blocked");
       assert.match(note, /was not sent because the local SSH process could not start/);
+      assert.equal(options.runStartedAt, 12345);
+      assert.match(options.unblockAction, /resume the Paperclip issue/);
+      assert.ok(options.unblockAction.endsWith("Unsent plan reference: " + PLAN + "."));
       recordedAction = options.unblockAction;
       return true;
     },
