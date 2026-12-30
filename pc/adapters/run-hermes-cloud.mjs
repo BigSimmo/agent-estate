@@ -565,6 +565,17 @@ export function pendingCloudDispatchFromComments(comments, agentId = currentClou
 
 // Overlap one comment: Paperclip returns an empty page for a lost cursor.
 // Incomplete history is not permission to submit the assignment again.
+// The issue's activity log, for checking whether the task changed after Josh approved it. Null when it cannot be read,
+// which refuses the approval (approvals no longer lapse by time).
+export async function readIssueActivity(issueId, request = paperclipFetch) {
+  try {
+    const res = await request('/issues/' + encodeURIComponent(issueId) + '/activity');
+    if (!res?.ok) return null;
+    const body = res.body;
+    return Array.isArray(body) ? body : Array.isArray(body?.activity) ? body.activity : Array.isArray(body?.items) ? body.items : null;
+  } catch { return null; }
+}
+
 export async function readCloudHistory(issueId, request = paperclipFetch) {
   const path = `/issues/${encodeURIComponent(issueId)}/comments?order=desc&limit=100`;
   const history = [];
@@ -664,7 +675,7 @@ export async function relayApproval(receipt, issue, comments, env, {
   try {
     found = findCoveringApproval(comments, {
       issueId: issue.id, issueIdentifier: issue.identifier, event, used: loadUsed(ledger),
-      issue, activity: Array.isArray(issue?.activity) ? issue.activity : undefined,
+      issue, activity: await readIssueActivity(issue.id),
     });
     if (!found.ok) return found;
     if (!recordUsed(ledger, { comment_id: found.approval.commentId, pair: found.pair, run_id: runId,
@@ -855,17 +866,11 @@ export async function runHermesCloud() {
     process.stderr.write("[run-hermes-cloud] Cloud dispatch parked; reconcile the existing reservation before retrying.\n");
     process.exit(1);
   };
-  // A live sender is gone well before STALE_RESERVATION_MS. Once that age is reached, settle a reservation that has no
-  // pending Cloud run so a retry is not blocked forever, and log it. A pending run still parks: nothing is sent twice.
-  // A reviewer's or a mention's wake does not own the status, so those still only park.
+  // Failing here makes Paperclip's recovery start the task again, and every start ends the same way. Once no sender can
+  // still be alive, block the task and say why, so it stops until someone looks. The reservation stays, so nothing is
+  // sent twice. A reviewer's or a mention's wake does not own the status, so those still only park.
   const parkOccupied = async () => {
     if (!reviewWake && !isMentionWakeReason(brief.wakeReason) && journal.ageMs() >= STALE_RESERVATION_MS) {
-      const history = brief.issue?.id ? await readCloudHistory(brief.issue.id) : null;
-      if (history && !findPendingCloudDispatch(history, () => true)) {
-        try { journal.settle(); } catch { park(); }
-        process.stderr.write("[run-hermes-cloud] Settled a stale Hermes Cloud send with no pending run; retry is allowed.\n");
-        return;
-      }
       const blocked = await reportRunResult(brief.issue,
         "[hermes-cloud] Not sent again: an earlier send of this task to Hermes Cloud has no recorded result. It may have " +
         "finished, so check Hermes Cloud and this server's refused results for its answer.",

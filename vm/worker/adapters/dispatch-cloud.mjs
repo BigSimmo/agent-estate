@@ -51,14 +51,14 @@ export const SENSITIVE_PATTERNS = [
   ["pem_private_key", /-----BEGIN [A-Z ]*PRIVATE KEY-----/],
   ["wa_health_domain", /\bhealth\.wa\.gov\.au\b/i],
   // Only an identifier (UMRN followed by a number), not policy text that merely names the field.
-  ["patient_umrn", /\b(?:umrn|mrn|urn)\b(?:\s*(?:number|no\.?|id|#|:))?(?:\s+[A-Za-z]+){0,3}\s*[:=]?\s*[a-z]?\d{5,}\b/i],
+  ["patient_umrn", /\b(?:umrn|mrn|urn)(?![A-Za-z])[\s"'\u201c\u201d\u2018\u2019|,:;=#><\]})\-_\/]*(?:(?:number|no\.?|id|#)[\s"'\u201c\u201d\u2018\u2019|,:;=#><\]})\-_\/]*)?(?:[A-Za-z]+\s+){0,3}[\s"'\u201c\u201d\u2018\u2019|,:;=#><\]})\-_\/]*[a-z]?\d{5,}\b/i],
   ["patient_ihi", /\bihi\s*(?:number|id|#|:)/i],
 ];
 
 // ai-rules cloud_dispatch_labels.py DEFAULT_SPEC (13 Dec 2026): a guarded label may pass only inside an exclusion
 // rule ("never include a UMRN") whose clause carries no data. Every other mention, and every other pattern, blocks.
 export const LABEL_SPEC = {
-  patterns: { patient_umrn: String.raw`\b(?:umrn|mrn|urn)\b(?:\s*(?:number|no\.?|id|#|:))?(?:\s+[A-Za-z]+){0,3}\s*[:=]?\s*[a-z]?\d{5,}\b` },
+  patterns: { patient_umrn: String.raw`\b(?:umrn|mrn|urn)(?![A-Za-z])[\s"'\u201c\u201d\u2018\u2019|,:;=#><\]})\-_\/]*(?:(?:number|no\.?|id|#)[\s"'\u201c\u201d\u2018\u2019|,:;=#><\]})\-_\/]*)?(?:[A-Za-z]+\s+){0,3}[\s"'\u201c\u201d\u2018\u2019|,:;=#><\]})\-_\/]*[a-z]?\d{5,}\b` },
   patternFlags: "i",
   clauseBoundary: String.raw`[.;:!?\n]`,
   maxClauseChars: 240,

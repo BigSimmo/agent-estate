@@ -114,15 +114,24 @@ function changeFields(event) {
   return { changes, previous };
 }
 
-/** True when title, description or head SHA moved after the approval comment. */
+/**
+ * True when title, description or head SHA moved after the approval comment. An approval no longer lapses by time,
+ * so missing activity cannot show the task is unchanged: it counts as changed (fail closed).
+ */
 export function taskChangedSinceApproval(comment, { activity } = {}) {
-  if (!Array.isArray(activity)) return false;
+  if (!Array.isArray(activity)) return true;
   const approvedAt = Date.parse(comment?.createdAt);
   if (!Number.isFinite(approvedAt)) return true;
   for (const event of activity) {
     const at = Date.parse(event?.createdAt);
-    if (!Number.isFinite(at) || at <= approvedAt) continue;
     const { changes, previous } = changeFields(event);
+    // An undated edit to the task text cannot be placed before the approval, so it counts as a change.
+    if (!Number.isFinite(at)) {
+      if (changes.title != null || changes.description != null || changes.headSha != null ||
+          previous.title != null || previous.description != null || previous.headSha != null) return true;
+      continue;
+    }
+    if (at <= approvedAt) continue;
     if (changes.title != null || changes.description != null || changes.headSha != null ||
         previous.title != null || previous.description != null || previous.headSha != null) {
       return true;
@@ -383,7 +392,9 @@ export function verifyOwnerApprovalV2(rec, request = {}, { publicKeys, agent, no
     if (request.issue && request.approvedDigest && taskMaterialDigest(request.issue) !== request.approvedDigest) {
       throw new V2Refused("task-changed");
     }
-    if (taskChangedSinceApproval({ createdAt: rec.said_at }, { activity: request.activity })) {
+    // verified-change binds the signed step to the full issue snapshot (title, description, version), so it passes
+    // snapshotBound instead of activity.
+    if (request.snapshotBound !== true && taskChangedSinceApproval({ createdAt: rec.said_at }, { activity: request.activity })) {
       throw new V2Refused("task-changed");
     }
     const text = truthy(rec.words) ? String(rec.words) : pyDumps(rec.card ?? null);

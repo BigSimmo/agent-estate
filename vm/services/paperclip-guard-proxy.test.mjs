@@ -2937,6 +2937,8 @@ test('canonical v2 signed owner approval closes non-clinical owner tasks once ac
     status: 'todo', assigneeUserId: 'josh', projectId: 'proj-ops', labels: [], kvLabels: {},
   };
   let currentProject = { id: 'proj-ops', name: 'Agent Ops' };
+  let activityLog = [];
+  let activityStatus = 200;
   const forwardedHeaders = [];
   const upstream = createServer(async (req, res) => {
     const url = new URL(req.url, 'http://127.0.0.1');
@@ -2950,7 +2952,10 @@ test('canonical v2 signed owner approval closes non-clinical owner tasks once ac
     if (url.pathname === `/api/issues/${currentIssue.id}` || url.pathname === `/api/issues/${currentIssue.identifier}`) {
       return res.end(JSON.stringify(currentIssue));
     }
-    if (url.pathname === `/api/issues/${currentIssue.id}/activity`) return res.end(JSON.stringify([]));
+    if (url.pathname === `/api/issues/${currentIssue.id}/activity`) {
+      if (activityStatus !== 200) { res.statusCode = activityStatus; return res.end('{}'); }
+      return res.end(JSON.stringify(activityLog));
+    }
     if (url.pathname === `/api/issues/${currentIssue.id}/comments`) return res.end(JSON.stringify([]));
     if (url.pathname === `/api/issues/${currentIssue.id}/children`) return res.end(JSON.stringify([]));
     if (url.pathname === `/api/companies/${currentIssue.companyId}/issues`) return res.end(JSON.stringify([]));
@@ -3104,6 +3109,32 @@ test('canonical v2 signed owner approval closes non-clinical owner tasks once ac
     expires_at: new Date(Date.now() - 10_000).toISOString(),
     scope: { targets: ['JOSA-2135'], steps: ['done'] },
   }))).status, 200);
+
+  // A signed close approval lapses when the task title or description changed after Josh signed it.
+  const ownerIssue = (id) => ({
+    id, identifier: 'JOSA-2135', companyId: 'company',
+    status: 'in_review', assigneeUserId: 'owner', projectId: 'proj-ops', labels: [], kvLabels: {},
+  });
+  const signedApproval = (id) => makeApproval({
+    id, said_at: new Date(Date.now() - 3600_000).toISOString(), scope: { targets: ['JOSA-2135'], steps: ['done'] },
+  });
+  for (const field of ['title', 'description']) {
+    currentIssue = ownerIssue('issue-owner-changed-' + field);
+    activityLog = [{ action: 'issue.updated', createdAt: new Date(Date.now() - 60_000).toISOString(),
+      details: { _previous: { [field]: 'before the approval' } } }];
+    assert.equal((await sendClose(signedApproval('appr-changed-' + field))).status, 422, field + ' changed after approval');
+  }
+  // An edit made before the approval does not lapse it.
+  currentIssue = ownerIssue('issue-owner-edited-before');
+  activityLog = [{ action: 'issue.updated', createdAt: new Date(Date.now() - 7200_000).toISOString(),
+    details: { _previous: { description: 'older text' } } }];
+  assert.equal((await sendClose(signedApproval('appr-edited-before'))).status, 200);
+  // An activity log that cannot be read cannot show the task is unchanged: refuse.
+  currentIssue = ownerIssue('issue-owner-activity-down');
+  activityStatus = 503;
+  assert.equal((await sendClose(signedApproval('appr-activity-down'))).status, 422);
+  activityStatus = 200;
+  activityLog = [];
 });
 
 test('default allowAgentTaskOps fails closed (422 issue_lookup_failed) when closing issue or run cannot be verified', {

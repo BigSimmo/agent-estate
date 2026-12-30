@@ -1273,7 +1273,12 @@ export function createGuardProxyServer(userOptions = {}) {
     return key ? { authorization: `Bearer ${key}` } : reqHeaders;
   }
 
-  function validateSignedOwnerCloseApproval(reqHeaders, issue, closeStep, pendingApprovals) {
+  async function validateSignedOwnerCloseApproval(reqHeaders, issue, closeStep, pendingApprovals, callerHeaders) {
+    // Approvals no longer lapse by time, so the task's activity decides whether it changed after Josh signed.
+    // Only read when a signed approval header is present; unreadable activity refuses the approval.
+    const activity = reqHeaders?.['x-paperclip-owner-approval']
+      ? await readIssueActivity(issue.id, callerHeaders ?? {})
+      : undefined;
     const verdict = verifyOwnerCloseApprovalHeader({
       rawHeader: reqHeaders?.['x-paperclip-owner-approval'],
       issue,
@@ -1282,6 +1287,7 @@ export function createGuardProxyServer(userOptions = {}) {
       ledgerPath: opts.ownerApprovalLedgerPath,
       inFlight: inFlightOwnerApprovals,
       pendingApprovals,
+      activity,
     });
     if (!verdict.ok) return false;
     if (!verdict.reusedInRequest && pendingApprovals) {
@@ -1339,7 +1345,7 @@ export function createGuardProxyServer(userOptions = {}) {
       needsOwner = takenFromOwner(fullIssue, activity);
     }
     if (!needsOwner) return null;
-    if (allowSignedApproval && validateSignedOwnerCloseApproval(reqHeaders, fullIssue, closeStep, pendingApprovals)) return null;
+    if (allowSignedApproval && await validateSignedOwnerCloseApproval(reqHeaders, fullIssue, closeStep, pendingApprovals, lookupHeaders(caller, reqHeaders))) return null;
     return OWNER_CLOSES_REFUSAL;
   }
 

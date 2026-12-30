@@ -56,6 +56,19 @@ test("guard: a UMRN mention passes unless it is an identifier pattern", () => {
   assert.equal(checkSensitive("Never mail anyone@health.wa.gov.au"), "wa_health_domain");
 });
 
+test("guard: a UMRN identifier in a structured record still blocks", () => {
+  for (const record of [
+    '{"umrn": "1234567"}', '{"UMRN":"A1234567"}', "'umrn': '1234567'", 'umrn: "1234567"',
+    "| UMRN | 1234567 |", "<umrn>1234567</umrn>", "UMRN,1234567", "umrn -> 1234567",
+    '["umrn", "1234567"]', "UMRN/1234567", "umrn_1234567", "mrn=1234567", "UMRN \u201c1234567\u201d",
+  ]) {
+    assert.equal(checkSensitive(record), "patient_umrn", record);
+  }
+  // mentions with no identifier still pass, even when a number appears in a later sentence or a task id
+  assert.equal(checkSensitive("The UMRN field is required"), null);
+  assert.equal(checkSensitive("The UMRN field. Ticket 1234567 is unrelated"), null);
+});
+
 // ---- caller identity matches the PC signer byte for byte
 
 test("signing: the envelope equals the Python signer's (golden vector, non-ASCII body)", () => {

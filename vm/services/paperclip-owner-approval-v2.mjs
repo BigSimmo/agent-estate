@@ -267,6 +267,30 @@ function verifyShapeAndSig(rec, publicKeys, now) {
   return { ok: true };
 }
 
+// Mirrors taskChangedSinceApproval in pc/adapters/owner-approval.mjs. A signed approval no longer lapses by time, so it
+// lapses when the task title, description or head SHA changed after Josh signed it. Missing activity cannot show the
+// task is unchanged, so it counts as changed (fail closed).
+function changeFields(event) {
+  const details = event?.details && typeof event.details === 'object' ? event.details : {};
+  const changes = details.changes && typeof details.changes === 'object' ? details.changes : details;
+  const previous = details._previous && typeof details._previous === 'object' ? details._previous : {};
+  return { changes, previous };
+}
+export function taskChangedSinceApproval(saidAt, activity) {
+  if (!Array.isArray(activity)) return true;
+  const approvedAt = Date.parse(saidAt);
+  if (!Number.isFinite(approvedAt)) return true;
+  const moved = (f) => f.title != null || f.description != null || f.headSha != null;
+  for (const event of activity) {
+    const at = Date.parse(event?.createdAt);
+    const { changes, previous } = changeFields(event);
+    if (!Number.isFinite(at)) { if (moved(changes) || moved(previous)) return true; continue; }
+    if (at <= approvedAt) continue;
+    if (moved(changes) || moved(previous)) return true;
+  }
+  return false;
+}
+
 /**
  * Verify a canonical v2 signed owner approval header for closing a NON-CLINICAL, NON-PRIVATE
  * owner-assigned issue. Does NOT write to disk (validate-then-consume): call claimOwnerApprovalKeys
@@ -281,6 +305,7 @@ export function verifyOwnerCloseApprovalHeader({
   ledgerPath,
   inFlight,
   pendingApprovals,
+  activity,
   now = Date.now(),
 }) {
   if (!publicKeys || publicKeys.size === 0) return { ok: false, reason: 'no-keys' };
@@ -311,6 +336,7 @@ export function verifyOwnerCloseApprovalHeader({
     return { ok: false, reason: 'estop-josh-only' };
   }
   if (!typedOwnerYes(text)) return { ok: false, reason: 'words-not-affirmative' };
+  if (taskChangedSinceApproval(rec.said_at, activity)) return { ok: false, reason: 'task-changed' };
 
   const targets = rec.scope.targets.map((t) => String(t ?? '').trim());
   const matchesTarget = targets.includes(String(issue.id))

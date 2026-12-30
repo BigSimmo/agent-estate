@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import {
@@ -29,7 +30,8 @@ function comment(over = {}) {
   return { id: "c1", issueId: ISSUE, authorUserId: JOSH_USER_ID, authorAgentId: null,
     createdAt: "2026-12-13T02:41:00.000Z", body: body(), ...over };
 }
-const opts = { issueId: ISSUE, issueIdentifier: "JOSA-500", event: EVENT, now: NOW };
+const ACTIVITY_PATH = "/api/issues/" + ISSUE + "/activity";
+const opts = { issueId: ISSUE, issueIdentifier: "JOSA-500", event: EVENT, now: NOW, activity: [] };
 
 test("prompt pair is read from the Hermes MCP prompt, namespaced tool names included", () => {
   assert.equal(promptPair(EVENT), "crosswalk/post");
@@ -76,6 +78,13 @@ test("an approval stays valid after two hours and lapses only when the task chan
   assert.match(checkComment(comment(), { ...opts, activity: later }).reason, /task changed/);
   const earlier = [{ action: "issue.updated", createdAt: "2026-12-13T02:00:00.000Z", details: { changes: { description: { to: "edited" } } } }];
   assert.equal(checkComment(comment(), { ...opts, activity: earlier }).ok, true);
+  const laterTitle = [{ action: "issue.updated", createdAt: "2026-12-13T03:10:00.000Z", details: { _previous: { title: "Old title" } } }];
+  assert.match(checkComment(comment(), { ...opts, activity: laterTitle }).reason, /task changed/);
+  // Without the activity log, a change cannot be ruled out: refuse.
+  const { activity: _none, ...noActivity } = opts;
+  assert.match(checkComment(comment(), noActivity).reason, /task changed/);
+  assert.match(checkComment(comment(), { ...opts, activity: null }).reason, /task changed/);
+  assert.match(findCoveringApproval([comment()], noActivity).reason, /task changed/);
 });
 
 test("block must be well formed", () => {
@@ -196,6 +205,28 @@ test("relay binds the run, generation and prompt, claims before sending, and nev
   const notices = [];
   const options = { notify: async (_issue, found) => { notices.push(found.approval.commentId); return true; }, claim: async () => true, windows: false, ledger: path.join(dir, "used"), freeze: () => ({ frozen: false }),
     ssh: async payload => { sent.push(payload); return { rc: 0, lines: [JSON.stringify(answer)] }; } };
+  // The relay reads the task's activity log to see whether it changed after Josh approved. Serve it here.
+  let activity = [];
+  let activityStatus = 200;
+  const activityReads = [];
+  const server = createServer((req, res) => {
+    activityReads.push(req.url);
+    if (req.method === "GET" && req.url.startsWith(ACTIVITY_PATH)) {
+      res.writeHead(activityStatus, { "content-type": "application/json" });
+      res.end(JSON.stringify(activityStatus === 200 ? activity : { error: "unavailable" }));
+      return;
+    }
+    res.writeHead(404, { "content-type": "application/json" }); res.end("{}");
+  });
+  await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+  const savedEnv = { url: process.env.PAPERCLIP_API_URL, key: process.env.PAPERCLIP_API_KEY };
+  process.env.PAPERCLIP_API_URL = "http://127.0.0.1:" + server.address().port;
+  process.env.PAPERCLIP_API_KEY = "synthetic-key";
+  t.after(() => {
+    server.close();
+    if (savedEnv.url === undefined) delete process.env.PAPERCLIP_API_URL; else process.env.PAPERCLIP_API_URL = savedEnv.url;
+    if (savedEnv.key === undefined) delete process.env.PAPERCLIP_API_KEY; else process.env.PAPERCLIP_API_KEY = savedEnv.key;
+  });
   const relay = (over = {}, id = "c1") => relayApproval(receipt, issue, [{ ...c, id }], {}, { ...options, ...over });
   assert.equal((await relay({ freeze: () => ({ frozen: true }) })).ok, false);
   assert.equal((await relay()).ok, true);
@@ -230,6 +261,22 @@ test("relay binds the run, generation and prompt, claims before sending, and nev
   assert.equal(await noticeOutcome(Promise.resolve(true), 1000), true);
   assert.equal((await relay({ claim: async () => false }, "c5")).ok, false);
   assert.equal(notices.length, 3);
+  assert.ok(activityReads.some(u => u.startsWith(ACTIVITY_PATH)), "the relay reads the activity log");
+  // A task whose title or description changed after the approval is refused, and nothing is sent.
+  const before = sent.length;
+  activity = [{ action: "issue.updated", createdAt: new Date(Date.parse(createdAt) + 60_000).toISOString(),
+    details: { _previous: { description: "old text" } } }];
+  const changed = await relay({}, "c7");
+  assert.equal(changed.ok, false);
+  assert.match(changed.reason, /task changed/);
+  // An activity log that cannot be read is refused too.
+  activity = [];
+  activityStatus = 503;
+  const unreadable = await relay({}, "c8");
+  assert.equal(unreadable.ok, false);
+  assert.match(unreadable.reason, /task changed/);
+  activityStatus = 200;
+  assert.equal(sent.length, before);
 });
 
 test("the notice to Josh carries fixed fields only and falls back to the issue", async () => {
