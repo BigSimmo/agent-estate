@@ -593,3 +593,28 @@ test('Item 8: a write is refused when a fixed field holds a masked hospital numb
     }
   }
 });
+
+test('false alarm: a long task description with "Re-run" and short commit ids is not patient data', () => {
+  const desc = [
+    '1. Merge #581 (merge e6836968) and #578 (merged as a1d45197).',
+    '2. Re-run the failing tests on the VM, then re-check sign-in.',
+    '3. Head commit: c0123456. Revert to sha b7654321 if health fails.',
+    '4. From the review: keep the 20 s read timeout.',
+  ].join('\n');
+  const verdict = checkPaperclipPhi(desc);
+  assert.equal(verdict.blocked, false, verdict.reasons.join(','));
+});
+
+test('still blocks: real patient records next to the new exemptions', () => {
+  for (const record of [
+    'Patient: Jane Citizen, UMRN A1234567, admitted today.',
+    'Name: Jane Citizen\nUMRN: A1234567',
+    'Re: Jane Citizen A1234567 discharge',
+    'Re - Jane Citizen A1234567 discharge',
+    'Patient: Jane Citizen\nmerge A1234567',
+    'Patient: Jane Citizen\nUMRN a1234567',
+    'Patient: Jane Citizen\nnote a1234567',
+  ]) {
+    assert.equal(checkPaperclipPhi(record).blocked, true, record);
+  }
+});
