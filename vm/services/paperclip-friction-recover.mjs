@@ -117,27 +117,34 @@ function holdText(issue, comments) {
     ...liveComments(comments).map((c) => c.body)].filter(Boolean).join('\n');
 }
 
-/** Comments from the current retry-cap episode. Older waits stay out once a later mechanical block starts. */
+/** Comments from the current blocked episode: since the last recovery or strand start. */
 function currentEpisodeComments(issue, comments) {
-  const rows = liveComments(comments);
   const recoveredAt = lastRecoverAt(comments) ?? 0;
-  const marked = rows.filter((c) => commentMs(c) >= recoveredAt && mechanicalNotice(c));
-  if (!marked.length) return rows;
-  const since = Math.max(...marked.map(commentMs));
-  return rows.filter((c) => commentMs(c) >= since);
+  const strandAt = strandStartedAt(issue, comments) || 0;
+  const since = Math.max(recoveredAt, strandAt);
+  return liveComments(comments).filter((c) => commentMs(c) >= since);
 }
 
-function currentHoldText(issue, comments) {
-  return [issue?.unblockDescriptor?.action, issue?.title, issue?.description,
-    ...currentEpisodeComments(issue, comments).map((c) => c.body)].filter(Boolean).join('\n');
+function joshResolvedWait(comments) {
+  const rows = comments.slice().sort((a, b) => commentMs(a) - commentMs(b));
+  let lastWaitAt = 0;
+  for (const comment of rows) {
+    if (BOARD_WAIT_RE.test(comment.body)) lastWaitAt = commentMs(comment);
+  }
+  if (!lastWaitAt) return false;
+  return rows.some((comment) => commentMs(comment) > lastWaitAt && comment.authorUserId && !BOARD_WAIT_RE.test(comment.body));
 }
 
 /** Josh / board-user waits stay blocked, same as owner-closes-only. Mechanical retry-cap text is not a Josh wait. */
 export function boardUserHold(issue, comments = []) {
   if (ownerHoldReason(issue)) return 'owner_closes_only';
   if (unblockOwnerIsBoardUser(issue)) return 'owner_closes_only';
-  if (BOARD_WAIT_RE.test(currentHoldText(issue, comments))) return 'owner_closes_only';
-  return null;
+  const currentFields = [issue?.unblockDescriptor?.action, issue?.title, issue?.description].filter(Boolean).join('\n');
+  if (BOARD_WAIT_RE.test(currentFields)) return 'owner_closes_only';
+  const episode = currentEpisodeComments(issue, comments);
+  if (!episode.some((comment) => BOARD_WAIT_RE.test(comment.body))) return null;
+  if (joshResolvedWait(episode)) return null;
+  return 'owner_closes_only';
 }
 
 function mentionedOpenTaskIds(issue, comments) {

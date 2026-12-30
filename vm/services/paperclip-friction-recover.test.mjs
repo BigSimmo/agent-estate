@@ -202,6 +202,18 @@ test('retry recover: Josh waits and open-task waits stay held like owner-closes-
   assert.equal(currentWait.report.retryRecover.held[0].reason, 'owner_closes_only');
   currentWait.cleanup();
 
+  const resolvedInEpisode = blocked({ unblockDescriptor: { action: 'press Retry to let the agent continue' } });
+  const resolvedEpisodeComments = [
+    exhausted(ago(4)),
+    { id: 'w', createdAt: ago(3), body: 'Waiting for Josh to confirm the approach.' },
+    { id: 'ok', createdAt: ago(2.5), authorUserId: 'josh', body: 'Confirmed. Please continue.' },
+  ];
+  assert.equal(boardUserHold(resolvedInEpisode, resolvedEpisodeComments), null);
+  const resolvedEpisode = harness({ issue: resolvedInEpisode, comments: resolvedEpisodeComments });
+  await resolvedEpisode.recover();
+  assert.equal(resolvedEpisode.writes[0][2].status, 'todo');
+  resolvedEpisode.cleanup();
+
   const openIssue = blocked({ unblockDescriptor: { action: 'press Retry' } });
   const openWait = harness({
     issue: openIssue,

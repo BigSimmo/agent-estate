@@ -46,7 +46,7 @@ const UMRN_SEP = String.raw`[\s"'\u201c\u201d\u2018\u2019|,:;=#><\[\]{})(\-_\/]*
 const UMRN_PATTERN = String.raw`\b(?:umrn|mrn|urn)(?![A-Za-z])${UMRN_SEP}(?:(?:number|no\.?|id|#)${UMRN_SEP})?(?:[A-Za-z]+\s+){0,3}${UMRN_SEP}[a-z]?\d{5,}\b`;
 // Prose still needs a real-looking token. An explicit Authorization header is a credential even when the value is short or has no digit.
 const BEARER_TOKEN = String.raw`${BEARER}\s+(?=[A-Za-z0-9._~+/=-]*\d)[A-Za-z0-9._~+/=-]{20,}`;
-const AUTH_BEARER = String.raw`\b(?:proxy-)?authorization\s*[:=]\s*["']?${BEARER}\s+(?!\$\{?[A-Za-z_]|<)[A-Za-z0-9._~+/=-]{6,}`;
+const AUTH_BEARER = String.raw`\b(?:proxy-)?authorization\s*:\s*${BEARER}\s+[A-Za-z0-9._~+/=-]{6,}`;
 export const SENSITIVE_PATTERNS = [
   ["paperclip_token", new RegExp(PCP, "i")],
   // Same shape as pc/adapters/paperclip-run-helper.mjs for prose; explicit headers keep the older credential scan.

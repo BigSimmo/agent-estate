@@ -67,7 +67,7 @@ test("guard: a UMRN identifier in a structured record still blocks", () => {
     '{"umrn": "1234567"}', '{"UMRN":"A1234567"}', "'umrn': '1234567'", 'umrn: "1234567"',
     "| UMRN | 1234567 |", "<umrn>1234567</umrn>", "UMRN,1234567", "umrn -> 1234567",
     '["umrn", "1234567"]', "UMRN/1234567", "umrn_1234567", "mrn=1234567", "UMRN \u201c1234567\u201d",
-    '{"umrn": ["1234567"]}', '{"umrn":[1234567]}', '{"UMRN": ["A1234567"]}', "umrn: [1234567]",
+    '{"umrn": ["1234567"]}', '{"UMRN": [1234567]}', "umrn: [1234567]", '{"umrn":[1234567]}', '{"UMRN": ["A1234567"]}',
   ]) {
     assert.equal(checkSensitive(record), "patient_umrn", record);
   }
