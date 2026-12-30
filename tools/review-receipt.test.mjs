@@ -14,7 +14,8 @@ function sample(reviewer = 'dot') {
       repo, number, head, baseRef: 'main', baseSha: 'b'.repeat(40), round: 1, attempt: 1, authorId: 1, publisherId: 371360510 },
     pr: { state: 'open', draft: false, merged: false, number, head: { sha: head }, user: { id: 1 },
       base: { ref: 'main', sha: 'b'.repeat(40), repo: { full_name: repo } } },
-    issue: { id: issueId, companyId, assigneeAgentId: agentId, status: 'in_review', description },
+    issue: { id: issueId, companyId, assigneeAgentId: agentId, status: 'in_review', description,
+      assigneeUserId: null, executionBlocker: null, executionRunId: null, checkoutRunId: null, executionLockedAt: null },
     run: { id: runId, issueId, companyId, agentId, status: 'succeeded',
       contextSnapshot: { issueId, executionIdentityRunId: runId, paperclipIssue: { id: issueId, description } },
       startedAt: '2026-12-19T01:00:00Z', finishedAt: '2026-12-19T01:02:00Z' },
@@ -44,6 +45,13 @@ test('authenticated adapter envelope and explicit draft pilot', () => {
   d.pr.auto_merge = null;
   assert.equal(reviewReceipt(d).draftPilot, true);
 });
+for (const field of ['assigneeUserId', 'executionBlocker', 'executionRunId', 'checkoutRunId', 'executionLockedAt']) {
+  test('reject missing issue field ' + field, () => {
+    const d = sample();
+    delete d.issue[field];
+    assert.throws(() => reviewReceipt(d), /assignment changed/);
+  });
+}
 test('changes are never reported as approval', () => {
   const d = sample();
   d.comment.body = d.comment.body.replace('APPROVE', 'CHANGES');

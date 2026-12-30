@@ -25,8 +25,9 @@ export function reviewReceipt({ claim, issue, run, comment, pr }) {
     Number.isSafeInteger(number) && number > 0 && pr.number === number &&
     /^[a-f0-9]{40}$/.test(head) && pr.head.sha === head, 'PR changed');
   requireMatch([issue, run, comment].every(x => x.companyId === companyId) &&
-    issue.id === issueId && issue.assigneeAgentId === agentId && !issue.assigneeUserId &&
-    !issue.executionBlocker && !issue.executionRunId && !issue.checkoutRunId && !issue.executionLockedAt &&
+    issue.id === issueId && issue.assigneeAgentId === agentId && issue.assigneeUserId === null &&
+    issue.executionBlocker === null && issue.executionRunId === null &&
+    issue.checkoutRunId === null && issue.executionLockedAt === null &&
     ['in_review', 'done'].includes(issue.status),
     'assignment changed or unfinished');
   const ctx = run.contextSnapshot;
