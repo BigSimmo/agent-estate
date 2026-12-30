@@ -139,6 +139,11 @@ function umrnIdentifierNear(text, start, end) {
   const before = input.slice(Math.max(0, start - UMRN_NEAR_CHARS), start);
   const after = input.slice(end, end + UMRN_NEAR_CHARS);
   if (UMRN_UPPER_ID.test(before) || UMRN_UPPER_ID.test(after)) return true;
+  // A lowercase value before the label ("jane citizen a1234567 (umrn)") counts too, unless a git word names it a commit.
+  for (const m of before.matchAll(/(?<![A-Za-z0-9])([a-z])(\d{3}[- ]?\d{4})(?![A-Za-z0-9])/g)) {
+    const word = before.slice(0, m.index).match(/([A-Za-z]+)[\s:#=@(]*$/)?.[1] || "";
+    if (!GIT_WORD.test(word)) return true;
+  }
   const lineStart = input.lastIndexOf("\n", start - 1) + 1;
   let lineEnd = input.indexOf("\n", end);
   if (lineEnd < 0) lineEnd = input.length;

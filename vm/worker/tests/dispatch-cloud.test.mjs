@@ -249,6 +249,7 @@ test("guard: a name and UMRN in a table, CSV, label line or before the label sti
     "Patient: Jane Citizen, UMRN A123 4567",
     "Patient: Jane Citizen, UMRN a123 4567",
     "UMRN Jane Head a1234567",
+    "jane citizen a1234567 (umrn)",
   ]) {
     assert.equal(checkSensitive(record), "patient_umrn", record);
   }
@@ -257,6 +258,7 @@ test("guard: a name and UMRN in a table, CSV, label line or before the label sti
     "The UMRN field is required",
     "The UMRN field. Ticket 1234567 is unrelated",
     "Fix UMRN detection (commit e6836968) in JOSA-2284",
+    "merged e6836968 to fix the umrn check",
     "1. Fix UMRN false alarm\n2. Merge PR 598 at b3a471e\n3. Re-run 1234567 tests",
   ]) {
     assert.equal(checkSensitive(prose), null, prose);
