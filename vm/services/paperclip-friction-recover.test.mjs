@@ -214,6 +214,19 @@ test('retry recover: Josh waits and open-task waits stay held like owner-closes-
   assert.equal(resolvedEpisode.writes[0][2].status, 'todo');
   resolvedEpisode.cleanup();
 
+  const keptBlocked = blocked({ unblockDescriptor: { action: 'press Retry to let the agent continue' } });
+  const keptComments = [
+    exhausted(ago(4)),
+    { id: 'w', createdAt: ago(3), body: 'Waiting for Josh to confirm the approach.' },
+    { id: 'no', createdAt: ago(2), authorUserId: 'josh', body: 'Keep this blocked. Do not continue yet.' },
+  ];
+  assert.equal(boardUserHold(keptBlocked, keptComments), 'owner_closes_only');
+  const kept = harness({ issue: keptBlocked, comments: keptComments });
+  await kept.recover();
+  assert.deepEqual(kept.writes, []);
+  assert.equal(kept.report.retryRecover.held[0].reason, 'owner_closes_only');
+  kept.cleanup();
+
   const openIssue = blocked({ unblockDescriptor: { action: 'press Retry' } });
   const openWait = harness({
     issue: openIssue,
@@ -245,6 +258,23 @@ test('retry recover: Josh waits and open-task waits stay held like owner-closes-
   }, dryRun: false, writerKey: 'k', estopFile: join(closedWait.dir, 'estop'), nowMs: NOW, options: { retryCap: 'apply', allowAgentTaskOps: true } });
   assert.equal(closedWait.writes[0][2].status, 'todo');
   closedWait.cleanup();
+
+  const staleDepIssue = blocked({ unblockDescriptor: { action: 'press Retry to let the agent continue' } });
+  const staleDepComments = [
+    { id: 'd', createdAt: ago(8), body: 'waiting on JOSA-1167' },
+    exhausted(ago(3)),
+  ];
+  const staleDep = harness({ issue: staleDepIssue, comments: staleDepComments });
+  const staleDepIssues = [staleDepIssue, { id: 'dep', identifier: 'JOSA-1167', status: 'in_progress' }];
+  await runRetryRecoverPass({ report: staleDep.report, issues: staleDepIssues, call: async (method, route, body) => {
+    if (method !== 'GET') staleDep.writes.push([method, route, body]);
+    if (route.endsWith('/comments')) return { statusCode: 200, json: staleDepComments };
+    if (route.endsWith('/activity')) return { statusCode: 200, json: [] };
+    if (method === 'PATCH') return { statusCode: 200, json: { ...staleDepIssue, ...body } };
+    return { statusCode: 200, json: staleDepIssues.find((row) => route.includes(row.id) || route.includes(row.identifier)) || staleDepIssue };
+  }, dryRun: false, writerKey: 'k', estopFile: join(staleDep.dir, 'estop'), nowMs: NOW, options: { retryCap: 'apply', allowAgentTaskOps: true } });
+  assert.equal(staleDep.writes[0][2].status, 'todo');
+  staleDep.cleanup();
 });
 
 test('missing proof: a hermes-cloud proof-less block is asked once; a later request is not repeated', async () => {
@@ -295,4 +325,25 @@ test('missing proof: valid proof closes; unrelated blocked tasks and owner holds
   assert.equal(josh.report.missingProof.held[0].reason, 'owner_closes_only');
   assert.deepEqual(josh.writes, []);
   josh.cleanup();
+
+  const lateWaitIssue = blocked({
+    unblockDescriptor: { action: 'finished without accepted completion proof' },
+  });
+  const firstComments = [{ id: 'r', authorAgentId: 'a1', createdAt: ago(1),
+    body: '[hermes-cloud] Cloud run run_x returned a diagnostic receipt (not task completion):\nRecovered and heartbeating.' }];
+  const laterComments = [...firstComments, { id: 'w', createdAt: ago(0.1), body: 'Waiting for Josh to confirm the approach.' }];
+  let commentReads = 0;
+  const lateWait = harness({ issue: lateWaitIssue, comments: firstComments });
+  await runMissingProofPass({ report: lateWait.report, issues: [lateWaitIssue], call: async (method, route, body) => {
+    if (method !== 'GET') lateWait.writes.push([method, route, body]);
+    if (route.endsWith('/comments')) {
+      commentReads++;
+      return { statusCode: 200, json: commentReads === 1 ? firstComments : laterComments };
+    }
+    if (route.endsWith('/activity')) return { statusCode: 200, json: [] };
+    return { statusCode: 200, json: lateWaitIssue };
+  }, dryRun: false, writerKey: 'k', estopFile: join(lateWait.dir, 'estop'), nowMs: NOW, options: { proofRequest: 'on', allowAgentTaskOps: true } });
+  assert.deepEqual(lateWait.writes, []);
+  assert.equal(lateWait.report.missingProof.held[0].reason, 'owner_closes_only');
+  lateWait.cleanup();
 });

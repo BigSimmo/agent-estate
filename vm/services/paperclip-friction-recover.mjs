@@ -112,11 +112,6 @@ function unblockOwnerIsBoardUser(issue) {
   return Boolean(owner.userId) && !owner.agentId;
 }
 
-function holdText(issue, comments) {
-  return [issue?.unblockDescriptor?.action, issue?.title, issue?.description,
-    ...liveComments(comments).map((c) => c.body)].filter(Boolean).join('\n');
-}
-
 /** Comments from the current blocked episode: since the last recovery or strand start. */
 function currentEpisodeComments(issue, comments) {
   const recoveredAt = lastRecoverAt(comments) ?? 0;
@@ -125,6 +120,9 @@ function currentEpisodeComments(issue, comments) {
   return liveComments(comments).filter((c) => commentMs(c) >= since);
 }
 
+const WAIT_RESOLVED_RE = /\b(?:confirm(?:ed|s)?|approv(?:e|ed)|please continue|go ahead|unblocked|resolved)\b/i;
+const WAIT_KEPT_RE = /\b(?:keep(?:s|ing)?(?:\s+\w+){0,3}\s+blocked|stay(?:s|ing)?\s+blocked|do not (?:continue|proceed|requeue)|don't (?:continue|proceed)|not yet)\b/i;
+
 function joshResolvedWait(comments) {
   const rows = comments.slice().sort((a, b) => commentMs(a) - commentMs(b));
   let lastWaitAt = 0;
@@ -132,7 +130,8 @@ function joshResolvedWait(comments) {
     if (BOARD_WAIT_RE.test(comment.body)) lastWaitAt = commentMs(comment);
   }
   if (!lastWaitAt) return false;
-  return rows.some((comment) => commentMs(comment) > lastWaitAt && comment.authorUserId && !BOARD_WAIT_RE.test(comment.body));
+  return rows.some((comment) => commentMs(comment) > lastWaitAt && comment.authorUserId
+    && WAIT_RESOLVED_RE.test(comment.body) && !WAIT_KEPT_RE.test(comment.body) && !BOARD_WAIT_RE.test(comment.body));
 }
 
 /** Josh / board-user waits stay blocked, same as owner-closes-only. Mechanical retry-cap text is not a Josh wait. */
@@ -157,7 +156,8 @@ function mentionedOpenTaskIds(issue, comments) {
       if (id) ids.add(String(id));
     }
   }
-  const text = holdText(issue, comments);
+  const text = [issue?.unblockDescriptor?.action, issue?.title, issue?.description,
+    ...currentEpisodeComments(issue, comments).map((c) => c.body)].filter(Boolean).join('\n');
   for (const m of text.matchAll(OPEN_TASK_WAIT_RE)) ids.add(m[1].toUpperCase());
   ids.delete(String(issue?.identifier || '').toUpperCase());
   ids.delete(String(issue?.id || ''));
@@ -344,12 +344,14 @@ export async function runMissingProofPass({ report, issues, call, dryRun, writer
           revisionChanged(issue, current)) {
         hold('issue_changed'); continue;
       }
-      if (boardUserHold(current) || !missingProofBlock(current)) { hold(boardUserHold(current) || 'issue_changed'); continue; }
-      if (proved) {
-        commentCache.delete(issue.id);
-        const freshComments = commentList(await readComments(call, current, commentCache));
-        proved = Boolean(freshComments && assignmentProved(current, freshComments));
-      }
+      if (!missingProofBlock(current)) { hold('issue_changed'); continue; }
+      commentCache.delete(issue.id);
+      const freshComments = commentList(await readComments(call, current, commentCache));
+      if (!freshComments) { hold('issue_changed'); continue; }
+      if (boardUserHold(current, freshComments)) { hold('owner_closes_only'); continue; }
+      const stillWaiting = await waitingOnOpenTask(current, freshComments, issues, call);
+      if (stillWaiting) { hold(stillWaiting); continue; }
+      if (proved) proved = assignmentProved(current, freshComments);
 
       if (proved) {
         const closed = await call('PATCH', route, { status: 'done',
