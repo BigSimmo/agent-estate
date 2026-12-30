@@ -23,7 +23,7 @@ const record = { v: 1, id: "made-up-1", kind: "typed", msg_ref: "m", words: "yes
 record.sig = sign(null, canonicalV2(record), privateKey).toString("base64");
 const comments = [{ id: "c1", body: `${MARKER_V2} ${JSON.stringify(record)}` }];
 const find = (ledgerPath, target = "cloud", extra = {}) =>
-  findOwnerApprovalForRun(comments, { issue: { identifier: "JOSA-1" }, target, publicKeys: keys, now, ledgerPath, ...extra });
+  findOwnerApprovalForRun(comments, { issue: { identifier: "JOSA-1" }, activity: [], target, publicKeys: keys, now, ledgerPath, ...extra });
 
 // Paperclip's document rules: first create 201, second 409, a locked document redirects the write to another key.
 function board() {
@@ -87,7 +87,7 @@ test("a local folder that cannot be written is found before the approval is used
 });
 
 test("a yes that is not for the disk command in the task is explained in the prompt, with the line that will work", () => {
-  const out = withOwnerApprovalLine("Clear-Disk -Number 9", comments, { issue: { identifier: "JOSA-1" }, target: "cloud", publicKeys: keys, now, ledgerPath: path.join(dir(), "l") });
+  const out = withOwnerApprovalLine("Clear-Disk -Number 9", comments, { issue: { identifier: "JOSA-1" }, activity: [], target: "cloud", publicKeys: keys, now, ledgerPath: path.join(dir(), "l") });
   assert.equal(out.line, null);
   assert.ok(out.prompt.includes(NO_APPROVAL_TEXT));
   assert.match(out.prompt, /\nApproval ref: target=JOSA-1 step=openclaw-run hard=unrecoverable-delete\n/);
@@ -145,6 +145,7 @@ test("run-openclaw: one approval across computers, and across a failed recording
   const issue = { id: "i1", identifier: "JOSA-1", companyId: "co", assigneeAgentId: "me", status: "in_progress", statusVersion: 1,
     executionRunId: "run1", checkoutRunId: "run1", title: "t", description: "Tidy the made-up folder." };
   let b = board(), putsDown = false, stopOnPut = null;
+  let activity = [];
   const log = [];
   const server = createServer((req, res) => {
     let raw = ""; req.on("data", x => { raw += x; }); req.on("end", () => {
@@ -155,6 +156,7 @@ test("run-openclaw: one approval across computers, and across a failed recording
       else if (req.method !== "GET") r = { status: 200, body: { id: "x" } };
       else if (url.includes("/heartbeat-runs/")) r = { status: 200, body: { id: "run1", contextSnapshot: { issueId: "i1", wakeReason: "issue_assigned" } } };
       else if (url.includes("/comments")) r = { status: 200, body: comments };
+      else if (url.includes("/activity")) r = { status: 200, body: activity };
       else if (url.includes("/documents")) r = { status: 200, body: [] };
       else if (/\/issues\/i1$/.test(url)) r = { status: 200, body: issue };
       res.writeHead(r.status, { "content-type": "application/json" }); res.end(JSON.stringify(r.body));

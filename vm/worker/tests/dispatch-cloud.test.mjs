@@ -20,7 +20,7 @@ const ring = (dir, extra = {}) => {
 test("guard: every hard pattern blocks, by name", () => {
   const cases = {
     paperclip_token: "use pcp" + "_abcdef",
-    bearer_literal: "Authorization: Bear" + "er abcdef123456",
+    bearer_literal: "Authorization: Bear" + "er abcd1234efgh5678ijkl9012",
     notion_token: "ntn_" + "A".repeat(14),
     sk_token: "sk-ant-" + "a".repeat(24),
     github_pat: "ghp_" + "a".repeat(24),
@@ -33,15 +33,56 @@ test("guard: every hard pattern blocks, by name", () => {
   assert.equal(checkSensitive("Refactor the sidecar and run the tests."), null);
 });
 
-test("guard: a UMRN mention passes only inside an exclusion rule with no data", () => {
+test("guard: bearer_literal lets ordinary prose through and still catches a real-looking token", () => {
+  const word = "Bear" + "er";
+  assert.equal(checkSensitive(`Authorization: ${word} abcd1234efgh5678ijkl9012`), "bearer_literal");
+  for (const ok of [`the ${word} header`, `${word} $TOKEN`, `${word} \${API_TOKEN}`, `use ${word} authentication-middleware`,
+    `${word} authentication is required`, word, "Please carry the bearer of this letter to reception.",
+    `Authorization: ${word} $TOKEN`, `Authorization: ${word} \${API_TOKEN}`]) {
+    assert.equal(checkSensitive(ok), null, ok);
+  }
+  // An explicit authorization header is a credential even when the value is short or has no digit.
+  for (const header of [`Authorization: ${word} abcdef`, `Authorization: ${word} abcdefghijklmnop`,
+    `Authorization: ${word} abcdefghijklmnopqrstuvwxyz`, `Proxy-Authorization: ${word} abcdefghijklmno1`,
+    `{"Authorization":"${word} abcdef"}`, `{"headers":{"Authorization":"${word} abcdefghijklmnopqrstuvwxyz"}}`,
+    `"Authorization": "${word} abcdef"`]) {
+    assert.equal(checkSensitive(header), "bearer_literal", header);
+  }
+});
+
+test("guard: a UMRN mention passes unless it is an identifier pattern", () => {
   assert.equal(checkSensitive("No patient content, UMRN or secrets in any report."), null);
   assert.equal(checkSensitive("Never include a UMRN in the summary"), null);
-  // data in the same clause, no exclusion cue, or a name keeps it blocked
+  assert.equal(checkSensitive("Check the UMRN for this patient"), null);
+  assert.equal(checkSensitive("Do not share the UMRN of Jane Citizen"), null);
+  assert.equal(checkSensitive("Policy rule: never log a patient UMRN or Medicare number in Paperclip comments."), null);
+  // an actual identifier still blocks, including inside an exclusion clause that carries data
   assert.equal(checkSensitive("Never include a UMRN such as 1234567"), "patient_umrn");
-  assert.equal(checkSensitive("Check the UMRN for this patient"), "patient_umrn");
-  assert.equal(checkSensitive("Do not share the UMRN of Jane Citizen"), "patient_umrn");
+  assert.equal(checkSensitive("UMRN 1234567 attended today"), "patient_umrn");
+  assert.equal(checkSensitive("UMRN: A1234567"), "patient_umrn");
   // other patterns never get the exclusion allowance
   assert.equal(checkSensitive("Never mail anyone@health.wa.gov.au"), "wa_health_domain");
+});
+
+test("guard: a UMRN identifier in a structured record still blocks", () => {
+  for (const record of [
+    '{"umrn": "1234567"}', '{"UMRN":"A1234567"}', "'umrn': '1234567'", 'umrn: "1234567"',
+    "| UMRN | 1234567 |", "<umrn>1234567</umrn>", "UMRN,1234567", "umrn -> 1234567",
+    '["umrn", "1234567"]', "UMRN/1234567", "umrn_1234567", "mrn=1234567", "UMRN \u201c1234567\u201d",
+    '{"umrn": ["1234567"]}', '{"UMRN": [1234567]}', "umrn: [1234567]", '{"umrn":[1234567]}', '{"UMRN": ["A1234567"]}',
+    '{"umrn": {"value": "1234567"}}', '{"umrn":{"record":{"value":"1234567"}}}', '{"patient":{"umrn":{"number":1234567}}}',
+    `{"umrn":{"note":"${"n".repeat(120)}","value":"1234567"}}`,
+  ]) {
+    assert.equal(checkSensitive(record), "patient_umrn", record);
+  }
+  assert.equal(checkSensitive('{"umrn":{"value":"1234567"'), "patient_umrn");
+  assert.equal(checkSensitive('{"umrn": {"note": "none"] , "value": "1234567"}}'), "patient_umrn");
+  assert.equal(checkSensitive('{"umrn":\n"1234567"}'), "patient_umrn");
+  assert.equal(checkSensitive("umrn:\n1234567"), "patient_umrn");
+  assert.equal(checkSensitive('umrn:\n"1234567'), "patient_umrn");
+  // mentions with no identifier still pass, even when a number appears in a later sentence or a task id
+  assert.equal(checkSensitive("The UMRN field is required"), null);
+  assert.equal(checkSensitive("The UMRN field. Ticket 1234567 is unrelated"), null);
 });
 
 // ---- caller identity matches the PC signer byte for byte
@@ -182,6 +223,69 @@ test("flow: a reply carrying a secret marker is redacted before it is returned",
   try {
     const { result } = await dispatch({ ...base, prompt: "hello there" }, h.opts);
     assert.match(result.reply, /^\[redacted by local secret\/PHI guard \(notion_token\)\]$/);
+  } finally { h.done(); }
+});
+
+test("guard: a labelled UMRN No. identifier is not split at the label's period", () => {
+  for (const record of ["Patient: Jane Citizen, UMRN No. A1234567, DOB 01/02/1960", "UMRN No. 1234567", "UMRN no.: A1234567",
+    "MRN Nr. 7654321", "URN Num. A7654321", "UMRN Nbr. 1234567", "UMRN Nos. 1234567"]) {
+    assert.equal(checkSensitive(record), "patient_umrn", record);
+  }
+  // A real sentence boundary right after the label word still ends the clause.
+  assert.equal(checkSensitive("Never include a UMRN. 1234567 is a ticket number."), null);
+  assert.equal(checkSensitive("Do not paste the UMRN number. See ticket 1234567 later."), null);
+});
+
+test("guard: a name and UMRN in a table, CSV, label line or before the label still block", () => {
+  for (const record of [
+    "| Name | UMRN |\n|---|---|\n| Jane Citizen | A1234567 |",
+    "name,umrn,dob\nJane Citizen,A1234567,01/01/1970",
+    "name\tumrn\tdob\nJane Citizen\tA1234567\t01/01/1970",
+    "name,umrn,dob\nJane Citizen,1234567,01/01/1970",
+    "Name\nJane Citizen\nUMRN\nA1234567",
+    "Name\nJane Citizen\nUMRN:\n1234567",
+    "Jane Citizen A1234567 (UMRN)",
+    "Patient: Jane Citizen, UMRN A123-4567",
+    "Patient: Jane Citizen, UMRN A123 4567",
+    "Patient: Jane Citizen, UMRN a123 4567",
+    "UMRN Jane Head a1234567",
+    "jane citizen a1234567 (umrn)",
+  ]) {
+    assert.equal(checkSensitive(record), "patient_umrn", record);
+  }
+  // Field names and work text with no identifier still pass.
+  for (const prose of [
+    "The UMRN field is required",
+    "The UMRN field. Ticket 1234567 is unrelated",
+    "Fix UMRN detection (commit e6836968) in JOSA-2284",
+    "merged e6836968 to fix the umrn check",
+    "1. Fix UMRN false alarm\n2. Merge PR 598 at b3a471e\n3. Re-run 1234567 tests",
+  ]) {
+    assert.equal(checkSensitive(prose), null, prose);
+  }
+});
+
+test("flow: a status reply holding a CSV patient row is redacted", async () => {
+  const run_id = "run_" + "c".repeat(32);
+  const h = harness({
+    runSsh: async () => ({ lines: [JSON.stringify({ ok: true, status: "completed", run_id,
+      reply: "name,umrn,dob\nJane Citizen,A1234567,01/01/1970" })], stderr: "", accepted: null, rc: 0 }),
+  });
+  try {
+    const { result } = await dispatch({ status: run_id, json: true }, h.opts);
+    assert.match(result.reply, /^\[redacted by local secret\/PHI guard \(patient_umrn\)\]$/);
+  } finally { h.done(); }
+});
+
+test("flow: a status reply holding a labelled UMRN No. record is redacted", async () => {
+  const run_id = "run_" + "f".repeat(32);
+  const h = harness({
+    runSsh: async () => ({ lines: [JSON.stringify({ ok: true, status: "completed", run_id,
+      reply: "Patient: Jane Citizen, UMRN No. A1234567, DOB 01/02/1960" })], stderr: "", accepted: null, rc: 0 }),
+  });
+  try {
+    const { result } = await dispatch({ status: run_id, json: true }, h.opts);
+    assert.match(result.reply, /^\[redacted by local secret\/PHI guard \(patient_umrn\)\]$/);
   } finally { h.done(); }
 });
 

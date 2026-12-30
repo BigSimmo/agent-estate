@@ -17,6 +17,7 @@ import {
   ownsActiveIssue,
   isOwnReviewWake,
   reviewerPreamble,
+  completeProofList,
   paperclipFetch,
   parseWrapperArgs,
   postRunComment,
@@ -565,6 +566,15 @@ export function pendingCloudDispatchFromComments(comments, agentId = currentClou
 
 // Overlap one comment: Paperclip returns an empty page for a lost cursor.
 // Incomplete history is not permission to submit the assignment again.
+// The issue's activity log, for checking whether the task changed after Josh approved it. Null when it cannot be read,
+// which refuses the approval (approvals no longer lapse by time).
+export async function readIssueActivity(issueId, request = paperclipFetch) {
+  try {
+    const res = await request('/issues/' + encodeURIComponent(issueId) + '/activity');
+    return completeProofList({ statusCode: res?.ok ? 200 : (res?.status || 0), json: res?.body }, 'activity');
+  } catch { return null; }
+}
+
 export async function readCloudHistory(issueId, request = paperclipFetch) {
   const path = `/issues/${encodeURIComponent(issueId)}/comments?order=desc&limit=100`;
   const history = [];
@@ -664,6 +674,7 @@ export async function relayApproval(receipt, issue, comments, env, {
   try {
     found = findCoveringApproval(comments, {
       issueId: issue.id, issueIdentifier: issue.identifier, event, used: loadUsed(ledger),
+      issue, activity: await readIssueActivity(issue.id),
     });
     if (!found.ok) return found;
     if (!recordUsed(ledger, { comment_id: found.approval.commentId, pair: found.pair, run_id: runId,
@@ -1173,7 +1184,8 @@ export async function runHermesCloud() {
     const event = pendingApproval(receipt);
     if (!event || !matchesCloudDispatch(receipt, acceptedRunId, planId) || !brief.issue?.id || relayed >= MAX_RELAYED_APPROVALS) return false;
     const list = await paperclipFetch(`/issues/${encodeURIComponent(brief.issue.id)}/comments?order=desc&limit=50`);
-    const answer = await relayApproval(receipt, brief.issue, list?.body, cloudEnv);
+    const comments = completeProofList({ statusCode: list?.ok ? 200 : (list?.status || 0), json: list?.body }, 'comments');
+    const answer = await relayApproval(receipt, brief.issue, comments, cloudEnv);
     if (answer.notified) notices.push(answer.notified);
     if (!answer.ok) { relayRefusal = answer.reason; return false; }
     relayRefusal = "";
