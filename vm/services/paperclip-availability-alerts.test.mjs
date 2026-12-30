@@ -57,32 +57,46 @@ test('outage and recovery survive a failed send and restart independent of the g
   let saved;
   await deliverAllowanceNotices(state, async value => {
     sends.push(value); return {sent:value==='out'};
-  }, a=>a[0], ()=>{saved=structuredClone(state)});
+  }, a=>a[0], ()=>{saved=structuredClone(state)},()=>true);
   assert.deepEqual(sends,['out','back']);
   assert.deepEqual(saved.pendingAllowanceNotices,['back']);
   assert.equal(saved.pendingNotify.length,20);
-  await deliverAllowanceNotices(saved,async ()=>({sent:true}),a=>a[0],()=>{});
+  await deliverAllowanceNotices(saved,async ()=>({sent:true}),a=>a[0],()=>{},()=>true);
   assert.deepEqual(saved.pendingAllowanceNotices,[]);
 });
 
-test('only the designated backlog card is updated and the saved status must match', async () => {
+test('stop at quiet hours even during a backlog of notices', async () => {
+  const state={pendingAllowanceNotices:['out','back']};
+  let quiet=false;
+  await deliverAllowanceNotices(state, async () => {quiet=true;return {sent:true}},a=>a[0],()=>{},()=>!quiet);
+  assert.deepEqual(state.pendingAllowanceNotices,['back']);
+});
+
+test('publish only a changed status comment without overwriting concurrent human edits', async () => {
   const id='12345678-1234-1234-1234-123456789abc';
   const card={id,title:cardTitle,status:'backlog',description:cardHeader};
-  let writes=0;
-  const call=async (method,path,body)=>{
-    assert.equal(path,'/api/issues/'+id);
-    if(method==='PATCH'){ writes++; assert.deepEqual(Object.keys(body),['description']); Object.assign(card,body); }
-    return {statusCode:200,json:{...card}};
+  const comments=[];
+  const call=async (method,path,data)=>{
+    if(method==='GET')return {statusCode:200,json:{...card}};
+    assert.equal(method,'POST');
+    assert.equal(path,'/api/issues/'+id+'/comments');
+    assert.deepEqual(Object.keys(data),['body']);
+    card.description+=' concurrent note';
+    comments.push({...data,id:String(comments.length),createdAt:new Date(nowMs+comments.length).toISOString()});
+    return {statusCode:201,json:comments.at(-1)};
   };
-  const publish=()=>publishAllowanceStatus(call,id,[{name:'test',blocked:true,reason:'no_credit',until}]);
+  const publish=(blocked=true,stop=false)=>publishAllowanceStatus(call,id,
+    [{name:'test',blocked,reason:blocked?'no_credit':'available',until}],async ()=>comments,()=>stop);
+  assert.equal(await publish(true,true),'held');
   assert.equal(await publish(),'updated');
-  assert.match(card.description,/Out of credits/);
+  assert.match(comments[0].body,/Out of credits/);
+  assert.equal(card.description,cardHeader+' concurrent note');
+  assert.equal(await publish(),'held');
+  card.description=cardHeader;
   assert.equal(await publish(),'current');
-  assert.equal(await publishAllowanceStatus(call,id,[{name:'test',reason:'available'}]),'updated');
+  assert.equal(await publish(false),'updated');
+  assert.match(comments[1].body,/Available/);
   card.assigneeAgentId='person';
   assert.equal(await publish(),'held');
-  delete card.assigneeAgentId;
-  card.description+='\nMy notes';
-  assert.equal(await publish(),'held');
-  assert.equal(writes,2);
+  assert.equal(comments.length,2);
 });

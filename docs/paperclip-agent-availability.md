@@ -19,6 +19,6 @@ The sweeper publishes a per-agent allowance snapshot. Both PC and cloud workers 
 
 ## Operator status
 
-Set PAPERCLIP_AVAILABILITY_ISSUE to the UUID of the dedicated unassigned backlog issue named Paperclip agent allowance status. Start its description with exactly the single sentence pair in cardHeader. The sweeper checks the card before writing and verifies each update by reading it back. Assigning, archiving, renaming or adding notes to the card stops managed updates. The card reports allowance evidence only. Existing manual pauses and other reasons an agent cannot run still apply. No verified reading means the provider has supplied no usable signal.
+Set PAPERCLIP_AVAILABILITY_ISSUE to the UUID of the dedicated unassigned backlog issue named Paperclip agent allowance status. Start its description with exactly the single sentence pair in cardHeader. The sweeper posts changes as comments and verifies each update by reading it back. Assigning, archiving, renaming or editing the description stops managed updates. The card reports allowance evidence only. Existing manual pauses and other reasons an agent cannot run still apply. No verified reading means the provider has supplied no usable signal.
 
 During Perth quiet hours the sweeper saves each outage and recovery in order. At the next eligible sweep each gets its own Telegram message, independently of the stale task digest. A failed delivery remains queued. Check allowanceCard and the sweeper's pendingAllowanceNotices count if delivery looks delayed.
