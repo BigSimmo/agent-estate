@@ -136,8 +136,9 @@ export function validateOptions(opts) {
   if (!["http:", "https:"].includes(healthUrlObj.protocol)) {
     throw new Error(`Unsupported --health-url protocol: ${healthUrlObj.protocol}`);
   }
-  const absRuntime = path.resolve(opts.runtimeDir);
-  const absBackup = path.resolve(opts.backupDir);
+  const invocationCwd = path.resolve(opts.cwd ?? process.cwd());
+  const absRuntime = path.resolve(invocationCwd, opts.runtimeDir);
+  const absBackup = path.resolve(invocationCwd, opts.backupDir);
   if (absBackup === absRuntime || absBackup.startsWith(absRuntime + path.sep)) {
     throw new Error(`--backup-dir must be outside --runtime-dir (${absBackup} vs ${absRuntime})`);
   }
@@ -184,9 +185,10 @@ function defaultReadJson(filePath) {
   return JSON.parse(fs.readFileSync(filePath, "utf8"));
 }
 
-function buildPatchCommand(patchPath, runtimeDir, backupDir, allowUnverifiedSha = false) {
-  const args = [patchPath];
-  const base = path.basename(patchPath);
+function buildPatchCommand(patchPath, runtimeDir, backupDir, allowUnverifiedSha = false, invocationCwd = process.cwd()) {
+  const resolvedPatchPath = path.resolve(invocationCwd, patchPath);
+  const args = [resolvedPatchPath];
+  const base = path.basename(resolvedPatchPath);
   if (base === "ensure-mcp-task-ops-patch.mjs") {
     args.push("--runtime-dir", runtimeDir, "--backup-dir", path.join(backupDir, "mcp-task-ops"), "--apply");
     if (allowUnverifiedSha) args.push("--allow-unverified-sha");
@@ -211,8 +213,9 @@ function formatStepCommand(step) {
 }
 
 export function buildPlan(opts, currentVersion) {
-  const runtimeDir = path.resolve(opts.runtimeDir);
-  const backupDir = path.resolve(opts.backupDir);
+  const invocationCwd = path.resolve(opts.cwd ?? process.cwd());
+  const runtimeDir = path.resolve(invocationCwd, opts.runtimeDir);
+  const backupDir = path.resolve(invocationCwd, opts.backupDir);
   const stamp = opts.backupStamp ?? "upgrade-backup";
   const snapshotFile = path.join(backupDir, `runtime-manifest-${stamp}.json`);
   const backupArchive = path.join(backupDir, `paperclip-runtime-${currentVersion ?? "unknown"}-${stamp}.tgz`);
@@ -261,7 +264,7 @@ export function buildPlan(opts, currentVersion) {
   });
 
   for (const patchPath of opts.patches) {
-    const spec = buildPatchCommand(patchPath, runtimeDir, patchEnvBackupDir, Boolean(opts.allowUnverifiedSha));
+    const spec = buildPatchCommand(patchPath, runtimeDir, patchEnvBackupDir, Boolean(opts.allowUnverifiedSha), invocationCwd);
     steps.push({
       name: `patch:${patchPath}`,
       phase: "patch",
@@ -307,7 +310,7 @@ export function buildPlan(opts, currentVersion) {
       description: `Reinstall previous pinned @paperclipai/server@${currentVersion}`,
     });
     for (const patchPath of rollbackPatchList) {
-      const spec = buildPatchCommand(patchPath, runtimeDir, path.join(backupDir, "rollback-patches"), Boolean(opts.allowUnverifiedSha));
+      const spec = buildPatchCommand(patchPath, runtimeDir, path.join(backupDir, "rollback-patches"), Boolean(opts.allowUnverifiedSha), invocationCwd);
       rollbackSteps.push({
         name: `rollback:patch:${patchPath}`,
         mutating: true,
@@ -347,7 +350,8 @@ export async function runStagedUpgrade(opts, deps = {}) {
   const readJson = deps.readJson ?? defaultReadJson;
   const runCommand = deps.runCommand ?? defaultRunCommand;
   const checkHealth = deps.checkHealth ?? defaultCheckHealth;
-  const runtimeDir = path.resolve(opts.runtimeDir);
+  const invocationCwd = path.resolve(opts.cwd ?? process.cwd());
+  const runtimeDir = path.resolve(invocationCwd, opts.runtimeDir);
 
   let currentVersion = opts.currentVersion;
   if (!currentVersion) {
@@ -362,10 +366,11 @@ export async function runStagedUpgrade(opts, deps = {}) {
 
   let compatCheck = null;
   if (opts.compatReport) {
-    if (!existsSync(opts.compatReport)) {
+    const compatReportPath = path.resolve(invocationCwd, opts.compatReport);
+    if (!existsSync(compatReportPath)) {
       throw new Error(`Compat report not found: ${opts.compatReport}`);
     }
-    const report = readJson(opts.compatReport);
+    const report = readJson(compatReportPath);
     const brokenServer = (report.patches ?? []).filter((p) => p.classification === "server" && p.status === "broken");
     compatCheck = {
       version: report.version ?? null,
@@ -374,7 +379,7 @@ export async function runStagedUpgrade(opts, deps = {}) {
     };
   }
 
-  const { steps, rollbackSteps } = buildPlan(opts, currentVersion);
+  const { steps, rollbackSteps } = buildPlan({ ...opts, cwd: invocationCwd }, currentVersion);
   const formattedPlan = steps.map((s) => ({ name: s.name, mutating: s.mutating, command: formatStepCommand(s), description: s.description }));
   const formattedRollback = rollbackSteps.map((s) => ({ name: s.name, mutating: s.mutating, command: formatStepCommand(s), description: s.description }));
 

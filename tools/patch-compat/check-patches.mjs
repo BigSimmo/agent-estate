@@ -279,14 +279,138 @@ function tryParseLastJson(text) {
   return null;
 }
 
-function hasInstalledDependencies(packageDir) {
-  const siblingNodeModules = path.resolve(packageDir, "..", "..");
-  if (path.basename(siblingNodeModules) !== "node_modules") return false;
-  return fs.existsSync(path.join(siblingNodeModules, "express")) ||
-    fs.existsSync(path.join(siblingNodeModules, "zod"));
+function lstatSafe(filePath) {
+  try {
+    return fs.lstatSync(filePath);
+  } catch {
+    return null;
+  }
 }
 
-function stageScratchPackage(sourcePkgDir, scratchRoot, targetRelFiles, fullCopy) {
+function findDependencyNodeModules(packageDir) {
+  const resolved = path.resolve(packageDir);
+  let declaredDeps = [];
+  try {
+    const pkg = JSON.parse(fs.readFileSync(path.join(resolved, "package.json"), "utf8"));
+    if (pkg && typeof pkg.dependencies === "object" && pkg.dependencies) {
+      declaredDeps = Object.keys(pkg.dependencies);
+    }
+  } catch {
+    // ignore missing or invalid package.json
+  }
+
+  const isDir = (dir) => {
+    try {
+      return fs.statSync(dir).isDirectory();
+    } catch {
+      return false;
+    }
+  };
+  const hasKnownDep = (dir) => {
+    if (!isDir(dir)) return false;
+    if (fs.existsSync(path.join(dir, "express")) || fs.existsSync(path.join(dir, "zod"))) {
+      return true;
+    }
+    return declaredDeps.some((dep) => fs.existsSync(path.join(dir, ...dep.split("/"))));
+  };
+
+  let localNodeModules = null;
+  const directLocal = path.join(resolved, "node_modules");
+  if (isDir(directLocal)) {
+    try {
+      if (fs.readdirSync(directLocal).length > 0) localNodeModules = directLocal;
+    } catch {
+      // ignore unreadable local node_modules
+    }
+  }
+
+  let parentNodeModules = null;
+  const oneUp = path.resolve(resolved, "..");
+  const twoUp = path.resolve(resolved, "..", "..");
+  const directCandidates = [];
+  // Scoped package install: <runtime>/node_modules/@paperclipai/server
+  if (path.basename(twoUp) === "node_modules") directCandidates.push(twoUp);
+  // Unscoped package install: <runtime>/node_modules/server
+  if (path.basename(oneUp) === "node_modules") directCandidates.push(oneUp);
+  // Sibling node_modules next to package dir: <dir>/pkg + <dir>/node_modules
+  directCandidates.push(path.join(oneUp, "node_modules"));
+
+  for (const candidate of directCandidates) {
+    if (candidate === directLocal) continue;
+    if (hasKnownDep(candidate)) {
+      parentNodeModules = candidate;
+      break;
+    }
+  }
+  if (!parentNodeModules) {
+    let dir = path.dirname(oneUp);
+    while (true) {
+      const candidate = path.join(dir, "node_modules");
+      if (candidate !== directLocal && hasKnownDep(candidate)) {
+        parentNodeModules = candidate;
+        break;
+      }
+      const parent = path.dirname(dir);
+      if (parent === dir) break;
+      dir = parent;
+    }
+  }
+
+  return { localNodeModules, parentNodeModules };
+}
+
+function hasInstalledDependencies(packageDir) {
+  const { localNodeModules, parentNodeModules } = findDependencyNodeModules(packageDir);
+  return Boolean(localNodeModules || parentNodeModules);
+}
+
+function isUnresolvedDependencyError(output) {
+  const text = String(output ?? "");
+  if (!/ERR_MODULE_NOT_FOUND|MODULE_NOT_FOUND/.test(text)) return false;
+  return /Cannot find package\s+['"][^'"]+['"]/.test(text) ||
+    /Cannot find module\s+['"](?![./]|file:)[^'"]+['"]/.test(text) ||
+    /Cannot find module\s+['"][^'"]*\/node_modules\/(?!@paperclipai\/server\/)[^'"]+['"]/.test(text);
+}
+
+function extractModuleErrorLine(output) {
+  const lines = String(output ?? "").split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+  return lines.find((l) => /ERR_MODULE_NOT_FOUND|MODULE_NOT_FOUND|Cannot find (?:package|module)/.test(l)) ||
+    "unresolved dependency (ERR_MODULE_NOT_FOUND)";
+}
+
+function looksLikeTruncatedPackageResolve(output) {
+  const text = String(output ?? "");
+  return /at packageResolve\s+\(node:internal\/modules\/esm\/resolve:/.test(text) ||
+    /at Object\.getPackageJSONURL\s+\(node:internal\/modules\/package_json_reader:/.test(text);
+}
+
+function detectUnresolvedScratchDependency(output, runtimeDir) {
+  if (isUnresolvedDependencyError(output)) {
+    return trimEvidence(extractModuleErrorLine(output), 240);
+  }
+  if (!looksLikeTruncatedPackageResolve(output)) return null;
+  // ensure-mcp-*-patch.mjs truncates child stderr to the last 800 bytes, which can drop the
+  // ERR_MODULE_NOT_FOUND header. Re-probe unpatched dist/app.js to get the full error.
+  const distDir = path.join(runtimeDir, "node_modules", "@paperclipai", "server", "dist");
+  const appPath = path.join(distDir, "app.js");
+  if (!fs.existsSync(appPath)) return null;
+  const probe = runSubprocess(
+    ["--input-type=module", "-e", `await import(${JSON.stringify(pathToFileURL(appPath).href)}); process.exit(0);`],
+    { cwd: distDir, env: { PATH: process.env.PATH, HOME: os.tmpdir() } },
+  );
+  if (probe.status === 0) return null;
+  const probeErr = probe.stderr || probe.stdout;
+  if (!isUnresolvedDependencyError(probeErr)) return null;
+  return trimEvidence(extractModuleErrorLine(probeErr), 240);
+}
+
+function linkNodeModulesReadOnly(targetDir, linkPath, createdSymlinks) {
+  if (lstatSafe(linkPath)) return;
+  fs.symlinkSync(targetDir, linkPath, "dir");
+  createdSymlinks?.push(linkPath);
+}
+
+function stageScratchPackage(sourcePkgDir, scratchRoot, targetRelFiles, fullCopy, { linkDeps = true, createdSymlinks = null } = {}) {
   const runtimeDir = path.join(scratchRoot, "runtime");
   const serverDir = path.join(runtimeDir, "node_modules", "@paperclipai", "server");
   const distDir = path.join(serverDir, "dist");
@@ -294,6 +418,16 @@ function stageScratchPackage(sourcePkgDir, scratchRoot, targetRelFiles, fullCopy
   fs.mkdirSync(distDir, { recursive: true });
   fs.mkdirSync(backupDir, { recursive: true });
   fs.copyFileSync(path.join(sourcePkgDir, "package.json"), path.join(serverDir, "package.json"));
+
+  if (linkDeps) {
+    const { localNodeModules, parentNodeModules } = findDependencyNodeModules(sourcePkgDir);
+    if (parentNodeModules) {
+      linkNodeModulesReadOnly(parentNodeModules, path.join(scratchRoot, "node_modules"), createdSymlinks);
+    }
+    if (localNodeModules) {
+      linkNodeModulesReadOnly(localNodeModules, path.join(serverDir, "node_modules"), createdSymlinks);
+    }
+  }
 
   const sourceDist = path.join(sourcePkgDir, "dist");
   if (fullCopy) {
@@ -326,7 +460,7 @@ function extractConstString(source, name) {
  */
 function checkDotAcceptWindow(absPath, source, sourcePkgDir, scratchRoot, fullCopy) {
   const targetRel = "modules/external-agents/dot.js";
-  const { runtimeDir, distDir } = stageScratchPackage(sourcePkgDir, scratchRoot, [targetRel], fullCopy);
+  const { runtimeDir, distDir } = stageScratchPackage(sourcePkgDir, scratchRoot, [targetRel], fullCopy, { linkDeps: false });
   const env = { ...process.env, PAPERCLIP_RUNTIME_DIR: runtimeDir };
   const targetFile = path.join(distDir, targetRel);
   if (!fs.existsSync(targetFile)) {
@@ -416,27 +550,52 @@ function checkDotAcceptWindow(absPath, source, sourcePkgDir, scratchRoot, fullCo
  * Checks ensure-mcp-operator-patch.mjs. Uses real subprocess when runtime node_modules
  * are installed; falls back to exact anchor + companion copy + node --check on unpacked tarballs.
  */
-function checkMcpOperator(absPath, source, sourcePkgDir, scratchRoot, fullCopy) {
+function checkMcpOperator(absPath, source, sourcePkgDir, scratchRoot, fullCopy, createdSymlinks = null) {
   const targets = ["services/public-mcp/capabilities.js", "routes/public-mcp.js"];
   const addedRel = "services/public-mcp/operator-capabilities.js";
   const allTargets = [...targets, addedRel];
   const canLoad = hasInstalledDependencies(sourcePkgDir);
+  let fallbackReason = null;
 
   if (canLoad) {
-    const { runtimeDir, backupDir } = stageScratchPackage(sourcePkgDir, scratchRoot, targets, true);
+    const { runtimeDir, backupDir } = stageScratchPackage(
+      sourcePkgDir,
+      path.join(scratchRoot, "subprocess"),
+      targets,
+      true,
+      { linkDeps: true, createdSymlinks },
+    );
     const env = { ...process.env, PAPERCLIP_RUNTIME_DIR: runtimeDir, PAPERCLIP_PATCH_BACKUP_DIR: backupDir };
     const checkRes = runSubprocess([absPath, "--check"], { env });
     if (checkRes.status === 0) {
       return { status: "already-applied", mode: "subprocess", targets: allTargets, reason: "Patch active and server loads", evidence: { stdout: trimEvidence(checkRes.stdout) } };
     }
-    const applyRes = runSubprocess([absPath], { env });
-    if (applyRes.status === 0) {
-      return { status: "applies", mode: "subprocess", targets: allTargets, reason: "Applied cleanly and server loaded", evidence: { stdout: trimEvidence(applyRes.stdout) } };
+    const checkErr = checkRes.stderr || checkRes.stdout;
+    const checkUnresolved = detectUnresolvedScratchDependency(checkErr, runtimeDir);
+    if (checkUnresolved) {
+      fallbackReason = checkUnresolved;
+    } else {
+      const applyRes = runSubprocess([absPath], { env });
+      if (applyRes.status === 0) {
+        return { status: "applies", mode: "subprocess", targets: allTargets, reason: "Applied cleanly and server loaded", evidence: { stdout: trimEvidence(applyRes.stdout) } };
+      }
+      const applyErr = applyRes.stderr || applyRes.stdout;
+      const applyUnresolved = detectUnresolvedScratchDependency(applyErr, runtimeDir);
+      if (applyUnresolved) {
+        fallbackReason = applyUnresolved;
+      } else {
+        return { status: "broken", mode: "subprocess", targets: allTargets, reason: trimEvidence(applyErr) || "Apply failed", evidence: { exitCode: applyRes.status } };
+      }
     }
-    return { status: "broken", mode: "subprocess", targets: allTargets, reason: trimEvidence(applyRes.stderr || applyRes.stdout) || "Apply failed", evidence: { exitCode: applyRes.status } };
   }
 
-  const { distDir } = stageScratchPackage(sourcePkgDir, scratchRoot, targets, fullCopy);
+  const loadCheck = fallbackReason ? "skipped-unresolved-deps" : "skipped-no-node-modules";
+  const loadEvidence = fallbackReason ? { loadCheck, loadError: fallbackReason } : { loadCheck };
+  const skipNote = fallbackReason
+    ? `runtime app.js import load skipped: unresolved dependency in scratch (${fallbackReason})`
+    : "runtime app.js import load skipped: unpacked tarball lacks node_modules";
+  const fallbackRoot = fallbackReason ? path.join(scratchRoot, "anchor-fallback") : scratchRoot;
+  const { distDir } = stageScratchPackage(sourcePkgDir, fallbackRoot, targets, fullCopy, { linkDeps: false });
   const marker = extractConstString(source, "MARKER");
   const companionSrc = path.join(path.dirname(absPath), "operator-capabilities.js");
   if (!marker || !fs.existsSync(companionSrc)) {
@@ -481,7 +640,15 @@ function checkMcpOperator(absPath, source, sourcePkgDir, scratchRoot, fullCopy) 
     return pairs.every(([, next]) => txt.includes(next));
   }) && fs.existsSync(path.join(distDir, addedRel)) && fs.readFileSync(path.join(distDir, addedRel), "utf8") === companionText;
   if (already) {
-    return { status: "already-applied", mode: "anchor-and-syntax", targets: allTargets, reason: "All edits and operator-capabilities.js already present", evidence: { loadCheck: "skipped-no-node-modules" } };
+    return {
+      status: "already-applied",
+      mode: "anchor-and-syntax",
+      targets: allTargets,
+      reason: fallbackReason
+        ? `All edits and operator-capabilities.js already present (${skipNote})`
+        : "All edits and operator-capabilities.js already present",
+      evidence: loadEvidence,
+    };
   }
 
   const anchorFailures = [];
@@ -508,7 +675,7 @@ function checkMcpOperator(absPath, source, sourcePkgDir, scratchRoot, fullCopy) 
       mode: "anchor-and-syntax",
       targets: allTargets,
       reason: `Anchor mismatch in ${anchorFailures.map((f) => `${f.file} (count=${f.count})`).join(", ")}`,
-      evidence: { anchorFailures, loadCheck: "skipped-no-node-modules" },
+      evidence: { anchorFailures, ...loadEvidence },
     };
   }
   const companionDst = path.join(distDir, addedRel);
@@ -523,8 +690,8 @@ function checkMcpOperator(absPath, source, sourcePkgDir, scratchRoot, fullCopy) 
     status: "applies",
     mode: "anchor-and-syntax",
     targets: allTargets,
-    reason: "All 5 anchors matched once and output passed node --check (runtime app.js import load skipped: unpacked tarball lacks node_modules)",
-    evidence: { anchorCount: 5, syntaxOk: true, loadCheck: "skipped-no-node-modules" },
+    reason: `All 5 anchors matched once and output passed node --check (${skipNote})`,
+    evidence: { anchorCount: 5, syntaxOk: true, ...loadEvidence },
   };
 }
 
@@ -532,7 +699,7 @@ function checkMcpOperator(absPath, source, sourcePkgDir, scratchRoot, fullCopy) 
  * Checks ensure-mcp-owner-change-patch.mjs. Uses real subprocess when node_modules are
  * installed; falls back to exact anchor + companion copy + node --check on unpacked tarballs.
  */
-function checkMcpOwnerChange(absPath, source, sourcePkgDir, scratchRoot, fullCopy) {
+function checkMcpOwnerChange(absPath, source, sourcePkgDir, scratchRoot, fullCopy, createdSymlinks = null) {
   const targets = ["services/public-mcp/capabilities.js", "routes/public-mcp.js"];
   const added = [
     "services/public-mcp/owner-change-capabilities.js",
@@ -541,22 +708,47 @@ function checkMcpOwnerChange(absPath, source, sourcePkgDir, scratchRoot, fullCop
   ];
   const allTargets = [...targets, ...added];
   const canLoad = hasInstalledDependencies(sourcePkgDir);
+  let fallbackReason = null;
 
   if (canLoad) {
-    const { runtimeDir, backupDir } = stageScratchPackage(sourcePkgDir, scratchRoot, targets, true);
+    const { runtimeDir, backupDir } = stageScratchPackage(
+      sourcePkgDir,
+      path.join(scratchRoot, "subprocess"),
+      targets,
+      true,
+      { linkDeps: true, createdSymlinks },
+    );
     const env = { ...process.env, PAPERCLIP_RUNTIME_DIR: runtimeDir, PAPERCLIP_PATCH_BACKUP_DIR: backupDir };
     const checkRes = runSubprocess([absPath, "--check"], { env });
     if (checkRes.status === 0) {
       return { status: "already-applied", mode: "subprocess", targets: allTargets, reason: "Patch active and server loads", evidence: { stdout: trimEvidence(checkRes.stdout) } };
     }
-    const applyRes = runSubprocess([absPath], { env });
-    if (applyRes.status === 0) {
-      return { status: "applies", mode: "subprocess", targets: allTargets, reason: "Applied cleanly and server loaded", evidence: { stdout: trimEvidence(applyRes.stdout) } };
+    const checkErr = checkRes.stderr || checkRes.stdout;
+    const checkUnresolved = detectUnresolvedScratchDependency(checkErr, runtimeDir);
+    if (checkUnresolved) {
+      fallbackReason = checkUnresolved;
+    } else {
+      const applyRes = runSubprocess([absPath], { env });
+      if (applyRes.status === 0) {
+        return { status: "applies", mode: "subprocess", targets: allTargets, reason: "Applied cleanly and server loaded", evidence: { stdout: trimEvidence(applyRes.stdout) } };
+      }
+      const applyErr = applyRes.stderr || applyRes.stdout;
+      const applyUnresolved = detectUnresolvedScratchDependency(applyErr, runtimeDir);
+      if (applyUnresolved) {
+        fallbackReason = applyUnresolved;
+      } else {
+        return { status: "broken", mode: "subprocess", targets: allTargets, reason: trimEvidence(applyErr) || "Apply failed", evidence: { exitCode: applyRes.status } };
+      }
     }
-    return { status: "broken", mode: "subprocess", targets: allTargets, reason: trimEvidence(applyRes.stderr || applyRes.stdout) || "Apply failed", evidence: { exitCode: applyRes.status } };
   }
 
-  const { distDir } = stageScratchPackage(sourcePkgDir, scratchRoot, targets, fullCopy);
+  const loadCheck = fallbackReason ? "skipped-unresolved-deps" : "skipped-no-node-modules";
+  const loadEvidence = fallbackReason ? { loadCheck, loadError: fallbackReason } : { loadCheck };
+  const skipNote = fallbackReason
+    ? `runtime app.js import load skipped: unresolved dependency in scratch (${fallbackReason})`
+    : "runtime app.js import load skipped: unpacked tarball lacks node_modules";
+  const fallbackRoot = fallbackReason ? path.join(scratchRoot, "anchor-fallback") : scratchRoot;
+  const { distDir } = stageScratchPackage(sourcePkgDir, fallbackRoot, targets, fullCopy, { linkDeps: false });
   const marker = extractConstString(source, "MARKER");
   const tool = extractConstString(source, "TOOL");
   const here = path.dirname(absPath);
@@ -597,7 +789,15 @@ function checkMcpOwnerChange(absPath, source, sourcePkgDir, scratchRoot, fullCop
     routes.includes(`name !== "${tool}"`) &&
     routes.includes(`c.name === "${tool}"`);
   if (already) {
-    return { status: "already-applied", mode: "anchor-and-syntax", targets: allTargets, reason: "Patch markers already present", evidence: { loadCheck: "skipped-no-node-modules" } };
+    return {
+      status: "already-applied",
+      mode: "anchor-and-syntax",
+      targets: allTargets,
+      reason: fallbackReason
+        ? `Patch markers already present (${skipNote})`
+        : "Patch markers already present",
+      evidence: loadEvidence,
+    };
   }
 
   const anchorFailures = [];
@@ -628,7 +828,7 @@ function checkMcpOwnerChange(absPath, source, sourcePkgDir, scratchRoot, fullCop
       mode: "anchor-and-syntax",
       targets: allTargets,
       reason: `Anchor mismatch in ${anchorFailures.map((f) => f.file).join(", ")}: ${anchorFailures.map((f) => f.anchor).join("; ")}`,
-      evidence: { anchorFailures, loadCheck: "skipped-no-node-modules" },
+      evidence: { anchorFailures, ...loadEvidence },
     };
   }
 
@@ -660,8 +860,8 @@ function checkMcpOwnerChange(absPath, source, sourcePkgDir, scratchRoot, fullCop
     status: "applies",
     mode: "anchor-and-syntax",
     targets: allTargets,
-    reason: "All anchors matched and output passed node --check (runtime app.js import load skipped: unpacked tarball lacks node_modules)",
-    evidence: { syntaxOk: true, loadCheck: "skipped-no-node-modules" },
+    reason: `All anchors matched and output passed node --check (${skipNote})`,
+    evidence: { syntaxOk: true, ...loadEvidence },
   };
 }
 
@@ -674,7 +874,7 @@ async function checkDotOfferExpiry(absPath, sourcePkgDir, scratchRoot) {
   const mod = await import(pathToFileURL(absPath).href);
   const serviceFiles = Object.keys(mod.replacements ?? {});
   const targets = serviceFiles.map((f) => `services/${f}`);
-  const { serverDir, distDir } = stageScratchPackage(sourcePkgDir, scratchRoot, targets, false);
+  const { serverDir, distDir } = stageScratchPackage(sourcePkgDir, scratchRoot, targets, false, { linkDeps: false });
   const stagingDir = path.join(scratchRoot, "staging-dot-offer-expiry");
 
   const res = runSubprocess([absPath, serverDir, stagingDir]);
@@ -754,7 +954,7 @@ async function checkDotOfferExpiry(absPath, sourcePkgDir, scratchRoot) {
 function checkSingleFileCli(absPath, source, sourcePkgDir, scratchRoot, fullCopy) {
   const usageMatch = source.match(/<server\/dist\/([^>\s]+)>/);
   const targetRel = usageMatch ? usageMatch[1] : "adapters/process/execute.js";
-  const { distDir } = stageScratchPackage(sourcePkgDir, scratchRoot, [targetRel], fullCopy);
+  const { distDir } = stageScratchPackage(sourcePkgDir, scratchRoot, [targetRel], fullCopy, { linkDeps: false });
   const targetFile = path.join(distDir, targetRel);
   if (!fs.existsSync(targetFile)) {
     return {
@@ -820,10 +1020,10 @@ function detectRuntimeTargets(source) {
  * Checks standard --runtime-dir / PAPERCLIP_RUNTIME_DIR overlays (including
  * vm/mcp-task-ops/ensure-mcp-task-ops-patch.mjs and synthetic test overlays).
  */
-function checkStandardRuntimeOverlay(absPath, source, sourcePkgDir, scratchRoot, fullCopy) {
+function checkStandardRuntimeOverlay(absPath, source, sourcePkgDir, scratchRoot, fullCopy, createdSymlinks = null) {
   const detectedTargets = detectRuntimeTargets(source);
   const useFullCopy = fullCopy || detectedTargets.length === 0;
-  const { runtimeDir, distDir, backupDir } = stageScratchPackage(sourcePkgDir, scratchRoot, detectedTargets, useFullCopy);
+  const { runtimeDir, distDir, backupDir } = stageScratchPackage(sourcePkgDir, scratchRoot, detectedTargets, useFullCopy, { linkDeps: true, createdSymlinks });
   const env = { ...process.env, PAPERCLIP_RUNTIME_DIR: runtimeDir, PAPERCLIP_PATCH_BACKUP_DIR: backupDir };
 
   const argsBase = [];
@@ -942,7 +1142,7 @@ function checkStandardRuntimeOverlay(absPath, source, sourcePkgDir, scratchRoot,
   };
 }
 
-async function evaluateServerPatch(rootDir, relPath, source, missingImports, sourcePkgDir, scratchBase, fullCopy) {
+async function evaluateServerPatch(rootDir, relPath, source, missingImports, sourcePkgDir, scratchBase, fullCopy, createdSymlinks = null) {
   if (missingImports.length > 0) {
     return {
       status: "broken",
@@ -962,10 +1162,10 @@ async function evaluateServerPatch(rootDir, relPath, source, missingImports, sou
     return checkDotAcceptWindow(absPath, source, sourcePkgDir, scratchRoot, fullCopy);
   }
   if (path.basename(relPath) === "ensure-mcp-operator-patch.mjs") {
-    return checkMcpOperator(absPath, source, sourcePkgDir, scratchRoot, fullCopy);
+    return checkMcpOperator(absPath, source, sourcePkgDir, scratchRoot, fullCopy, createdSymlinks);
   }
   if (path.basename(relPath) === "ensure-mcp-owner-change-patch.mjs") {
-    return checkMcpOwnerChange(absPath, source, sourcePkgDir, scratchRoot, fullCopy);
+    return checkMcpOwnerChange(absPath, source, sourcePkgDir, scratchRoot, fullCopy, createdSymlinks);
   }
   if (source.includes("export function patchService(") && source.includes("<server-package-dir>")) {
     return checkDotOfferExpiry(absPath, sourcePkgDir, scratchRoot);
@@ -973,7 +1173,7 @@ async function evaluateServerPatch(rootDir, relPath, source, missingImports, sou
   if (source.includes("--check|--apply <server/dist/")) {
     return checkSingleFileCli(absPath, source, sourcePkgDir, scratchRoot, fullCopy);
   }
-  return checkStandardRuntimeOverlay(absPath, source, sourcePkgDir, scratchRoot, fullCopy);
+  return checkStandardRuntimeOverlay(absPath, source, sourcePkgDir, scratchRoot, fullCopy, createdSymlinks);
 }
 
 function resolvePackage(opts) {
@@ -1028,6 +1228,7 @@ export function renderMarkdown(report) {
 export async function runCompatCheck(opts) {
   const resolved = resolvePackage(opts);
   const scratchBase = fs.mkdtempSync(path.join(os.tmpdir(), "patch-compat-scratch-"));
+  const createdSymlinks = [];
   try {
     const distCount = countFilesCapped(path.join(resolved.pkgDir, "dist"), FULL_COPY_FILE_LIMIT);
     const fullCopy = distCount <= FULL_COPY_FILE_LIMIT;
@@ -1057,6 +1258,7 @@ export async function runCompatCheck(opts) {
         resolved.pkgDir,
         scratchBase,
         fullCopy,
+        createdSymlinks,
       );
       patches.push({
         id: relPath,
@@ -1085,6 +1287,10 @@ export async function runCompatCheck(opts) {
     return report;
   } finally {
     if (!opts.keepTemp) {
+      for (const linkPath of createdSymlinks) {
+        const st = lstatSafe(linkPath);
+        if (st?.isSymbolicLink()) fs.unlinkSync(linkPath);
+      }
       fs.rmSync(scratchBase, { recursive: true, force: true });
       if (resolved.tempDir) fs.rmSync(resolved.tempDir, { recursive: true, force: true });
     }

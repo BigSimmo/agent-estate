@@ -195,3 +195,78 @@ test("--execute blocks before backup when compat report has broken server patche
   );
   assert.deepEqual(called, []);
 });
+
+test("resolves repo-relative forward and rollback patch paths before switching cwd to runtimeDir", async (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "upgrade-rel-patches-"));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const repoDir = path.join(tmp, "repo");
+  const runtimeDir = path.join(tmp, "separate-runtime");
+  const backupDir = path.join(tmp, "separate-backup");
+  fs.mkdirSync(path.join(repoDir, "vm", "patches"), { recursive: true });
+  fs.mkdirSync(runtimeDir, { recursive: true });
+  fs.mkdirSync(backupDir, { recursive: true });
+
+  const relForward = "vm/patches/ensure-forward-patch.mjs";
+  const relRollback = "vm/patches/ensure-rollback-patch.mjs";
+  const absForward = path.resolve(repoDir, relForward);
+  const absRollback = path.resolve(repoDir, relRollback);
+  fs.writeFileSync(absForward, "// stub forward\n");
+  fs.writeFileSync(absRollback, "// stub rollback\n");
+
+  const capturedSteps = [];
+  let healthCalls = 0;
+  const opts = {
+    ...parseUpgradeArgs([
+      "--target-version", "2026.1221.0",
+      "--current-version", "2026.1214.0",
+      "--runtime-dir", runtimeDir,
+      "--backup-dir", backupDir,
+      "--patches", relForward,
+      "--rollback-patches", relRollback,
+      "--health-delay-ms", "0",
+      "--execute",
+    ]),
+    cwd: repoDir,
+  };
+
+  const res = await runStagedUpgrade(opts, {
+    runCommand: (step) => { capturedSteps.push(step); },
+    checkHealth: async () => {
+      healthCalls += 1;
+      return healthCalls === 1
+        ? { ok: false, error: "HTTP 503", attempts: 1 }
+        : { ok: true, status: 200, attempt: 1 };
+    },
+  });
+
+  assert.equal(res.ok, false);
+  assert.equal(res.rolledBack, true);
+
+  const forwardStep = capturedSteps.find((s) => s.name === `patch:${relForward}`);
+  const rollbackStep = capturedSteps.find((s) => s.name === `rollback:patch:${relRollback}`);
+  assert.ok(forwardStep, "forward patch step executed");
+  assert.ok(rollbackStep, "rollback patch step executed");
+  assert.equal(path.isAbsolute(forwardStep.args[0]), true);
+  assert.equal(forwardStep.args[0], absForward);
+  assert.equal(forwardStep.cwd, path.resolve(runtimeDir));
+  assert.equal(path.isAbsolute(rollbackStep.args[0]), true);
+  assert.equal(rollbackStep.args[0], absRollback);
+  assert.equal(rollbackStep.cwd, path.resolve(runtimeDir));
+
+  // Verify CLI dry-run spawned from repoDir also emits resolved absolute paths.
+  const cli = spawnSync(process.execPath, [
+    SCRIPT,
+    "--target-version", "2026.1221.0",
+    "--current-version", "2026.1214.0",
+    "--runtime-dir", runtimeDir,
+    "--backup-dir", backupDir,
+    "--patches", relForward,
+    "--rollback-patches", relRollback,
+    "--json",
+  ], { cwd: repoDir, encoding: "utf8" });
+  assert.equal(cli.status, 0, cli.stderr);
+  const parsed = JSON.parse(cli.stdout);
+  assert.ok(parsed.plan.find((s) => s.name === `patch:${relForward}`).command.includes(absForward));
+  assert.ok(parsed.rollbackPlan.find((s) => s.name === `rollback:patch:${relRollback}`).command.includes(absRollback));
+});
+

@@ -164,3 +164,118 @@ test("CLI exits 1 when a server patch is broken and 2 on invalid arguments", (t)
   const badArgs = spawnSync(process.execPath, [CHECKER], { encoding: "utf8" });
   assert.equal(badArgs.status, 2);
 });
+
+function makeInstalledMcpFixture(t, { extraAppImport = "", scoped = true } = {}) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "patch-compat-deps-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const nodeModulesDir = scoped
+    ? path.join(root, "runtime", "node_modules")
+    : path.join(root, "node_modules");
+  const pkgDir = scoped
+    ? path.join(nodeModulesDir, "@paperclipai", "server")
+    : path.join(root, "pkg");
+  const distDir = path.join(pkgDir, "dist");
+  const repoDir = path.join(root, "repo");
+
+  fs.mkdirSync(path.join(distDir, "services", "public-mcp"), { recursive: true });
+  fs.mkdirSync(path.join(distDir, "routes"), { recursive: true });
+  fs.mkdirSync(path.join(nodeModulesDir, "express"), { recursive: true });
+  fs.mkdirSync(path.join(nodeModulesDir, "zod"), { recursive: true });
+  fs.mkdirSync(path.join(repoDir, "vm", "mcp-operator"), { recursive: true });
+
+  fs.writeFileSync(path.join(nodeModulesDir, "express", "package.json"), JSON.stringify({ name: "express", type: "module", exports: "./index.js" }));
+  fs.writeFileSync(path.join(nodeModulesDir, "express", "index.js"), "export default function express() { return {}; }\n");
+  fs.writeFileSync(path.join(nodeModulesDir, "zod", "package.json"), JSON.stringify({ name: "zod", type: "module", exports: "./index.js" }));
+  fs.writeFileSync(path.join(nodeModulesDir, "zod", "index.js"), "export const z = {};\n");
+
+  fs.writeFileSync(path.join(pkgDir, "package.json"), JSON.stringify({
+    name: "@paperclipai/server",
+    version: "2026.9999.0",
+    type: "module",
+    dependencies: { express: "1.0.0", zod: "1.0.0" },
+  }));
+  fs.writeFileSync(path.join(distDir, "app.js"), [
+    'import express from "express";',
+    'import { z } from "zod";',
+    extraAppImport,
+    'import "./services/public-mcp/capabilities.js";',
+    'import "./routes/public-mcp.js";',
+    "export const ok = Boolean(express && z);",
+  ].filter(Boolean).join("\n") + "\n");
+  fs.writeFileSync(path.join(distDir, "services", "public-mcp", "expanded-capabilities.js"), "export const expandedMcpCapabilities = [];\n");
+  fs.writeFileSync(path.join(distDir, "services", "public-mcp", "contracts.js"), "export const McpApiError = Error;\n");
+  fs.writeFileSync(path.join(distDir, "services", "public-mcp", "capabilities.js"), [
+    'import { expandedMcpCapabilities } from "./expanded-capabilities.js";',
+    "const fileTransferCapabilities = [];",
+    "export const publicMcpCapabilities = [",
+    "  ...expandedMcpCapabilities, ...fileTransferCapabilities,",
+    "];",
+    'export function search(_p) { return publicMcpCapabilities.filter(c => !["paperclip_search_api", "x"].includes(c.name)); }',
+    "export function invoke(capability, principal) {",
+    "  if (!capability)",
+    "    throw new Error('missing');",
+    "  return principal;",
+    "}",
+  ].join("\n") + "\n");
+  fs.writeFileSync(path.join(distDir, "routes", "public-mcp.js"), [
+    'import { publicMcpCapabilities } from "../services/public-mcp/capabilities.js";',
+    "export function listTools(agentConnection, principal) {",
+    "  return (agentConnection ? [] : publicMcpCapabilities).map((c) => c.name);",
+    "}",
+  ].join("\n") + "\n");
+
+  // Reuse the real ensure-mcp-operator-patch.mjs with a minimal companion stub.
+  const realPatch = path.resolve(HERE, "..", "..", "vm", "mcp-operator", "ensure-mcp-operator-patch.mjs");
+  fs.copyFileSync(realPatch, path.join(repoDir, "vm", "mcp-operator", "ensure-mcp-operator-patch.mjs"));
+  fs.writeFileSync(
+    path.join(repoDir, "vm", "mcp-operator", "operator-capabilities.js"),
+    'import { z } from "zod";\nimport { McpApiError } from "./contracts.js";\nexport const operatorMcpCapabilities = [{ name: "op", z, McpApiError }];\n',
+  );
+
+  return { root, nodeModulesDir, pkgDir, distDir, repoDir };
+}
+
+test("symlinks sibling node_modules into scratch so app.js load checks succeed without touching source or target", async (t) => {
+  for (const scoped of [true, false]) {
+    const { nodeModulesDir, pkgDir, distDir, repoDir } = makeInstalledMcpFixture(t, { scoped });
+    const capsPath = path.join(distDir, "services", "public-mcp", "capabilities.js");
+    const beforeCaps = fs.readFileSync(capsPath, "utf8");
+    const beforeExpress = fs.readFileSync(path.join(nodeModulesDir, "express", "index.js"), "utf8");
+    const beforeEntries = fs.readdirSync(nodeModulesDir).sort();
+    const beforeTmp = new Set(fs.readdirSync(os.tmpdir()).filter((f) => f.startsWith("patch-compat-scratch-")));
+
+    const report = await runCompatCheck({ packageDir: pkgDir, root: repoDir, keepTemp: false });
+    assert.equal(report.exitCode, 0, JSON.stringify(report.patches));
+    assert.equal(report.patches.length, 1);
+    assert.equal(report.patches[0].status, "applies");
+    assert.equal(report.patches[0].mode, "subprocess");
+
+    // Source package, target node_modules, and temp scratch dirs must remain clean.
+    assert.equal(fs.readFileSync(capsPath, "utf8"), beforeCaps);
+    assert.equal(fs.existsSync(path.join(distDir, "services", "public-mcp", "operator-capabilities.js")), false);
+    assert.equal(fs.readFileSync(path.join(nodeModulesDir, "express", "index.js"), "utf8"), beforeExpress);
+    assert.deepEqual(fs.readdirSync(nodeModulesDir).sort(), beforeEntries);
+    const afterTmp = fs.readdirSync(os.tmpdir()).filter((f) => f.startsWith("patch-compat-scratch-"));
+    assert.deepEqual(afterTmp.filter((f) => !beforeTmp.has(f)), []);
+  }
+});
+
+test("falls back to anchor-and-syntax instead of reporting broken when scratch hits ERR_MODULE_NOT_FOUND", async (t) => {
+  const { nodeModulesDir, pkgDir, distDir, repoDir } = makeInstalledMcpFixture(t, {
+    extraAppImport: 'import "missing-runtime-only-dep";',
+  });
+  const capsPath = path.join(distDir, "services", "public-mcp", "capabilities.js");
+  const beforeCaps = fs.readFileSync(capsPath, "utf8");
+  const beforeEntries = fs.readdirSync(nodeModulesDir).sort();
+
+  const report = await runCompatCheck({ packageDir: pkgDir, root: repoDir, keepTemp: false });
+  assert.equal(report.exitCode, 0, JSON.stringify(report.patches));
+  assert.equal(report.patches.length, 1);
+  assert.equal(report.patches[0].status, "applies");
+  assert.equal(report.patches[0].mode, "anchor-and-syntax");
+  assert.equal(report.patches[0].evidence.loadCheck, "skipped-unresolved-deps");
+  assert.match(report.patches[0].evidence.loadError, /ERR_MODULE_NOT_FOUND|missing-runtime-only-dep/);
+  assert.equal(fs.readFileSync(capsPath, "utf8"), beforeCaps);
+  assert.deepEqual(fs.readdirSync(nodeModulesDir).sort(), beforeEntries);
+});
+
