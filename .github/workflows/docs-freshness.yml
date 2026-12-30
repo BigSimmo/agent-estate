@@ -11,6 +11,9 @@ on:
       - 'vm/**'
       - 'pc/**'
       - 'tools/**'
+      - 'hermes/**'
+      - 'servers/**'
+      - 'openclaw/**'
       - '.github/workflows/docs-freshness.yml'
   schedule:
     - cron: '30 23 * * *' # 07:30 AWST
