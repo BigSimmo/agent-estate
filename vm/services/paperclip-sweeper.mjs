@@ -3858,7 +3858,8 @@ export async function sweepOnce(options = {}) {
   if (runPasses) {
     try {
       await runAgentErrorRecoverPass({ report, issues, agentsById, companyRuns, call, dryRun, writerKey,
-        estopFile: options.estopFile, nowMs, state, notify, options: { ...options, companyId } });
+        estopFile: options.estopFile, nowMs, state, notify,
+        options: { ...options, companyId, agentOpsProjectId: options.agentOpsProjectId ?? process.env.PAPERCLIP_AGENT_OPS_PROJECT_ID } });
     } catch (error) {
       report.agentErrorRecover = { error: String(error?.message || error).slice(0, 120) };
     }

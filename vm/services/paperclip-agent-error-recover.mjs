@@ -3,17 +3,19 @@
 // Paperclip sets an agent to `error` when its last heartbeat run fails (`settledStatus`). The agent then
 // stays in error until a later successful run, but error agents are not woken, so one failed run takes
 // the seat offline. This pass classifies the last run, clears transient and PC-offline errors with
-// bounded retries, reroutes queued/review work to a healthy eligible agent, raises one alert per
-// incident, and probes idle agents whose heartbeat is stale.
+// bounded retries, treats setup/environment failures as config faults, reroutes queued/review work to a
+// healthy eligible agent, raises one alert per incident, and probes idle agents whose heartbeat is stale.
 //
 // PAPERCLIP_AGENT_ERROR_RECOVER: on (default) | report | off
 // Never touches JOSA-1894 or JOSA-2092. Never resumes a pause or clears ESTOP.
+// Never changes instance settings, including enableManagedSandboxOnly.
 
 import { readEstop } from './paperclip-ops-common.mjs';
 import { handsOff, isLocked, kvOf, lower } from './paperclip-recovery-guards.mjs';
 import { agentRunnable, FRESHNESS_LIMITS, pcRouteState, pickReviewer, readPcHealth } from './paperclip-freshness.mjs';
 import { CLOUD_SEATS, PC_SEATS, pcOnlyJob, workingAgents } from './paperclip-working-agents.mjs';
 import { PROTECTED_IDENTIFIERS } from './paperclip-hygiene.mjs';
+import { humanReviewOnly } from './paperclip-review-handover.mjs';
 
 const HOUR_MS = 3600_000;
 export const RECOVER_MAX = 3;
@@ -21,11 +23,14 @@ export const RECOVER_BACKOFF_MS = Object.freeze([5 * 60_000, 15 * 60_000, 45 * 6
 export const PROBE_STALE_MS = 2 * HOUR_MS;
 export const PROBE_EVERY_MS = 2 * HOUR_MS;
 export const REROUTE_MAX_PER_SWEEP = 6;
+export const REQUEUE_MAX_PER_SWEEP = 8;
 export const PROBE_TITLE = (name) => `[health-probe] ${name}`;
+export const MANAGED_SANDBOX_SETTING = 'enableManagedSandboxOnly';
 
 const TRANSIENT = /(?:time[_\s-]*out|timed[_\s-]*out|etimedout|deadline[_\s-]*exceeded|upstream[_\s-]*timeout|econnreset|econnrefused|enotfound|socket hang up|http\s*[:=]?\s*50[234]|bad gateway|gateway timeout|temporar(?:y|ily)|try again|queue_unclaimed|lease[_\s-]+lost|worker[_\s-]+shutdown|workspace could not be used|workspace_validation_failed|not a git checkout|no exit code)/i;
 const PC_OFFLINE = /(?:pc (?:is )?(?:offline|asleep|unreachable)|josh'?s pc|pc worker|pc route|waiting for josh'?s pc|host unreachable|ssh.*(?:timed? ?out|refused|unreachable))/i;
 const PERMANENT = /(?:usage|rate|quota)[_\s-]+limit|insufficient[_\s-]+quota|quota.{0,40}(?:exceeded|exhausted|reached)|too many requests|http\s*[:=]?\s*429|unauthori[sz]ed|invalid[_\s-]+(?:api[_\s-]+)?key|expired[_\s-]+(?:token|credential)|401|403|adapter.+(?:missing|not found)|enoent/i;
+const CONFIG_FAULT = /(?:setup_failed|managed sandbox|enableManagedSandboxOnly|ManagedSandboxUnavailable|Refusing to fall back to local execution|no active managed sandbox|environment.+(?:missing|unavailable|incompatible|not found))/i;
 const SUCCEEDED = new Set(['succeeded', 'completed']);
 const FAILED = new Set(['failed', 'timed_out', 'interrupted']);
 const REROUTE_STATUSES = new Set(['todo', 'in_review']);
@@ -42,10 +47,77 @@ export function runErrorText(run) {
     .filter(Boolean).map((part) => typeof part === 'string' ? part : JSON.stringify(part)).join(' ');
 }
 
+export function parseExperimentalSettings(json) {
+  if (!json || typeof json !== 'object' || Array.isArray(json)) return null;
+  if (json.experimental && typeof json.experimental === 'object' && !Array.isArray(json.experimental)) return json.experimental;
+  if (Object.prototype.hasOwnProperty.call(json, MANAGED_SANDBOX_SETTING)) return json;
+  return null;
+}
+
+export function parseEnvironments(json) {
+  if (Array.isArray(json)) return json;
+  if (Array.isArray(json?.environments)) return json.environments;
+  if (Array.isArray(json?.items)) return json.items;
+  return null;
+}
+
+export function managedSandboxEnvironment(environments) {
+  return (Array.isArray(environments) ? environments : []).find((row) =>
+    row?.driver === 'sandbox' && row?.status === 'active' && row?.metadata?.managedByPaperclip === true) ?? null;
+}
+
+/** Compare instance experimental settings with available environments. Never writes. */
+export function assessInstanceEnvironment({ experimental, environments } = {}) {
+  const settings = parseExperimentalSettings(experimental) ?? (experimental && typeof experimental === 'object' && !Array.isArray(experimental) ? experimental : null);
+  const envList = parseEnvironments(environments);
+  if (!settings) return { healthy: null, unread: true, setting: null, cause: null };
+  if (settings[MANAGED_SANDBOX_SETTING] === true && !managedSandboxEnvironment(envList ?? [])) {
+    return {
+      healthy: false,
+      unread: false,
+      setting: MANAGED_SANDBOX_SETTING,
+      cause: 'Instance setting enableManagedSandboxOnly (Managed Environment Only) is on, but this server has no active managed sandbox environment. Runs refuse to fall back to Local.',
+    };
+  }
+  return { healthy: true, unread: false, setting: null, cause: null };
+}
+
+export function experimentalFlagSnapshot(experimental) {
+  const settings = parseExperimentalSettings(experimental);
+  if (!settings) return null;
+  const snap = {};
+  for (const key of Object.keys(settings).sort()) {
+    if (typeof settings[key] === 'boolean') snap[key] = settings[key];
+  }
+  return snap;
+}
+
+export function settingsDriftAlerts(previous, next) {
+  if (!previous || !next) return [];
+  const alerts = [];
+  for (const key of new Set([...Object.keys(previous), ...Object.keys(next)])) {
+    if (previous[key] === next[key]) continue;
+    alerts.push({
+      agentId: 'instance',
+      name: 'instance',
+      class: 'settings_drift',
+      setting: key,
+      cause: `Instance setting ${key} changed from ${String(previous[key])} to ${String(next[key])}.`,
+      key: `instance:settings_drift:${key}:${String(next[key])}`,
+    });
+  }
+  return alerts;
+}
+
 /** Classify the last failed run. PC seats on a down PC are offline, not error. */
-export function classifyAgentError({ agent, run, pcDown = false } = {}) {
+export function classifyAgentError({ agent, run, pcDown = false, instanceFault = false } = {}) {
   const name = lower(agent?.name);
   const text = runErrorText(run);
+  if (instanceFault || CONFIG_FAULT.test(text) || lower(run?.errorCode) === 'setup_failed') {
+    return { class: 'config_fault', cause: instanceFault
+      ? 'An instance setting does not match the environments this server can run.'
+      : 'The last run failed during setup or because the chosen environment is not available.' };
+  }
   if (PC_SEATS.has(name) && (pcDown || PC_OFFLINE.test(text))) {
     return { class: 'pc_offline', cause: 'Josh\'s PC is offline, so this PC agent cannot run.' };
   }
@@ -69,6 +141,13 @@ export function classifyAgentError({ agent, run, pcDown = false } = {}) {
 
 export function lastRunForAgent(runs, agentId) {
   const rows = (Array.isArray(runs) ? runs : []).filter((r) => r?.agentId === agentId);
+  rows.sort((a, b) => Date.parse(b.finishedAt || b.completedAt || b.updatedAt || b.startedAt || 0)
+    - Date.parse(a.finishedAt || a.completedAt || a.updatedAt || a.startedAt || 0));
+  return rows[0] ?? null;
+}
+
+export function lastRunForIssue(runs, issueId) {
+  const rows = (Array.isArray(runs) ? runs : []).filter((r) => (r?.issueId || r?.contextSnapshot?.issueId) === issueId);
   rows.sort((a, b) => Date.parse(b.finishedAt || b.completedAt || b.updatedAt || b.startedAt || 0)
     - Date.parse(a.finishedAt || a.completedAt || a.updatedAt || a.startedAt || 0));
   return rows[0] ?? null;
@@ -122,6 +201,16 @@ function skipIssue(issue, nowMs) {
   if (isLocked(issue)) return 'locked';
   if (handsOff(issue, nowMs)) return handsOff(issue, nowMs);
   if (lower(kvOf(issue).needs) === 'josh') return 'needs_josh';
+  if (isReviewWork(issue) && humanReviewOnly(issue)) return 'human_review';
+  return null;
+}
+
+function skipRequeue(issue, nowMs) {
+  if (!issue || PROTECTED_IDENTIFIERS.has(issue.identifier)) return 'protected';
+  if (issue.status !== 'blocked') return 'status';
+  if (isLocked(issue)) return 'locked';
+  if (handsOff(issue, nowMs)) return handsOff(issue, nowMs);
+  if (lower(kvOf(issue).needs) === 'josh') return 'needs_josh';
   return null;
 }
 
@@ -129,21 +218,56 @@ function incidentKey(agentId, klass) {
   return `${agentId}:${klass}`;
 }
 
+function issueHeldByConfigFault(issue, runs, recorded) {
+  if (recorded?.has(issue.id)) return true;
+  const run = lastRunForIssue(runs, issue.id);
+  return classifyAgentError({ run }).class === 'config_fault';
+}
+
 /**
  * Plan recovery. Pure: no reads or writes.
- * Returns { recover, reroute, probes, alerts, offline }.
+ * Returns { recover, reroute, requeue, probes, alerts, offline, configFault }.
  */
-export function planAgentErrorRecover({ agents, runs, issues, nowMs, state = {}, pcHealth = null }) {
+export function planAgentErrorRecover({ agents, runs, issues, nowMs, state = {}, pcHealth = null,
+  instanceExperimental = undefined, environments = undefined }) {
   const list = Array.isArray(agents) ? agents : [];
   const agentsById = new Map(list.map((a) => [a.id, a]));
   const pcState = pcRouteState(list, pcHealth, nowMs, FRESHNESS_LIMITS);
   const pcDown = pcState === 'down';
   const memory = state.agentErrorRecover || {};
+  const assessment = assessInstanceEnvironment({ experimental: instanceExperimental, environments });
+  const snapshot = experimentalFlagSnapshot(instanceExperimental);
   const recover = [];
   const reroute = [];
+  const requeue = [];
   const probes = [];
   const alerts = [];
   const offline = [];
+  const recorded = new Set(memory.configFaultIssues || []);
+
+  const runFaultAgents = list.filter((agent) => {
+    if (!agent?.id || SKIP_AGENTS.has(lower(agent.name)) || agent.status === 'paused') return false;
+    return classifyAgentError({ agent, run: lastRunForAgent(runs, agent.id), pcDown }).class === 'config_fault';
+  });
+  const instanceFault = assessment.healthy === false || runFaultAgents.length >= 2;
+  const configFault = instanceFault
+    ? { active: true, setting: assessment.setting || (runFaultAgents.length ? 'setup_failed' : MANAGED_SANDBOX_SETTING),
+      cause: assessment.cause || 'Several agents failed during setup or because the chosen environment is not available.' }
+    : { active: false, setting: null, cause: null };
+  const recovering = Boolean(memory.configFault) && !configFault.active && assessment.healthy !== false;
+
+  if (configFault.active) {
+    const key = `instance:config_fault:${configFault.setting}`;
+    if (memory.instanceIncident !== key) {
+      alerts.push({ agentId: 'instance', name: 'instance', class: 'config_fault', setting: configFault.setting,
+        cause: configFault.cause, key });
+    }
+  }
+  for (const drift of settingsDriftAlerts(memory.settingsSnapshot, snapshot)) {
+    if (configFault.active && drift.setting === configFault.setting) continue;
+    if (memory.instanceIncident === drift.key) continue;
+    alerts.push(drift);
+  }
 
   for (const agent of list) {
     const name = lower(agent?.name);
@@ -153,7 +277,7 @@ export function planAgentErrorRecover({ agents, runs, issues, nowMs, state = {},
     const entry = memory[agent.id] || { retries: 0, lastAt: 0, incident: null };
 
     if (agent.status !== 'error') {
-      if (entry.incident && lastOk) recover.push({ agentId: agent.id, name: agent.name, action: 'cleared', class: 'healthy' });
+      if ((entry.incident || entry.retries) && lastOk) recover.push({ agentId: agent.id, name: agent.name, action: 'cleared', class: 'healthy' });
       if (agent.status === 'idle' && agent.lastHeartbeatAt && !heartbeatFresh(agent, nowMs) && name !== 'claude-duet') {
         const lastProbe = memory[`probe:${agent.id}`] || 0;
         if (nowMs - lastProbe >= PROBE_EVERY_MS) probes.push({ agentId: agent.id, name: agent.name, reason: 'stale_heartbeat' });
@@ -161,7 +285,15 @@ export function planAgentErrorRecover({ agents, runs, issues, nowMs, state = {},
       continue;
     }
 
-    const classified = classifyAgentError({ agent, run, pcDown });
+    const classified = classifyAgentError({ agent, run, pcDown, instanceFault: configFault.active });
+    if (classified.class === 'config_fault') {
+      if (recovering) recover.push({ agentId: agent.id, name: agent.name, action: 'clear_config', class: classified.class, cause: classified.cause });
+      else if (!configFault.active) {
+        const key = incidentKey(agent.id, classified.class);
+        if (entry.incident !== key) alerts.push({ agentId: agent.id, name: agent.name, class: classified.class, cause: classified.cause, key });
+      }
+      continue;
+    }
     if (classified.class === 'pc_offline') {
       offline.push({ agentId: agent.id, name: agent.name, cause: classified.cause });
       recover.push({ agentId: agent.id, name: agent.name, action: 'clear_offline', class: classified.class, cause: classified.cause });
@@ -180,41 +312,93 @@ export function planAgentErrorRecover({ agents, runs, issues, nowMs, state = {},
     }
   }
 
-  const errored = new Set(list.filter((a) => a.status === 'error' || offline.some((o) => o.agentId === a.id)).map((a) => a.id));
-  for (const issue of Array.isArray(issues) ? issues : []) {
-    if (reroute.length >= REROUTE_MAX_PER_SWEEP) break;
-    if (!errored.has(issue.assigneeAgentId)) continue;
-    const hold = skipIssue(issue, nowMs);
-    if (hold) continue;
-    const owner = agentsById.get(issue.assigneeAgentId);
-    if (pcOnlyJob(issue) && PC_SEATS.has(lower(owner?.name)) && pcDown) continue;
-    const target = pickHealthyAgent(issue, list.filter((a) => a.status !== 'error'), { nowMs, pcState, agentsById });
-    if (!target || target.id === issue.assigneeAgentId) continue;
-    if (isReviewWork(issue) && lower(target.name) === reviewAuthorName(issue, agentsById)) continue;
-    reroute.push({ issueId: issue.id, identifier: issue.identifier || issue.id, from: owner?.name, to: target.name,
-      toId: target.id, reason: `owner_${owner?.status || 'error'}` });
+  if (recovering) {
+    const heldAgents = new Set(memory.configFaultAgents || []);
+    for (const agent of list) {
+      if (agent?.status !== 'error' || recover.some((item) => item.agentId === agent.id)) continue;
+      if (!heldAgents.has(agent.id) && classifyAgentError({ agent, run: lastRunForAgent(runs, agent.id) }).class !== 'config_fault') continue;
+      recover.push({ agentId: agent.id, name: agent.name, action: 'clear_config', class: 'config_fault',
+        cause: 'The instance configuration is healthy again.' });
+    }
   }
 
-  return { recover, reroute, probes, alerts, offline, pcState };
+  const errored = new Set(list.filter((a) => a.status === 'error' || offline.some((o) => o.agentId === a.id)).map((a) => a.id));
+  if (!configFault.active) {
+    for (const issue of Array.isArray(issues) ? issues : []) {
+      if (reroute.length >= REROUTE_MAX_PER_SWEEP) break;
+      if (!errored.has(issue.assigneeAgentId)) continue;
+      const hold = skipIssue(issue, nowMs);
+      if (hold) continue;
+      const owner = agentsById.get(issue.assigneeAgentId);
+      if (pcOnlyJob(issue) && PC_SEATS.has(lower(owner?.name)) && pcDown) continue;
+      const target = pickHealthyAgent(issue, list.filter((a) => a.status !== 'error'), { nowMs, pcState, agentsById });
+      if (!target || target.id === issue.assigneeAgentId) continue;
+      if (isReviewWork(issue) && lower(target.name) === reviewAuthorName(issue, agentsById)) continue;
+      reroute.push({ issueId: issue.id, identifier: issue.identifier || issue.id, from: owner?.name, fromId: issue.assigneeAgentId,
+        to: target.name, toId: target.id, reason: `owner_${owner?.status || 'error'}` });
+    }
+  }
+
+  if (recovering) {
+    for (const issue of Array.isArray(issues) ? issues : []) {
+      if (requeue.length >= REQUEUE_MAX_PER_SWEEP) break;
+      if (skipRequeue(issue, nowMs)) continue;
+      if (!issueHeldByConfigFault(issue, runs, recorded)) continue;
+      requeue.push({ issueId: issue.id, identifier: issue.identifier || issue.id, fromStatus: 'blocked' });
+    }
+  }
+
+  const holdIssues = configFault.active
+    ? (Array.isArray(issues) ? issues : []).filter((issue) => issue?.status === 'blocked' && !PROTECTED_IDENTIFIERS.has(issue.identifier)
+      && (recorded.has(issue.id) || errored.has(issue.assigneeAgentId) || issueHeldByConfigFault(issue, runs, recorded))).map((issue) => issue.id)
+    : [];
+  const holdAgents = configFault.active
+    ? list.filter((agent) => agent?.status === 'error' && !SKIP_AGENTS.has(lower(agent.name))).map((agent) => agent.id)
+    : [];
+
+  return { recover, reroute, requeue, probes, alerts, offline, pcState, configFault, snapshot, holdIssues, holdAgents, recovering };
 }
 
 async function clearError(call, agentId) {
   return call('POST', `/api/agents/${encodeURIComponent(agentId)}/clear-error`);
 }
 
+async function readJson(call, route) {
+  try {
+    const result = await call('GET', route);
+    if (!(result?.statusCode >= 200 && result.statusCode < 300)) return null;
+    return result.json ?? null;
+  } catch {
+    return null;
+  }
+}
+
 export async function runAgentErrorRecoverPass({ report, issues, agentsById, companyRuns, call, dryRun, writerKey,
   estopFile, nowMs, state, notify, options = {} }) {
   const mode = errorRecoverMode(options);
-  const out = report.agentErrorRecover = { mode, recover: [], rerouted: [], probes: [], alerts: [], offline: [], failures: [] };
+  const out = report.agentErrorRecover = { mode, recover: [], rerouted: [], requeued: [], probes: [], alerts: [], offline: [],
+    failures: [], configFault: null };
   if (mode === 'off') return out;
   const agents = [...(agentsById?.values?.() ?? [])];
   const pcHealth = options.pcHealth !== undefined ? options.pcHealth : readPcHealth();
-  const plan = planAgentErrorRecover({ agents, runs: companyRuns, issues, nowMs, state, pcHealth });
-  out.planned = { recover: plan.recover.length, reroute: plan.reroute.length, probes: plan.probes.length, alerts: plan.alerts.length };
+  const companyId = options.companyId || '';
+  let instanceExperimental = options.instanceExperimental;
+  let environments = options.environments;
+  if (instanceExperimental === undefined && typeof call === 'function') {
+    instanceExperimental = await readJson(call, '/api/instance/settings/experimental');
+  }
+  if (environments === undefined && typeof call === 'function' && companyId) {
+    environments = await readJson(call, `/api/companies/${encodeURIComponent(companyId)}/environments`);
+  }
+  const plan = planAgentErrorRecover({ agents, runs: companyRuns, issues, nowMs, state, pcHealth, instanceExperimental, environments });
+  out.planned = { recover: plan.recover.length, reroute: plan.reroute.length, requeue: plan.requeue.length,
+    probes: plan.probes.length, alerts: plan.alerts.length };
   out.offline = plan.offline;
+  out.configFault = plan.configFault;
   if (mode === 'report' || dryRun) {
     out.recover = plan.recover;
     out.rerouted = plan.reroute;
+    out.requeued = plan.requeue;
     out.probes = plan.probes;
     out.alerts = plan.alerts;
     return out;
@@ -224,6 +408,12 @@ export async function runAgentErrorRecoverPass({ report, issues, agentsById, com
 
   state.agentErrorRecover = state.agentErrorRecover || {};
   const memory = state.agentErrorRecover;
+  if (plan.snapshot) memory.settingsSnapshot = plan.snapshot;
+  memory.configFault = plan.configFault.active;
+  if (plan.configFault.active) {
+    memory.configFaultIssues = [...new Set([...(memory.configFaultIssues || []), ...plan.holdIssues])];
+    memory.configFaultAgents = [...new Set([...(memory.configFaultAgents || []), ...plan.holdAgents])];
+  }
 
   for (const item of plan.recover) {
     if (item.action === 'cleared') {
@@ -250,7 +440,7 @@ export async function runAgentErrorRecoverPass({ report, issues, agentsById, com
       const route = `/api/issues/${encodeURIComponent(item.issueId)}`;
       const current = await call('GET', route);
       if (current.statusCode !== 200 || current.json?.id !== item.issueId) throw new Error('issue_state_unavailable');
-      if (skipIssue(current.json, nowMs) || current.json.assigneeAgentId === item.toId) continue;
+      if (skipIssue(current.json, nowMs) || current.json.assigneeAgentId !== item.fromId || current.json.assigneeAgentId === item.toId) continue;
       const patched = await call('PATCH', route, { assigneeAgentId: item.toId,
         comment: `Sweeper: ${item.from} cannot run (${item.reason}); moved to ${item.to}.` });
       if (!(patched?.statusCode >= 200 && patched.statusCode < 300)) throw new Error(`HTTP ${patched?.statusCode || 0}`);
@@ -260,7 +450,23 @@ export async function runAgentErrorRecoverPass({ report, issues, agentsById, com
     }
   }
 
-  const projectId = options.agentOpsProjectId;
+  for (const item of plan.requeue) {
+    try {
+      const route = `/api/issues/${encodeURIComponent(item.issueId)}`;
+      const current = await call('GET', route);
+      if (current.statusCode !== 200 || current.json?.id !== item.issueId) throw new Error('issue_state_unavailable');
+      if (skipRequeue(current.json, nowMs)) continue;
+      const patched = await call('PATCH', route, { status: 'todo',
+        comment: 'Sweeper: instance configuration is healthy again; re-queued this blocked task.' });
+      if (!(patched?.statusCode >= 200 && patched.statusCode < 300)) throw new Error(`HTTP ${patched?.statusCode || 0}`);
+      out.requeued.push(item);
+    } catch (error) {
+      out.failures.push({ issueId: item.issueId, reason: String(error?.message || error).slice(0, 80) });
+    }
+  }
+  if (plan.recovering) { memory.configFaultIssues = []; memory.configFaultAgents = []; }
+
+  const projectId = options.agentOpsProjectId ?? process.env.PAPERCLIP_AGENT_OPS_PROJECT_ID;
   for (const item of plan.probes) {
     try {
       const existing = (issues || []).find((i) => i.title === PROBE_TITLE(item.name) && !['done', 'cancelled'].includes(i.status));
@@ -281,13 +487,21 @@ export async function runAgentErrorRecoverPass({ report, issues, agentsById, com
   }
 
   for (const alert of plan.alerts) {
-    const prev = memory[alert.agentId] || {};
-    if (prev.incident === alert.key) continue;
-    memory[alert.agentId] = { ...prev, incident: alert.key, lastAt: prev.lastAt || nowMs };
+    if (alert.agentId === 'instance') {
+      if (memory.instanceIncident === alert.key && alert.class === 'config_fault') continue;
+      if (alert.class === 'settings_drift' && (memory.driftIncidents || []).includes(alert.key)) continue;
+      if (alert.class === 'config_fault') memory.instanceIncident = alert.key;
+      if (alert.class === 'settings_drift') memory.driftIncidents = [...(memory.driftIncidents || []), alert.key].slice(-20);
+    } else {
+      const prev = memory[alert.agentId] || {};
+      if (prev.incident === alert.key) continue;
+      memory[alert.agentId] = { ...prev, incident: alert.key, lastAt: prev.lastAt || nowMs };
+    }
     out.alerts.push(alert);
     if (typeof notify === 'function') {
       try { await notify(`Paperclip: ${alert.name} is in error. ${alert.cause}`); } catch { /* one alert is enough */ }
     }
   }
+  if (!plan.configFault.active && memory.instanceIncident?.startsWith('instance:config_fault:')) delete memory.instanceIncident;
   return out;
 }

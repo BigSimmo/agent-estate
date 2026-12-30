@@ -1,8 +1,8 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  classifyAgentError, errorRecoverMode, heartbeatFresh, pickHealthyAgent, planAgentErrorRecover,
-  recoverBackoffMs, runAgentErrorRecoverPass, PROBE_TITLE,
+  assessInstanceEnvironment, classifyAgentError, errorRecoverMode, heartbeatFresh, pickHealthyAgent,
+  planAgentErrorRecover, recoverBackoffMs, runAgentErrorRecoverPass, settingsDriftAlerts, PROBE_TITLE,
 } from './paperclip-agent-error-recover.mjs';
 
 const nowMs = Date.parse('2026-12-30T10:10:00Z');
@@ -121,6 +121,119 @@ test('live pass clears error, reroutes, probes, and notifies once', async () => 
   assert.equal(report.agentErrorRecover.rerouted.length, 1);
 });
 
+test('setup_failed and managed-sandbox errors are config faults, not retries', () => {
+  const run = { status: 'failed', errorCode: 'setup_failed',
+    error: 'no active managed sandbox environment exists. Refusing to fall back to local execution' };
+  assert.equal(classifyAgentError({ agent: agents[1], run }).class, 'config_fault');
+  const plan = planAgentErrorRecover({ agents, runs: [
+    { agentId: 'hermes', ...run }, { agentId: 'codex', ...run }, { agentId: 'claw', ...run },
+  ], issues: [{ id: 'q1', identifier: 'JOSA-1', status: 'todo', assigneeAgentId: 'codex', projectId: 'p', title: 'queued' }], nowMs });
+  assert.equal(plan.recover.length, 0);
+  assert.equal(plan.reroute.length, 0);
+  assert.equal(plan.alerts.length, 1);
+  assert.equal(plan.alerts[0].class, 'config_fault');
+  assert.match(plan.alerts[0].cause, /setup|environment/i);
+});
+
+test('preflight alerts once when enableManagedSandboxOnly has no managed sandbox', () => {
+  const bad = assessInstanceEnvironment({
+    experimental: { enableManagedSandboxOnly: true },
+    environments: [{ id: 'local', driver: 'local', status: 'active' }],
+  });
+  assert.equal(bad.healthy, false);
+  assert.equal(bad.setting, 'enableManagedSandboxOnly');
+  assert.match(bad.cause, /enableManagedSandboxOnly/);
+  const first = planAgentErrorRecover({ agents, runs: [], issues: [], nowMs,
+    instanceExperimental: { enableManagedSandboxOnly: true },
+    environments: [{ id: 'local', driver: 'local', status: 'active' }] });
+  assert.equal(first.alerts[0].setting, 'enableManagedSandboxOnly');
+  const second = planAgentErrorRecover({ agents, runs: [], issues: [], nowMs,
+    instanceExperimental: { enableManagedSandboxOnly: true },
+    environments: [{ id: 'local', driver: 'local', status: 'active' }],
+    state: { agentErrorRecover: { instanceIncident: first.alerts[0].key, configFault: true } } });
+  assert.equal(second.alerts.length, 0);
+  const ok = assessInstanceEnvironment({
+    experimental: { enableManagedSandboxOnly: true },
+    environments: [{ id: 'sb', driver: 'sandbox', status: 'active', metadata: { managedByPaperclip: true } }],
+  });
+  assert.equal(ok.healthy, true);
+});
+
+test('healthy config clears config-fault errors and requeues blocked tasks', () => {
+  const blocked = { id: 'b1', identifier: 'JOSA-3', status: 'blocked', assigneeAgentId: 'hermes', projectId: 'p', title: 'held' };
+  const plan = planAgentErrorRecover({
+    agents: [{ id: 'hermes', name: 'hermes-cloud', status: 'error' }],
+    runs: [{ agentId: 'hermes', issueId: 'b1', status: 'failed', errorCode: 'setup_failed',
+      error: 'no active managed sandbox environment exists' }],
+    issues: [blocked, { id: 'keep', identifier: 'JOSA-1894', status: 'blocked', assigneeAgentId: 'hermes', title: 'protected' }],
+    nowMs,
+    instanceExperimental: { enableManagedSandboxOnly: false },
+    environments: [{ id: 'local', driver: 'local', status: 'active' }],
+    state: { agentErrorRecover: { configFault: true, configFaultIssues: ['b1'], configFaultAgents: ['hermes'] } },
+  });
+  assert.equal(plan.recovering, true);
+  assert.equal(plan.recover.find((r) => r.agentId === 'hermes').action, 'clear_config');
+  assert.deepEqual(plan.requeue.map((r) => r.identifier), ['JOSA-3']);
+});
+
+test('settings drift alerts once per changed flag', () => {
+  const drift = settingsDriftAlerts({ enableManagedSandboxOnly: false }, { enableManagedSandboxOnly: true });
+  assert.equal(drift.length, 1);
+  assert.match(drift[0].cause, /enableManagedSandboxOnly/);
+  const plan = planAgentErrorRecover({
+    agents: [{ id: 'cli', name: 'claude-cli', status: 'idle', lastHeartbeatAt: '2026-12-30T10:05:00Z' }],
+    runs: [], issues: [], nowMs,
+    instanceExperimental: { enableManagedSandboxOnly: false, enableEnvironments: true },
+    environments: [{ id: 'local', driver: 'local', status: 'active' }],
+    state: { agentErrorRecover: { settingsSnapshot: { enableManagedSandboxOnly: false, enableEnvironments: false } } },
+  });
+  assert.equal(plan.alerts.filter((a) => a.class === 'settings_drift').length, 1);
+});
+
+test('human-only review is not rerouted; a later successful recovery resets retry memory', () => {
+  const plan = planAgentErrorRecover({
+    agents, runs: [], nowMs,
+    issues: [{ id: 'r2', identifier: 'JOSA-4', status: 'in_review', assigneeAgentId: 'hermes', projectId: 'p',
+      title: 'review', kvLabels: { kind: 'review', reviewPolicy: 'human_only', author: 'claude-cli' } }],
+  });
+  assert.equal(plan.reroute.length, 0);
+  const cleared = planAgentErrorRecover({
+    agents: [{ id: 'hermes', name: 'hermes-cloud', status: 'idle', lastHeartbeatAt: '2026-12-30T10:09:00Z' }],
+    runs: [{ agentId: 'hermes', status: 'succeeded' }],
+    issues: [], nowMs, state: { agentErrorRecover: { hermes: { retries: 2 } } },
+  });
+  assert.equal(cleared.recover[0].action, 'cleared');
+});
+
+test('live pass does not overwrite a newer assignee, and probes use the env project id', async () => {
+  const writes = [];
+  const liveAgents = new Map([
+    ['codex', { id: 'codex', name: 'codex', status: 'error', lastHeartbeatAt: '2026-12-30T09:00:00Z' }],
+    ['cli', { id: 'cli', name: 'claude-cli', status: 'idle', lastHeartbeatAt: '2026-12-30T07:00:00Z' }],
+  ]);
+  const issues = [{ id: 'q1', identifier: 'JOSA-1', status: 'todo', assigneeAgentId: 'codex', projectId: 'p', title: 'queued' }];
+  const call = async (method, route, body) => {
+    writes.push([method, route, body]);
+    if (method === 'GET' && route.includes('/api/issues/q1')) return { statusCode: 200, json: { ...issues[0], assigneeAgentId: 'cli' } };
+    if (method === 'GET') return { statusCode: 200, json: [] };
+    return { statusCode: 200, json: { id: 'probe-1' } };
+  };
+  const prev = process.env.PAPERCLIP_AGENT_OPS_PROJECT_ID;
+  process.env.PAPERCLIP_AGENT_OPS_PROJECT_ID = 'ops';
+  try {
+    await runAgentErrorRecoverPass({
+      report: {}, issues, agentsById: liveAgents, companyRuns: [{ agentId: 'codex', status: 'failed', error: 'upstream_timeout' }],
+      call, dryRun: false, writerKey: 'k', nowMs, state: {},
+      options: { companyId: 'co', pcHealth: { ok: true, checkedAt: new Date(nowMs).toISOString() } },
+    });
+  } finally {
+    if (prev === undefined) delete process.env.PAPERCLIP_AGENT_OPS_PROJECT_ID;
+    else process.env.PAPERCLIP_AGENT_OPS_PROJECT_ID = prev;
+  }
+  assert.equal(writes.some(([m, u]) => m === 'PATCH' && u.includes('/api/issues/q1')), false);
+  assert.ok(writes.some(([m, u, body]) => m === 'POST' && u.includes('/issues') && body.projectId === 'ops'));
+});
+
 test('report mode and ESTOP write nothing; off switch skips the pass', async () => {
   assert.equal(errorRecoverMode({}, { PAPERCLIP_AGENT_ERROR_RECOVER: 'off' }), 'off');
   const writes = [];
@@ -131,7 +244,7 @@ test('report mode and ESTOP write nothing; off switch skips the pass', async () 
     call: async (...args) => { writes.push(args); return { statusCode: 200 }; },
     dryRun: true, writerKey: 'k', nowMs, state: {}, options: { pcHealth: null },
   });
-  assert.deepEqual(writes, []);
+  assert.deepEqual(writes.filter(([method]) => method !== 'GET'), []);
   const report2 = {};
   await runAgentErrorRecoverPass({
     report: report2, issues: [], agentsById: new Map([['codex', { ...agents[0] }]]),
