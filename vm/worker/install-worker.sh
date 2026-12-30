@@ -24,7 +24,7 @@ done
 # fallback path does not exist under /opt, so the parser is installed beside the worker's copy of the helper.
 run install -m 0644 "$ROOT/vm/services/paperclip-completion-evidence.mjs" "$W/adapters/"
 # The worker imports ../services/*, which resolves to /opt/paperclip/services (already deployed beside the sidecar).
-run install -m 0644 "$ROOT/vm/services/paperclip-lease-sidecar.mjs" "$ROOT/vm/services/paperclip-ops-common.mjs" /opt/paperclip/services/
+run install -m 0644 "$ROOT/vm/services/paperclip-lease-sidecar.mjs" "$ROOT/vm/services/paperclip-ops-common.mjs" "$ROOT/vm/services/paperclip-config-schema.mjs" /opt/paperclip/services/
 run install -m 0644 "$ROOT/vm/worker/systemd/paperclip-cloud-worker.service" /etc/systemd/system/
 [ -e /etc/paperclip/cloud-worker.env ] || run install -m 0640 -o root -g paperclip-worker "$ROOT/vm/worker/systemd/cloud-worker.env.example" /etc/paperclip/cloud-worker.env
 run systemctl daemon-reload

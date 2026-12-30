@@ -42,14 +42,8 @@ Both workers now delegate lease-sidecar HTTP calls (`poll`, `heartbeat`, `comple
    sudo install -m 0644 vm/services/paperclip-sweeper-fast.service /etc/systemd/system/
    sudo install -m 0644 vm/services/paperclip-sweeper-fast.timer /etc/systemd/system/
    ```
-3. Ensure `/run/paperclip-sweeper.lock` is writable by `paperclip-auto` (e.g. via `/etc/tmpfiles.d/paperclip-sweeper.conf`):
-   ```text
-   f /run/paperclip-sweeper.lock 0640 paperclip-auto paperclip-auto -
-   ```
-   ```bash
-   sudo systemd-tmpfiles --create /etc/tmpfiles.d/paperclip-sweeper.conf
-   ```
-4. Wrap the existing 30-minute full sweep `ExecStart` with matching `flock -n /run/paperclip-sweeper.lock` so full and fast sweeps never overlap.
+3. Ensure `/var/lib/paperclip-control` (already in `ReadWritePaths` for `sweeper-state.json`) and any pre-existing `/var/lib/paperclip-control/paperclip-sweeper.lock` are writable by `paperclip-auto` so `flock` can create/open the lock file under `ProtectSystem=strict`.
+4. Wrap the existing 30-minute full sweep `ExecStart` with matching `flock -n /var/lib/paperclip-control/paperclip-sweeper.lock` so full and fast sweeps never overlap.
 5. Reload and enable the timer:
    ```bash
    sudo systemctl daemon-reload
