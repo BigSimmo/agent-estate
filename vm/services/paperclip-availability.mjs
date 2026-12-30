@@ -35,7 +35,7 @@ function refusal(run, at) {
 }
 
 // Group only agents explicitly known to share a provider allowance. Agent names are never inferred from task text.
-export function snapshot({ agents, runs, prior = {}, nowMs, groups = {}, readings = {} }) {
+export function snapshot({ agents, runs, prior = {}, nowMs, groups = {}, readings = {}, probes = {} }) {
   const pools = new Map(Object.entries(prior.pools || {}));
   const keys = new Map(agents.map(a => [a.id, typeof groups[lower(a.name)] === 'string' && groups[lower(a.name)]
     ? 'shared:' + groups[lower(a.name)] : 'agent:' + a.id]));
@@ -44,12 +44,20 @@ export function snapshot({ agents, runs, prior = {}, nowMs, groups = {}, reading
     const at = Date.parse(r?.finishedAt);
     const key = keys.get(r?.agentId);
     if (!key || !Number.isFinite(at) || at > nowMs || nowMs - at > 35 * 86400000) continue;
+    // Some adapters settle through a receipt with zero token counters. Only the exact
+    // assigned job admitted by the lease trial can establish recovery that way.
+    const trial = probes[key];
+    const verifiedTrial = trial?.runId && trial.runId === r.id && trial.agentId === r.agentId &&
+      trial.issueId && trial.issueId === (r.issueId || r.contextSnapshot?.issueId) &&
+      trial.claimedAt <= at && ['assignment','automation'].includes(r.invocationSource) &&
+      r.usageJson?.accountingReceiptReady === true && Boolean(r.usageJson?.accountingReceiptId);
     if (r.status === 'failed') {
       const failure = refusal(r, at);
       if (failure) events.push({ key, at, ...failure });
     } else if (['succeeded','completed'].includes(r.status) && Date.parse(r.startedAt) <= at &&
-        [r.usageJson?.inputTokens, r.usageJson?.outputTokens, r.inputTokens, r.outputTokens].some(v => Number.isSafeInteger(v) && v > 0)) {
-      events.push({ key, at, started: Date.parse(r.startedAt), reason: 'available' });
+        (verifiedTrial || [r.usageJson?.inputTokens, r.usageJson?.outputTokens, r.inputTokens, r.outputTokens]
+          .some(v => Number.isSafeInteger(v) && v > 0))) {
+      events.push({ key, at, started: verifiedTrial ? trial.claimedAt : Date.parse(r.startedAt), reason: 'available' });
     }
   }
   for (const a of agents) {
@@ -97,7 +105,7 @@ export function refreshAvailability({agents, runs, nowMs, dryRun, balanceFile = 
   // Only seats explicitly configured as drawing on this credit balance. A positive balance
   // says nothing about a separate plan/rate limit. Never treat account credits as a percentage.
   const creditSeats = agents.filter(a => groups[lower(a.name)] === 'chatgpt-credits');
-  const data = snapshot({agents, runs, nowMs, prior, groups, readings});
+  const data = snapshot({agents, runs, nowMs, prior, groups, readings, probes: read(path + '.probes', {})});
   if (creditSeats.length) {
     const key = 'shared:chatgpt-credits';
     const old = data.pools[key];
@@ -134,7 +142,7 @@ export function trialAgents(agents, issues, nowMs, runs = []) {
 
 // The single lease sidecar serialises claims. Only an already eligible run may test recovery.
 // Persist the reservation before returning so restarts and concurrent polls cannot multiply probes.
-export function availabilityBlocked(agent, nowMs, { claim = false } = {}) {
+export function availabilityBlocked(agent, nowMs, { claim = false, runId, issueId } = {}) {
   if (availabilityMode() !== 'on') return false;
   try {
     const path = file();
@@ -148,8 +156,12 @@ export function availabilityBlocked(agent, nowMs, { claim = false } = {}) {
     const next = row.availability.nextCheck;
     if (!Number.isFinite(next) || nowMs < next || !row.key) return true;
     const probes = read(path + '.probes', {});
-    if (nowMs < (probes[row.key] || 0)) return true;
-    if (claim) save(path + '.probes', { ...probes, [row.key]: nowMs + 15 * minute });
+    const prior = probes[row.key];
+    // Keep the receipt binding until at least one sweep can observe the attempt.
+    if (prior?.claimedAt >= data.checkedAt || nowMs < (prior?.until ?? prior ?? 0)) return true;
+    if (claim) save(path + '.probes', { ...probes, [row.key]: {
+      until: nowMs + 15 * minute, claimedAt: nowMs, agentId: row.id, runId, issueId
+    } });
     return false;
   } catch { return true; }
 }

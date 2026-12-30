@@ -1566,7 +1566,7 @@ export function createLeaseSidecarServer(userOptions = {}) {
         const fullWip = canClaimUnderWip({projectId, resources, folderUnknown, workspaceKnown:true, targetAgentSlug:rec.agentSlug},
           agentFilterSlug, claimedAt, profile);
         if (!fullWip.ok) { noteSkip(fullWip.reason); continue; }
-        if (availabilityBlocked(agent, claimedAt, { claim: true })) { noteSkip('agent_unavailable'); continue; }
+        if (availabilityBlocked(agent, claimedAt, { claim: true, runId: rec.runId, issueId: issue.id })) { noteSkip('agent_unavailable'); continue; }
         const timeoutMs = Math.min(rec.timeoutMs || opts.maxExecutionMs, opts.maxExecutionMs);
         const leaseExpiresAt = claimedAt + Math.min(opts.ttlMs, timeoutMs);
         const lease = {

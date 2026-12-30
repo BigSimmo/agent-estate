@@ -65,11 +65,20 @@ test('only one due claim per shared pool, including after file reload and with m
   assert.equal(trialAgents(seats,[],due).length,1);
   assert.equal(trialAgents(seats,[],due,[{agentId:'codex',status:'queued'}]).length,0);
   assert.equal(availabilityBlocked(agents[0],due),false);
-  assert.equal(availabilityBlocked(agents[0],due,{claim:true}),false);
+  assert.equal(availabilityBlocked(agents[0],due,{claim:true,runId:'trial',issueId:'job'}),false);
   refreshAvailability({agents,runs:[],nowMs:due});
   assert.equal(availabilityBlocked(agents[1],due,{claim:true}),true);
   assert.equal(availabilityBlocked(agents[2],due),false);
   assert.equal(availabilityBlocked(agents[2],due+46*60000),true);
+  assert.equal(availabilityBlocked(agents[1],due+16*60000,{claim:true}),true);
+  const receipt = {agentId:'codex',id:'trial',issueId:'job',status:'succeeded',invocationSource:'assignment',
+    startedAt:iso(30000),finishedAt:iso(62000),usageJson:{accountingReceiptReady:true,accountingReceiptId:'receipt'}};
+  const check = run => refreshAvailability({agents,runs:[run],nowMs:due+3000})[0].availability.blocked;
+  assert.equal(check({...receipt,invocationSource:'timer'}),true);
+  assert.equal(check({...receipt,id:'other'}),true);
+  assert.equal(check({...receipt,issueId:'other'}),true);
+  assert.equal(check({...receipt,usageJson:{}}),true);
+  assert.equal(check(receipt),false);
   const balanceFile = join(dir,'balance.json');
   writeFileSync(path+'.groups',JSON.stringify({codex:'chatgpt-credits'}));
   const balance = credits => {
