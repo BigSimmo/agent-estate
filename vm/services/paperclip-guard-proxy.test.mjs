@@ -3381,9 +3381,8 @@ test('interactive chat close-door, strict runless guards, and runaway write limi
   assert.equal(rUnlisted.headers.get('x-paperclip-chat-close-door'), null);
   assert.ok(!events.some((e) => e.auth === `Bearer ${operatorKey}`));
 
-  // A close-only worker may close stale work, never pause agents, stop
-  // a live run or combine a privileged close with a field change.
-  const limited = await startProxy({ operatorAgentIds: '', chatCloseAgentIds: otherAgentId });
+  // No snapshot of a stale checkout can substitute for explicit authority.
+  const limited = await startProxy({ chatCloseAgentIds: [otherAgentId, allowedAgentId].join(',') });
   t.after(() => limited.close());
   const close = body => call(limited, 'other-tok', 'PATCH', '/api/issues/iss-inprog', body);
   events.length = 0;
@@ -3391,17 +3390,14 @@ test('interactive chat close-door, strict runless guards, and runaway write limi
   assert.equal((await close({ status: 'cancelled' })).status, 422);
   assert.equal((await close({ status: 'cancelled', comment: 'withdrawn', title: 'extra' })).status, 422);
   assert.equal((await close({ status: 'cancelled', comment: 'withdrawn' })).status, 409);
+  assert.equal((await call(limited, 'allowed-tok', 'PATCH', '/api/issues/iss-inprog',
+    { status: 'cancelled', comment: 'also an operator' })).status, 409);
   await call(limited, 'other-tok', 'POST', '/api/agents/peer/pause', {});
   await call(limited, 'other-tok', 'POST', '/api/heartbeat-runs/run-live-1/cancel', {});
-  assert.ok(!events.some(e => e.method !== 'GET' && e.auth === `Bearer ${operatorKey}`));
   const originalRuns = state.runs['iss-inprog'];
-  state.runs['iss-inprog'] = [];
-  assert.equal((await close({ status: 'cancelled', comment: 'unknown lock' })).status, 409);
   state.runs['iss-inprog'] = [{ id: 'run-live-1', status: 'succeeded' }];
-  const stale = await close({ status: 'done', comment: '[PROOF] command=verify exit_code=0' });
-  assert.equal(stale.status, 200);
-  assert.equal(stale.headers.get('x-paperclip-chat-close-door'), '1');
-  assert.ok(events.some(e => e.method === 'PATCH' && e.body.comment.includes('[via other chat-door]')));
+  assert.equal((await close({ status: 'done', comment: '[PROOF] command=verify exit_code=0' })).status, 409);
+  assert.ok(!events.some(e => e.method !== 'GET' && e.auth === `Bearer ${operatorKey}`));
   state.runs['iss-inprog'] = originalRuns;
 
   // 9. chatCloseDoor: false -> door disabled, never uses operatorKey
@@ -3505,7 +3501,7 @@ test('interactive chat close-door consumes single-use signed owner approvals bef
     automationKey: 'a'.repeat(32),
     boardUserId: 'josh',
     operatorKey,
-    operatorAgentIds: allowedAgentId,
+    chatCloseAgentIds: allowedAgentId,
     allowAgentTaskOps: false,
     ownerApprovalPubkeysPath: pubkeysPath,
     ownerApprovalLedgerPath: ledgerPath,
@@ -3527,22 +3523,28 @@ test('interactive chat close-door consumes single-use signed owner approvals bef
     claude_msg_id: 'msg-chat-door-1',
     said_at: new Date(now - 5_000).toISOString(),
     expires_at: new Date(now + 30 * 60_000).toISOString(),
-    scope: { targets: ['JOSA-9999'], steps: ['done'] },
+    scope: { targets: ['JOSA-9999'], steps: ['done', 'interrupt-task-at-close'] },
     risk: 'low',
     key_id: 'josh-test-k1',
     words: 'yes, go ahead',
   };
   const approval = Buffer.from(JSON.stringify({ ...rec, sig: sign(null, canonicalV2(rec), privateKey).toString('base64') }), 'utf8').toString('base64');
-  const send = () => fetch(`http://127.0.0.1:${proxy.address().port}/api/issues/${issue.id}`, {
+  const send = (extra = {}, header = approval) => fetch(`http://127.0.0.1:${proxy.address().port}/api/issues/${issue.id}`, {
     method: 'PATCH',
     headers: {
       'content-type': 'application/json',
       authorization: 'Bearer allowed-tok',
-      'x-paperclip-owner-approval': approval,
+      'x-paperclip-owner-approval': header,
     },
-    body: JSON.stringify({ status: 'done', comment: '[PROOF] command=verify exit_code=0' }),
+    body: JSON.stringify({ status: 'done', comment: '[PROOF] command=verify exit_code=0', ...extra }),
   });
 
+  const ordinary = { ...rec, scope: { targets: ['JOSA-9999'], steps: ['done'] } };
+  const narrow = Buffer.from(JSON.stringify({ ...ordinary, sig: sign(null, canonicalV2(ordinary), privateKey).toString('base64') })).toString('base64');
+  assert.equal((await send({}, narrow)).status, 409);
+  assert.equal((await send({ title: 'not authorised' })).status, 422);
+  assert.ok(!events.some(e => e.method !== 'GET'));
+  events.length = 0;
   const first = await send();
   assert.equal(first.status, 200);
   assert.equal(first.headers.get('x-paperclip-chat-close-door'), '1');

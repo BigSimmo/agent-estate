@@ -1975,12 +1975,14 @@ export function createGuardProxyServer(userOptions = {}) {
       // Phase 2 of signed owner-approval consumption: claim atomically in the persistent ledger
       // ONLY after every inspection, proof, open-children, PHI, secret, and rate-limit check has passed,
       // and BEFORE the interactive chat close-door can issue any operator-key mutation.
-      if (pendingApprovals.size > 0) {
+      const claimApprovals = () => {
+        if (!pendingApprovals.size) return true;
         const claims = [...pendingApprovals.values()];
         for (const c of claims) {
           if (inFlightOwnerApprovals.has(c.key)) {
             releaseInFlight();
-            return sendRefusal(res, 422, OWNER_CLOSES_REFUSAL.payload, { method, pathname, caller, req });
+            sendRefusal(res, 422, OWNER_CLOSES_REFUSAL.payload, { method, pathname, caller, req });
+            return false;
           }
           inFlightOwnerApprovals.add(c.key);
           reservedInFlight.push(c.key);
@@ -1988,12 +1990,14 @@ export function createGuardProxyServer(userOptions = {}) {
         const claimed = claimOwnerApprovalKeys(opts.ownerApprovalLedgerPath, claims);
         if (!claimed.ok) {
           releaseInFlight();
-          return sendRefusal(res, 422, OWNER_CLOSES_REFUSAL.payload, { method, pathname, caller, req });
+          sendRefusal(res, 422, OWNER_CLOSES_REFUSAL.payload, { method, pathname, caller, req });
+          return false;
         }
         for (const c of claims) {
           console.log(`[paperclip-guard-proxy] owner_close_approved via signed record ${c.id} for ${c.issueId} (${c.step})`);
         }
-      }
+        return true;
+      };
 
       // 5c. Interactive chat close-door: when an allowlisted agent closes (done/cancelled) a stuck/in_progress
       // task from a runless chat (where upstream requireAgentRunId refuses with 401), cancel its live runs
@@ -2004,7 +2008,7 @@ export function createGuardProxyServer(userOptions = {}) {
         opts.operatorKey &&
         restPatchMatch &&
         isRunlessAgentCaller(caller, req.headers) &&
-        (opts.operatorAgentIds.has(caller.agentId) || opts.chatCloseAgentIds.has(caller.agentId)) &&
+        (opts.chatCloseAgentIds.size ? opts.chatCloseAgentIds : opts.operatorAgentIds).has(caller.agentId) &&
         (requestedCloseStatus === 'done' || requestedCloseStatus === 'cancelled')
       ) {
         const issueId = decodeURIComponent(restPatchMatch[1]);
@@ -2023,8 +2027,8 @@ export function createGuardProxyServer(userOptions = {}) {
           if (Object.keys(parsedBody).some(k => !['status', 'comment', 'commentClientRequestId'].includes(k))) {
             return sendRefusal(res, 422, { error: 'chat_close_only' }, { method, pathname, caller, req });
           }
-          const closeOnly = !opts.operatorAgentIds.has(caller.agentId);
-          if (closeOnly && (typeof parsedBody.comment !== 'string' || !parsedBody.comment.trim())) {
+          const scopedClose = opts.chatCloseAgentIds.size > 0;
+          if (scopedClose && (typeof parsedBody.comment !== 'string' || !parsedBody.comment.trim())) {
             return sendRefusal(res, 422, { error: 'closure_reason_required' }, { method, pathname, caller, req });
           }
           const agentTag = safeLogCode(caller.agentSlug || caller.agentId) || caller.agentId;
@@ -2058,17 +2062,23 @@ export function createGuardProxyServer(userOptions = {}) {
               message: 'Live run entry is missing its run ID; refusing to close',
             }, { method, pathname, caller, req });
           }
-          // Close-only workers can clear stale checkouts directly. For live work
-          // use the existing audited owner-directed close request workflow.
-          const locks = [currentIssue.checkoutRunId, currentIssue.executionRunId].filter(Boolean);
-          const staleLocksVerified = locks.every(id => runsList.some(r =>
-            (r?.runId ?? r?.id) === id && TERMINAL_RUN_STATUSES.has(lower(r.status))));
-          if (closeOnly && (liveRunIds.length || !staleLocksVerified)) {
-            return sendRefusal(res, 409, {
-              error: 'active_execution',
-              message: 'Live execution requires an owner-directed close request. Verify the run and scope before acting.',
-            }, { method, pathname, caller, req });
+          // A terminal PATCH can interrupt a new checkout even after a clean
+          // runs read. Never infer authority from a stale snapshot. The owner
+          // must authorise interruption of this task at the time of closure.
+          if (scopedClose) {
+            const approved = validateSignedOwnerCloseApproval(
+              req.headers, currentIssue, requestedCloseStatus, pendingApprovals);
+            // Inspect only the same signed bytes accepted by the v2 verifier.
+            const scope = approved && JSON.parse(Buffer.from(
+              req.headers['x-paperclip-owner-approval'], 'base64').toString('utf8')).scope;
+            if (!scope || scope.targets.length !== 1 || !scope.steps.includes('interrupt-task-at-close')) {
+              return sendRefusal(res, 409, {
+                error: 'task_interruption_approval_required',
+                message: 'A locked task needs signed permission for this task and interruption at closure.',
+              }, { method, pathname, caller, req });
+            }
           }
+          if (checkEstop() || !claimApprovals()) return;
           for (const runId of [...new Set(liveRunIds)]) {
             if (checkEstop()) return;
             const cancelTag = `[paperclip-guard-proxy] chat-close-door cancel_run ${runId} on ${issueId} by agent ${agentTag}`;
@@ -2128,6 +2138,7 @@ export function createGuardProxyServer(userOptions = {}) {
         }
       }
 
+      if (!claimApprovals()) return;
       const reopen = pendingReopens.get(req.headers);
       pendingReopens.delete(req.headers);
       return forwardToUpstream(req, forwardBody, res, opts, reopen
