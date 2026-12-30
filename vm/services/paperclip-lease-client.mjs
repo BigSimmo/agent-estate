@@ -2,6 +2,8 @@
 // Used by both vm/worker/paperclip-cloud-worker.mjs and pc/worker/paperclip-pc-worker.mjs.
 // Node 24 ESM, zero external deps.
 
+import { performance } from "node:perf_hooks";
+
 export const DEFAULT_POLL_WAIT_SEC = 15;
 // Extra time after the sidecar's long-poll wait. 15 s was too short when claim-loop board reads ran 4–37 s
 // under VM load, and the PC abort then surfaced as "The operation was aborted due to timeout".
@@ -229,13 +231,16 @@ export function createLeaseClient({
   ) {
     const body = typeof payloadOrBody === "string" ? payloadOrBody : JSON.stringify(payloadOrBody);
     const url = `${baseUrl}/worker-leases/${encodeURIComponent(leaseId)}/complete`;
-    const deadline = retryUntil ?? (Date.now() + retryForMs);
+    // Keep the caller's absolute deadline, but a wall-clock rollback must not buy more time.
+    const started = Date.now();
+    const deadline = retryUntil ?? (started + retryForMs);
+    const retryEnd = performance.now() + Math.min(retryForMs, deadline - started);
+    const remainingMs = () => Math.min(deadline - Date.now(), retryEnd - performance.now());
     let statusCode = null;
     let receipt;
 
     for (let retry = true; retry;) {
       retry = false;
-      statusCode = null;
       const attempt = beforeAttempt();
       if (attempt && typeof attempt === "object" && attempt.proceed === false) {
         return { ok: false, aborted: true, status: "aborted", statusCode: null, receipt: undefined, fenced: false, reason: "aborted", detail: attempt };
@@ -243,8 +248,12 @@ export function createLeaseClient({
       if (attempt === false) {
         return { ok: false, aborted: true, status: "aborted", statusCode: null, receipt: undefined, fenced: false, reason: "aborted" };
       }
-      const askedAt = Date.now();
-      const timeout = AbortSignal.timeout(callTimeoutMs);
+      // A zero retry budget still allows the initial attempt.
+      const timeoutMs = statusCode === 503 ? Math.min(callTimeoutMs, Math.floor(remainingMs())) : callTimeoutMs;
+      if (statusCode === 503 && timeoutMs <= 0) break;
+      statusCode = null;
+      const askedAt = performance.now();
+      const timeout = AbortSignal.timeout(timeoutMs);
       const signal = stopSignal ? AbortSignal.any([stopSignal, timeout]) : timeout;
       try {
         const res = await fetchFn(url, {
@@ -272,10 +281,10 @@ export function createLeaseClient({
       }
       if (retry) {
         // Ask again almost at once after a long wait: the sidecar keeps an answer for only 1 s while nobody is waiting.
-        const pause = Math.max(Math.min(100, retryMs), retryMs - (Date.now() - askedAt));
-        if (Date.now() + pause >= deadline || !canContinueRetry(pause, deadline)) break;
+        const pause = Math.max(Math.min(100, retryMs), retryMs - Math.floor(performance.now() - askedAt));
+        if (pause >= remainingMs() || !canContinueRetry(pause, deadline)) break;
         await sleepFn(pause);
-        retry = Date.now() < deadline && Boolean(canContinueRetry(0, deadline));
+        retry = remainingMs() > 0 && Boolean(canContinueRetry(0, deadline));
       }
     }
 
