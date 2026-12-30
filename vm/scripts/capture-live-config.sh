@@ -98,17 +98,135 @@ function isDirNoFollow(dirPath) {
   }
 }
 
+function redactSystemdEnvBody(body) {
+  let redacted = 0;
+  let i = 0;
+  let out = '';
+
+  const redactNonSecretValue = (val) => {
+    let safe = val.replace(/(--token(?:=|\s+))(?:"[^"]*"|'[^']*'|[^\s"']+)/gi, (_, prefix) => {
+      redacted += 1;
+      return `${prefix}<REDACTED>`;
+    });
+    safe = safe.replace(/(\bTUNNEL_TOKEN=)(?:"[^"]*"|'[^']*'|[^\s"']+)/gi, (_, prefix) => {
+      redacted += 1;
+      return `${prefix}<REDACTED>`;
+    });
+    safe = safe.replace(JWT_LIKE_RE, () => {
+      redacted += 1;
+      return '<REDACTED>';
+    });
+    return safe;
+  };
+
+  while (i < body.length) {
+    if (/\s/.test(body[i])) {
+      out += body[i];
+      i += 1;
+      continue;
+    }
+    if (body[i] === '\\' && body.slice(i + 1).trim() === '') {
+      out += body.slice(i);
+      break;
+    }
+
+    let j = i;
+    let leadingQuote = '';
+    let firstQuoteClose = -1;
+    if (body[j] === '"' || body[j] === "'") {
+      leadingQuote = body[j];
+      j += 1;
+      while (j < body.length) {
+        if (body[j] === '\\' && j + 1 < body.length) {
+          j += 2;
+          continue;
+        }
+        if (body[j] === leadingQuote) {
+          firstQuoteClose = j;
+          j += 1;
+          break;
+        }
+        j += 1;
+      }
+    }
+    while (j < body.length && !/\s/.test(body[j])) {
+      if (body[j] === '"' || body[j] === "'") {
+        const q = body[j];
+        j += 1;
+        while (j < body.length) {
+          if (body[j] === '\\' && j + 1 < body.length) {
+            j += 2;
+            continue;
+          }
+          j += 1;
+          if (body[j - 1] === q) break;
+        }
+        continue;
+      }
+      if (body[j] === '\\' && j + 1 < body.length) {
+        j += 2;
+        continue;
+      }
+      j += 1;
+    }
+
+    const rawTok = body.slice(i, j);
+    const closedAtEnd = leadingQuote !== '' && firstQuoteClose === j - 1;
+    const inner = leadingQuote
+      ? (closedAtEnd ? body.slice(i + 1, j - 1) : body.slice(i + 1, j))
+      : rawTok;
+    const eq = inner.indexOf('=');
+    if (eq > 0) {
+      const name = inner.slice(0, eq).trim();
+      const val = inner.slice(eq + 1);
+      if (val !== '' && SECRET_NAME_RE.test(name)) {
+        redacted += 1;
+        if (leadingQuote) {
+          out += firstQuoteClose !== -1 ? `${leadingQuote}${name}=${leadingQuote}` : `${leadingQuote}${name}=`;
+        } else {
+          out += `${name}=`;
+        }
+        i = j;
+        continue;
+      }
+    }
+    out += redactNonSecretValue(rawTok);
+    i = j;
+  }
+
+  return { body: out, redacted };
+}
+
 function redactSystemdContent(text) {
   let redacted = 0;
+  let inEnvContinuation = false;
   const lines = text.replace(/\r\n?/g, '\n').split('\n').map((line) => {
+    const envMatch = line.match(/^(\s*Environment\s*=)(.*)$/);
+    if (envMatch) {
+      const res = redactSystemdEnvBody(envMatch[2]);
+      redacted += res.redacted;
+      inEnvContinuation = /\\\s*$/.test(line);
+      return `${envMatch[1]}${res.body}`;
+    }
+    if (inEnvContinuation) {
+      const trimmed = line.trim();
+      if (trimmed.startsWith('#') || trimmed.startsWith(';')) {
+        return line;
+      }
+      const res = redactSystemdEnvBody(line);
+      redacted += res.redacted;
+      inEnvContinuation = /\\\s*$/.test(line);
+      return res.body;
+    }
+
     let outLine = line;
     // Strip --token <value> or --token=<value> (common in cloudflared.service).
-    outLine = outLine.replace(/(--token(?:=|\s+))(?:"[^"]*"|'[^']*'|\S+)/gi, (_, prefix) => {
+    outLine = outLine.replace(/(--token(?:=|\s+))(?:"[^"]*"|'[^']*'|[^\s"']+)/gi, (_, prefix) => {
       redacted += 1;
       return `${prefix}<REDACTED>`;
     });
     // Strip inline TUNNEL_TOKEN=<value>.
-    outLine = outLine.replace(/(\bTUNNEL_TOKEN=)(?:"[^"]*"|'[^']*'|\S+)/gi, (_, prefix) => {
+    outLine = outLine.replace(/(\bTUNNEL_TOKEN=)(?:"[^"]*"|'[^']*'|[^\s"']+)/gi, (_, prefix) => {
       redacted += 1;
       return `${prefix}<REDACTED>`;
     });
@@ -117,24 +235,6 @@ function redactSystemdContent(text) {
       redacted += 1;
       return '<REDACTED>';
     });
-    // Redact secret Environment= assignments while preserving non-secret directives.
-    const envMatch = outLine.match(/^(\s*Environment=)(.+)$/);
-    if (envMatch) {
-      const prefix = envMatch[1];
-      let body = envMatch[2].trim();
-      const quoted = (body.startsWith('"') && body.endsWith('"')) || (body.startsWith("'") && body.endsWith("'"));
-      const quote = quoted ? body[0] : '';
-      if (quoted) body = body.slice(1, -1);
-      const eq = body.indexOf('=');
-      if (eq > 0) {
-        const name = body.slice(0, eq).trim();
-        const val = body.slice(eq + 1);
-        if (val !== '' && SECRET_NAME_RE.test(name)) {
-          redacted += 1;
-          return `${prefix}${quote}${name}=${quote}`;
-        }
-      }
-    }
     return outLine;
   });
   return { content: lines.join('\n'), redacted };
