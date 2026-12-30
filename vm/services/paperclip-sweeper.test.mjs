@@ -2310,6 +2310,9 @@ test('stuck reassignment defaults to dry-run (reports candidate, writes nothing)
   assert.deepEqual(JSON.parse(readFileSync(mock.options.stateFile, 'utf8')).reassignments, {});
 
   // 2. Second setting on: PATCHes assigneeAgentId, confirms readback, posts sanitized hand-off comment, increments state.
+  const limited = await sweepOnce({ ...mock.options, nowMs: now, stuckReassign:'allowance-only', stuckReassignApply:true });
+  assert.equal(limited.stuckReassign.candidates[0].dryRun,true);
+  assert.deepEqual(mock.writes(),[]);
   const writeReport = await sweepOnce({ ...mock.options, nowMs: now, stuckReassignApply: true });
   assert.equal(writeReport.stuckReassign.write, true);
   assert.equal(writeReport.stuckReassign.reassigned.length, 1);
@@ -5401,7 +5404,7 @@ test('allowance hold moves only unstarted, unpinned, automated work and persists
   const runs = [{ id:'refused', agentId:'ag-codex', status:'failed', errorCode:'provider_quota',
     finishedAt:new Date(now - 10000).toISOString() }];
   const mock = await reassignSweep(t, { issues:[issue], runs });
-  const env = { PAPERCLIP_WORKING_AGENTS:'on', PAPERCLIP_AVAILABILITY:'report',
+  const env = { PAPERCLIP_WORKING_AGENTS:'on', PAPERCLIP_STUCK_REASSIGN:'allowance-only', PAPERCLIP_AVAILABILITY:'report',
     PAPERCLIP_AVAILABILITY_FILE:join(mock.estopDir, 'availability.json') };
   for (const [k,v] of Object.entries(env)) {
     const before = process.env[k];
