@@ -441,7 +441,7 @@ function readBodyBuffer(req, maxBytes = 10 * 1024 * 1024) {
 }
 
 function verifyGithubWebhook(req, rawBody, secret) {
-  // Fail closed if secret is unset â€” never trust header-only spoofing
+  // Fail closed if secret is unset — never trust header-only spoofing
   if (!secret) return false;
   const sig = String(
     req.headers['x-paperclip-signature-256'] || req.headers['x-hub-signature-256'] || '',
@@ -1330,7 +1330,7 @@ export function createGuardProxyServer(userOptions = {}) {
     const resolved = await resolveFullIssueForPolicy(issue, caller, reqHeaders);
     if (resolved.failed) return LOOKUP_REFUSAL;
     const fullIssue = resolved.issue;
-    // Clinical, private, or explicitly owner-marked tasks are ALWAYS Josh-only â€” never overridable by flag, allowlist, or signed approval.
+    // Clinical, private, or explicitly owner-marked tasks are ALWAYS Josh-only — never overridable by flag, allowlist, or signed approval.
     if (ownerMarks(fullIssue).length > 0) return OWNER_CLOSES_REFUSAL;
     // Routine non-clinical/non-private tasks close with zero friction when allowed by allowAgentTaskOps + F18 allow/denylists.
     if (allowAgentTaskOpsFor(caller, fullIssue, opts)) return null;
@@ -2060,7 +2060,10 @@ export function createGuardProxyServer(userOptions = {}) {
           }
           // Close-only workers can clear stale checkouts directly. For live work
           // use the existing audited owner-directed close request workflow.
-          if (closeOnly && liveRunIds.length) {
+          const locks = [currentIssue.checkoutRunId, currentIssue.executionRunId].filter(Boolean);
+          const staleLocksVerified = locks.every(id => runsList.some(r =>
+            (r?.runId ?? r?.id) === id && TERMINAL_RUN_STATUSES.has(lower(r.status))));
+          if (closeOnly && (liveRunIds.length || !staleLocksVerified)) {
             return sendRefusal(res, 409, {
               error: 'active_execution',
               message: 'Live execution requires an owner-directed close request. Verify the run and scope before acting.',

@@ -1457,7 +1457,7 @@ test('G32: uploads are scanned; patient details, secrets and unreadable content 
   assert.equal((await send(Buffer.from(`${okPart}--XB--\r\n`), 'multipart/form-data; boundary=XB; boundary=YB')).status, 422, 'two boundary parameters');
   assert.equal(received.length, before, 'refused uploads never reach upstream');
   assert.equal((await send(Buffer.from(`${okPart}--XB--\r\n`), mpType2)).status, 200, 'a well-formed multipart still passes');
-  assert.equal((await send(Buffer.from('cafÃ© notes'), 'text/plain; charset=utf-8')).status, 200, 'valid UTF-8 still passes');
+  assert.equal((await send(Buffer.from('café notes'), 'text/plain; charset=utf-8')).status, 200, 'valid UTF-8 still passes');
   // Off-switch. There is no metadata-only exception: an unreadable file is refused whatever the options.
   const off = await make({ uploads: false });
   assert.equal((await off(clean, 'application/pdf')).status, 422);
@@ -3395,6 +3395,8 @@ test('interactive chat close-door, strict runless guards, and runaway write limi
   await call(limited, 'other-tok', 'POST', '/api/heartbeat-runs/run-live-1/cancel', {});
   assert.ok(!events.some(e => e.method !== 'GET' && e.auth === `Bearer ${operatorKey}`));
   const originalRuns = state.runs['iss-inprog'];
+  state.runs['iss-inprog'] = [];
+  assert.equal((await close({ status: 'cancelled', comment: 'unknown lock' })).status, 409);
   state.runs['iss-inprog'] = [{ id: 'run-live-1', status: 'succeeded' }];
   const stale = await close({ status: 'done', comment: '[PROOF] command=verify exit_code=0' });
   assert.equal(stale.status, 200);
@@ -3408,6 +3410,13 @@ test('interactive chat close-door, strict runless guards, and runaway write limi
   assert.equal(rOff.status, 200);
   assert.equal(rOff.headers.get('x-paperclip-chat-close-door'), null);
   assert.ok(!events.some((e) => e.auth === `Bearer ${operatorKey}`));
+
+  const fleet = await startProxy({ env: { PAPERCLIP_CHAT_WRITE_RATE_LIMIT: '60', PAPERCLIP_CHAT_WRITE_WINDOW_MS: '600000' } });
+  t.after(() => fleet.close());
+  const note = tok => call(fleet, tok, 'POST', '/api/issues/iss-todo/comments', { body: 'rate test' });
+  for (let i = 0; i < 60; i++) assert.equal((await note('other-tok')).status, 200);
+  assert.equal((await note('other-tok')).status, 429);
+  assert.equal((await note('allowed-tok')).status, 200);
 
   // 10. Rate limit: 3 runless writes succeed, 4th returns 429; run-scoped write is NOT counted
   assert.equal((await call(proxyCapped, 'allowed-tok', 'POST', '/api/issues/iss-todo/comments', { body: '1' })).status, 200);

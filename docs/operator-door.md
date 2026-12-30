@@ -50,3 +50,9 @@ Settings (all optional):
 - `PAPERCLIP_CHAT_WRITE_RATE_LIMIT` — max runless interactive writes per agent per window (default `20`; `0` disables).
 - `PAPERCLIP_CHAT_WRITE_WINDOW_MS` — sliding window in milliseconds (default `600000`, 10 minutes).
 - `PAPERCLIP_GUARD_STRICT_RUNLESS_CLOSE` — enforces `[PROOF]`, open-children, and `human_terminal_status` on runless agent closes (defaults on when `PAPERCLIP_CHAT_CLOSE_DOOR` is on and `PAPERCLIP_OPERATOR_AGENT_IDS` is non-empty; set `0` to disable).
+
+## Task administration for the eleven workers (JOSA-2139)
+
+Set `PAPERCLIP_CHAT_CLOSE_AGENT_IDS` to worker IDs that need direct stale-task closure without operator powers. Keep the operator list unchanged. A close-only worker must include a reason. Any checkout or execution lock must match a terminal run. Unknown or live runs stop the direct request. The privileged close accepts only status, comment and commentClientRequestId. Use the existing assigned workflow for Dot and Claude Duet. For this fleet set `PAPERCLIP_CHAT_WRITE_RATE_LIMIT=60` and `PAPERCLIP_CHAT_WRITE_WINDOW_MS=600000` per interactive agent.
+
+Verify Josh's task-specific direction once in the originating chat and record source, time, target, scope and expiry. Check the active owner and run again before acting. Interrupt live work only on explicit direction for that task, through the authorised owner-directed workflow. Record administrative closure as cancelled with the reason and evidence of the instruction. Record the disposition of each open child and leave it unchanged unless separately directed. Reserve done for verified completion. Keep formal review decisions with the authenticated owner channel. Re-read actor, task and run before reporting or retrying. Protected task rules and ESTOP remain in force.
