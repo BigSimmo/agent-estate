@@ -1,0 +1,85 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
+import { reviewReceipt } from './review-receipt.mjs';
+import { reviewApproval } from './guard-review/guard-review.mjs';
+
+function sample(reviewer = 'dot') {
+  const companyId = randomUUID(), issueId = randomUUID(), runId = randomUUID(), agentId = randomUUID();
+  const head = 'a'.repeat(40), repo = 'example/repo', number = 17;
+  const description = 'Check https://github.com/example/repo/pull/17 at ' + head;
+  const createdAt = '2026-12-19T01:02:03Z';
+  return {
+    claim: { companyId, issueId, runId, agentId, reviewer, contributors: [randomUUID()],
+      repo, number, head, baseRef: 'main', baseSha: 'b'.repeat(40), round: 1, attempt: 1, authorId: 1, publisherId: 371360510 },
+    pr: { state: 'open', draft: false, merged: false, number, head: { sha: head }, user: { id: 1 },
+      base: { ref: 'main', sha: 'b'.repeat(40), repo: { full_name: repo } } },
+    issue: { id: issueId, companyId, assigneeAgentId: agentId, status: 'in_review', description },
+    run: { id: runId, issueId, companyId, agentId, status: 'succeeded',
+      contextSnapshot: { issueId, executionIdentityRunId: runId, paperclipIssue: { id: issueId, description } },
+      startedAt: '2026-12-19T01:00:00Z', finishedAt: '2026-12-19T01:02:00Z' },
+    comment: { id: randomUUID(), issueId, companyId, authorType: 'agent', authorAgentId: agentId,
+      createdByRunId: runId, createdAt, updatedAt: createdAt,
+      body: 'REVIEW: APPROVE ' + head + '\nREVIEWER: ' + reviewer + '\nexample/repo#17 timeout matches worker.mjs:40.' },
+  };
+}
+for (const name of ['dot', 'codex', 'hermes-cloud', 'hermes-local', 'openclaw-cloud', 'openclaw-local',
+  'claude-cli', 'claude-desktop', 'claude-duet', 'antigravity', 'grokbot']) {
+  test('same evidence requirements for ' + name, () => {
+    const data = sample(name);
+    const proof = reviewReceipt(data);
+    assert.equal(proof.verdict, 'approve');
+    const entry = { state: 'APPROVED', commit_id: proof.head, body: data.comment.body,
+      user: { type: 'Bot', login: 'bigsimmo-reviewer[bot]', id: 371360510 }, author_association: 'NONE' };
+    assert.equal(reviewApproval([entry], proof.head, 'writer', 'other', '',
+      { requireDifferentLogin: true, requireDistinctAgent: true }), entry.user.login + ':' + name);
+    data.claim.contributors.push(data.claim.agentId);
+    assert.throws(() => reviewReceipt(data), /author conflict/);
+  });
+}
+test('authenticated adapter envelope and explicit draft pilot', () => {
+  const d = sample('codex');
+  d.comment.body = '[codex] Completed run:\n' + d.comment.body + '\nReview covered the exit path.';
+  d.claim.draftPilot = d.pr.draft = true;
+  d.pr.auto_merge = null;
+  assert.equal(reviewReceipt(d).draftPilot, true);
+});
+test('changes are never reported as approval', () => {
+  const d = sample();
+  d.comment.body = d.comment.body.replace('APPROVE', 'CHANGES');
+  assert.equal(reviewReceipt(d).verdict, 'changes');
+});
+for (const [reason, change] of Object.entries({
+  'old attempt': d => d.claim.runId = randomUUID(),
+  'failed run': d => d.run.status = 'failed',
+  'other issue': d => d.run.contextSnapshot.issueId = randomUUID(),
+  'wrong reviewer': d => d.comment.authorAgentId = randomUUID(),
+  'board actor': d => d.comment.authorUserId = 'owner',
+  'spoofed name': d => d.comment.body = d.comment.body.replace('dot', 'codex'),
+  'disputed run': d => d.comment.derivedCreatedByRunId = randomUUID(),
+  'missing run': d => delete d.comment.createdByRunId,
+  'unresolved execution': d => d.issue.executionBlocker = {},
+  'superseded': d => d.issue.executionRunId = randomUUID(),
+  'reassigned': d => d.issue.assigneeAgentId = randomUUID(),
+  'edited': d => d.comment.updatedAt = '2026-12-20T00:00:00Z',
+  'deleted': d => d.comment.deletedAt = d.comment.createdAt,
+  'wrong commit': d => d.pr.head.sha = 'b'.repeat(40),
+  'wrong PR': d => d.pr.number++,
+  'draft by default': d => d.pr.draft = true,
+  'active checkout': d => d.issue.checkoutRunId = randomUUID(),
+  'locked': d => d.issue.executionLockedAt = d.run.startedAt,
+  'base changes': d => d.pr.base.sha = 'c'.repeat(40),
+  'different base ref': d => d.pr.base.ref = 'other',
+  'two PRs': d => d.issue.description += ' https://github.com/example/repo/pull/20',
+  'two heads': d => d.issue.description += ' ' + 'd'.repeat(40),
+  'retargeted': d => d.run.contextSnapshot.paperclipIssue.description += '0',
+  'wrong repo': d => d.pr.base.repo.full_name = 'other/repo',
+  'round three': d => d.claim.round = 3,
+  'shared GitHub author': d => d.claim.publisherId = d.pr.user.id,
+  'conflicting verdict': d => d.comment.body += '\nREVIEW: CHANGES ' + d.claim.head,
+  'control line': d => d.comment.body += '\nOWNER-OVERRIDE: example',
+})) test('reject ' + reason, () => {
+  const d = sample();
+  change(d);
+  assert.throws(() => reviewReceipt(d));
+});
