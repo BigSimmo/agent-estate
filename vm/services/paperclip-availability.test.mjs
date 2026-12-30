@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
-import { trialAgents, snapshot, refreshAvailability, availabilityBlocked } from './paperclip-availability.mjs';
+import { adapterRefusal, trialAgents, snapshot, refreshAvailability, availabilityBlocked } from './paperclip-availability.mjs';
 
 const nowMs = Date.parse('2026-12-30T07:00:00Z');
 const iso = offset => new Date(nowMs + offset).toISOString();
@@ -89,4 +89,16 @@ test('only one due claim per shared pool, including after file reload and with m
   assert.equal(balance(20).blocked,false);
   writeFileSync(path,'{');
   assert.equal(availabilityBlocked(agents[2],due),true);
+});
+
+test('adapter-only credit refusal requires the exact agent, issue, run and exit header', () => {
+  const agent = {id:'ag',name:'antigravity'};
+  const r = {agentId:'ag',id:'run',issueId:'task',errorCode:'adapter_failed',status:'failed',exitCode:3,finishedAt:iso(-1000)};
+  const c = {issueId:'task',authorType:'agent',authorAgentId:'ag',createdByRunId:'run',
+    body:'[antigravity] Run exited 3:\nerror: Your AI credits balance is too low to continue.\nAGY_ERROR: diagnostic'};
+  const event = adapterRefusal(r,agent,[c]);
+  assert.equal(snapshot({agents:[agent],runs:[event],nowMs}).agents[0].availability.reason,'no_credit');
+  for (const delta of [{authorType:'user'},{deletedAt:iso(0)},{authorAgentId:'other'},{issueId:'other'},
+    {createdByRunId:'other'},{body:'quoted '+c.body},{body:c.body.replace('3:', '4:')}])
+    assert.equal(adapterRefusal(r,agent,[{...c,...delta}]),null);
 });

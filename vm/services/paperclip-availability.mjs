@@ -24,6 +24,7 @@ function refusal(run, at) {
     .find(v => typeof v === 'string' && v.trim())?.trim().split(/\r?\n/)[0] || '';
   const until = parseReset(message, at) ?? parseReset('resets at ' + (run.retryNotBefore || run.resultJson?.retryNotBefore || ''), at);
   const notice = creditsNotice({ status: 'failed', errorCode: run.errorCode, error: message }, at, { includeShort: true });
+  if (/^(?:error:\s*)?your ai credits balance is too low to continue[.]?$/i.test(message)) return { reason:'no_credit', until };
   if (notice) return { reason: notice.kind, until: until ?? notice.until };
   if (['rate_limit_exceeded', 'rate_limited', '429'].includes(String(run.errorCode)) ||
       /^(?:HTTP 429\b|too many requests\b|rate limit exceeded\b)/i.test(message))
@@ -31,6 +32,24 @@ function refusal(run, at) {
   if (['insufficient_quota', 'insufficient_credits', 'billing_hard_limit_reached'].includes(run.errorCode))
     return { reason: 'no_credit', until };
   if (run.errorCode === 'usage_limit_reached') return { reason: 'plan_limit', until };
+  return null;
+}
+
+// Some PC adapters record only adapter_failed on the run. Accept only the adapter's
+// first diagnostic line, attributed to that exact failed run and agent on its issue.
+export function adapterRefusal(run, agent, comments) {
+  const issueId = run.issueId || run.contextSnapshot?.issueId;
+  if (!issueId || !run.id || !agent?.id || run.agentId !== agent.id || run.status !== 'failed' ||
+      run.errorCode !== 'adapter_failed' || !Array.isArray(comments)) return null;
+  for (const c of comments) {
+    if (!c || c.deletedAt || c.issueId !== issueId || c.authorType !== 'agent' ||
+        c.authorAgentId !== agent.id || c.createdByRunId !== run.id || typeof c.body !== 'string') continue;
+    const [header, diagnostic] = c.body.split(/\r?\n/, 2);
+    const m = /^\[([a-z0-9-]+)\] Run exited ([1-9]\d*):$/.exec(header);
+    if (!m || m[1] !== lower(agent.name) || (run.exitCode != null && Number(m[2]) !== run.exitCode)) continue;
+    const event = { ...run, errorMessage: diagnostic };
+    if (refusal(event, Date.parse(run.finishedAt))) return event;
+  }
   return null;
 }
 
