@@ -14,6 +14,11 @@ import {
 
 const SECRET_TOKEN = "worker-secret-" + "x".repeat(24);
 
+// Windows process.kill terminates the child without invoking its SIGTERM handler.
+const signalWorker = process.platform === "win32"
+  ? "process.emit('SIGTERM')"
+  : "process.kill(process.pid, 'SIGTERM')";
+
 function sandbox() {
   const root = mkdtempSync(join(tmpdir(), "cloud-worker-test-"));
   const adapters = join(root, "adapters");
@@ -688,6 +693,22 @@ test("boot housekeeping does not reap an old run with an unresolved completion",
   } finally { sb.done(); }
 });
 
+// Fetch's blocked ports in the Windows dynamic port range (1024 and above).
+const fetchBlockedEphemeralPorts = new Set([
+  1719, 1720, 1723, 2049, 3659, 4045, 4190, 5060, 5061, 6000,
+  6566, 6665, 6666, 6667, 6668, 6669, 6679, 6697, 10080,
+]);
+
+async function listenForFetch(server) {
+  for (let attempt = 0; attempt < 10; attempt++) {
+    server.listen(0, "127.0.0.1");
+    await once(server, "listening");
+    if (process.platform !== "win32" || !fetchBlockedEphemeralPorts.has(server.address().port)) return;
+    await new Promise((resolve) => server.close(resolve));
+  }
+  throw new Error("Could not allocate a loopback port for Fetch");
+}
+
 async function withLoopbackRun(verify) {
   const sb = sandbox();
   const runToken = "fixture-run-token";
@@ -697,8 +718,7 @@ async function withLoopbackRun(verify) {
     ? [{id:'hermes-cloud',name:'hermes-cloud',status:'idle'}] : req.url.includes('/heartbeat-runs/')
     ? {id:'fixture-run', agentId:'hermes-cloud',status:'running',issueId:'fixture-issue'}
     : {id:'fixture-issue', projectId:'fixture', assigneeAgentId:'hermes-cloud',status:'in_progress',executionRunId:'fixture-run'})));
-  board.listen(0,'127.0.0.1');
-  await once(board,'listening');
+  await listenForFetch(board);
   const stateDir = join(sb.root, "sidecar");
   mkdirSync(stateDir);
   const server = createLeaseSidecarServer({
@@ -713,8 +733,7 @@ async function withLoopbackRun(verify) {
     },
   });
   try {
-    server.listen(0, "127.0.0.1");
-    await once(server, "listening");
+    await listenForFetch(server);
     const sidecarUrl = `http://127.0.0.1:${server.address().port}`;
     const headers = { authorization: `Bearer ${runToken}`, "content-type": "application/json" };
     const registered = await fetch(`${sidecarUrl}/remote-runs`, {
@@ -844,7 +863,7 @@ for (const [http, expectedExit] of [[200, 0], [409, 1]]) {
               clearTimeout(transport);
               resolve(response);
             }));
-            process.kill(process.pid, 'SIGTERM');
+            ${signalWorker};
           });
         }
         if (path.endsWith('/release') && !releaseSent) {
@@ -903,7 +922,7 @@ writeFileSync("evidence", "synthetic evidence");`);
             clearTimeout(transport);
             reject(new Error('fixture completion disconnected'));
           }));
-          process.kill(process.pid, 'SIGTERM');
+          ${signalWorker};
         });
       }
       process.stderr.write('unexpected request: ' + path);
@@ -970,7 +989,7 @@ writeFileSync("evidence", "synthetic evidence");`);
             clearTimeout(transport);
             resolve(reply);
           }));
-          process.kill(process.pid, 'SIGTERM');
+          ${signalWorker};
         });
       };`;
       const workerPath = fileURLToPath(new URL("../paperclip-cloud-worker.mjs", import.meta.url));
