@@ -2071,7 +2071,10 @@ export function createGuardProxyServer(userOptions = {}) {
             // Inspect only the same signed bytes accepted by the v2 verifier.
             const scope = approved && JSON.parse(Buffer.from(
               req.headers['x-paperclip-owner-approval'], 'base64').toString('utf8')).scope;
-            if (!scope || scope.targets.length !== 1 || !scope.steps.includes('interrupt-task-at-close')) {
+            const steps = new Set(scope ? scope.steps.map(lower) : []);
+            const exactAction = steps.has(requestedCloseStatus) ||
+              (requestedCloseStatus === 'cancelled' && steps.has('cancel'));
+            if (!exactAction || scope.targets.length !== 1 || !steps.has('interrupt-task-at-close')) {
               return sendRefusal(res, 409, {
                 error: 'task_interruption_approval_required',
                 message: 'A locked task needs signed permission for this task and interruption at closure.',

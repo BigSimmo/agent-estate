@@ -3542,6 +3542,9 @@ test('interactive chat close-door consumes single-use signed owner approvals bef
   const ordinary = { ...rec, scope: { targets: ['JOSA-9999'], steps: ['done'] } };
   const narrow = Buffer.from(JSON.stringify({ ...ordinary, sig: sign(null, canonicalV2(ordinary), privateKey).toString('base64') })).toString('base64');
   assert.equal((await send({}, narrow)).status, 409);
+  const generic = { ...rec, scope: { targets: ['JOSA-9999'], steps: ['close', 'interrupt-task-at-close'] } };
+  const genericHeader = Buffer.from(JSON.stringify({ ...generic, sig: sign(null, canonicalV2(generic), privateKey).toString('base64') })).toString('base64');
+  assert.equal((await send({}, genericHeader)).status, 409);
   assert.equal((await send({ title: 'not authorised' })).status, 422);
   assert.ok(!events.some(e => e.method !== 'GET'));
   events.length = 0;
