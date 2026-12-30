@@ -1,0 +1,55 @@
+# Core Paperclip server unit template (reconstructed from repo evidence; ZERO secrets).
+# Sources:
+#   - vm/scripts/run-staging-qa.sh (RequiresMountsFor, OnFailure, postgresql@16-main, :3100, telemetry flags)
+#   - docs/paperclip-rebuild-runbook.md (Node 24, @paperclipai/server dist/index.js)
+#   - docs/paperclip-cloud-worker-runbook.md (sidecar must NOT be a dependency of paperclip.service)
+#   - vm/dot-reliability/ensure-dot-accept-window-patch.mjs
+#   - vm/mcp-task-ops/ensure-mcp-task-ops-patch.mjs
+#   - vm/mcp-operator/ensure-mcp-operator-patch.mjs
+#   - vm/mcp-owner-change/ensure-mcp-owner-change-patch.mjs
+# Reconcile every line marked `# NEEDS-LIVE-CONFIRMATION` against `systemctl cat paperclip.service`.
+
+[Unit]
+Description=Paperclip Server (127.0.0.1:3100 upstream behind guard proxy)
+After=network-online.target postgresql@16-main.service
+Wants=network-online.target postgresql@16-main.service
+RequiresMountsFor=/var/lib/paperclip-data
+# NEEDS-LIVE-CONFIRMATION: verify exact OnFailure template unit name (run-staging-qa.sh checks `paperclip-alert@`).
+OnFailure=paperclip-alert@%n.service
+
+[Service]
+Type=simple
+# NEEDS-LIVE-CONFIRMATION: verify live User/Group and WorkingDirectory via `systemctl cat paperclip.service`.
+User=paperclip
+Group=paperclip
+WorkingDirectory=/home/paperclip/.paperclip/runtime
+EnvironmentFile=/etc/paperclip/paperclip.env
+Environment=HOST=127.0.0.1
+Environment=PORT=3100
+Environment=PAPERCLIP_TELEMETRY_DISABLED=1
+Environment=DO_NOT_TRACK=1
+Environment=PAPERCLIP_POSTHOG_DIRECT=0
+
+# Idempotent ExecStartPre patch chain (order matters: run patch checks before booting dist/index.js).
+# NEEDS-LIVE-CONFIRMATION: confirm which ensure-* patch scripts are wired into live ExecStartPre and their exact paths.
+ExecStartPre=+/usr/bin/node /opt/paperclip/patches/ensure-dot-accept-window-patch.mjs
+ExecStartPre=+/usr/bin/node /opt/paperclip/patches/mcp-task-ops/ensure-mcp-task-ops-patch.mjs --apply
+ExecStartPre=+/usr/bin/node /opt/paperclip/patches/mcp-operator/ensure-mcp-operator-patch.mjs
+ExecStartPre=+/usr/bin/node /opt/paperclip/patches/mcp-owner-change/ensure-mcp-owner-change-patch.mjs
+
+# NEEDS-LIVE-CONFIRMATION: verify exact Node 24 binary path and @paperclipai/server entrypoint on the VM.
+ExecStart=/usr/bin/node /home/paperclip/.paperclip/runtime/node_modules/@paperclipai/server/dist/index.js
+# NEEDS-LIVE-CONFIRMATION: confirm Restart/RestartSec and TimeoutStartSec/TimeoutStopSec on live VM.
+Restart=always
+RestartSec=10
+TimeoutStartSec=120
+TimeoutStopSec=30
+
+NoNewPrivileges=true
+# NEEDS-LIVE-CONFIRMATION: confirm live filesystem hardening / ReadWritePaths against live unit drop-ins.
+ProtectSystem=full
+PrivateTmp=true
+ReadWritePaths=/var/lib/paperclip-data /home/paperclip/.paperclip
+
+[Install]
+WantedBy=multi-user.target

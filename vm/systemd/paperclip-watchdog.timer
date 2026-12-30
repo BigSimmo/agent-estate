@@ -1,0 +1,16 @@
+# Paperclip VM watchdog timer template.
+# Sources:
+#   - vm/scripts/run-staging-qa.sh:230-231 (requires /var/lib/paperclip-control/status.json fresher than 15 min / 900s)
+# Reconcile every line marked `# NEEDS-LIVE-CONFIRMATION` against `systemctl cat paperclip-watchdog.timer`.
+
+[Unit]
+Description=Run the Paperclip VM watchdog every 5 minutes
+
+[Timer]
+OnBootSec=1min
+# NEEDS-LIVE-CONFIRMATION: verify live cadence against `systemctl cat paperclip-watchdog.timer` (must stay < 15 min for QA check).
+OnUnitActiveSec=5min
+Persistent=true
+
+[Install]
+WantedBy=timers.target

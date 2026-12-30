@@ -1,0 +1,40 @@
+# Paperclip state-aware guard proxy unit template (127.0.0.1:3101 -> 127.0.0.1:3100).
+# Sources:
+#   - vm/services/paperclip-guard-proxy.mjs (DEFAULT_HOST=127.0.0.1, DEFAULT_PORT=3101, LISTEN_FDNAMES=paperclip-estop-relay)
+#   - vm/services/paperclip-estop-relay.socket (Service=paperclip-guard-proxy.service)
+#   - docs/guard-proxy-install.md (requires /opt/paperclip/services/vendor/patient-filter.mjs; fail-closed)
+#   - docs/hub-estop-relay.md (private socket activation for hub ESTOP relay)
+#   - vm/scripts/run-staging-qa.sh (paperclip-auto reaches :3101, blocked from :3100)
+# Reconcile every line marked `# NEEDS-LIVE-CONFIRMATION` against `systemctl cat paperclip-guard-proxy.service`.
+
+[Unit]
+Description=Paperclip State-Aware Guard Proxy (127.0.0.1:3101 -> 127.0.0.1:3100)
+After=network-online.target paperclip.service
+Wants=network-online.target paperclip.service
+# NEEDS-LIVE-CONFIRMATION: confirm whether live unit uses Also=/Requires= for paperclip-estop-relay.socket.
+
+[Service]
+Type=simple
+# NEEDS-LIVE-CONFIRMATION: verify live User/Group via `systemctl cat paperclip-guard-proxy.service`.
+User=paperclip-auto
+Group=paperclip-auto
+WorkingDirectory=/opt/paperclip/services
+EnvironmentFile=/etc/paperclip/paperclip.env
+# NEEDS-LIVE-CONFIRMATION: confirm whether a dedicated paperclip-guard-proxy.env override file exists live.
+EnvironmentFile=-/etc/paperclip/paperclip-guard-proxy.env
+ExecStart=/usr/bin/node /opt/paperclip/services/paperclip-guard-proxy.mjs
+# NEEDS-LIVE-CONFIRMATION: verify Restart/RestartSec and TimeoutStopSec on live VM.
+Restart=always
+RestartSec=5
+TimeoutStopSec=15
+
+NoNewPrivileges=true
+# NEEDS-LIVE-CONFIRMATION: confirm live hardening directives and ReadWritePaths for owner-approval replay ledger.
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ReadOnlyPaths=/etc/paperclip /opt/paperclip/services
+ReadWritePaths=/var/lib/paperclip-control
+
+[Install]
+WantedBy=multi-user.target
