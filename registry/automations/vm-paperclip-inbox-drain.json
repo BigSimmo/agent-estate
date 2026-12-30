@@ -1,0 +1,17 @@
+{
+  "name": "VM backup drain of the Edge Hub inbox",
+  "source": "https://github.com/BigSimmo/agent-estate/blob/review-base/vm/services/paperclip-inbox-drain.mjs",
+  "checker": {
+    "id": "vm-paperclip-inbox-drain",
+    "owner": "paperclip-ops",
+    "host": "paperclip-vm",
+    "schedule": { "cron": "*/10 * * * *", "tz": "UTC" },
+    "purpose": "If the hub inbox drain pulse is stale, flush the Edge Hub inbox from the VM without the PC",
+    "maxGapMinutes": 30,
+    "evidence": "Worker /health inboxDrainCompletedAt after a VM flush",
+    "status": "paused",
+    "undo": "Disable paperclip-inbox-drain.timer and set this record to paused",
+    "source": "vm/services/paperclip-inbox-drain.timer"
+  },
+  "checkerOrder": 42
+}

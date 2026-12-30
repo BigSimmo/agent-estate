@@ -54,3 +54,16 @@ export function switchboardModel(adapter, role = "default", opts = {}) {
   const board = opts.board !== undefined ? opts.board : loadSwitchboard(opts);
   return board?.[adapter]?.[role] || BUILT_IN_MODELS[adapter]?.[role] || "";
 }
+
+// Routing hook: routine triage uses the light model when the cost ledger says that tier finishes as well.
+// Missing ledger or any read error keeps the default role. Never throws.
+export function switchboardModelForTask(adapter, { title, kind, ledgerSummary } = {}, opts = {}) {
+  const triage = kind === "triage" || /\b(triage|review|status|hygiene|digest|brief)\b/i.test(String(title ?? ""));
+  let role = "default";
+  if (triage && Array.isArray(ledgerSummary)) {
+    const light = ledgerSummary.find((r) => r.kind === "triage" && r.tier === "light");
+    const base = ledgerSummary.find((r) => r.kind === "triage" && r.tier === "default");
+    if (light && light.runs >= 5 && (!base || light.doneRate + 0.05 >= (base.doneRate ?? 0))) role = "light";
+  }
+  return switchboardModel(adapter, role, opts);
+}

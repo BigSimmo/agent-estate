@@ -1,0 +1,12 @@
+[Unit]
+Description=Monthly Paperclip R2 restore drill
+After=network-online.target
+
+[Service]
+Type=oneshot
+EnvironmentFile=-/etc/paperclip/paperclip.env
+ExecStart=/usr/bin/node /opt/paperclip/scripts/paperclip-r2-restore-drill.mjs --apply --post
+TimeoutStartSec=30min
+User=paperclip-auto
+PrivateTmp=true
+NoNewPrivileges=true

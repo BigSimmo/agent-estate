@@ -40,6 +40,8 @@ import { runMissingProofPass, runRetryRecoverPass } from './paperclip-friction-r
 import { runSeenBeforePass } from './paperclip-seen-before.mjs';
 import { collectSpend, JOB_ID as SPEND_JOB_ID, publishSpend } from './paperclip-spend-meter.mjs';
 import { spendReaders } from './paperclip-spend-readers.mjs';
+import { runHygienePass } from './paperclip-hygiene.mjs';
+import { runCostLedgerPass } from './paperclip-cost-ledger.mjs';
 
 function trackingOnly(issue) {
   return String(issue?.kvLabels?.['tracking-only']) === 'true' ||
@@ -3752,6 +3754,12 @@ export async function sweepOnce(options = {}) {
 
   if (runPasses) await runNightSafePass(passCtx);
   if (runPasses) await runDailyCheckJobPass(passCtx);
+  if (runPasses) {
+    try { await runHygienePass({ ...passCtx, deferredIds: new Set() }); }
+    catch (error) { report.hygiene = { error: String(error?.message || error).slice(0, 120) }; }
+    try { await runCostLedgerPass({ report, issues, agentsById, companyRuns, dryRun, options, state }); }
+    catch (error) { report.costLedger = { error: String(error?.message || error).slice(0, 120) }; }
+  }
   // F16: weekly agent lounge task (PAPERCLIP_AGENT_LOUNGE=on; off by default). Idempotent: creates this
   // week's task if absent and closes other open lounge tasks. Needs the writer credential; dry runs write nothing.
   const loungeOn = loungeEnabled(options);
