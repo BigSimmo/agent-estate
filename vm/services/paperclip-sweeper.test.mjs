@@ -1218,7 +1218,7 @@ test('a failed task-list read saves an unknown brief, and a later sweep replaces
 
 test('open-issues read retries a transient startup failure and then succeeds', async (t) => {
   assert.equal(OPEN_ISSUES_RETRY_WINDOW_MS, 60_000);
-  assert.equal(OPEN_ISSUES_RETRY_INTERVAL_MS, 5_000);
+  assert.equal(OPEN_ISSUES_RETRY_INTERVAL_MS, 20_000);
   let companyReads = 0;
   const { options } = await mockSweep(t, {
     '/api/companies/company/issues': () => (++companyReads < 3
@@ -1234,7 +1234,7 @@ test('open-issues read retries a transient startup failure and then succeeds', a
     openIssuesRetrySleep: async (ms) => { waits.push(ms); },
   });
   assert.ok(companyReads >= 3);
-  assert.deepEqual(waits, [5_000, 5_000]);
+  assert.deepEqual(waits, [20_000, 20_000]);
   assert.deepEqual(report.stale48h, []);
 });
 
@@ -1269,10 +1269,12 @@ test('open-issues read retries a connection error and a non-JSON reply, then suc
   assert.ok(reads >= 3);
 });
 
-test('open-issues read still fails after the retry window when Paperclip stays unavailable', async (t) => {
+test('open-issues read stops after three attempts when Paperclip stays unavailable', async (t) => {
+  let primaryReads = 0;
+  let compatibilityReads = 0;
   const { options } = await mockSweep(t, {
-    '/api/companies/company/issues': { statusCode: 502, error: 'upstream_error' },
-    '/api/issues': { statusCode: 502, error: 'upstream_error' },
+    '/api/companies/company/issues': () => { primaryReads++; return { statusCode: 502, error: 'upstream_error' }; },
+    '/api/issues': () => { compatibilityReads++; return { statusCode: 502, error: 'upstream_error' }; },
   });
   let now = 0;
   const waits = [];
@@ -1284,11 +1286,33 @@ test('open-issues read still fails after the retry window when Paperclip stays u
     openIssuesRetryClock: () => now,
     openIssuesRetrySleep: async (ms) => { waits.push(ms); now += ms; },
   }), /Could not read open Paperclip issues/);
-  assert.ok(waits.length >= 1);
-  assert.ok(now >= 60_000);
+  assert.equal(primaryReads, 3);
+  assert.equal(compatibilityReads, 0);
+  assert.deepEqual(waits, [5_000, 5_000]);
 });
 
-test('open-issues read fails immediately on HTTP 4xx without retrying', async (t) => {
+test('open-issues read counts the legacy endpoint against the same three attempts', async (t) => {
+  const reads = [];
+  const { options } = await mockSweep(t, {
+    '/api/companies/company/issues': () => {
+      reads.push('company');
+      return { statusCode: 404, error: 'not_found' };
+    },
+    '/api/issues': () => {
+      reads.push('legacy');
+      return { statusCode: 502, error: 'upstream_error' };
+    },
+  });
+  await assert.rejects(sweepOnce({
+    ...options,
+    automationCheck: false,
+    openIssuesRetryWindowMs: 60_000,
+    openIssuesRetrySleep: async () => {},
+  }), /Could not read open Paperclip issues/);
+  assert.deepEqual(reads, ['company', 'legacy', 'legacy']);
+});
+
+test('open-issues read fails immediately on HTTP 401 without retrying', async (t) => {
   let reads = 0;
   const refuse = () => {
     reads += 1;
@@ -1307,7 +1331,7 @@ test('open-issues read fails immediately on HTTP 4xx without retrying', async (t
     openIssuesRetrySleep: async (ms) => { waits.push(ms); },
   }), /Could not read open Paperclip issues/);
   assert.deepEqual(waits, []);
-  assert.equal(reads, 2);
+  assert.equal(reads, 1);
 });
 
 test('the 07:00 brief lists assignment evidence and usage retries held for review, by identifier only', () => {

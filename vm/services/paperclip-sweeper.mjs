@@ -58,9 +58,10 @@ const REQUEST_TIMEOUT_MS = 15_000;
 // whole-list read takes longer than any other call (15.5 and 17.9 s live on 22 Dec 2026).
 const ISSUE_LIST_TIMEOUT_MS = 60_000;
 // paperclip.service recovery after a restart is about 30–40 s, while the guard proxy on 3101 is already
-// listening and answers 502. Retry the first open-issues read across that window before failing closed.
+// listening and answers 502. Allow at most three open-issues reads within the time window.
 export const OPEN_ISSUES_RETRY_WINDOW_MS = 60_000;
-export const OPEN_ISSUES_RETRY_INTERVAL_MS = 5_000;
+export const OPEN_ISSUES_RETRY_INTERVAL_MS = 20_000;
+export const OPEN_ISSUES_MAX_ATTEMPTS = 3;
 const TRANSIENT_PAPERCLIP_ERROR_CODES = new Set([
   'ECONNREFUSED', 'ECONNRESET', 'ETIMEDOUT', 'EPIPE', 'ECONNABORTED', 'EAI_AGAIN',
   'UND_ERR_SOCKET', 'UND_ERR_CONNECT_TIMEOUT', 'UND_ERR_HEADERS_TIMEOUT',
@@ -2695,29 +2696,28 @@ export async function sweepOnce(options = {}) {
     const wait = options.openIssuesRetrySleep ?? ((ms) => new Promise((resolve) => setTimeout(resolve, ms)));
     const clock = options.openIssuesRetryClock ?? Date.now;
     const deadline = clock() + retryWindowMs;
-    const readOpenIssuesOnce = async () => {
-      let result = null;
-      if (companyId && companyId !== 'default') {
-        result = await paperclip('GET', `/api/companies/${encodeURIComponent(companyId)}/issues${openQuery}`, authHeaders);
-      }
-      if (!hasValidIssuesShape(result)) {
-        result = await paperclip('GET', `/api/issues${openQuery}`, authHeaders);
-      }
-      return result;
-    };
-    for (;;) {
+    const legacyPath = `/api/issues${openQuery}`;
+    let path = companyId && companyId !== 'default'
+      ? `/api/companies/${encodeURIComponent(companyId)}/issues${openQuery}` : legacyPath;
+    for (let attempt = 1; ; attempt += 1) {
       let thrown = null;
       try {
-        issuesRes = await readOpenIssuesOnce();
+        issuesRes = await paperclip('GET', path, authHeaders);
       } catch (error) {
         thrown = error;
         issuesRes = null;
       }
       // Filter client-side too, in case a server ignores the status query.
       if (!thrown && hasValidIssuesShape(issuesRes)) break;
+      // Route compatibility is not an outage retry. Never fall back after a refusal or 5xx.
+      if (!thrown && attempt < OPEN_ISSUES_MAX_ATTEMPTS && path !== legacyPath &&
+          [404, 405].includes(issuesRes?.statusCode)) {
+        path = legacyPath;
+        continue;
+      }
       const transient = thrown ? isTransientPaperclipError(thrown) : isTransientIssuesResponse(issuesRes);
       const remaining = deadline - clock();
-      if (!transient || remaining <= 0 || retryWindowMs <= 0) {
+      if (!transient || attempt >= OPEN_ISSUES_MAX_ATTEMPTS || remaining <= 0 || retryWindowMs <= 0) {
         if (thrown) throw thrown;
         throw new Error('Could not read open Paperclip issues');
       }
