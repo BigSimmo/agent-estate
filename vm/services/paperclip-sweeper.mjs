@@ -46,6 +46,7 @@ import { collectSpend, JOB_ID as SPEND_JOB_ID, publishSpend } from './paperclip-
 import { spendReaders } from './paperclip-spend-readers.mjs';
 import { runHygienePass } from './paperclip-hygiene.mjs';
 import { runCostLedgerPass } from './paperclip-cost-ledger.mjs';
+import { runAgentErrorRecoverPass } from './paperclip-agent-error-recover.mjs';
 
 function trackingOnly(issue) {
   return String(issue?.kvLabels?.['tracking-only']) === 'true' ||
@@ -3938,8 +3939,19 @@ export async function sweepOnce(options = {}) {
     if (!dryRun) { state.agentDrift = next; state.agentCredits = credits.next; state.lastAgentCheckAt = nowMs; }
   }
 
+  if (runPasses) {
+    try {
+      await runAgentErrorRecoverPass({ report, issues, agentsById, companyRuns, call, dryRun, writerKey,
+        estopFile: options.estopFile, nowMs, state, notify,
+        options: { ...options, companyId, agentOpsProjectId: options.agentOpsProjectId ?? process.env.PAPERCLIP_AGENT_OPS_PROJECT_ID } });
+    } catch (error) {
+      report.agentErrorRecover = { error: String(error?.message || error).slice(0, 120) };
+    }
+  }
+
   if (availability === 'on') availabilityAlerts({ state, agents: [...agentsById.values()], nowMs,
     newEscalations: dryRun ? newEscalations : (state.pendingAllowanceNotices ??= []) });
+
   // 2d. Notify once per new escalation; hold during Perth quiet hours and send after 07:00.
   if (!dryRun) state.pendingNotify = [...(state.pendingNotify || []), ...newEscalations];
   if (!dryRun && availability === 'on' && !report.availabilityError && writerKey && process.env.PAPERCLIP_AVAILABILITY_ISSUE) {
