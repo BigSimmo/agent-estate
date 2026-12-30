@@ -43,7 +43,9 @@ A check that has never been pinged may never alert, so the install isn't finishe
 
 ## Paperclip change window
 
-The nightly hold runs from 20:30 inclusive to 03:30 exclusive in Perth. Josh can ask for any of these changes in chat.
+The nightly hold runs from 20:30 inclusive to 03:30 exclusive in Perth. For an immediate one-off exception, Josh can say "Override the Paperclip window for this deployment now" in the acting chat. Apply that scheduling decision immediately, even overnight, under [the project instructions](../AGENTS.md#paperclip-vm-change-window). Check the result and report it. Technical locks, including this alert installer's own check, still apply.
+
+For a shared setting that also applies to the alert installer, use the reviewed branch. This takes effect at merge and requires review time.
 
 - “Override the Paperclip window until 11 pm tonight.” Convert the requested end to Perth time. For example, use `until 2026-12-30T23:00` for that evening. The exception starts at merge and expires at the stated minute.
 - “Remove the Paperclip window.” Use `disabled` until restored.
@@ -51,7 +53,7 @@ The nightly hold runs from 20:30 inclusive to 03:30 exclusive in Perth. Josh can
 
 Change only the single line in `vm/services/paperclip-window-owner-approval.txt` through a PR to `review-base`. Absence means normal. The owner-approval filename requires independent review and Josh's own exact-head approval under [guard review](guard-review.md). Record the decision and expiry in Paperclip. Never infer an exception from a request to add this feature.
 
-Fetch the merged branch into a trusted checkout and run `bash vm/services/install-alert-routes.sh window` there immediately before each change. During restricted hours this reads the policy from the current remote commit using Git. Missing objects, unavailable Git access, expired or invalid settings keep the hold. A standalone installer without a checkout keeps the hold too. Recheck after a wait. This command checks timing only. Separate holds and safety checks still apply. It does not start jobs or restart services.
+Fetch the merged branch into a trusted checkout and run `bash vm/services/install-alert-routes.sh window` there immediately before relying on the shared setting. During restricted hours this reads the policy from the current remote commit using Git. Missing objects, unavailable Git access, expired or invalid settings keep the hold. A standalone installer without a checkout keeps the hold too. Recheck after a wait. This command checks timing only. Separate holds and safety checks still apply. It does not start jobs or restart services.
 
 ## Install
 
