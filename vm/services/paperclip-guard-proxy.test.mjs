@@ -2996,11 +2996,7 @@ test('canonical v2 signed owner approval closes non-clinical owner tasks once ac
   assert.equal((await sendClose(makeApproval({ id: 'appr-unk-key', key_id: 'unknown-k' }))).status, 422);
   const otherKey = generateKeyPairSync('ed25519').privateKey;
   assert.equal((await sendClose(makeApproval({ id: 'appr-bad-sig' }, otherKey))).status, 422);
-  assert.equal((await sendClose(makeApproval({
-    id: 'appr-expired',
-    said_at: new Date(Date.now() - 3600_000).toISOString(),
-    expires_at: new Date(Date.now() - 10_000).toISOString(),
-  }))).status, 422);
+  // Elapsed expires_at is checked below, after this issue is still open: a successful close here would spend it.
   assert.equal((await sendClose(makeApproval({
     id: 'appr-future',
     said_at: new Date(Date.now() + 3600_000).toISOString(),
@@ -3096,6 +3092,18 @@ test('canonical v2 signed owner approval closes non-clinical owner tasks once ac
   };
   currentProject = { id: 'proj-ops', name: 'Agent Ops' };
   assert.equal((await sendClose(null)).status, 200);
+
+  // A signed close approval whose expires_at has passed still closes: validity follows the task, not the clock.
+  currentIssue = {
+    id: 'issue-owner-expired', identifier: 'JOSA-2135', companyId: 'company',
+    status: 'in_review', assigneeUserId: 'owner', projectId: 'proj-ops', labels: [], kvLabels: {},
+  };
+  assert.equal((await sendClose(makeApproval({
+    id: 'appr-expired-ok',
+    said_at: new Date(Date.now() - 3600_000).toISOString(),
+    expires_at: new Date(Date.now() - 10_000).toISOString(),
+    scope: { targets: ['JOSA-2135'], steps: ['done'] },
+  }))).status, 200);
 });
 
 test('default allowAgentTaskOps fails closed (422 issue_lookup_failed) when closing issue or run cannot be verified', {

@@ -280,7 +280,7 @@ const ageReservation = (f, minutes) => {
   utimesSync(join(f.journal, name), then, then);
 };
 
-test("an old unsettled reservation blocks the task once instead of failing every retry", { skip: process.platform === "win32" }, async t => {
+test("an old unsettled reservation is settled and logged so a retry is not blocked", { skip: process.platform === "win32" }, async t => {
   const f = await fixture(t);
   f.rejectWrites = true;
   assert.equal((await f.start().result).code, 1);
@@ -293,32 +293,38 @@ test("an old unsettled reservation blocks the task once instead of failing every
   ageReservation(f, 21);
   f.issue.executionRunId = "wake-3";
   const result = await f.start().result;
-  assert.equal(result.code, 0, result.stderr);
-  assert.deepEqual(f.writes.map(({ method, body }) => [method, body.status]), [["PATCH", "blocked"]]);
-  assert.match(f.writes[0].body.comment, /Not sent again/);
-  assert.equal(readdirSync(f.journal).length, 1, "the reservation stays");
+  assert.match(result.stderr, /Settled a stale Hermes Cloud send/);
+  assert.equal(f.cloud.filter(call => call.kind === "submit").length, 2, "the retry may send again after the stale reservation is settled");
+});
+
+test("a mention on an old reservation still parks and sends nothing", { skip: process.platform === "win32" }, async t => {
+  const f = await fixture(t);
+  f.rejectWrites = true;
+  assert.equal((await f.start().result).code, 1);
+  ageReservation(f, 21);
+  f.rejectWrites = false;
+  f.writes.length = 0;
+  f.issue.executionRunId = "wake-2";
+  const result = await f.start("issue_comment_mentioned").result;
+  assert.equal(result.code, 1, result.stderr);
+  assert.match(result.stderr, /parked/);
+  assert.deepEqual(f.writes.map(({ method }) => method), []);
   assert.equal(f.cloud.filter(call => call.kind === "submit").length, 1);
 });
 
-for (const [name, reason, reject] of [
-  ["a refused block", "issue_assigned", true],
-  ["a mention", "issue_comment_mentioned", false],
-]) {
-  test(`${name} on an old reservation still parks and sends nothing`, { skip: process.platform === "win32" }, async t => {
-    const f = await fixture(t);
-    f.rejectWrites = true;
-    assert.equal((await f.start().result).code, 1);
-    ageReservation(f, 21);
-    f.rejectWrites = reject;
-    f.writes.length = 0;
-    f.issue.executionRunId = "wake-2";
-    const result = await f.start(reason).result;
-    assert.equal(result.code, 1, result.stderr);
-    assert.match(result.stderr, /parked/);
-    assert.deepEqual(f.writes.map(({ method }) => method), reject ? ["PATCH"] : []);
-    assert.equal(f.cloud.filter(call => call.kind === "submit").length, 1);
-  });
-}
+test("a refused block on an old reservation settles the stale send and retries", { skip: process.platform === "win32" }, async t => {
+  const f = await fixture(t);
+  f.rejectWrites = true;
+  assert.equal((await f.start().result).code, 1);
+  ageReservation(f, 21);
+  f.rejectWrites = true;
+  f.writes.length = 0;
+  f.issue.executionRunId = "wake-2";
+  const result = await f.start("issue_assigned").result;
+  assert.match(result.stderr, /Settled a stale Hermes Cloud send/);
+  assert.equal(f.cloud.filter(call => call.kind === "submit").length, 2);
+  assert.equal(result.code, 1, result.stderr);
+});
 
 for (const [edit, change] of [
   ["made tracking-only", { description: "Tracking only, no automatic dispatch, retry or closure" }],

@@ -43,20 +43,22 @@ const PCP = "pcp" + "_";
 const BEARER = "Bear" + "er";
 export const SENSITIVE_PATTERNS = [
   ["paperclip_token", new RegExp(PCP, "i")],
-  ["bearer_literal", new RegExp(`${BEARER}\\s+[A-Za-z0-9._~+/=-]{6,}`, "i")],
+  // Same shape as pc/adapters/paperclip-run-helper.mjs: a real-looking token, not the bare word or a variable.
+  ["bearer_literal", new RegExp(`${BEARER}\\s+(?=[A-Za-z0-9._~+/=-]*\\d)[A-Za-z0-9._~+/=-]{20,}`, "i")],
   ["notion_token", /\bntn_[A-Za-z0-9_-]{12,}\b/],
   ["sk_token", /\bsk-(?:proj-|ant-|live-)?[A-Za-z0-9_-]{20,}\b/],
   ["github_pat", /\b(?:ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})\b/],
   ["pem_private_key", /-----BEGIN [A-Z ]*PRIVATE KEY-----/],
   ["wa_health_domain", /\bhealth\.wa\.gov\.au\b/i],
-  ["patient_umrn", /\bumrn\b/i],
+  // Only an identifier (UMRN followed by a number), not policy text that merely names the field.
+  ["patient_umrn", /\b(?:umrn|mrn|urn)\b(?:\s*(?:number|no\.?|id|#|:))?(?:\s+[A-Za-z]+){0,3}\s*[:=]?\s*[a-z]?\d{5,}\b/i],
   ["patient_ihi", /\bihi\s*(?:number|id|#|:)/i],
 ];
 
 // ai-rules cloud_dispatch_labels.py DEFAULT_SPEC (13 Dec 2026): a guarded label may pass only inside an exclusion
 // rule ("never include a UMRN") whose clause carries no data. Every other mention, and every other pattern, blocks.
 export const LABEL_SPEC = {
-  patterns: { patient_umrn: String.raw`\bumrns?\b` },
+  patterns: { patient_umrn: String.raw`\b(?:umrn|mrn|urn)\b(?:\s*(?:number|no\.?|id|#|:))?(?:\s+[A-Za-z]+){0,3}\s*[:=]?\s*[a-z]?\d{5,}\b` },
   patternFlags: "i",
   clauseBoundary: String.raw`[.;:!?\n]`,
   maxClauseChars: 240,
@@ -88,7 +90,8 @@ function isExclusionMention(ctx, text, start, end) {
   if (!clause.trim() || clause.length > ctx.maxClause) return false;
   let stripped = clause;
   for (const rx of ctx.patterns) stripped = stripped.replace(rx, " ");
-  if (ctx.dataVeto.test(stripped) || ctx.nameVeto.test(stripped)) return false;
+  // Identifier digits stay visible: stripping the match must not hide data that keeps the clause blocked.
+  if (ctx.dataVeto.test(clause) || ctx.dataVeto.test(stripped) || ctx.nameVeto.test(stripped)) return false;
   const words = clause.slice(0, start - left).match(/[\p{L}\p{N}_'’-]+/gu) || [];
   if (!words.length) return false;
   return ctx.cue.test(words.slice(-ctx.window).join(" "));

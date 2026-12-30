@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
   EXHAUSTED_NOTICE, PROOF_REQUEST_MARKER, RETRY_RECOVER_MARKER, hasProofRequest, isRetryStrand,
-  missingProofBlock, recoverCount, runMissingProofPass, runRetryRecoverPass,
+  missingProofBlock, recoverCount, runMissingProofPass, runRetryRecoverPass, boardUserHold,
 } from './paperclip-friction-recover.mjs';
 
 const NOW = Date.parse('2026-12-30T06:00:00Z');
@@ -143,6 +143,65 @@ test('retry recover: backoff, recover cap, lock, ESTOP, report mode and a missin
   assert.equal(report.report.retryRecover.candidates[0].action, 'requeue');
   assert.deepEqual(report.writes, []);
   report.cleanup();
+});
+
+test('retry recover: Josh waits and open-task waits stay held like owner-closes-only', async () => {
+  const joshPc = harness({
+    issue: blocked({ unblockDescriptor: { owner: 'board', action: "Waiting for Josh's PC to come back online. press Retry" } }),
+  });
+  await joshPc.recover();
+  assert.deepEqual(joshPc.writes, []);
+  assert.equal(joshPc.report.retryRecover.held[0].reason, 'owner_closes_only');
+  joshPc.cleanup();
+
+  const typed = harness({
+    comments: [exhausted(), { id: 'w', createdAt: ago(2), body: 'unblock owner: Josh. Waiting on a typed yes.' }],
+  });
+  await typed.recover();
+  assert.deepEqual(typed.writes, []);
+  assert.equal(typed.report.retryRecover.held[0].reason, 'owner_closes_only');
+  typed.cleanup();
+
+  const approval = harness({
+    issue: blocked({ unblockDescriptor: { owner: { userId: 'josh' }, action: 'Waiting on an approval. press Retry' } }),
+  });
+  await approval.recover();
+  assert.equal(approval.report.retryRecover.held[0].reason, 'owner_closes_only');
+  approval.cleanup();
+
+  assert.equal(boardUserHold(blocked({ unblockDescriptor: { action: "Waiting for Josh's PC to come back online" } })), 'owner_closes_only');
+
+  const openIssue = blocked({ unblockDescriptor: { action: 'press Retry' } });
+  const openWait = harness({
+    issue: openIssue,
+    comments: [exhausted(), { id: 'd', createdAt: ago(2), body: 'waiting on JOSA-1167' }],
+  });
+  const openIssues = [openIssue, { id: 'dep', identifier: 'JOSA-1167', status: 'in_progress' }];
+  await runRetryRecoverPass({ report: openWait.report, issues: openIssues, call: async (method, route, body) => {
+    if (method !== 'GET') openWait.writes.push([method, route, body]);
+    if (route.endsWith('/comments')) return { statusCode: 200, json: [exhausted(), { id: 'd', createdAt: ago(2), body: 'waiting on JOSA-1167' }] };
+    if (route.endsWith('/activity')) return { statusCode: 200, json: [] };
+    return { statusCode: 200, json: openIssues.find((row) => route.includes(row.id) || route.includes(row.identifier)) || openIssue };
+  }, dryRun: false, writerKey: 'k', estopFile: join(openWait.dir, 'estop'), nowMs: NOW, options: { retryCap: 'apply', allowAgentTaskOps: true } });
+  assert.deepEqual(openWait.writes, []);
+  assert.equal(openWait.report.retryRecover.held[0].reason, 'waiting_on_open_task');
+  openWait.cleanup();
+
+  const closedIssue = blocked({ unblockDescriptor: { action: 'press Retry' } });
+  const closedWait = harness({
+    issue: closedIssue,
+    comments: [exhausted(), { id: 'd', createdAt: ago(2), body: 'waiting on JOSA-1167' }],
+  });
+  const closedIssues = [closedIssue, { id: 'dep', identifier: 'JOSA-1167', status: 'done' }];
+  await runRetryRecoverPass({ report: closedWait.report, issues: closedIssues, call: async (method, route, body) => {
+    if (method !== 'GET') closedWait.writes.push([method, route, body]);
+    if (route.endsWith('/comments')) return { statusCode: 200, json: [exhausted(), { id: 'd', createdAt: ago(2), body: 'waiting on JOSA-1167' }] };
+    if (route.endsWith('/activity')) return { statusCode: 200, json: [] };
+    if (method === 'PATCH') return { statusCode: 200, json: { ...closedIssue, ...body } };
+    return { statusCode: 200, json: closedIssue };
+  }, dryRun: false, writerKey: 'k', estopFile: join(closedWait.dir, 'estop'), nowMs: NOW, options: { retryCap: 'apply', allowAgentTaskOps: true } });
+  assert.equal(closedWait.writes[0][2].status, 'todo');
+  closedWait.cleanup();
 });
 
 test('missing proof: a hermes-cloud proof-less block is asked once; a later request is not repeated', async () => {

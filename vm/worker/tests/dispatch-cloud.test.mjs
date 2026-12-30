@@ -20,7 +20,7 @@ const ring = (dir, extra = {}) => {
 test("guard: every hard pattern blocks, by name", () => {
   const cases = {
     paperclip_token: "use pcp" + "_abcdef",
-    bearer_literal: "Authorization: Bear" + "er abcdef123456",
+    bearer_literal: "Authorization: Bear" + "er abcd1234efgh5678ijkl9012",
     notion_token: "ntn_" + "A".repeat(14),
     sk_token: "sk-ant-" + "a".repeat(24),
     github_pat: "ghp_" + "a".repeat(24),
@@ -33,13 +33,25 @@ test("guard: every hard pattern blocks, by name", () => {
   assert.equal(checkSensitive("Refactor the sidecar and run the tests."), null);
 });
 
-test("guard: a UMRN mention passes only inside an exclusion rule with no data", () => {
+test("guard: bearer_literal lets ordinary prose through and still catches a real-looking token", () => {
+  const word = "Bear" + "er";
+  assert.equal(checkSensitive(`Authorization: ${word} abcd1234efgh5678ijkl9012`), "bearer_literal");
+  for (const ok of [`the ${word} header`, `${word} $TOKEN`, `${word} \${API_TOKEN}`, `use ${word} authentication-middleware`,
+    `${word} authentication is required`, word, "Please carry the bearer of this letter to reception."]) {
+    assert.equal(checkSensitive(ok), null, ok);
+  }
+});
+
+test("guard: a UMRN mention passes unless it is an identifier pattern", () => {
   assert.equal(checkSensitive("No patient content, UMRN or secrets in any report."), null);
   assert.equal(checkSensitive("Never include a UMRN in the summary"), null);
-  // data in the same clause, no exclusion cue, or a name keeps it blocked
+  assert.equal(checkSensitive("Check the UMRN for this patient"), null);
+  assert.equal(checkSensitive("Do not share the UMRN of Jane Citizen"), null);
+  assert.equal(checkSensitive("Policy rule: never log a patient UMRN or Medicare number in Paperclip comments."), null);
+  // an actual identifier still blocks, including inside an exclusion clause that carries data
   assert.equal(checkSensitive("Never include a UMRN such as 1234567"), "patient_umrn");
-  assert.equal(checkSensitive("Check the UMRN for this patient"), "patient_umrn");
-  assert.equal(checkSensitive("Do not share the UMRN of Jane Citizen"), "patient_umrn");
+  assert.equal(checkSensitive("UMRN 1234567 attended today"), "patient_umrn");
+  assert.equal(checkSensitive("UMRN: A1234567"), "patient_umrn");
   // other patterns never get the exclusion allowance
   assert.equal(checkSensitive("Never mail anyone@health.wa.gov.au"), "wa_health_domain");
 });

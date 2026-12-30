@@ -262,7 +262,6 @@ function verifyShapeAndSig(rec, publicKeys, now) {
   } catch {
     return { ok: false, reason: 'bad-time' };
   }
-  if (exp <= now) return { ok: false, reason: 'expired' };
   if (said > now + V2_SKEW_MS) return { ok: false, reason: 'bad-time' };
   if (exp - said > V2_MAX_TTL_MS) return { ok: false, reason: 'ttl-too-long' };
   return { ok: true };

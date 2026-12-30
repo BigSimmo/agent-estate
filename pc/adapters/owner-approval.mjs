@@ -23,7 +23,6 @@ import path from "node:path";
 
 export const MARKER = "[JOSH-APPROVAL v1]";
 export const JOSH_USER_ID = "Bz13YzVIwy32v5jwK1R7dI8jqDj3b06q";
-export const TTL_MS = 2 * 60 * 60 * 1000;
 const SKEW_MS = 5 * 60 * 1000;
 const FIELD_RE = /^(plan|allow|scope|words|said_in|said_at)\s*:\s*(.*)$/i;
 const ESTOP_RE = /\b(release|clear|lift)\b.{0,20}\bestop\b|\bestop\b.{0,20}\b(release|clear|lift)\b/i;
@@ -98,8 +97,43 @@ export function recordUsed(ledgerPath, entry) {
   }
 }
 
+/** Digest of the task text an approval covers. A title, description or head SHA change lapses it. */
+export function taskMaterialDigest(issue) {
+  if (!issue || typeof issue !== "object") return null;
+  return createHash("sha256").update(JSON.stringify([
+    String(issue.title ?? ""),
+    String(issue.description ?? ""),
+    String(issue.headSha ?? issue.head?.sha ?? ""),
+  ])).digest("hex");
+}
+
+function changeFields(event) {
+  const details = event?.details && typeof event.details === "object" ? event.details : {};
+  const changes = details.changes && typeof details.changes === "object" ? details.changes : details;
+  const previous = details._previous && typeof details._previous === "object" ? details._previous : {};
+  return { changes, previous };
+}
+
+/** True when title, description or head SHA moved after the approval comment. */
+export function taskChangedSinceApproval(comment, { activity } = {}) {
+  if (!Array.isArray(activity)) return false;
+  const approvedAt = Date.parse(comment?.createdAt);
+  if (!Number.isFinite(approvedAt)) return true;
+  for (const event of activity) {
+    const at = Date.parse(event?.createdAt);
+    if (!Number.isFinite(at) || at <= approvedAt) continue;
+    const { changes, previous } = changeFields(event);
+    if (changes.title != null || changes.description != null || changes.headSha != null ||
+        previous.title != null || previous.description != null || previous.headSha != null) {
+      return true;
+    }
+  }
+  return false;
+}
+
 // Check one comment. Returns { ok: true, approval } or { ok: false, reason }.
-export function checkComment(comment, { issueId, issueIdentifier, now = Date.now() }) {
+// An approval stays valid until it is used or the task changes materially, not because time passed.
+export function checkComment(comment, { issueId, issueIdentifier, now = Date.now(), issue, activity, approvedDigest } = {}) {
   if (!comment || typeof comment !== "object") return { ok: false, reason: "no comment" };
   if (!String(comment.body || "").includes(MARKER)) return { ok: false, reason: "no approval block" };
   if (comment.authorAgentId) return { ok: false, reason: "written by an agent key" };
@@ -124,7 +158,12 @@ export function checkComment(comment, { issueId, issueIdentifier, now = Date.now
   const said = parseTime(f.said_at);
   if (!Number.isFinite(created) || !Number.isFinite(said)) return { ok: false, reason: "time without a timezone" };
   if (said > created + SKEW_MS || created > now + SKEW_MS) return { ok: false, reason: "times are in the future" };
-  if (now - said > TTL_MS || now - created > TTL_MS) return { ok: false, reason: "approval is older than 2 hours" };
+  if (approvedDigest && issue && taskMaterialDigest(issue) !== approvedDigest) {
+    return { ok: false, reason: "task changed after approval" };
+  }
+  if (taskChangedSinceApproval(comment, { activity })) {
+    return { ok: false, reason: "task changed after approval" };
+  }
   return { ok: true, approval: { commentId: String(comment.id), ...f } };
 }
 
@@ -160,7 +199,7 @@ export function approvalTarget(event) {
 }
 
 // Pick the newest valid approval covering the pending prompt, skipping pairs already used for that comment.
-export function findCoveringApproval(comments, { issueId, issueIdentifier, event, used = new Set(), now = Date.now() }) {
+export function findCoveringApproval(comments, { issueId, issueIdentifier, event, used = new Set(), now = Date.now(), issue, activity, approvedDigest } = {}) {
   const pair = approvalTarget(event);
   if (!pair) return { ok: false, reason: "prompt is not relayable" };
   const list = (Array.isArray(comments) ? comments : [])
@@ -168,7 +207,7 @@ export function findCoveringApproval(comments, { issueId, issueIdentifier, event
     .sort((a, b) => Date.parse(b?.createdAt || 0) - Date.parse(a?.createdAt || 0));
   let last = "no approval from Josh on this issue";
   for (const c of list) {
-    const r = checkComment(c, { issueId, issueIdentifier, now });
+    const r = checkComment(c, { issueId, issueIdentifier, now, issue, activity, approvedDigest });
     if (!r.ok) { if (String(c?.body || "").includes(MARKER)) last = r.reason; continue; }
     if (!r.approval.allow.map(p => p.toLowerCase()).includes(pair)) { last = `approval does not cover ${pair}`; continue; }
     if (used.has(`${r.approval.commentId}|${pair}`)) { last = `approval already used for ${pair}`; continue; }
@@ -339,9 +378,14 @@ export function verifyOwnerApprovalV2(rec, request = {}, { publicKeys, agent, no
     } catch { sigOk = false; }
     if (!sigOk) throw new V2Refused("bad-signature");
     const said = v2Time(rec.said_at, "said_at"), exp = v2Time(rec.expires_at, "expires_at");
-    if (exp <= now) throw new V2Refused("expired");
     if (said > now + V2_SKEW_MS) throw new V2Refused("bad-time", "said_at in the future");
     if (exp - said > V2_MAX_TTL_MS) throw new V2Refused("ttl-too-long");
+    if (request.issue && request.approvedDigest && taskMaterialDigest(request.issue) !== request.approvedDigest) {
+      throw new V2Refused("task-changed");
+    }
+    if (taskChangedSinceApproval({ createdAt: rec.said_at }, { activity: request.activity })) {
+      throw new V2Refused("task-changed");
+    }
     const text = truthy(rec.words) ? String(rec.words) : pyDumps(rec.card ?? null);
     if (V2_ESTOP_RE.test(text) || request.step === "estop-release"
       || ownerOnlyV2([text, request.question, rec.question], [...rec.scope.steps, ...rec.scope.targets, request.target, request.step])) throw new V2Refused("estop-josh-only");
@@ -549,8 +593,8 @@ const POST_TYPED_REFUSALS = new Set(["scope-mismatch", "card-not-affirmative", "
 // Held commands rule (Option B, Josh 22 Dec 2026): mirrors ai-rules/scripts/admin-broker/admin-core.mjs:271-276.
 // V2_HARD_LINES stays a closed 6-item allowlist matching approval_record.py; held commands (exact 7 AUTO_HOLD rules)
 // are checked separately so card taps are refused with hard-line-needs-typed-words while typed approvals still pass.
-export function findOwnerApprovalForRun(comments, { issue, target = "cloud", publicKeys, now = Date.now(), hard_line = null, heldCommandReason = null, question, onRefusal, ledgerPath = defaultRunLedgerPath() } = {}) {
-  const request = { target: issue?.identifier, step: RUN_STEP };
+export function findOwnerApprovalForRun(comments, { issue, target = "cloud", publicKeys, now = Date.now(), hard_line = null, heldCommandReason = null, question, onRefusal, ledgerPath = defaultRunLedgerPath(), activity, approvedDigest } = {}) {
+  const request = { target: issue?.identifier, step: RUN_STEP, issue, activity, approvedDigest };
   if (hard_line) request.hard_line = hard_line;
   if (question) request.question = question;
   const heldReason = heldCommandReason ? String(heldCommandReason) : null;

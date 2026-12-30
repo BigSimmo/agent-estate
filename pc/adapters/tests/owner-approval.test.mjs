@@ -5,7 +5,7 @@ import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import {
-  JOSH_USER_ID, MARKER, approvalTarget, checkComment, findCoveringApproval, loadUsed, parseBlock, promptPair, recordUsed, typedOwnerYes,
+  JOSH_USER_ID, MARKER, approvalTarget, checkComment, findCoveringApproval, loadUsed, parseBlock, promptPair, recordUsed, taskMaterialDigest, typedOwnerYes,
 } from "../owner-approval.mjs";
 import { approvalNotice, claimDecision, evidenceComment, notifyApprovalUsed } from '../hermes-cloud-evidence.mjs';
 import { noticeOutcome, pendingApproval, relayApproval, waitingNote } from "../run-hermes-cloud.mjs";
@@ -54,14 +54,28 @@ test("agent-key and other-user comments never count", () => {
   assert.match(checkComment(comment({ authorAgentId: "a1" }), opts).reason, /agent key/);
 });
 
-test("wrong issue, tool not allowed, expired, future, no timezone, ESTOP release all refuse", () => {
+test("wrong issue, tool not allowed, future, no timezone, ESTOP release all refuse", () => {
   assert.match(checkComment(comment({ body: body({ plan: "JOSA-1" }) }), opts).reason, /different issue/);
   assert.match(checkComment(comment({ issueId: "x" }), opts).reason, /another issue/);
   assert.match(findCoveringApproval([comment({ body: body({ allow: "crosswalk/read" }) })], opts).reason, /does not cover/);
-  assert.match(checkComment(comment(), { ...opts, now: NOW + 3 * 3600e3 }).reason, /older than/);
   assert.match(checkComment(comment({ body: body({ said_at: "2026-12-13T11:30:00+08:00" }) }), opts).reason, /future/);
   assert.match(checkComment(comment({ body: body({ said_at: "2026-12-13T10:40:00" }) }), opts).reason, /timezone/);
   assert.match(checkComment(comment({ body: body({ scope: "release the ESTOP" }) }), opts).reason, /ESTOP/);
+});
+
+test("an approval stays valid after two hours and lapses only when the task changes materially", () => {
+  assert.equal(checkComment(comment(), { ...opts, now: NOW + 3 * 3600e3 }).ok, true);
+  assert.equal(checkComment(comment(), { ...opts, now: NOW + 48 * 3600e3 }).ok, true);
+  const issue = { id: ISSUE, identifier: "JOSA-500", title: "Post the weekly summary", description: "Send the Friday note." };
+  const digest = taskMaterialDigest(issue);
+  assert.equal(checkComment(comment(), { ...opts, issue, approvedDigest: digest }).ok, true);
+  assert.match(checkComment(comment(), { ...opts, issue: { ...issue, description: "Send a different note." }, approvedDigest: digest }).reason, /task changed/);
+  assert.match(checkComment(comment(), { ...opts, issue: { ...issue, title: "A new title" }, approvedDigest: digest }).reason, /task changed/);
+  assert.match(checkComment(comment(), { ...opts, issue: { ...issue, headSha: "b".repeat(40) }, approvedDigest: digest }).reason, /task changed/);
+  const later = [{ action: "issue.updated", createdAt: "2026-12-13T03:10:00.000Z", details: { changes: { description: { to: "edited" } } } }];
+  assert.match(checkComment(comment(), { ...opts, activity: later }).reason, /task changed/);
+  const earlier = [{ action: "issue.updated", createdAt: "2026-12-13T02:00:00.000Z", details: { changes: { description: { to: "edited" } } } }];
+  assert.equal(checkComment(comment(), { ...opts, activity: earlier }).ok, true);
 });
 
 test("block must be well formed", () => {

@@ -101,6 +101,64 @@ function ownerHoldReason(issue) {
   return null;
 }
 
+const BOARD_WAIT_RE = /\b(?:waiting\s+for\s+josh|josh(?:'s)?\s+pc|unblock\s+owner\s*:\s*josh|typed\s+yes|waiting\s+on\s+(?:josh|an?\s+)?approval|needs?\s+(?:josh(?:'s)?\s+)?(?:typed\s+)?(?:yes|approval))\b/i;
+const OPEN_TASK_WAIT_RE = /\bwaiting\s+on\s+([A-Z][A-Z0-9]+-\d+)\b/gi;
+const CLOSED_STATUSES = new Set(['done', 'cancelled']);
+
+function unblockOwnerIsBoardUser(issue) {
+  const owner = issue?.unblockDescriptor?.owner;
+  if (owner == null) return false;
+  if (typeof owner === 'string') return /^(?:board|josh)$/i.test(owner.trim()) && BOARD_WAIT_RE.test(String(issue?.unblockDescriptor?.action ?? ''));
+  return Boolean(owner.userId) && !owner.agentId;
+}
+
+function holdText(issue, comments) {
+  return [issue?.unblockDescriptor?.action, issue?.title, issue?.description,
+    ...liveComments(comments).map((c) => c.body)].filter(Boolean).join('\n');
+}
+
+/** Josh / board-user waits stay blocked, same as owner-closes-only. Mechanical retry-cap text is not a Josh wait. */
+export function boardUserHold(issue, comments = []) {
+  if (ownerHoldReason(issue)) return 'owner_closes_only';
+  if (unblockOwnerIsBoardUser(issue)) return 'owner_closes_only';
+  if (BOARD_WAIT_RE.test(holdText(issue, comments))) return 'owner_closes_only';
+  return null;
+}
+
+function mentionedOpenTaskIds(issue, comments) {
+  const ids = new Set();
+  for (const key of ['blockedByIssueIds', 'blockedBy']) {
+    const list = issue?.[key];
+    if (!Array.isArray(list)) continue;
+    for (const item of list) {
+      const id = typeof item === 'string' ? item : item?.identifier || item?.id;
+      if (id) ids.add(String(id));
+    }
+  }
+  const text = holdText(issue, comments);
+  for (const m of text.matchAll(OPEN_TASK_WAIT_RE)) ids.add(m[1].toUpperCase());
+  ids.delete(String(issue?.identifier || '').toUpperCase());
+  ids.delete(String(issue?.id || ''));
+  return [...ids];
+}
+
+/** Hold when this task is waiting on another task that is still open. Unknown targets fail closed. */
+export async function waitingOnOpenTask(issue, comments, issues, call) {
+  const ids = mentionedOpenTaskIds(issue, comments);
+  if (!ids.length) return null;
+  const known = Array.isArray(issues) ? issues : [];
+  for (const id of ids) {
+    let other = known.find((row) => row && (row.identifier === id || row.id === id));
+    if (!other && typeof call === 'function') {
+      const res = await call('GET', `/api/issues/${encodeURIComponent(id)}`).catch(() => null);
+      other = res?.json?.issue ?? res?.json;
+      if (res?.statusCode !== 200 || !other) return 'waiting_on_open_task';
+    }
+    if (!other || !CLOSED_STATUSES.has(String(other.status || ''))) return 'waiting_on_open_task';
+  }
+  return null;
+}
+
 function recoverMode(options = {}, env = process.env) {
   const raw = String(options.retryCap ?? env.PAPERCLIP_RETRY_CAP ?? 'report').trim().toLowerCase();
   return raw === 'apply' || raw === 'off' ? raw : 'report';
@@ -149,8 +207,10 @@ export async function runRetryRecoverPass({ report, issues, call, dryRun, writer
       const label = issue.identifier || issue.id;
       const hold = (reason) => out.held.push({ issueId: issue.id, identifier: label, reason });
       if (locked(issue)) { hold('execution_locked'); continue; }
-      const owner = ownerHoldReason(issue);
+      const owner = boardUserHold(issue, comments);
       if (owner) { hold(owner); continue; }
+      const waiting = await waitingOnOpenTask(issue, comments, issues, call);
+      if (waiting) { hold(waiting); continue; }
 
       let proved = false;
       if (allowAgentTaskOps(options) && assignmentProved(issue, comments)) {
@@ -178,10 +238,13 @@ export async function runRetryRecoverPass({ report, issues, call, dryRun, writer
           revisionChanged(issue, current)) {
         hold('issue_changed'); continue;
       }
-      if (ownerHoldReason(current)) { hold('owner_closes_only'); continue; }
+      if (boardUserHold(current, comments)) { hold('owner_closes_only'); continue; }
       commentCache.delete(issue.id);
       const freshComments = commentList(await readComments(call, current, commentCache));
       if (!freshComments || !isRetryStrand(current, freshComments)) { hold('issue_changed'); continue; }
+      if (boardUserHold(current, freshComments)) { hold('owner_closes_only'); continue; }
+      const stillWaiting = await waitingOnOpenTask(current, freshComments, issues, call);
+      if (stillWaiting) { hold(stillWaiting); continue; }
       if (proved) proved = assignmentProved(current, freshComments);
 
       if (proved) {
@@ -233,7 +296,9 @@ export async function runMissingProofPass({ report, issues, call, dryRun, writer
       const label = issue.identifier || issue.id;
       const hold = (reason) => out.held.push({ issueId: issue.id, identifier: label, reason });
       if (locked(issue)) { hold('execution_locked'); continue; }
-      if (ownerHoldReason(issue)) { hold('owner_closes_only'); continue; }
+      if (boardUserHold(issue, comments)) { hold('owner_closes_only'); continue; }
+      const waiting = await waitingOnOpenTask(issue, comments, issues, call);
+      if (waiting) { hold(waiting); continue; }
 
       let proved = false;
       if (allowAgentTaskOps(options) && assignmentProved(issue, comments)) {
@@ -257,7 +322,7 @@ export async function runMissingProofPass({ report, issues, call, dryRun, writer
           revisionChanged(issue, current)) {
         hold('issue_changed'); continue;
       }
-      if (ownerHoldReason(current) || !missingProofBlock(current)) { hold(ownerHoldReason(current) || 'issue_changed'); continue; }
+      if (boardUserHold(current) || !missingProofBlock(current)) { hold(boardUserHold(current) || 'issue_changed'); continue; }
       if (proved) {
         commentCache.delete(issue.id);
         const freshComments = commentList(await readComments(call, current, commentCache));

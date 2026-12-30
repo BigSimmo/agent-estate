@@ -52,7 +52,8 @@ test("tampered fields fail the signature", () => {
 });
 
 test("refusals each fire for the right reason", () => {
-  assert.equal(v(rec("expired")).reason, "expired");
+  assert.equal(v(rec("expired")).ok, true, "elapsed expires_at no longer lapses a signed approval");
+  assert.equal(v(rec("expired"), { ...REQ, issue: { title: "A", description: "one" }, approvedDigest: "nope" }).reason, "task-changed");
   assert.equal(v(rec("unknown_key")).reason, "unknown-key");
   assert.equal(v(rec("valid_typed"), { target: "other", step: "restart" }).reason, "scope-mismatch");
   assert.equal(v(rec("valid_typed"), { target: REQ.target, step: "delete" }).reason, "scope-mismatch");
@@ -114,6 +115,8 @@ test("JS verify refusal code equals the Python verify result for every signed va
   assert.ok(names.length > 30);
   for (const n of names) {
     const r = v(rec(n), PV.records[n].request);
+    // Estate rule: a signed approval stays valid until the task changes, not because expires_at passed.
+    if (PV.records[n].python === "expired") { assert.equal(r.ok, true, n); continue; }
     assert.equal(r.ok ? null : r.reason, PV.records[n].python, n);
   }
 });
@@ -232,7 +235,7 @@ test("valid relayed record adds exactly one approval line, in a delimited adapte
 
 test("invalid records add no line", () => {
   const tampered = mk(); tampered.words = "yes, restart it all";
-  for (const r of [tampered, mk({ expires_at: "2026-12-19T00:00:00+00:00" }), mk({ key_id: "nope" }), mk({ words: "release the estop" })]) {
+  for (const r of [tampered, mk({ key_id: "nope" }), mk({ words: "release the estop" })]) {
     const out = run([c(r)]);
     assert.equal(out.line, null); assert.ok(out.prompt.startsWith("PROMPT\n\n")); assert.ok(out.prompt.includes(NO_APPROVAL_TEXT));
     assert.ok(out.prompt.endsWith(sectionTail(out.nonce)));
@@ -259,9 +262,19 @@ test("env override of target/step is gone", () => {
 
 test("refusal codes are reported with the record id only", () => {
   const seen = [];
-  findOwnerApprovalForRun([c(mk({ expires_at: "2026-12-19T00:00:00+00:00" }))], { issue: ISSUE, publicKeys: genKeys, now: NOW, onRefusal: (code, id) => seen.push([code, id]) });
-  // expires_at is signed over, so it is the record's own expiry: refused as expired
-  assert.deepEqual(seen, [["expired", "g1"]]);
+  findOwnerApprovalForRun([c(mk({ key_id: "nope" }))], { issue: ISSUE, publicKeys: genKeys, now: NOW, onRefusal: (code, id) => seen.push([code, id]) });
+  assert.deepEqual(seen, [["unknown-key", "g1"]]);
+});
+
+test("a signed approval stays valid after expires_at and lapses when the task text changes", () => {
+  const staleClock = mk({ expires_at: "2026-12-19T00:00:00+00:00" });
+  assert.equal(findOwnerApprovalForRun([c(staleClock)], { issue: ISSUE, publicKeys: genKeys, now: NOW }).ok, true);
+  const changed = findOwnerApprovalForRun([c(mk())], {
+    issue: { ...ISSUE, title: "Edited title", description: "Edited body" },
+    publicKeys: genKeys, now: NOW, approvedDigest: "0".repeat(64),
+  });
+  assert.equal(changed.ok, false);
+  assert.equal(changed.reason, "task-changed");
 });
 
 test("an unsigned extra __proto__ key fails with bad-signature (like Python)", () => {

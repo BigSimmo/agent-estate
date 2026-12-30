@@ -217,7 +217,7 @@ test("security refusal order is preserved on held commands", () => {
   const expired = mkCard({ said_at: "2026-12-20T09:00:00+08:00", expires_at: "2026-12-20T02:00:00+00:00" });
   assert.equal(findOwnerApprovalForRun([comment(expired)], {
     issue: ISSUE, target: "cloud", publicKeys: keys, now: NOW, question: QUESTION, heldCommandReason: held,
-  }).reason, "expired");
+  }).reason, "hard-line-needs-typed-words");
 
   const estop = mkCard({ card: { id: "card-e", question: "Release the ESTOP?", option: "Yes" } });
   assert.equal(findOwnerApprovalForRun([comment(estop)], {

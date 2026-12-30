@@ -51,5 +51,10 @@ export function cloudDispatchJournal(issue, reviewWake) {
       // lease expiry nor another wake may infer that nothing was submitted.
       return () => { unlinkSync(file); syncDirectory(dir); };
     },
+    // A later wake may settle a reservation whose sender can no longer be alive, so a retry is not blocked forever.
+    settle() {
+      try { unlinkSync(file); syncDirectory(dir); return true; }
+      catch (error) { if (error.code === "ENOENT") return false; throw error; }
+    },
   };
 }
