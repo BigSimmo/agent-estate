@@ -171,6 +171,37 @@ test('retry recover: Josh waits and open-task waits stay held like owner-closes-
 
   assert.equal(boardUserHold(blocked({ unblockDescriptor: { action: "Waiting for Josh's PC to come back online" } })), 'owner_closes_only');
 
+  const resolvedIssue = blocked({ unblockDescriptor: { action: 'press Retry to let the agent continue' } });
+  const resolvedWait = harness({
+    issue: resolvedIssue,
+    comments: [
+      { id: 'w', createdAt: ago(8), body: 'Waiting for Josh to confirm the approach.' },
+      { id: 'ok', createdAt: ago(6), authorUserId: 'josh', body: 'Confirmed. Please continue.' },
+      exhausted(ago(3)),
+    ],
+  });
+  assert.equal(isRetryStrand(resolvedIssue, [
+    { id: 'w', createdAt: ago(8), body: 'Waiting for Josh to confirm the approach.' },
+    { id: 'ok', createdAt: ago(6), authorUserId: 'josh', body: 'Confirmed. Please continue.' },
+    exhausted(ago(3)),
+  ]), true);
+  assert.equal(boardUserHold(resolvedIssue, [
+    { id: 'w', createdAt: ago(8), body: 'Waiting for Josh to confirm the approach.' },
+    { id: 'ok', createdAt: ago(6), authorUserId: 'josh', body: 'Confirmed. Please continue.' },
+    exhausted(ago(3)),
+  ]), null);
+  await resolvedWait.recover();
+  assert.equal(resolvedWait.writes[0][2].status, 'todo');
+  resolvedWait.cleanup();
+
+  const currentWait = harness({
+    comments: [exhausted(ago(3)), { id: 'w', createdAt: ago(2), body: 'Waiting for Josh to confirm the approach.' }],
+  });
+  await currentWait.recover();
+  assert.deepEqual(currentWait.writes, []);
+  assert.equal(currentWait.report.retryRecover.held[0].reason, 'owner_closes_only');
+  currentWait.cleanup();
+
   const openIssue = blocked({ unblockDescriptor: { action: 'press Retry' } });
   const openWait = harness({
     issue: openIssue,

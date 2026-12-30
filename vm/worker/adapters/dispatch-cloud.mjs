@@ -41,24 +41,30 @@ const HEX_SECRET_RE = /^(?:[0-9a-fA-F]{2}){16,}$/;
 // _dispatch-cloud-api.py SENSITIVE_PATTERNS, name for name.
 const PCP = "pcp" + "_";
 const BEARER = "Bear" + "er";
+// JSON arrays and objects sit between a field name and its value: {"umrn": ["1234567"]}.
+const UMRN_SEP = String.raw`[\s"'\u201c\u201d\u2018\u2019|,:;=#><\[\]{})(\-_\/]*`;
+const UMRN_PATTERN = String.raw`\b(?:umrn|mrn|urn)(?![A-Za-z])${UMRN_SEP}(?:(?:number|no\.?|id|#)${UMRN_SEP})?(?:[A-Za-z]+\s+){0,3}${UMRN_SEP}[a-z]?\d{5,}\b`;
+// Prose still needs a real-looking token. An explicit Authorization header is a credential even when the value is short or has no digit.
+const BEARER_TOKEN = String.raw`${BEARER}\s+(?=[A-Za-z0-9._~+/=-]*\d)[A-Za-z0-9._~+/=-]{20,}`;
+const AUTH_BEARER = String.raw`\b(?:proxy-)?authorization\s*[:=]\s*["']?${BEARER}\s+(?!\$\{?[A-Za-z_]|<)[A-Za-z0-9._~+/=-]{6,}`;
 export const SENSITIVE_PATTERNS = [
   ["paperclip_token", new RegExp(PCP, "i")],
-  // Same shape as pc/adapters/paperclip-run-helper.mjs: a real-looking token, not the bare word or a variable.
-  ["bearer_literal", new RegExp(`${BEARER}\\s+(?=[A-Za-z0-9._~+/=-]*\\d)[A-Za-z0-9._~+/=-]{20,}`, "i")],
+  // Same shape as pc/adapters/paperclip-run-helper.mjs for prose; explicit headers keep the older credential scan.
+  ["bearer_literal", new RegExp(`(?:${AUTH_BEARER})|(?:${BEARER_TOKEN})`, "i")],
   ["notion_token", /\bntn_[A-Za-z0-9_-]{12,}\b/],
   ["sk_token", /\bsk-(?:proj-|ant-|live-)?[A-Za-z0-9_-]{20,}\b/],
   ["github_pat", /\b(?:ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})\b/],
   ["pem_private_key", /-----BEGIN [A-Z ]*PRIVATE KEY-----/],
   ["wa_health_domain", /\bhealth\.wa\.gov\.au\b/i],
   // Only an identifier (UMRN followed by a number), not policy text that merely names the field.
-  ["patient_umrn", /\b(?:umrn|mrn|urn)(?![A-Za-z])[\s"'\u201c\u201d\u2018\u2019|,:;=#><\]})\-_\/]*(?:(?:number|no\.?|id|#)[\s"'\u201c\u201d\u2018\u2019|,:;=#><\]})\-_\/]*)?(?:[A-Za-z]+\s+){0,3}[\s"'\u201c\u201d\u2018\u2019|,:;=#><\]})\-_\/]*[a-z]?\d{5,}\b/i],
+  ["patient_umrn", new RegExp(UMRN_PATTERN, "i")],
   ["patient_ihi", /\bihi\s*(?:number|id|#|:)/i],
 ];
 
 // ai-rules cloud_dispatch_labels.py DEFAULT_SPEC (13 Dec 2026): a guarded label may pass only inside an exclusion
 // rule ("never include a UMRN") whose clause carries no data. Every other mention, and every other pattern, blocks.
 export const LABEL_SPEC = {
-  patterns: { patient_umrn: String.raw`\b(?:umrn|mrn|urn)(?![A-Za-z])[\s"'\u201c\u201d\u2018\u2019|,:;=#><\]})\-_\/]*(?:(?:number|no\.?|id|#)[\s"'\u201c\u201d\u2018\u2019|,:;=#><\]})\-_\/]*)?(?:[A-Za-z]+\s+){0,3}[\s"'\u201c\u201d\u2018\u2019|,:;=#><\]})\-_\/]*[a-z]?\d{5,}\b` },
+  patterns: { patient_umrn: UMRN_PATTERN },
   patternFlags: "i",
   clauseBoundary: String.raw`[.;:!?\n]`,
   maxClauseChars: 240,

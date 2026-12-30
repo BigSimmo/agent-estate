@@ -117,11 +117,26 @@ function holdText(issue, comments) {
     ...liveComments(comments).map((c) => c.body)].filter(Boolean).join('\n');
 }
 
+/** Comments from the current retry-cap episode. Older waits stay out once a later mechanical block starts. */
+function currentEpisodeComments(issue, comments) {
+  const rows = liveComments(comments);
+  const recoveredAt = lastRecoverAt(comments) ?? 0;
+  const marked = rows.filter((c) => commentMs(c) >= recoveredAt && mechanicalNotice(c));
+  if (!marked.length) return rows;
+  const since = Math.max(...marked.map(commentMs));
+  return rows.filter((c) => commentMs(c) >= since);
+}
+
+function currentHoldText(issue, comments) {
+  return [issue?.unblockDescriptor?.action, issue?.title, issue?.description,
+    ...currentEpisodeComments(issue, comments).map((c) => c.body)].filter(Boolean).join('\n');
+}
+
 /** Josh / board-user waits stay blocked, same as owner-closes-only. Mechanical retry-cap text is not a Josh wait. */
 export function boardUserHold(issue, comments = []) {
   if (ownerHoldReason(issue)) return 'owner_closes_only';
   if (unblockOwnerIsBoardUser(issue)) return 'owner_closes_only';
-  if (BOARD_WAIT_RE.test(holdText(issue, comments))) return 'owner_closes_only';
+  if (BOARD_WAIT_RE.test(currentHoldText(issue, comments))) return 'owner_closes_only';
   return null;
 }
 
