@@ -224,3 +224,22 @@ test('a plain TypeError (no connection code) is not retried', async () => {
   assert.notEqual(code, 0);
   assert.ok(Date.now() - started < 5000, 'must fail fast, not ride out the outage window');
 });
+
+test('only confirmed cancellation is collected once, never a racing completion', async () => {
+  for(const final of ['cancelled','done','failed','refused']){
+    const calls=[];
+    let output='';
+    const exit=await runShim((req,res)=>{
+      calls.push(req.method+' '+req.url);
+      if(req.url.endsWith('/cancel'))return res.writeHead(final==='refused'?403:200).end(JSON.stringify({ok:true,status:final}));
+      if(req.method==='POST')return queued(res);
+      if(calls.length===2)return res.writeHead(403).end('{}');
+      return status(res,{status:'cancelled',exitCode:143,summary:'fixture-private'});
+    },child=>child.stderr.on('data',b=>{output+=b}));
+    assert.equal(exit,4);
+    const expected=['POST /remote-runs','GET /remote-runs/synthetic','POST /remote-runs/synthetic/cancel'];
+    if(final==='cancelled')expected.push('GET /remote-runs/synthetic');
+    assert.deepEqual(calls,expected);
+    assert.doesNotMatch(output,/fixture-private/);
+  }
+});

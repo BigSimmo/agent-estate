@@ -22,3 +22,13 @@ The sweeper publishes a per-agent allowance snapshot. Both PC and cloud workers 
 Set PAPERCLIP_AVAILABILITY_ISSUE to the UUID of the dedicated unassigned backlog issue named Paperclip agent allowance status. Start its description with exactly the single sentence pair in cardHeader. The sweeper posts changes as comments and verifies each update by reading it back. Assigning, archiving, renaming or editing the description stops managed updates. The card reports allowance evidence only. Existing manual pauses and other reasons an agent cannot run still apply. No verified reading means the provider has supplied no usable signal.
 
 During Perth quiet hours the sweeper saves each outage and recovery in order. At the next eligible sweep each gets its own Telegram message, independently of the stale task digest. A failed delivery remains queued. Check allowanceCard and the sweeper's pendingAllowanceNotices count if delivery looks delayed.
+
+## Pre-registration check on the VM (JOSA-2287)
+
+The VM starts paperclip-remote-run.mjs for each remote job. When /var/lib/paperclip-launch-gate/enabled exists, each new process checks the sweeper's reduced view before POST /remote-runs. Missing, stale or malformed rows hold registration with exit 69. An existing job keeps its original process. The lease sidecar remains responsible for rechecking queued work at claim time once its normal restart checks pass.
+
+Keep the gate directory root-owned. The view directory is setgid 2750 paperclip-auto:paperclip. The trials directory is setgid 2750 paperclip:paperclip-auto. Keep the original control directory private. Activate the marker only with a fresh view/status.json verified against the authoritative sweep. Remove the marker to undo launch gating. Subsequent sweeps update the view only while this gate and availability mode are on.
+
+One atomic directory lock serialises launcher trials. A crash can leave trials/reservations.json.lock. Inspect current registrations and confirm no writer is active before removing an empty, abandoned lock. Launchers may receive no issue ID. In that case only the exact agent and run, an assigned or automated Paperclip result with an issue ID and an accounting receipt, can establish receipt-based recovery. Timers cannot supply that evidence. The sidecar still checks its own reservations independently.
+
+On confirmed cancellation the same launcher reads back its own terminal response once. This does not grant access to any earlier result. A competing success or failure must remain available for normal collection. Never restart over uncollected results.

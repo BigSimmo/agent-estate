@@ -1,9 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
-import { adapterRefusal, trialAgents, snapshot, refreshAvailability, availabilityBlocked } from './paperclip-availability.mjs';
+import { launchBlocked, adapterRefusal, trialAgents, snapshot, refreshAvailability, availabilityBlocked } from './paperclip-availability.mjs';
 
 const nowMs = Date.parse('2026-12-30T07:00:00Z');
 const iso = offset => new Date(nowMs + offset).toISOString();
@@ -112,4 +112,48 @@ test('adapter-only credit refusal requires the exact agent, issue, run and exit 
   for (const delta of [{authorType:'user'},{deletedAt:iso(0)},{authorAgentId:'other'},{issueId:'other'},
     {createdByRunId:'other'},{body:'quoted '+c.body},{body:c.body.replace('3:', '4:')}])
     assert.equal(adapterRefusal(r,agent,[{...c,...delta}]),null);
+});
+
+test('launcher blocks before dispatch, serializes trials, and recovers only from a matching receipt', t => {
+  const root=mkdtempSync(join(tmpdir(),'launcher-'));
+  t.after(()=>rmSync(root,{recursive:true,force:true}));
+  const path=join(root,'source');
+  for(const [k,v] of Object.entries({PAPERCLIP_AVAILABILITY:'on',PAPERCLIP_AVAILABILITY_FILE:path})){
+    const old=process.env[k];
+    t.after(()=>{if(old==null)delete process.env[k];else process.env[k]=old});
+    process.env[k]=v;
+  }
+  const check=(id,time=nowMs,extra={})=>launchBlocked({PAPERCLIP_AGENT_ID:id,PAPERCLIP_TASK_ID:'job',
+    PAPERCLIP_RUN_ID:'probe',...extra},time,root);
+  assert.equal(check('codex'),false);
+  writeFileSync(join(root,'enabled'),'');
+  assert.equal(check('codex'),true);
+  mkdirSync(join(root,'view'));
+  mkdirSync(join(root,'trials'));
+  writeFileSync(path+'.groups',JSON.stringify(groups));
+  const publish=(runs,at)=>refreshAvailability({agents,runs,nowMs:at,root});
+  publish([failed],nowMs);
+  const view=join(root,'view','status.json');
+  assert.doesNotMatch(readFileSync(view,'utf8'),/retryNotBefore|provider_quota|remainingCredits/);
+  assert.equal(check('codex'),true);
+  assert.equal(check('hermes-local'),true);
+  assert.equal(check('claude-cli'),false);
+  assert.equal(check('unknown'),true);
+  assert.equal(check('claude-cli',nowMs+46*60000),true);
+  const due=nowMs+60000;
+  assert.equal(check('codex',due,{PAPERCLIP_RUN_ID:''}),true);
+  assert.equal(check('codex',due,{PAPERCLIP_TASK_ID:''}),false);
+  assert.equal(check('hermes-local',due),true);
+  const result={agentId:'codex',id:'probe',issueId:'job',invocationSource:'assignment',status:'succeeded',
+    startedAt:iso(30000),finishedAt:iso(62000),usageJson:{accountingReceiptReady:true,accountingReceiptId:'receipt'}};
+  publish([{...result,id:'other'}],due+3000);
+  assert.equal(check('hermes-local',due+3000),true);
+  for (const delta of [{issueId:null},{invocationSource:'timer'},{agentId:'hermes-local'}]) {
+    publish([{...result,...delta}],due+3500);
+    assert.equal(check('hermes-local',due+3500),true);
+  }
+  publish([result],due+4000);
+  assert.equal(check('hermes-local',due+4000),false);
+  writeFileSync(view,'{');
+  assert.equal(check('codex'),true);
 });
