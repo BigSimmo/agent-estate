@@ -128,6 +128,9 @@ jobs:
       - name: Run the alert routes tests (synthetic, no network)
         if: runner.os == 'Windows'
         run: node --test vm/services/paperclip-alert-routes.test.mjs
+      - name: Run the monthly restore drill failure alert test (synthetic, no network)
+        if: runner.os == 'Windows'
+        run: node --test --test-name-pattern="monthly failure alert" pc/scripts/backup-gate/test-drill-via-agentvault.mjs
       - name: Run the synthetic backup gate
         if: runner.os == 'Windows'
         shell: pwsh

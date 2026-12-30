@@ -92,7 +92,7 @@ test('bad arguments and an unusable config exit 2', () => {
   assert.equal(run('--config', 'a', '--out', 'b', '--post', 'http://example.com').status, 2);
 });
 
-test('monthly failure alert is opt-in, generic and preserves task exit status', (t) => {
+test('monthly failure alert is on by default, generic and preserves task exit status', (t) => {
   const shell = process.platform === 'win32' ? 'powershell.exe' : 'pwsh';
   if (spawnSync(shell, ['-NoProfile', '-Command', 'exit 0']).error?.code === 'ENOENT') return t.skip('requires PowerShell');
   const root = mk(t), dir = path.join(root, 'pc', 'scripts', 'backup-gate');
@@ -105,10 +105,12 @@ test('monthly failure alert is opt-in, generic and preserves task exit status', 
   fs.mkdirSync(installed, { recursive: true });
   fs.writeFileSync(path.join(installed, 'notify-josh.ps1'), 'param([string]$Note)\n[IO.File]::AppendAllText($env:TEST_NOTE,$Note)\nexit 1');
   fs.writeFileSync(path.join(dir, '..', 'notify-josh.ps1'), '[IO.File]::AppendAllText($env:TEST_NOTE,"checkout copy")');
-  for (const [code, enabled] of [[127, true], [0, true], [1, false], [1, true], [2, true], [3, true]]) {
+  // flag: none (the installed task as registered on 20 Dec), the old opt-in switch, or the new opt-out.
+  for (const [code, flag] of [[127, null], [0, null], [1, '-NoAlert'], [1, null], [1, '-AlertOnFailure'], [2, null], [3, null]]) {
+    const enabled = flag !== '-NoAlert';
     if (code !== 127) fs.writeFileSync(path.join(dir, 'drill-via-agentvault.mjs'), 'process.exit(' + code + ')');
     const result = spawnSync(shell, ['-NoProfile', '-File', wrapper, '-RepoPath', root, '-ConfigPath', 'private', '-ReceiptDir', root,
-      ...(enabled ? ['-AlertOnFailure'] : [])], { env: { ...process.env, LOCALAPPDATA: local, TEST_NOTE: note }, encoding: 'utf8' });
+      ...(flag ? [flag] : [])], { env: { ...process.env, LOCALAPPDATA: local, TEST_NOTE: note }, encoding: 'utf8' });
     assert.equal(result.status, code, result.stderr);
     if (code && enabled) {
       assert.equal(fs.readFileSync(note, 'utf8'), 'RED Monthly real restore drill failed (exit ' + code + '). Check the task and local receipt.');
@@ -119,7 +121,7 @@ test('monthly failure alert is opt-in, generic and preserves task exit status', 
   // A notifier that succeeds: the alert is sent and no failure is reported.
   fs.writeFileSync(path.join(installed, 'notify-josh.ps1'), 'param([string]$Note)\n[IO.File]::AppendAllText($env:TEST_NOTE,$Note)\nexit 0');
   fs.writeFileSync(path.join(dir, 'drill-via-agentvault.mjs'), 'process.exit(1)');
-  const ok = spawnSync(shell, ['-NoProfile', '-File', wrapper, '-RepoPath', root, '-ConfigPath', 'private', '-ReceiptDir', root, '-AlertOnFailure'],
+  const ok = spawnSync(shell, ['-NoProfile', '-File', wrapper, '-RepoPath', root, '-ConfigPath', 'private', '-ReceiptDir', root],
     { env: { ...process.env, LOCALAPPDATA: local, TEST_NOTE: note }, encoding: 'utf8' });
   assert.equal(ok.status, 1, ok.stderr);
   assert.equal(fs.existsSync(note), true);
