@@ -1,0 +1,43 @@
+# Paperclip lease sidecar unit template (127.0.0.1:3102 -> 127.0.0.1:3101).
+# Sources:
+#   - vm/services/paperclip-lease-sidecar.mjs (127.0.0.1:3102 -> 127.0.0.1:3101; requires PAPERCLIP_SIDECAR_STATE_FILE)
+#   - docs/paperclip-cloud-worker-runbook.md (User paperclip-auto; state dir 0700; PartOf/BindsTo paperclip.service is safe direction)
+#   - docs/money-and-limits.md (live overrides PAPERCLIP_PC_GLOBAL_WIP=4 and PAPERCLIP_PROJECT_WIP=4 vs code defaults 2)
+#   - vm/scripts/run-staging-qa.sh (sidecar on :3102, rejects placeholder token)
+# IMPORTANT: paperclip.service must NEVER depend on this unit (`RequiredBy`, `BoundBy`, `ConsistsOf`).
+# Reconcile every line marked `# NEEDS-LIVE-CONFIRMATION` against `systemctl cat paperclip-lease-sidecar.service`.
+
+[Unit]
+Description=Paperclip Lease Sidecar (127.0.0.1:3102)
+After=network-online.target paperclip.service paperclip-guard-proxy.service
+Wants=network-online.target paperclip-guard-proxy.service
+# NEEDS-LIVE-CONFIRMATION: verify PartOf/BindsTo direction against live VM (`systemctl show -p RequiredBy,BoundBy,ConsistsOf paperclip-lease-sidecar`).
+PartOf=paperclip.service
+
+[Service]
+Type=simple
+# NEEDS-LIVE-CONFIRMATION: verify live User/Group via `systemctl cat paperclip-lease-sidecar.service`.
+User=paperclip-auto
+Group=paperclip-auto
+WorkingDirectory=/opt/paperclip/services
+EnvironmentFile=/etc/paperclip/paperclip.env
+# NEEDS-LIVE-CONFIRMATION: confirm whether live unit loads a dedicated paperclip-lease-sidecar.env file (WIP=4 overrides).
+EnvironmentFile=-/etc/paperclip/paperclip-lease-sidecar.env
+ExecStart=/usr/bin/node /opt/paperclip/services/paperclip-lease-sidecar.mjs
+# NEEDS-LIVE-CONFIRMATION: confirm Restart/RestartSec and TimeoutStopSec on live VM.
+Restart=always
+RestartSec=5
+TimeoutStopSec=20
+
+StateDirectory=paperclip-lease-sidecar
+StateDirectoryMode=0700
+NoNewPrivileges=true
+# NEEDS-LIVE-CONFIRMATION: confirm live hardening directives and ReadWritePaths on live VM.
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ReadOnlyPaths=/etc/paperclip /opt/paperclip/services
+ReadWritePaths=/var/lib/paperclip-lease-sidecar /var/lib/paperclip-control
+
+[Install]
+WantedBy=multi-user.target

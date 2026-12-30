@@ -1,0 +1,25 @@
+# Paperclip VM watchdog oneshot service template (driven by paperclip-watchdog.timer).
+# Sources:
+#   - vm/scripts/run-staging-qa.sh:230-231 (checks paperclip-watchdog.timer enabled and /var/lib/paperclip-control/status.json < 900s old)
+# Note: the live watchdog script itself is not checked into this repo.
+# Reconcile every line marked `# NEEDS-LIVE-CONFIRMATION` against `systemctl cat paperclip-watchdog.service`.
+
+[Unit]
+Description=Paperclip VM Watchdog (writes /var/lib/paperclip-control/status.json)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+# NEEDS-LIVE-CONFIRMATION: verify live User/Group via `systemctl cat paperclip-watchdog.service`.
+User=root
+EnvironmentFile=-/etc/paperclip/paperclip.env
+# NEEDS-LIVE-CONFIRMATION: live watchdog executable path and arguments are not stored in this repository.
+ExecStart=/usr/bin/node /opt/paperclip/scripts/paperclip-watchdog.mjs
+# NEEDS-LIVE-CONFIRMATION: verify live TimeoutStartSec and hardening directives.
+TimeoutStartSec=2min
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ReadWritePaths=/var/lib/paperclip-control

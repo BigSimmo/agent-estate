@@ -1,0 +1,32 @@
+# Paperclip sweeper oneshot service template (driven by paperclip-sweeper.timer).
+# Sources:
+#   - vm/services/paperclip-sweeper.mjs (parseSweeperArgs, pingSweeperHealthcheck, DEFAULT_STATE_FILE)
+#   - docs/sweeper-retry-cap-install.md (User paperclip-auto, /etc/paperclip/paperclip.env, /opt/paperclip/services/)
+#   - README.md (proven-close note: unflagged manual runs preview only; Healthchecks outside watch)
+# Reconcile every line marked `# NEEDS-LIVE-CONFIRMATION` against `systemctl cat paperclip-sweeper.service`.
+
+[Unit]
+Description=Paperclip Sweeper (lease hygiene, retry cap, automation checks, morning brief)
+After=network-online.target paperclip-guard-proxy.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+# NEEDS-LIVE-CONFIRMATION: verify live User/Group via `systemctl cat paperclip-sweeper.service`.
+User=paperclip-auto
+Group=paperclip-auto
+WorkingDirectory=/opt/paperclip/services
+EnvironmentFile=/etc/paperclip/paperclip.env
+# NEEDS-LIVE-CONFIRMATION: confirm whether a dedicated paperclip-sweeper.env file exists live.
+EnvironmentFile=-/etc/paperclip/paperclip-sweeper.env
+# NEEDS-LIVE-CONFIRMATION: confirm live ExecStart action flag (--apply vs --dry-run vs --daemon); unflagged previews only.
+ExecStart=/usr/bin/node /opt/paperclip/services/paperclip-sweeper.mjs --apply
+# NEEDS-LIVE-CONFIRMATION: confirm live TimeoutStartSec (sweeper open-issues retry window is 60s + retry-cap budget 45s).
+TimeoutStartSec=5min
+
+NoNewPrivileges=true
+# NEEDS-LIVE-CONFIRMATION: confirm live hardening directives and read access to /var/lib/paperclip-worker/openclaw-guards.json.
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ReadWritePaths=/var/lib/paperclip-control
