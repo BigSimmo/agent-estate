@@ -69,9 +69,13 @@ export function managedSandboxEnvironment(environments) {
 
 /** Compare instance experimental settings with available environments. Never writes. */
 export function assessInstanceEnvironment({ experimental, environments } = {}) {
-  const settings = parseExperimentalSettings(experimental) ?? (experimental && typeof experimental === 'object' && !Array.isArray(experimental) ? experimental : null);
+  const settings = parseExperimentalSettings(experimental);
   const envList = parseEnvironments(environments);
-  if (!settings) return { healthy: null, unread: true, setting: null, cause: null };
+  // A successful read is healthy only when the sandbox flag itself is a boolean.
+  // An empty or malformed settings object stays unknown and must not clear errors.
+  if (!settings || typeof settings[MANAGED_SANDBOX_SETTING] !== 'boolean') {
+    return { healthy: null, unread: true, setting: null, cause: null };
+  }
   if (settings[MANAGED_SANDBOX_SETTING] === true && !managedSandboxEnvironment(envList ?? [])) {
     return {
       healthy: false,
@@ -233,6 +237,15 @@ function skipRequeue(issue, nowMs) {
   if (handsOff(issue, nowMs)) return handsOff(issue, nowMs);
   if (lower(kvOf(issue).needs) === 'josh') return 'needs_josh';
   return null;
+}
+
+// A checkout lock or a later revisit date can clear. Dropping the hold then would
+// lose the task. A status change, a protected task, or a Josh/private hold means
+// this pass must not re-queue it, so the hold can end.
+const TEMPORARY_REQUEUE_HOLD = new Set(['locked', 'parked_until_later']);
+
+function requeueHoldEnds(reason) {
+  return Boolean(reason) && !TEMPORARY_REQUEUE_HOLD.has(reason);
 }
 
 function incidentKey(agentId, klass) {
@@ -486,7 +499,11 @@ export async function runAgentErrorRecoverPass({ report, issues, agentsById, com
       const route = `/api/issues/${encodeURIComponent(item.issueId)}`;
       const current = await call('GET', route);
       if (current.statusCode !== 200 || current.json?.id !== item.issueId) throw new Error('issue_state_unavailable');
-      if (skipRequeue(current.json, nowMs)) { requeuedIds.add(item.issueId); continue; }
+      const hold = skipRequeue(current.json, nowMs);
+      if (hold) {
+        if (requeueHoldEnds(hold)) requeuedIds.add(item.issueId);
+        continue;
+      }
       const patched = await call('PATCH', route, { status: 'todo',
         comment: 'Sweeper: instance configuration is healthy again; re-queued this blocked task.' });
       if (!(patched?.statusCode >= 200 && patched.statusCode < 300)) throw new Error(`HTTP ${patched?.statusCode || 0}`);

@@ -173,6 +173,26 @@ test('preflight alerts once when enableManagedSandboxOnly has no managed sandbox
   assert.equal(ok.healthy, true);
 });
 
+test('missing or malformed sandbox settings stay unknown and do not recover', () => {
+  for (const experimental of [{}, { experimental: {} }, { enableManagedSandboxOnly: 'false' }, { experimental: { enableManagedSandboxOnly: 1 } }]) {
+    const assessed = assessInstanceEnvironment({ experimental, environments: [] });
+    assert.equal(assessed.healthy, null);
+    assert.equal(assessed.unread, true);
+  }
+  const plan = planAgentErrorRecover({
+    agents: [{ id: 'hermes', name: 'hermes-cloud', status: 'error' }],
+    runs: [{ agentId: 'hermes', status: 'failed', errorCode: 'setup_failed', error: 'setup_failed' }],
+    issues: [{ id: 'b1', identifier: 'JOSA-3', status: 'blocked', assigneeAgentId: 'hermes', title: 'held' }],
+    nowMs,
+    instanceExperimental: {},
+    environments: [],
+    state: { agentErrorRecover: { configFault: true, configFaultIssues: ['b1'], configFaultAgents: ['hermes'] } },
+  });
+  assert.equal(plan.recovering, false);
+  assert.equal(plan.requeue.length, 0);
+  assert.equal(plan.recover.some((item) => item.action === 'clear_config'), false);
+});
+
 test('healthy config clears config-fault errors and requeues blocked tasks', () => {
   const blocked = { id: 'b1', identifier: 'JOSA-3', status: 'blocked', assigneeAgentId: 'hermes', projectId: 'p', title: 'held' };
   const plan = planAgentErrorRecover({
@@ -316,6 +336,39 @@ test('unread preflight does not recover, and healthy preflight requeues held tas
     options: { companyId: 'co', pcHealth: { ok: true, checkedAt: new Date(nowMs).toISOString() }, ...healthy },
   });
   assert.equal(state.agentErrorRecover.configFaultIssues.length, 0);
+});
+
+test('a checkout lock keeps a held task pending until a later re-queue', async () => {
+  const held = { id: 'b1', identifier: 'JOSA-3', status: 'blocked', assigneeAgentId: 'hermes', projectId: 'p', title: 'held' };
+  const healthy = {
+    instanceExperimental: { enableManagedSandboxOnly: false },
+    environments: [{ id: 'local', driver: 'local', status: 'active' }],
+  };
+  const writes = [];
+  let locked = true;
+  const call = async (method, route, body) => {
+    writes.push([method, route, body]);
+    if (method === 'GET' && route.includes('/api/issues/b1')) {
+      return { statusCode: 200, json: locked ? { ...held, checkoutRunId: 'run-lock' } : held };
+    }
+    if (method === 'GET') return { statusCode: 200, json: [] };
+    return { statusCode: 200, json: { status: 'idle' } };
+  };
+  const state = { agentErrorRecover: { configFault: true, configFaultIssues: ['b1'], configFaultAgents: ['hermes'] } };
+  const liveAgents = new Map([['hermes', { id: 'hermes', name: 'hermes-cloud', status: 'error' }]]);
+  await runAgentErrorRecoverPass({
+    report: {}, issues: [held], agentsById: liveAgents, companyRuns: [], call, dryRun: false, writerKey: 'k', nowMs, state,
+    options: { companyId: 'co', pcHealth: { ok: true, checkedAt: new Date(nowMs).toISOString() }, ...healthy },
+  });
+  assert.deepEqual(state.agentErrorRecover.configFaultIssues, ['b1']);
+  assert.equal(writes.some(([method, route]) => method === 'PATCH' && route.includes('/api/issues/b1')), false);
+  locked = false;
+  await runAgentErrorRecoverPass({
+    report: {}, issues: [held], agentsById: liveAgents, companyRuns: [], call, dryRun: false, writerKey: 'k', nowMs, state,
+    options: { companyId: 'co', pcHealth: { ok: true, checkedAt: new Date(nowMs).toISOString() }, ...healthy },
+  });
+  assert.deepEqual(state.agentErrorRecover.configFaultIssues, []);
+  assert.equal(writes.some(([method, route]) => method === 'PATCH' && route.includes('/api/issues/b1')), true);
 });
 
 test('live pass does not overwrite a newer assignee, and probes use the env project id', async () => {
