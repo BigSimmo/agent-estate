@@ -1457,7 +1457,7 @@ test('G32: uploads are scanned; patient details, secrets and unreadable content 
   assert.equal((await send(Buffer.from(`${okPart}--XB--\r\n`), 'multipart/form-data; boundary=XB; boundary=YB')).status, 422, 'two boundary parameters');
   assert.equal(received.length, before, 'refused uploads never reach upstream');
   assert.equal((await send(Buffer.from(`${okPart}--XB--\r\n`), mpType2)).status, 200, 'a well-formed multipart still passes');
-  assert.equal((await send(Buffer.from('café notes'), 'text/plain; charset=utf-8')).status, 200, 'valid UTF-8 still passes');
+  assert.equal((await send(Buffer.from('cafÃ© notes'), 'text/plain; charset=utf-8')).status, 200, 'valid UTF-8 still passes');
   // Off-switch. There is no metadata-only exception: an unreadable file is refused whatever the options.
   const off = await make({ uploads: false });
   assert.equal((await off(clean, 'application/pdf')).status, 422);
@@ -3380,6 +3380,27 @@ test('interactive chat close-door, strict runless guards, and runaway write limi
   assert.equal(rUnlisted.status, 200);
   assert.equal(rUnlisted.headers.get('x-paperclip-chat-close-door'), null);
   assert.ok(!events.some((e) => e.auth === `Bearer ${operatorKey}`));
+
+  // A close-only worker may close stale work, never pause agents, stop
+  // a live run or combine a privileged close with a field change.
+  const limited = await startProxy({ operatorAgentIds: '', chatCloseAgentIds: otherAgentId });
+  t.after(() => limited.close());
+  const close = body => call(limited, 'other-tok', 'PATCH', '/api/issues/iss-inprog', body);
+  events.length = 0;
+  assert.equal((await close({ status: 'done' })).status, 422);
+  assert.equal((await close({ status: 'cancelled' })).status, 422);
+  assert.equal((await close({ status: 'cancelled', comment: 'withdrawn', title: 'extra' })).status, 422);
+  assert.equal((await close({ status: 'cancelled', comment: 'withdrawn' })).status, 409);
+  await call(limited, 'other-tok', 'POST', '/api/agents/peer/pause', {});
+  await call(limited, 'other-tok', 'POST', '/api/heartbeat-runs/run-live-1/cancel', {});
+  assert.ok(!events.some(e => e.method !== 'GET' && e.auth === `Bearer ${operatorKey}`));
+  const originalRuns = state.runs['iss-inprog'];
+  state.runs['iss-inprog'] = [{ id: 'run-live-1', status: 'succeeded' }];
+  const stale = await close({ status: 'done', comment: '[PROOF] command=verify exit_code=0' });
+  assert.equal(stale.status, 200);
+  assert.equal(stale.headers.get('x-paperclip-chat-close-door'), '1');
+  assert.ok(events.some(e => e.method === 'PATCH' && e.body.comment.includes('[via other chat-door]')));
+  state.runs['iss-inprog'] = originalRuns;
 
   // 9. chatCloseDoor: false -> door disabled, never uses operatorKey
   events.length = 0;

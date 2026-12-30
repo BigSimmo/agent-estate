@@ -441,7 +441,7 @@ function readBodyBuffer(req, maxBytes = 10 * 1024 * 1024) {
 }
 
 function verifyGithubWebhook(req, rawBody, secret) {
-  // Fail closed if secret is unset — never trust header-only spoofing
+  // Fail closed if secret is unset â€” never trust header-only spoofing
   if (!secret) return false;
   const sig = String(
     req.headers['x-paperclip-signature-256'] || req.headers['x-hub-signature-256'] || '',
@@ -923,6 +923,10 @@ export function createGuardProxyServer(userOptions = {}) {
   const operatorAgentIds = parseOperatorAgentIds(
     userOptions.operatorAgentIds ?? env.PAPERCLIP_OPERATOR_AGENT_IDS ?? '',
   );
+  // Task closure is independent of general agent pause and run cancellation.
+  const chatCloseAgentIds = parseOperatorAgentIds(
+    userOptions.chatCloseAgentIds ?? env.PAPERCLIP_CHAT_CLOSE_AGENT_IDS ?? '',
+  );
   const chatCloseDoor = userOptions.chatCloseDoor ?? switchOn(env.PAPERCLIP_CHAT_CLOSE_DOOR);
   const chatWriteRateLimit = parseNonNegativeInt(
     userOptions.chatWriteRateLimit ?? env.PAPERCLIP_CHAT_WRITE_RATE_LIMIT,
@@ -935,7 +939,7 @@ export function createGuardProxyServer(userOptions = {}) {
   const strictRunlessClose = userOptions.strictRunlessClose ?? (
     env.PAPERCLIP_GUARD_STRICT_RUNLESS_CLOSE !== undefined
       ? switchOn(env.PAPERCLIP_GUARD_STRICT_RUNLESS_CLOSE)
-      : (Boolean(chatCloseDoor) && operatorAgentIds.size > 0)
+      : (Boolean(chatCloseDoor) && (operatorAgentIds.size > 0 || chatCloseAgentIds.size > 0))
   );
   const opts = {
     host: userOptions.host ?? DEFAULT_HOST,
@@ -963,6 +967,7 @@ export function createGuardProxyServer(userOptions = {}) {
     taskOpsProjectDenylist: parseTaskOpsList(userOptions.taskOpsProjectDenylist ?? env.PAPERCLIP_GUARD_TASK_OPS_PROJECT_DENYLIST),
     operatorKey: userOptions.operatorKey ?? env.PAPERCLIP_SWEEPER_WRITER_KEY ?? '',
     operatorAgentIds,
+    chatCloseAgentIds,
     // Interactive chat close-door for stuck/in_progress issues + runaway cap + strict runless close guards.
     chatCloseDoor: Boolean(chatCloseDoor),
     chatWriteRateLimit,
@@ -1325,7 +1330,7 @@ export function createGuardProxyServer(userOptions = {}) {
     const resolved = await resolveFullIssueForPolicy(issue, caller, reqHeaders);
     if (resolved.failed) return LOOKUP_REFUSAL;
     const fullIssue = resolved.issue;
-    // Clinical, private, or explicitly owner-marked tasks are ALWAYS Josh-only — never overridable by flag, allowlist, or signed approval.
+    // Clinical, private, or explicitly owner-marked tasks are ALWAYS Josh-only â€” never overridable by flag, allowlist, or signed approval.
     if (ownerMarks(fullIssue).length > 0) return OWNER_CLOSES_REFUSAL;
     // Routine non-clinical/non-private tasks close with zero friction when allowed by allowAgentTaskOps + F18 allow/denylists.
     if (allowAgentTaskOpsFor(caller, fullIssue, opts)) return null;
@@ -1999,7 +2004,7 @@ export function createGuardProxyServer(userOptions = {}) {
         opts.operatorKey &&
         restPatchMatch &&
         isRunlessAgentCaller(caller, req.headers) &&
-        opts.operatorAgentIds.has(caller.agentId) &&
+        (opts.operatorAgentIds.has(caller.agentId) || opts.chatCloseAgentIds.has(caller.agentId)) &&
         (requestedCloseStatus === 'done' || requestedCloseStatus === 'cancelled')
       ) {
         const issueId = decodeURIComponent(restPatchMatch[1]);
@@ -2014,6 +2019,14 @@ export function createGuardProxyServer(userOptions = {}) {
           Boolean(currentIssue.checkoutRunId || currentIssue.executionRunId)
         );
         if (needsCloseDoor) {
+          // The privileged forwarder must never carry unrelated field edits.
+          if (Object.keys(parsedBody).some(k => !['status', 'comment', 'commentClientRequestId'].includes(k))) {
+            return sendRefusal(res, 422, { error: 'chat_close_only' }, { method, pathname, caller, req });
+          }
+          const closeOnly = !opts.operatorAgentIds.has(caller.agentId);
+          if (closeOnly && (typeof parsedBody.comment !== 'string' || !parsedBody.comment.trim())) {
+            return sendRefusal(res, 422, { error: 'closure_reason_required' }, { method, pathname, caller, req });
+          }
           const agentTag = safeLogCode(caller.agentSlug || caller.agentId) || caller.agentId;
           const checkEstop = () => {
             const estop = readEstop(opts.estopFile);
@@ -2043,6 +2056,14 @@ export function createGuardProxyServer(userOptions = {}) {
             return sendRefusal(res, 502, {
               error: 'chat_close_door_runs_unavailable',
               message: 'Live run entry is missing its run ID; refusing to close',
+            }, { method, pathname, caller, req });
+          }
+          // Close-only workers can clear stale checkouts directly. For live work
+          // use the existing audited owner-directed close request workflow.
+          if (closeOnly && liveRunIds.length) {
+            return sendRefusal(res, 409, {
+              error: 'active_execution',
+              message: 'Live execution requires an owner-directed close request. Verify the run and scope before acting.',
             }, { method, pathname, caller, req });
           }
           for (const runId of [...new Set(liveRunIds)]) {
