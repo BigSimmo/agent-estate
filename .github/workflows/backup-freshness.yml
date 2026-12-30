@@ -16,6 +16,7 @@ permissions:
 
 concurrency:
   group: backup-freshness
+  cancel-in-progress: true
 
 jobs:
   check:

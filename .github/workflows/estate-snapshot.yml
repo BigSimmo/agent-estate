@@ -35,6 +35,9 @@ on:
       - .github/workflows/estate-snapshot.yml
 permissions:
   contents: read
+concurrency:
+  group: estate-snapshot-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
 jobs:
   snapshot:
     runs-on: ubuntu-latest

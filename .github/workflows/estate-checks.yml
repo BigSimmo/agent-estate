@@ -15,6 +15,9 @@ on:
         required: true
 permissions:
   contents: read
+concurrency:
+  group: estate-checks-${{ github.workflow }}-${{ inputs.os || 'ubuntu-latest' }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
 jobs:
   guardrails:
     name: guardrails (${{ inputs.os || 'ubuntu-latest' }})

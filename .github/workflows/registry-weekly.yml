@@ -12,6 +12,9 @@ permissions:
   contents: read
   pull-requests: read # archive candidates list closed PRs (read-only, F114)
   actions: read # read last week's artifact for the nudge state (B7 F80)
+concurrency:
+  group: registry-weekly
+  cancel-in-progress: true
 jobs:
   weekly:
     runs-on: ubuntu-latest
