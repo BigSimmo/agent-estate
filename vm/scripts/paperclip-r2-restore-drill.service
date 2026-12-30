@@ -5,6 +5,9 @@ After=network-online.target
 [Service]
 Type=oneshot
 EnvironmentFile=-/etc/paperclip/paperclip.env
+Environment=PAPERCLIP_DRILL_PGHOST=127.0.0.1
+Environment=PAPERCLIP_DRILL_PGPORT=55432
+Environment=PAPERCLIP_DRILL_PGUSER=drill
 ExecStart=/usr/bin/node /opt/paperclip/scripts/paperclip-r2-restore-drill.mjs --apply --post
 TimeoutStartSec=30min
 User=paperclip-auto

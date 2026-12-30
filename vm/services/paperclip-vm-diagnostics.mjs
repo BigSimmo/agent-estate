@@ -1,6 +1,6 @@
 #!/usr/bin/env node
-// Read-only VM diagnostics over Tailscale. Authenticated with an existing worker or hub credential
-// file. Never prints secrets. GET only.
+// Read-only VM diagnostics over Tailscale. Authenticated with an existing secret this
+// service already receives from /etc/paperclip/paperclip.env. Never prints secrets. GET only.
 import { createServer } from 'node:http';
 import { execFileSync } from 'node:child_process';
 import { readFileSync, existsSync } from 'node:fs';
@@ -9,10 +9,6 @@ import os from 'node:os';
 import { pathToFileURL } from 'node:url';
 
 export const DEFAULT_PORT = 8743;
-export const DEFAULT_KEY_FILES = [
-  '/run/paperclip-secrets/cloud-worker.key',
-  '/etc/paperclip/diagnostics.key',
-];
 
 const SECRETISH = /(AGE-SECRET-KEY-|BEGIN [A-Z ]*PRIVATE KEY|Bearer\s+\S+|api[_-]?key\s*[:=]\s*\S+)/gi;
 
@@ -20,11 +16,12 @@ export function redact(text) {
   return String(text ?? '').replace(SECRETISH, '<redacted>').slice(0, 4000);
 }
 
-function readKey(files = DEFAULT_KEY_FILES, env = process.env) {
-  if (env.PAPERCLIP_DIAGNOSTICS_KEY) return env.PAPERCLIP_DIAGNOSTICS_KEY.trim();
-  const named = env.PAPERCLIP_DIAGNOSTICS_KEY_FILE;
-  for (const file of [named, ...files].filter(Boolean)) {
-    try { const v = readFileSync(file, 'utf8').trim(); if (v) return v; } catch { /* next */ }
+export function readKey(env = process.env) {
+  // paperclip-auto already loads paperclip.env. The cloud-worker key is paperclip-worker:0400
+  // and must not be widened for this service. Do not invent a new diagnostics key file.
+  for (const name of ['PAPERCLIP_DIAGNOSTICS_KEY', 'PAPERCLIP_SWEEPER_WRITER_KEY', 'PAPERCLIP_AUTOMATION_KEY']) {
+    const value = String(env[name] ?? '').trim();
+    if (value) return value;
   }
   return '';
 }

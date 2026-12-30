@@ -1,10 +1,17 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { authorized, createDiagnosticsServer, redact } from './paperclip-vm-diagnostics.mjs';
+import { authorized, createDiagnosticsServer, readKey, redact } from './paperclip-vm-diagnostics.mjs';
 
 test('redacts secrets and keys from excerpts', () => {
   assert.equal(redact('AGE-SECRET-KEY-1TESTKEYVALUE').includes('AGE-SECRET-KEY-'), false);
   assert.match(redact('Authorization Bearer abc.def'), /redacted/);
+});
+
+test('reads the existing writer key from the service environment', () => {
+  assert.equal(readKey({ PAPERCLIP_SWEEPER_WRITER_KEY: 'writer-secret' }), 'writer-secret');
+  assert.equal(readKey({ PAPERCLIP_AUTOMATION_KEY: 'auto-secret' }), 'auto-secret');
+  assert.equal(readKey({ PAPERCLIP_DIAGNOSTICS_KEY: 'override', PAPERCLIP_SWEEPER_WRITER_KEY: 'writer-secret' }), 'override');
+  assert.equal(readKey({}), '');
 });
 
 test('diagnostics require the existing credential and stay GET-only', async () => {

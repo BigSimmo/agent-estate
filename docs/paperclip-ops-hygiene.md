@@ -18,11 +18,11 @@ Each finished run appends one JSON line to `/var/lib/paperclip-cost/ledger.jsonl
 
 ## Monthly restore drill (`vm/scripts/paperclip-r2-restore-drill.mjs`)
 
-Day 1 at 10:00 AWST. Dry-run lists the newest `r2:paperclip-backups/daily/*.tar.gz.age`. `--apply` copies it to a temp folder, decrypts with the age identity from `PAPERCLIP_BACKUP_AGE_IDENTITY_FILE` (never printed), checks the dump, then deletes the temp folder. `--post` sends pass/fail counts to Edge Hub `/api/backup-gate`.
+Day 1 at 10:00 AWST. Dry-run lists the newest `r2:paperclip-backups/daily/*.tar.gz.age`. `--apply` copies it to a temp folder, decrypts with the age identity from `PAPERCLIP_BACKUP_AGE_IDENTITY_FILE` (never printed), restores only onto the isolated cluster at `127.0.0.1:55432` as user `drill`, counts rows, then deletes the temp folder. It refuses to apply unless `PAPERCLIP_DRILL_PGHOST`, `PAPERCLIP_DRILL_PGPORT` and `PAPERCLIP_DRILL_PGUSER` name that cluster, and it never falls back to live `PGHOST`/`PGPORT`/`PGUSER`. `--post` sends pass/fail counts to Edge Hub `/api/backup-gate`.
 
 ## No-PC diagnostics and inbox drain
 
-`paperclip-vm-diagnostics` listens on the Tailscale address, port 8743. `GET /health` is open. `GET /diagnostics` needs `Authorization: Bearer` matching an existing credential file (`/run/paperclip-secrets/cloud-worker.key` or `PAPERCLIP_DIAGNOSTICS_KEY_FILE`). Read-only: boot time, OOM and journal excerpts, service status, CPU, memory, disk, DB folder size, recent run durations.
+`paperclip-vm-diagnostics` listens on the Tailscale address, port 8743. `GET /health` is open. `GET /diagnostics` needs `Authorization: Bearer` matching an existing secret this service already receives from `/etc/paperclip/paperclip.env`: `PAPERCLIP_SWEEPER_WRITER_KEY`, or `PAPERCLIP_AUTOMATION_KEY` if the writer key is unset. It does not read the cloud-worker key and does not create a new diagnostics key file. Read-only: boot time, OOM and journal excerpts, service status, CPU, memory, disk, DB folder size, recent run durations.
 
 `paperclip-inbox-drain.timer` asks the hub whether the inbox drain pulse is older than 30 minutes and, if so, `POST /api/inbox/flush` with the existing hub token. Dry-run without `--apply`.
 

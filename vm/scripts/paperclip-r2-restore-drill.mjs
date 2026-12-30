@@ -13,6 +13,10 @@ import { pathToFileURL } from 'node:url';
 
 export const DEFAULT_REMOTE = 'r2:paperclip-backups/daily';
 export const KIND = 'real-paperclip-r2';
+// Recovery runbook isolated cluster. Never fall back to live PGHOST/PGPORT/PGUSER.
+export const DRILL_PGHOST = '127.0.0.1';
+export const DRILL_PGPORT = '55432';
+export const DRILL_PGUSER = 'drill';
 
 const redact = (text) => String(text ?? '')
   .replace(/AGE-SECRET-KEY-[A-Z0-9-]+/gi, '<redacted-key>')
@@ -53,6 +57,16 @@ function readIdentity(env = process.env) {
   throw new Error('no age identity configured');
 }
 
+export function drillPgEnv(env = process.env) {
+  const host = String(env.PAPERCLIP_DRILL_PGHOST ?? '').trim();
+  const port = String(env.PAPERCLIP_DRILL_PGPORT ?? '').trim();
+  const user = String(env.PAPERCLIP_DRILL_PGUSER ?? '').trim();
+  if (host !== DRILL_PGHOST || port !== DRILL_PGPORT || user !== DRILL_PGUSER) {
+    throw new Error('drill_cluster_required');
+  }
+  return { PATH: env.PATH, PGHOST: host, PGPORT: port, PGUSER: user };
+}
+
 function countDumpRows(listText) {
   const rows = {};
   for (const line of String(listText).split('\n')) {
@@ -87,6 +101,13 @@ export async function runDrill({
     } catch (err) {
       result.reason = err.missing ? 'rclone_missing' : 'r2_list_failed';
     }
+    return result;
+  }
+
+  try {
+    drillPgEnv(env);
+  } catch (err) {
+    result.reason = redact(err?.message ?? err);
     return result;
   }
 
@@ -138,8 +159,8 @@ export async function runDrill({
     result.tocEntries = toc.stdout.split('\n').filter((l) => l && !l.startsWith(';')).length;
     if (result.tocEntries < 1) throw new Error('dump_empty');
     // Isolated restore: --list only reads the table of contents, so damaged row data would still look fine.
+    const pgEnv = drillPgEnv(env);
     const db = `drill_${process.pid}_${Date.now()}`;
-    const pgEnv = { PATH: env.PATH, PGHOST: env.PAPERCLIP_DRILL_PGHOST || env.PGHOST, PGPORT: env.PAPERCLIP_DRILL_PGPORT || env.PGPORT, PGUSER: env.PAPERCLIP_DRILL_PGUSER || env.PGUSER };
     const created = run(createdb, [db], { timeout: 30_000, env: pgEnv });
     if (created.status !== 0) throw new Error('createdb_failed');
     try {

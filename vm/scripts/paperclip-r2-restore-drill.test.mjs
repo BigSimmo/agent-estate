@@ -4,7 +4,13 @@ import { spawnSync } from 'node:child_process';
 import { mkdtempSync, writeFileSync, mkdirSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { isSafeTarMember, newestAgeName, runDrill } from './paperclip-r2-restore-drill.mjs';
+import { drillPgEnv, isSafeTarMember, newestAgeName, runDrill } from './paperclip-r2-restore-drill.mjs';
+
+const DRILL_ENV = {
+  PAPERCLIP_DRILL_PGHOST: '127.0.0.1',
+  PAPERCLIP_DRILL_PGPORT: '55432',
+  PAPERCLIP_DRILL_PGUSER: 'drill',
+};
 
 test('newest backup name and safe tar members', () => {
   assert.equal(newestAgeName('paperclip-cloud-20261228-030000.tar.gz.age\npaperclip-cloud-20261229-030000.tar.gz.age\n'), 'paperclip-cloud-20261229-030000.tar.gz.age');
@@ -58,7 +64,7 @@ exit 1
   writeFileSync(psql, '#!/bin/sh\necho 4\nexit 0\n', { mode: 0o755 });
   const report = await runDrill({
     apply: true, rclone, age: 'age', tar: 'tar', pgRestore, createdb, dropdb, psql, workRoot: dir,
-    env: { PATH: process.env.PATH, PAPERCLIP_BACKUP_AGE_IDENTITY_FILE: ident },
+    env: { PATH: process.env.PATH, PAPERCLIP_BACKUP_AGE_IDENTITY_FILE: ident, ...DRILL_ENV },
   });
   const printed = JSON.stringify(report);
   assert.equal(printed.includes('AGE-SECRET-KEY-'), false);
@@ -67,4 +73,21 @@ exit 1
   assert.equal(report.files >= 1, true);
   assert.equal(report.rows.issues, 4);
   assert.equal(report.rows.agents, 4);
+});
+
+test('apply refuses live Postgres settings and never falls back to them', async () => {
+  assert.throws(() => drillPgEnv({ PGHOST: '/var/run/postgresql', PGPORT: '5432', PGUSER: 'paperclip' }), /drill_cluster_required/);
+  assert.throws(() => drillPgEnv({ ...DRILL_ENV, PAPERCLIP_DRILL_PGPORT: '5432' }), /drill_cluster_required/);
+  assert.deepEqual(drillPgEnv({ PATH: '/bin', PGHOST: 'live', ...DRILL_ENV }), {
+    PATH: '/bin', PGHOST: '127.0.0.1', PGPORT: '55432', PGUSER: 'drill',
+  });
+  const dir = mkdtempSync(join(tmpdir(), 'r2-drill-refuse-'));
+  const rclone = join(dir, 'rclone');
+  writeFileSync(rclone, '#!/bin/sh\nif [ "$1" = lsf ]; then echo paperclip-cloud-20261229-030000.tar.gz.age; exit 0; fi\nexit 1\n', { mode: 0o755 });
+  const report = await runDrill({
+    apply: true, rclone, workRoot: dir, remote: 'r2:bucket/daily',
+    env: { PATH: process.env.PATH, PGHOST: '127.0.0.1', PGPORT: '5432', PGUSER: 'paperclip' },
+  });
+  assert.equal(report.ok, false);
+  assert.equal(report.reason, 'drill_cluster_required');
 });
