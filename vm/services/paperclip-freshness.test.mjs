@@ -61,6 +61,8 @@ test('reviewer routing never picks the author and skips silent reviewers', () =>
   assert.equal(pickReviewer('openclaw-local', byName, NOW).name, 'hermes-cloud');
   byName.set('claude-cli', agent('a-cli', 'claude-cli', 30));
   assert.equal(pickReviewer('codex', byName, NOW).name, 'hermes-cloud');
+  byName.set('hermes-cloud', agent('a-cloud', 'hermes-cloud', 30));
+  assert.equal(pickReviewer('codex', byName, NOW).name, 'hermes-local', 'route exhausted: first other runnable agent A–Z');
 });
 
 test('review policy keeps every existing field and stage', () => {
@@ -224,8 +226,12 @@ const replanWith = (issues, opts = {}) => (fresh) => planFreshness({ issues: iss
   agents: opts.agents || AGENTS, nowMs: NOW, state: opts.state || {}, pcHealth: opts.pcHealth ?? PC_OK }).find((a) => a.issueId === fresh.id) || null;
 
 test('no runnable reviewer: the review case is reported, never assigned to a stale agent', () => {
-  const agents = AGENTS.map((a) => (a.name === 'codex' || a.name === 'claude-cli' ? { ...a, status: 'paused' } : a));
-  const [a] = plan([issue({ status: 'in_review', assigneeAgentId: 'a-local', executionPolicy: null })], { agents });
+  const routePaused = AGENTS.map((a) => (a.name === 'codex' || a.name === 'claude-cli' ? { ...a, status: 'paused' } : a));
+  const [fallback] = plan([issue({ status: 'in_review', assigneeAgentId: 'a-local', executionPolicy: null })], { agents: routePaused });
+  assert.equal(fallback.kind, 'review_path');
+  assert.equal(fallback.patch.kvLabels.reviewer, 'hermes-cloud', 'route paused: first other runnable agent A–Z');
+  const none = AGENTS.map((a) => ({ ...a, status: 'paused' }));
+  const [a] = plan([issue({ status: 'in_review', assigneeAgentId: 'a-local', executionPolicy: null })], { agents: none });
   assert.equal(a.kind, 'review_path');
   assert.equal(a.reportOnly, 'no_reviewer_available');
 });
