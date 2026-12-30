@@ -133,7 +133,7 @@ export function pickReviewer(authorName, agentsByName, nowMs, limits = FRESHNESS
   // Deterministic fallback: any other runnable non-author agent, A–Z by name.
   const fallback = [...agentsByName.values()]
     .filter((agent) => agent && String(agent.name || '').toLowerCase() !== author && agentRunnable(agent, nowMs, limits) &&
-      !['switchboard', 'summarizer'].includes(String(agent.name || '').toLowerCase()))
+      !['switchboard', 'summarizer', 'claude-desktop', 'claude-duet', 'dot'].includes(String(agent.name || '').toLowerCase()))
     .sort((a, b) => String(a.name || '').localeCompare(String(b.name || ''), 'en'));
   return fallback[0] ?? null;
 }

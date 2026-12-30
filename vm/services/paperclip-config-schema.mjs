@@ -15,7 +15,7 @@ export const CONFIG_SCHEMA = Object.freeze({
   PAPERCLIP_SIDECAR_PORT: { type: 'int', default: 3102, min: 0, max: 65535, service: 'sidecar', description: 'Bind port for the lease sidecar (0 for ephemeral)' },
   PAPERCLIP_SIDECAR_STATE_FILE: { type: 'string', default: '', service: 'sidecar', description: 'Path to durable lease state JSON (+ .runs.sqlite ledger)' },
   PAPERCLIP_SIDECAR_UPSTREAM_TIMEOUT_MS: { type: 'ms', default: 20_000, min: 500, max: 120_000, service: 'sidecar', description: 'Upstream token-verification timeout in ms' },
-  PAPERCLIP_SIDECAR_BOARD_READ_TIMEOUT_MS: { type: 'ms', default: 15_000, min: 500, max: 120_000, service: 'sidecar', description: 'Board-read timeout in ms for sidecar Paperclip GETs' },
+  PAPERCLIP_SIDECAR_BOARD_READ_TIMEOUT_MS: { type: 'ms', default: 45_000, min: 500, max: 120_000, service: 'sidecar', description: 'Board-read timeout in ms for sidecar Paperclip GETs' },
   PAPERCLIP_SIDECAR_REMOTE_RUNS_ONLY: { type: 'boolean', default: false, service: 'sidecar', description: 'Disable legacy todo/wakeup self-claiming when true' },
   PAPERCLIP_PC_CLAIMS_CLOUD_AGENTS: { type: 'boolean', default: true, service: 'sidecar', description: 'Rollback switch allowing PC workers to claim cloud seats' },
   PAPERCLIP_PC_GLOBAL_WIP: { type: 'int', default: 2, min: 1, max: 32, service: 'sidecar', liveOverride: 4, description: 'Concurrent PC leases across all PC agents (live VM: 4)' },

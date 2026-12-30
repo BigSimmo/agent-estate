@@ -23,6 +23,10 @@ const outageEnv = Number(process.env.PAPERCLIP_REMOTE_RUN_OUTAGE_MS || 90000);
 const OUTAGE_MS = Number.isFinite(outageEnv) ? Math.max(1000, outageEnv) : 90000;
 const BACKOFF_BASE_MS = Number(process.env.PAPERCLIP_REMOTE_RUN_BACKOFF_MS) > 0 ? Number(process.env.PAPERCLIP_REMOTE_RUN_BACKOFF_MS) : 1000;
 const BACKOFF_CAP_MS = Math.max(BACKOFF_BASE_MS, 15000);
+// A status poll can publish lease_lost at TTL expiry before the worker's proven success lands.
+// Keep reading for this window so a later done result can still become the launcher exit.
+const lateGraceEnv = Number(process.env.PAPERCLIP_REMOTE_RUN_LATE_GRACE_MS || 300000);
+const LATE_GRACE_MS = Number.isFinite(lateGraceEnv) && lateGraceEnv >= 0 ? lateGraceEnv : 300000;
 const REGISTER_ENV = /^PAPERCLIP_(TASK_ID|ISSUE_ID|AGENT_ID|COMPANY_ID|WAKE_[A-Z_]+|LINKED_ISSUE_IDS|APPROVAL_[A-Z_]+)$/;
 
 const runId = process.env.PAPERCLIP_RUN_ID || "";
@@ -77,21 +81,30 @@ async function main() {
   try {
     let r;
     for (let attempt = 0, since = 0;; attempt++) {
-      try { r = await register(stop.signal); break; }
+      try { r = await register(stop.signal); }
       catch (err) {
         if (!transientError(err, stop.signal)) throw err;
         since ||= Date.now();
         if (Date.now() - since >= OUTAGE_MS) throw err;
         log("sidecar unreachable during registration; retrying");
         await delay(backoff(attempt), undefined, { signal: stop.signal });
+        continue;
       }
+      if (transientStatus(r.status)) {
+        since ||= Date.now();
+        if (Date.now() - since >= OUTAGE_MS) break;
+        log(`registration HTTP ${r.status}${r.json?.error ? ` ${r.json.error}` : ""}; retrying`);
+        await delay(backoff(attempt), undefined, { signal: stop.signal });
+        continue;
+      }
+      break;
     }
     if (r.status === 422) { log("agent is not PC-executable"); return 3; }
     const registrationConflict = r.status === 409;
     if (registrationConflict) {
       log("registration conflict; reading existing run status");
     } else if (![200, 202].includes(r.status) || r.json?.ok !== true) {
-      log(`registration not confirmed (HTTP ${r.status}); not resubmitting`);
+      log(`registration not confirmed (HTTP ${r.status}${r.json?.error ? ` ${r.json.error}` : ""}); not resubmitting`);
       if (r.status < 300 || r.status >= 500) await cancel();
       return 4;
     } else {
@@ -102,6 +115,7 @@ async function main() {
     let failures = 0;
     let outageSince = 0;
     let outageAttempt = 0;
+    let leaseLostSince = 0;
     for (;;) {
       await delay(POLL_MS, undefined, { signal: stop.signal });
       let s;
@@ -140,6 +154,10 @@ async function main() {
       if (st === "done" && code !== 0) {
         log("invalid success result; reconciliation required");
         return 4;
+      }
+      if (st === "failed" && s.json.outcomeKind === "lease_lost") {
+        leaseLostSince ||= Date.now();
+        if (Date.now() - leaseLostSince < LATE_GRACE_MS) continue;
       }
       if (st === "done" || st === "failed" || st === "cancelled") {
         if (st === "failed" && code === 75 && ["queue_unclaimed", "queue_wait_exceeded"].includes(s.json.reason)) log("queue_unclaimed");

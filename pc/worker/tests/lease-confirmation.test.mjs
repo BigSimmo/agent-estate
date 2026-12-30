@@ -83,7 +83,7 @@ test("the runner starts only after the heartbeat body has confirmed the lease", 
     return Response.json({ ok: true, action: "complete", lease });
   });
   assert.equal((await f.run()).status, "completed");
-  assert.deepEqual(f.events, ["poll", "heartbeat", "confirmed", "child", "complete"]);
+  assert.deepEqual(f.events, ["poll", "heartbeat", "confirmed", "child", "heartbeat", "confirmed", "complete"]);
 });
 
 test("a local ESTOP placed while confirmation is pending prevents the child from starting", async () => {
@@ -186,5 +186,5 @@ test("a valid renewal extends the running lease and a pending later renewal is c
   }));
   assert.equal(outcome.status, "completed");
   assert.ok(lastSignal.aborted);
-  assert.deepEqual(f.events, ["poll", "heartbeat", "child", "heartbeat", "heartbeat", "complete"]);
+  assert.deepEqual(f.events, ["poll", "heartbeat", "child", "heartbeat", "heartbeat", "heartbeat", "complete"]);
 });

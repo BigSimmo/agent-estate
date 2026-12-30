@@ -1642,7 +1642,7 @@ export const REVIEW_MAX_ASKS_PER_SWEEP = 5;
 // After this many review_no_answer hand-offs, stop cycling the rota (JOSA-1629 ping-pong).
 export const REVIEW_MAX_HANDOFFS = 5;
 // Cheapest or cloud first. Override with SWEEPER_REVIEW_ROTA (comma list of agent names).
-export const REVIEW_ROTA_DEFAULT = Object.freeze(['hermes-cloud', 'codex', 'claude-cli', 'antigravity', 'openclaw-cloud', 'claude-duet']);
+export const REVIEW_ROTA_DEFAULT = Object.freeze(['hermes-cloud', 'codex', 'claude-cli', 'antigravity', 'openclaw-cloud']);
 // pending_approval agents cannot run yet (freshness agentRunnable() excludes them too).
 const REVIEW_UNUSABLE_STATUSES = new Set(['paused', 'error', 'terminated', 'pending_approval']);
 
@@ -1891,7 +1891,8 @@ export async function runBoardCadence({ report, issues, call, dryRun, writerKey,
         if (risk.unavailable) (result.unavailablePrs ||= []).push(issue.id);
         const authors = reviewAuthorIds(fresh, agentsById, state.reviewRouter?.[issue.id], null);
         if (risk.author) for (const agent of agentsById.values()) if (agent.name?.toLowerCase() === risk.author) authors.add(agent.id);
-        const available = (a) => !authors.has(a.id) && !busy.has(a.id) && !reviewerOutOfUsage(a, latest.get(a.id), nowMs);
+        const available = (a) => !authors.has(a.id) && !busy.has(a.id) && !reviewerOutOfUsage(a, latest.get(a.id), nowMs) &&
+          !SELF_POLLING_AGENT_NAMES.has(String(a.name || '').trim().toLowerCase());
         const [named] = kv.reviewer ? resolveRota([String(kv.reviewer).trim().toLowerCase()], agentsById) : [];
         // A human label remains authoritative. An unavailable agent can fall back to the router's rota.
         const reviewer = kv.reviewer && !named ? null : [named, ...rota].find((a) => a && available(a));
@@ -2190,9 +2191,11 @@ export async function runReviewRouterPass({ report, issues, call, dryRun, writer
           !REVIEW_UNUSABLE_STATUSES.has(String(a.status || '').trim().toLowerCase()) &&
           !reviewerOutOfUsage(a, latestRunByAgent.get(a.id), nowMs) &&
           ![...(activeRunIssuesByAgent.get(a.id) || [])].some((id) => id !== issue.id) &&
-          !['switchboard', 'summarizer'].includes(String(a.name || '').trim().toLowerCase()))
+          !['switchboard', 'summarizer', 'claude-desktop', 'dot'].includes(String(a.name || '').trim().toLowerCase()) &&
+          !SELF_POLLING_AGENT_NAMES.has(String(a.name || '').trim().toLowerCase()))
         .sort((a, b) => String(a.name || '').localeCompare(String(b.name || ''), 'en'));
-      let candidates = rota.filter((a) => !authors.has(a.id) && !askedNow().has(a.id) && a.id !== current?.id);
+      let candidates = rota.filter((a) => !authors.has(a.id) && !askedNow().has(a.id) && a.id !== current?.id &&
+        !SELF_POLLING_AGENT_NAMES.has(String(a.name || '').trim().toLowerCase()));
       let usedFallback = false;
       if (entry.fallbackLocked) {
         rr.skipped.push({ issueId: issue.id, reason: 'fallback_locked' });

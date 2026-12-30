@@ -26,7 +26,7 @@ As recorded in [money-and-limits.md](money-and-limits.md) (20 Dec 2026), two sid
 | `PAPERCLIP_SIDECAR_HOST` | `string` | `127.0.0.1` | — | — | Loopback bind host. |
 | `PAPERCLIP_SIDECAR_PORT` | `int` | `3102` | `0..65535` | — | Loopback bind port (`0` for ephemeral test ports). |
 | `PAPERCLIP_SIDECAR_UPSTREAM_TIMEOUT_MS` | `ms` | `20000` | `500..120000` | — | Token check (`GET /api/agents/me`) timeout. |
-| `PAPERCLIP_SIDECAR_BOARD_READ_TIMEOUT_MS` | `ms` | `15000` | `500..120000` | — | Board-read timeout for sidecar Paperclip GETs. |
+| `PAPERCLIP_SIDECAR_BOARD_READ_TIMEOUT_MS` | `ms` | `45000` | `500..120000` | — | Board-read timeout for sidecar Paperclip GETs. |
 | `PAPERCLIP_SIDECAR_REMOTE_RUNS_ONLY` | `boolean` | `false` | — | — | When `1`, disables legacy self-claiming from `todo`/wakeups. |
 | `PAPERCLIP_WORKER_TOKEN_DISABLED` | `boolean` | `false` | — | — | When `1`, disables legacy shared worker token. |
 | `PAPERCLIP_WORKER_TOKEN_EXPIRES_AT` | `string` | `""` | — | — | Optional ISO expiry for legacy shared worker token. |
