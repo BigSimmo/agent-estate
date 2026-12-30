@@ -154,10 +154,33 @@ export async function probeComposio({
     }
 
     const sessionId = initRes.headers?.get?.('mcp-session-id');
-    const listHeaders = sessionId ? { ...baseHeaders, 'mcp-session-id': sessionId } : baseHeaders;
+    const sessionHeaders = sessionId ? { ...baseHeaders, 'mcp-session-id': sessionId } : baseHeaders;
+    const notifRes = await fetchFn(url, {
+      method: 'POST',
+      headers: sessionHeaders,
+      body: JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' }),
+      redirect: 'error',
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+    if (![200, 202, 204, 405].includes(notifRes.status)) {
+      httpStatus = notifRes.status;
+      const body = await notifRes.text().catch(() => '');
+      const snippet = body ? `: ${body.slice(0, 160)}` : '';
+      return {
+        name: 'composio',
+        status: 'fail',
+        keyType,
+        httpStatus,
+        toolCount: null,
+        latencyMs: Math.max(0, nowFn() - started),
+        error: redactText(`notifications/initialized HTTP_${httpStatus}${snippet}`, secrets),
+      };
+    }
+    await notifRes.arrayBuffer().catch(() => {});
+
     const listRes = await fetchFn(url, {
       method: 'POST',
-      headers: listHeaders,
+      headers: sessionHeaders,
       body: JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} }),
       redirect: 'error',
       signal: AbortSignal.timeout(timeoutMs),

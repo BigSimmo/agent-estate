@@ -157,6 +157,54 @@ test('supports JSON manifest and optional target without failing overall result'
   }
 });
 
+test('hashes local file instead of trusting manifest sha256 when path is supplied', async () => {
+  const tmp = makeTempDir();
+  try {
+    const r2Dir = path.join(tmp, 'r2');
+    const claimedDigest = sha256Hex(Buffer.from('original-payload'));
+    const { filePath } = writeArtifact(r2Dir, 'snap.age', 'tampered-payload', { ageHours: 1, sidecar: 'none' });
+    writeFileSync(`${filePath}.sha256`, `${claimedDigest}  snap.age\n`);
+
+    const report = await verifyBackups({
+      targets: [
+        {
+          name: 'tampered_with_path',
+          required: true,
+          artifacts: [{
+            name: 'snap.age',
+            path: filePath,
+            sizeBytes: 16,
+            mtimeMs: Date.now() - 3600_000,
+            sha256: claimedDigest,
+          }],
+        },
+        {
+          name: 'missing_with_path',
+          required: true,
+          artifacts: [{
+            name: 'absent.age',
+            path: path.join(r2Dir, 'absent.age'),
+            sizeBytes: 16,
+            mtimeMs: Date.now() - 3600_000,
+            sha256: claimedDigest,
+            sidecarText: `${claimedDigest}  absent.age\n`,
+          }],
+        },
+      ],
+    });
+    assert.equal(report.ok, false);
+    assert.deepEqual(
+      report.targets.map((t) => ({ name: t.name, status: t.status, hashMatch: t.hashMatch })),
+      [
+        { name: 'tampered_with_path', status: 'hash_mismatch', hashMatch: false },
+        { name: 'missing_with_path', status: 'hash_mismatch', hashMatch: false },
+      ],
+    );
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
 test('reports to Edge Hub /api/checkin via CLI and exits 1 on failure without leaking key', async () => {
   const tmp = makeTempDir();
   const canaryKey = 'hub_canary_secret_value_99887766';

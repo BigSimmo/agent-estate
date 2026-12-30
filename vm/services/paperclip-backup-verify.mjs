@@ -172,9 +172,13 @@ export async function verifyTarget(target, { nowMs = Date.now(), maxAgeHours = D
     return { ...out, status: 'hash_mismatch', hashMatch: false };
   }
 
-  let actualHash = typeof candidate.sha256 === 'string' ? candidate.sha256.trim().toLowerCase() : null;
-  if (!actualHash && candidate.filePath && existsSync(candidate.filePath)) {
-    try { actualHash = await sha256File(candidate.filePath); } catch { actualHash = null; }
+  let actualHash = null;
+  if (candidate.filePath) {
+    if (existsSync(candidate.filePath)) {
+      try { actualHash = await sha256File(candidate.filePath); } catch { actualHash = null; }
+    }
+  } else if (typeof candidate.sha256 === 'string') {
+    actualHash = candidate.sha256.trim().toLowerCase();
   }
   if (!actualHash || !hashesEqual(actualHash, parsed.hash)) {
     return { ...out, status: 'hash_mismatch', hashMatch: false };

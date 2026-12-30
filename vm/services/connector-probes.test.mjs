@@ -141,3 +141,94 @@ test('Composio ak_ key errors and parallel-search errors scrub canary secrets fr
     await new Promise((resolve) => server.close(resolve));
   }
 });
+
+test('Composio probe sends notifications/initialized with session header before tools/list', async () => {
+  const expectedSession = 'mcp-sess-abc123';
+  const events = [];
+  let initialized = false;
+  let rejectNotif = false;
+
+  const server = http.createServer((req, res) => {
+    const chunks = [];
+    req.on('data', (c) => chunks.push(c));
+    req.on('end', () => {
+      const body = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+      events.push({
+        method: body.method,
+        hasId: Object.prototype.hasOwnProperty.call(body, 'id'),
+        sessionId: req.headers['mcp-session-id'] ?? null,
+      });
+
+      if (body.method === 'initialize') {
+        res.writeHead(200, {
+          'content-type': 'application/json',
+          'Mcp-Session-Id': expectedSession,
+        });
+        res.end(JSON.stringify({ jsonrpc: '2.0', id: body.id, result: { protocolVersion: '2024-11-05' } }));
+        return;
+      }
+
+      if (body.method === 'notifications/initialized') {
+        if (rejectNotif) {
+          res.writeHead(500, { 'content-type': 'text/plain' });
+          res.end(`notif error ${CK_CANARY}`);
+          return;
+        }
+        if (Object.prototype.hasOwnProperty.call(body, 'id') || req.headers['mcp-session-id'] !== expectedSession) {
+          res.writeHead(400, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ jsonrpc: '2.0', error: { code: -32600, message: 'invalid initialized notification' } }));
+          return;
+        }
+        initialized = true;
+        res.writeHead(202);
+        res.end();
+        return;
+      }
+
+      if (body.method === 'tools/list') {
+        if (!initialized || req.headers['mcp-session-id'] !== expectedSession) {
+          res.writeHead(400, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ jsonrpc: '2.0', id: body.id, error: { code: -32002, message: 'Server not initialized' } }));
+          return;
+        }
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ jsonrpc: '2.0', id: body.id, result: { tools: [{ name: 'search' }] } }));
+        return;
+      }
+
+      res.writeHead(404);
+      res.end();
+    });
+  });
+
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  try {
+    const port = server.address().port;
+    const mcpUrl = `http://127.0.0.1:${port}/mcp`;
+    const report = await runConnectorProbes({
+      env: { COMPOSIO_API_KEY: CK_CANARY, COMPOSIO_MCP_URL: mcpUrl },
+    });
+    assert.equal(report.probes[0].status, 'ok');
+    assert.equal(report.probes[0].toolCount, 1);
+    assert.deepEqual(events, [
+      { method: 'initialize', hasId: true, sessionId: null },
+      { method: 'notifications/initialized', hasId: false, sessionId: expectedSession },
+      { method: 'tools/list', hasId: true, sessionId: expectedSession },
+    ]);
+    assertNoCanary(report, 'strict mcp ok report');
+
+    events.length = 0;
+    initialized = false;
+    rejectNotif = true;
+    const failReport = await runConnectorProbes({
+      env: { COMPOSIO_API_KEY: CK_CANARY, COMPOSIO_MCP_URL: mcpUrl },
+    });
+    assert.equal(failReport.probes[0].status, 'fail');
+    assert.equal(failReport.probes[0].httpStatus, 500);
+    assert.match(failReport.probes[0].error, /notifications\/initialized HTTP_500/);
+    assert.deepEqual(events.map((e) => e.method), ['initialize', 'notifications/initialized']);
+    assertNoCanary(failReport, 'strict mcp fail report');
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
+});
