@@ -43,6 +43,7 @@ import { collectSpend, JOB_ID as SPEND_JOB_ID, publishSpend } from './paperclip-
 import { spendReaders } from './paperclip-spend-readers.mjs';
 import { runHygienePass } from './paperclip-hygiene.mjs';
 import { runCostLedgerPass } from './paperclip-cost-ledger.mjs';
+import { runAgentErrorRecoverPass } from './paperclip-agent-error-recover.mjs';
 
 function trackingOnly(issue) {
   return String(issue?.kvLabels?.['tracking-only']) === 'true' ||
@@ -3852,6 +3853,15 @@ export async function sweepOnce(options = {}) {
     report.outOfCredits = [...credits.out].map((id) => agentsById.get(id)?.name || id);
     newEscalations.push(...changes);
     if (!dryRun) { state.agentDrift = next; state.agentCredits = credits.next; state.lastAgentCheckAt = nowMs; }
+  }
+
+  if (runPasses) {
+    try {
+      await runAgentErrorRecoverPass({ report, issues, agentsById, companyRuns, call, dryRun, writerKey,
+        estopFile: options.estopFile, nowMs, state, notify, options: { ...options, companyId } });
+    } catch (error) {
+      report.agentErrorRecover = { error: String(error?.message || error).slice(0, 120) };
+    }
   }
 
   // 2d. Notify once per new escalation; hold during Perth quiet hours and send after 07:00.

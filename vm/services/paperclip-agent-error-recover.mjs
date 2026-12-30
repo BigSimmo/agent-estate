@@ -1,0 +1,293 @@
+// Recover agents that Paperclip left in `error` after a failed run, and keep queued work moving.
+//
+// Paperclip sets an agent to `error` when its last heartbeat run fails (`settledStatus`). The agent then
+// stays in error until a later successful run, but error agents are not woken, so one failed run takes
+// the seat offline. This pass classifies the last run, clears transient and PC-offline errors with
+// bounded retries, reroutes queued/review work to a healthy eligible agent, raises one alert per
+// incident, and probes idle agents whose heartbeat is stale.
+//
+// PAPERCLIP_AGENT_ERROR_RECOVER: on (default) | report | off
+// Never touches JOSA-1894 or JOSA-2092. Never resumes a pause or clears ESTOP.
+
+import { readEstop } from './paperclip-ops-common.mjs';
+import { handsOff, isLocked, kvOf, lower } from './paperclip-recovery-guards.mjs';
+import { agentRunnable, FRESHNESS_LIMITS, pcRouteState, pickReviewer, readPcHealth } from './paperclip-freshness.mjs';
+import { CLOUD_SEATS, PC_SEATS, pcOnlyJob, workingAgents } from './paperclip-working-agents.mjs';
+import { PROTECTED_IDENTIFIERS } from './paperclip-hygiene.mjs';
+
+const HOUR_MS = 3600_000;
+export const RECOVER_MAX = 3;
+export const RECOVER_BACKOFF_MS = Object.freeze([5 * 60_000, 15 * 60_000, 45 * 60_000]);
+export const PROBE_STALE_MS = 2 * HOUR_MS;
+export const PROBE_EVERY_MS = 2 * HOUR_MS;
+export const REROUTE_MAX_PER_SWEEP = 6;
+export const PROBE_TITLE = (name) => `[health-probe] ${name}`;
+
+const TRANSIENT = /(?:time[_\s-]*out|timed[_\s-]*out|etimedout|deadline[_\s-]*exceeded|upstream[_\s-]*timeout|econnreset|econnrefused|enotfound|socket hang up|http\s*[:=]?\s*50[234]|bad gateway|gateway timeout|temporar(?:y|ily)|try again|queue_unclaimed|lease[_\s-]+lost|worker[_\s-]+shutdown|workspace could not be used|workspace_validation_failed|not a git checkout|no exit code)/i;
+const PC_OFFLINE = /(?:pc (?:is )?(?:offline|asleep|unreachable)|josh'?s pc|pc worker|pc route|waiting for josh'?s pc|host unreachable|ssh.*(?:timed? ?out|refused|unreachable))/i;
+const PERMANENT = /(?:usage|rate|quota)[_\s-]+limit|insufficient[_\s-]+quota|quota.{0,40}(?:exceeded|exhausted|reached)|too many requests|http\s*[:=]?\s*429|unauthori[sz]ed|invalid[_\s-]+(?:api[_\s-]+)?key|expired[_\s-]+(?:token|credential)|401|403|adapter.+(?:missing|not found)|enoent/i;
+const SUCCEEDED = new Set(['succeeded', 'completed']);
+const FAILED = new Set(['failed', 'timed_out', 'interrupted']);
+const REROUTE_STATUSES = new Set(['todo', 'in_review']);
+const SKIP_AGENTS = new Set(['switchboard', 'summarizer', 'claude-desktop', 'dot']);
+
+export function errorRecoverMode(options = {}, env = process.env) {
+  const raw = lower(options.agentErrorRecover ?? env.PAPERCLIP_AGENT_ERROR_RECOVER ?? 'on');
+  if (/^(off|0|false|no)$/.test(raw)) return 'off';
+  return raw === 'report' ? 'report' : 'on';
+}
+
+export function runErrorText(run) {
+  return [run?.errorCode, run?.error, run?.errorMessage, run?.stderrExcerpt, run?.stdoutExcerpt, run?.status]
+    .filter(Boolean).map((part) => typeof part === 'string' ? part : JSON.stringify(part)).join(' ');
+}
+
+/** Classify the last failed run. PC seats on a down PC are offline, not error. */
+export function classifyAgentError({ agent, run, pcDown = false } = {}) {
+  const name = lower(agent?.name);
+  const text = runErrorText(run);
+  if (PC_SEATS.has(name) && (pcDown || PC_OFFLINE.test(text))) {
+    return { class: 'pc_offline', cause: 'Josh\'s PC is offline, so this PC agent cannot run.' };
+  }
+  if (PERMANENT.test(text)) {
+    const quota = /quota|usage|rate|429|too many requests/i.test(text);
+    return { class: 'permanent', cause: quota ? 'The model or provider quota is exhausted.' : 'Sign-in, token or adapter setup failed.' };
+  }
+  if (!run || TRANSIENT.test(text) || run?.status === 'timed_out' || String(run?.exitCode) === '124') {
+    const timeout = /time[_\s-]*out|upstream/i.test(text) || run?.status === 'timed_out';
+    const workspace = /workspace/i.test(text);
+    return { class: 'transient', cause: workspace
+      ? 'The task workspace could not be used, so the agent did not start.'
+      : timeout ? 'The last run timed out or the gateway did not answer in time.'
+        : 'The last run failed for a temporary reason.' };
+  }
+  if (FAILED.has(run?.status) || agent?.status === 'error') {
+    return { class: 'transient', cause: 'The last run failed; Paperclip left the agent in error.' };
+  }
+  return { class: 'unknown', cause: 'The agent is in error and the last run is unclear.' };
+}
+
+export function lastRunForAgent(runs, agentId) {
+  const rows = (Array.isArray(runs) ? runs : []).filter((r) => r?.agentId === agentId);
+  rows.sort((a, b) => Date.parse(b.finishedAt || b.completedAt || b.updatedAt || b.startedAt || 0)
+    - Date.parse(a.finishedAt || a.completedAt || a.updatedAt || a.startedAt || 0));
+  return rows[0] ?? null;
+}
+
+export function heartbeatFresh(agent, nowMs, staleMs = PROBE_STALE_MS) {
+  const beat = Date.parse(agent?.lastHeartbeatAt ?? '');
+  return Number.isFinite(beat) && nowMs - beat <= staleMs;
+}
+
+export function recoverBackoffMs(count) {
+  return RECOVER_BACKOFF_MS[Math.min(Math.max(count, 0), RECOVER_BACKOFF_MS.length - 1)];
+}
+
+function reviewAuthorName(issue, agentsById) {
+  const kv = kvOf(issue);
+  const named = lower(kv.author || kv.handoff_from);
+  if (named) return named;
+  const back = issue?.executionState?.returnAssignee?.agentId;
+  return back ? lower(agentsById.get(back)?.name) : '';
+}
+
+function isReviewWork(issue) {
+  const kv = kvOf(issue);
+  return issue?.status === 'in_review' || lower(kv.kind) === 'review' || Boolean(kv.reviewer);
+}
+
+/** Healthy eligible agent for queued or review work. Author never reviews their own work. */
+export function pickHealthyAgent(issue, agents, { nowMs, pcState, agentsById }) {
+  const pool = workingAgents(agents, { nowMs, pcState, allAgents: agents });
+  if (isReviewWork(issue)) {
+    const author = reviewAuthorName(issue, agentsById);
+    const byName = new Map(pool.map((a) => [lower(a.name), a]));
+    const reviewer = pickReviewer(author, byName, nowMs);
+    if (reviewer && lower(reviewer.name) !== author) return reviewer;
+    return pool.find((a) => lower(a.name) !== author && !SKIP_AGENTS.has(lower(a.name))) ?? null;
+  }
+  const owner = issue?.assigneeAgentId ? agentsById.get(issue.assigneeAgentId) : null;
+  const ownerName = lower(owner?.name);
+  const pcJob = pcOnlyJob(issue);
+  const eligible = pool.filter((a) => a.id !== issue.assigneeAgentId && !SKIP_AGENTS.has(lower(a.name)) &&
+    (pcJob ? PC_SEATS.has(lower(a.name)) : true));
+  const sameSeat = eligible.filter((a) => PC_SEATS.has(ownerName) === PC_SEATS.has(lower(a.name)) ||
+    CLOUD_SEATS.has(ownerName) === CLOUD_SEATS.has(lower(a.name)));
+  return (sameSeat[0] ?? eligible[0]) ?? null;
+}
+
+function skipIssue(issue, nowMs) {
+  if (!issue || PROTECTED_IDENTIFIERS.has(issue.identifier)) return 'protected';
+  if (!REROUTE_STATUSES.has(issue.status)) return 'status';
+  if (isLocked(issue)) return 'locked';
+  if (handsOff(issue, nowMs)) return handsOff(issue, nowMs);
+  if (lower(kvOf(issue).needs) === 'josh') return 'needs_josh';
+  return null;
+}
+
+function incidentKey(agentId, klass) {
+  return `${agentId}:${klass}`;
+}
+
+/**
+ * Plan recovery. Pure: no reads or writes.
+ * Returns { recover, reroute, probes, alerts, offline }.
+ */
+export function planAgentErrorRecover({ agents, runs, issues, nowMs, state = {}, pcHealth = null }) {
+  const list = Array.isArray(agents) ? agents : [];
+  const agentsById = new Map(list.map((a) => [a.id, a]));
+  const pcState = pcRouteState(list, pcHealth, nowMs, FRESHNESS_LIMITS);
+  const pcDown = pcState === 'down';
+  const memory = state.agentErrorRecover || {};
+  const recover = [];
+  const reroute = [];
+  const probes = [];
+  const alerts = [];
+  const offline = [];
+
+  for (const agent of list) {
+    const name = lower(agent?.name);
+    if (!agent?.id || SKIP_AGENTS.has(name) || agent.status === 'paused') continue;
+    const run = lastRunForAgent(runs, agent.id);
+    const lastOk = SUCCEEDED.has(run?.status) || (heartbeatFresh(agent, nowMs) && agent.status !== 'error');
+    const entry = memory[agent.id] || { retries: 0, lastAt: 0, incident: null };
+
+    if (agent.status !== 'error') {
+      if (entry.incident && lastOk) recover.push({ agentId: agent.id, name: agent.name, action: 'cleared', class: 'healthy' });
+      if (agent.status === 'idle' && agent.lastHeartbeatAt && !heartbeatFresh(agent, nowMs) && name !== 'claude-duet') {
+        const lastProbe = memory[`probe:${agent.id}`] || 0;
+        if (nowMs - lastProbe >= PROBE_EVERY_MS) probes.push({ agentId: agent.id, name: agent.name, reason: 'stale_heartbeat' });
+      }
+      continue;
+    }
+
+    const classified = classifyAgentError({ agent, run, pcDown });
+    if (classified.class === 'pc_offline') {
+      offline.push({ agentId: agent.id, name: agent.name, cause: classified.cause });
+      recover.push({ agentId: agent.id, name: agent.name, action: 'clear_offline', class: classified.class, cause: classified.cause });
+    } else if (classified.class === 'permanent') {
+      const key = incidentKey(agent.id, classified.class);
+      if (entry.incident !== key) alerts.push({ agentId: agent.id, name: agent.name, class: classified.class, cause: classified.cause, key });
+    } else {
+      const due = entry.retries < RECOVER_MAX && nowMs - (entry.lastAt || 0) >= recoverBackoffMs(entry.retries);
+      if (due) recover.push({ agentId: agent.id, name: agent.name, action: 'clear_retry', class: classified.class,
+        cause: classified.cause, attempt: entry.retries + 1 });
+      else if (entry.retries >= RECOVER_MAX) {
+        const key = incidentKey(agent.id, 'exhausted');
+        if (entry.incident !== key) alerts.push({ agentId: agent.id, name: agent.name, class: 'exhausted',
+          cause: `${classified.cause} Automatic recovery tried ${RECOVER_MAX} times.`, key });
+      }
+    }
+  }
+
+  const errored = new Set(list.filter((a) => a.status === 'error' || offline.some((o) => o.agentId === a.id)).map((a) => a.id));
+  for (const issue of Array.isArray(issues) ? issues : []) {
+    if (reroute.length >= REROUTE_MAX_PER_SWEEP) break;
+    if (!errored.has(issue.assigneeAgentId)) continue;
+    const hold = skipIssue(issue, nowMs);
+    if (hold) continue;
+    const owner = agentsById.get(issue.assigneeAgentId);
+    if (pcOnlyJob(issue) && PC_SEATS.has(lower(owner?.name)) && pcDown) continue;
+    const target = pickHealthyAgent(issue, list.filter((a) => a.status !== 'error'), { nowMs, pcState, agentsById });
+    if (!target || target.id === issue.assigneeAgentId) continue;
+    if (isReviewWork(issue) && lower(target.name) === reviewAuthorName(issue, agentsById)) continue;
+    reroute.push({ issueId: issue.id, identifier: issue.identifier || issue.id, from: owner?.name, to: target.name,
+      toId: target.id, reason: `owner_${owner?.status || 'error'}` });
+  }
+
+  return { recover, reroute, probes, alerts, offline, pcState };
+}
+
+async function clearError(call, agentId) {
+  return call('POST', `/api/agents/${encodeURIComponent(agentId)}/clear-error`);
+}
+
+export async function runAgentErrorRecoverPass({ report, issues, agentsById, companyRuns, call, dryRun, writerKey,
+  estopFile, nowMs, state, notify, options = {} }) {
+  const mode = errorRecoverMode(options);
+  const out = report.agentErrorRecover = { mode, recover: [], rerouted: [], probes: [], alerts: [], offline: [], failures: [] };
+  if (mode === 'off') return out;
+  const agents = [...(agentsById?.values?.() ?? [])];
+  const pcHealth = options.pcHealth !== undefined ? options.pcHealth : readPcHealth();
+  const plan = planAgentErrorRecover({ agents, runs: companyRuns, issues, nowMs, state, pcHealth });
+  out.planned = { recover: plan.recover.length, reroute: plan.reroute.length, probes: plan.probes.length, alerts: plan.alerts.length };
+  out.offline = plan.offline;
+  if (mode === 'report' || dryRun) {
+    out.recover = plan.recover;
+    out.rerouted = plan.reroute;
+    out.probes = plan.probes;
+    out.alerts = plan.alerts;
+    return out;
+  }
+  if (!writerKey) { out.failures.push({ reason: 'writer credential required' }); return out; }
+  if (readEstop(estopFile).active) { out.failures.push({ reason: 'estop_active' }); return out; }
+
+  state.agentErrorRecover = state.agentErrorRecover || {};
+  const memory = state.agentErrorRecover;
+
+  for (const item of plan.recover) {
+    if (item.action === 'cleared') {
+      delete memory[item.agentId];
+      out.recover.push(item);
+      continue;
+    }
+    try {
+      const result = await clearError(call, item.agentId);
+      if (!(result?.statusCode >= 200 && result.statusCode < 300)) throw new Error(`HTTP ${result?.statusCode || 0}`);
+      const agent = agentsById.get(item.agentId);
+      if (agent) agent.status = 'idle';
+      const prev = memory[item.agentId] || { retries: 0 };
+      memory[item.agentId] = { retries: item.action === 'clear_retry' ? (prev.retries || 0) + 1 : prev.retries || 0,
+        lastAt: nowMs, incident: item.action === 'clear_offline' ? incidentKey(item.agentId, 'pc_offline') : prev.incident };
+      out.recover.push(item);
+    } catch (error) {
+      out.failures.push({ agentId: item.agentId, reason: String(error?.message || error).slice(0, 80) });
+    }
+  }
+
+  for (const item of plan.reroute) {
+    try {
+      const route = `/api/issues/${encodeURIComponent(item.issueId)}`;
+      const current = await call('GET', route);
+      if (current.statusCode !== 200 || current.json?.id !== item.issueId) throw new Error('issue_state_unavailable');
+      if (skipIssue(current.json, nowMs) || current.json.assigneeAgentId === item.toId) continue;
+      const patched = await call('PATCH', route, { assigneeAgentId: item.toId,
+        comment: `Sweeper: ${item.from} cannot run (${item.reason}); moved to ${item.to}.` });
+      if (!(patched?.statusCode >= 200 && patched.statusCode < 300)) throw new Error(`HTTP ${patched?.statusCode || 0}`);
+      out.rerouted.push(item);
+    } catch (error) {
+      out.failures.push({ issueId: item.issueId, reason: String(error?.message || error).slice(0, 80) });
+    }
+  }
+
+  const projectId = options.agentOpsProjectId;
+  for (const item of plan.probes) {
+    try {
+      const existing = (issues || []).find((i) => i.title === PROBE_TITLE(item.name) && !['done', 'cancelled'].includes(i.status));
+      if (existing) { memory[`probe:${item.agentId}`] = nowMs; out.probes.push({ ...item, issueId: existing.id, reused: true }); continue; }
+      if (!projectId) { out.failures.push({ agentId: item.agentId, reason: 'probe_project_missing' }); continue; }
+      const made = await call('POST', `/api/companies/${encodeURIComponent(options.companyId || '')}/issues`, {
+        title: PROBE_TITLE(item.name),
+        description: 'Functional health probe. Reply HEARTBEAT-OK with the UTC time, then mark this task done. Change nothing else.',
+        status: 'todo', projectId, assigneeAgentId: item.agentId,
+        kvLabels: { kind: 'health-probe', 'tracking-only': 'false' },
+      });
+      if (!(made?.statusCode >= 200 && made.statusCode < 300)) throw new Error(`HTTP ${made?.statusCode || 0}`);
+      memory[`probe:${item.agentId}`] = nowMs;
+      out.probes.push({ ...item, issueId: made.json?.id, reused: false });
+    } catch (error) {
+      out.failures.push({ agentId: item.agentId, reason: String(error?.message || error).slice(0, 80) });
+    }
+  }
+
+  for (const alert of plan.alerts) {
+    const prev = memory[alert.agentId] || {};
+    if (prev.incident === alert.key) continue;
+    memory[alert.agentId] = { ...prev, incident: alert.key, lastAt: prev.lastAt || nowMs };
+    out.alerts.push(alert);
+    if (typeof notify === 'function') {
+      try { await notify(`Paperclip: ${alert.name} is in error. ${alert.cause}`); } catch { /* one alert is enough */ }
+    }
+  }
+  return out;
+}

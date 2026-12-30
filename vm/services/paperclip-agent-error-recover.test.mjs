@@ -1,0 +1,144 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  classifyAgentError, errorRecoverMode, heartbeatFresh, pickHealthyAgent, planAgentErrorRecover,
+  recoverBackoffMs, runAgentErrorRecoverPass, PROBE_TITLE,
+} from './paperclip-agent-error-recover.mjs';
+
+const nowMs = Date.parse('2026-12-30T10:10:00Z');
+const agents = [
+  { id: 'codex', name: 'codex', status: 'error', lastHeartbeatAt: '2026-12-30T09:00:00Z' },
+  { id: 'hermes', name: 'hermes-cloud', status: 'error', lastHeartbeatAt: '2026-12-30T09:00:00Z' },
+  { id: 'claw', name: 'openclaw-cloud', status: 'error', lastHeartbeatAt: '2026-12-30T09:00:00Z' },
+  { id: 'duet', name: 'claude-duet', status: 'idle', lastHeartbeatAt: '2026-12-30T10:00:00Z' },
+  { id: 'cli', name: 'claude-cli', status: 'idle', lastHeartbeatAt: '2026-12-30T10:05:00Z' },
+];
+
+test('classifies timeout, quota, workspace and PC-offline errors', () => {
+  assert.equal(classifyAgentError({ agent: agents[1], run: { status: 'timed_out', error: 'upstream_timeout' } }).class, 'transient');
+  assert.equal(classifyAgentError({ agent: agents[0], run: { status: 'failed', error: 'workspace_validation_failed: not a git checkout' } }).class, 'transient');
+  assert.equal(classifyAgentError({ agent: agents[0], run: { status: 'failed', error: 'usage limit reached' } }).class, 'permanent');
+  assert.equal(classifyAgentError({ agent: agents[0], run: { status: 'failed', error: 'adapter missing' }, pcDown: true }).class, 'pc_offline');
+  assert.match(classifyAgentError({ agent: agents[1], run: { status: 'failed', error: 'The task\'s workspace could not be used' } }).cause, /workspace/);
+});
+
+test('PC offline clears to idle and does not raise an error alert', () => {
+  const plan = planAgentErrorRecover({
+    agents: [{ id: 'codex', name: 'codex', status: 'error' }, { id: 'local', name: 'hermes-local', status: 'idle', lastHeartbeatAt: '2026-12-30T08:00:00Z' }],
+    runs: [{ agentId: 'codex', status: 'failed', error: 'PC worker unreachable' }],
+    issues: [], nowMs, pcHealth: { ok: false, checkedAt: new Date(nowMs).toISOString() },
+  });
+  assert.equal(plan.recover[0].action, 'clear_offline');
+  assert.equal(plan.alerts.length, 0);
+  assert.equal(plan.offline[0].name, 'codex');
+});
+
+test('transient errors retry with backoff, then stop after three attempts', () => {
+  const run = { agentId: 'hermes', status: 'failed', error: 'upstream_timeout' };
+  const first = planAgentErrorRecover({ agents, runs: [run], issues: [], nowMs, state: {} });
+  assert.equal(first.recover.find((r) => r.agentId === 'hermes').action, 'clear_retry');
+  const waiting = planAgentErrorRecover({ agents, runs: [run], issues: [], nowMs,
+    state: { agentErrorRecover: { hermes: { retries: 1, lastAt: nowMs - 60_000 } } } });
+  assert.equal(waiting.recover.find((r) => r.agentId === 'hermes'), undefined);
+  const exhausted = planAgentErrorRecover({ agents, runs: [run], issues: [], nowMs,
+    state: { agentErrorRecover: { hermes: { retries: 3, lastAt: nowMs - recoverBackoffMs(3) } } } });
+  assert.equal(exhausted.alerts.find((a) => a.agentId === 'hermes').class, 'exhausted');
+});
+
+test('a later successful heartbeat clears recovery memory', () => {
+  const plan = planAgentErrorRecover({
+    agents: [{ id: 'hermes', name: 'hermes-cloud', status: 'idle', lastHeartbeatAt: '2026-12-30T10:09:00Z' }],
+    runs: [{ agentId: 'hermes', status: 'succeeded' }],
+    issues: [], nowMs, state: { agentErrorRecover: { hermes: { retries: 2, incident: 'hermes:exhausted' } } },
+  });
+  assert.equal(plan.recover[0].action, 'cleared');
+});
+
+test('reroutes queued and review work, never to the author, never JOSA-1894', () => {
+  const issues = [
+    { id: 'q1', identifier: 'JOSA-1', status: 'todo', assigneeAgentId: 'codex', projectId: 'p', title: 'queued job' },
+    { id: 'r1', identifier: 'JOSA-2', status: 'in_review', assigneeAgentId: 'hermes', projectId: 'p',
+      title: 'review', kvLabels: { kind: 'review', author: 'claude-cli' } },
+    { id: 'keep', identifier: 'JOSA-1894', status: 'todo', assigneeAgentId: 'codex', projectId: 'p', title: 'protected' },
+  ];
+  const plan = planAgentErrorRecover({ agents, runs: [], issues, nowMs });
+  assert.deepEqual(plan.reroute.map((r) => r.identifier).sort(), ['JOSA-1', 'JOSA-2']);
+  const review = plan.reroute.find((r) => r.identifier === 'JOSA-2');
+  assert.notEqual(review.to, 'claude-cli');
+  const picked = pickHealthyAgent(issues[1], agents.filter((a) => a.status !== 'error'), {
+    nowMs, pcState: 'healthy', agentsById: new Map(agents.map((a) => [a.id, a])),
+  });
+  assert.notEqual(picked.name, 'claude-cli');
+});
+
+test('stale heartbeat plans one functional probe; fresh heartbeat does not', () => {
+  assert.equal(heartbeatFresh({ lastHeartbeatAt: '2026-12-30T10:00:00Z' }, nowMs), true);
+  const stale = planAgentErrorRecover({
+    agents: [{ id: 'cli', name: 'claude-cli', status: 'idle', lastHeartbeatAt: '2026-12-30T07:00:00Z' }],
+    runs: [], issues: [], nowMs,
+  });
+  assert.equal(stale.probes[0].name, 'claude-cli');
+  const fresh = planAgentErrorRecover({
+    agents: [{ id: 'cli', name: 'claude-cli', status: 'idle', lastHeartbeatAt: '2026-12-30T10:05:00Z' }],
+    runs: [], issues: [], nowMs,
+  });
+  assert.equal(fresh.probes.length, 0);
+});
+
+test('one alert per incident; a second plan with the same incident is silent', () => {
+  const run = { agentId: 'codex', status: 'failed', error: 'usage limit reached' };
+  const first = planAgentErrorRecover({ agents: [agents[0]], runs: [run], issues: [], nowMs });
+  assert.equal(first.alerts.length, 1);
+  const second = planAgentErrorRecover({ agents: [agents[0]], runs: [run], issues: [], nowMs,
+    state: { agentErrorRecover: { codex: { incident: first.alerts[0].key } } } });
+  assert.equal(second.alerts.length, 0);
+});
+
+test('live pass clears error, reroutes, probes, and notifies once', async () => {
+  const writes = [];
+  const notes = [];
+  const liveAgents = new Map([
+    ['codex', { id: 'codex', name: 'codex', status: 'error', lastHeartbeatAt: '2026-12-30T09:00:00Z' }],
+    ['cli', { id: 'cli', name: 'claude-cli', status: 'idle', lastHeartbeatAt: '2026-12-30T10:05:00Z' }],
+    ['local', { id: 'local', name: 'hermes-local', status: 'idle', lastHeartbeatAt: '2026-12-30T10:05:00Z' }],
+  ]);
+  const issues = [{ id: 'q1', identifier: 'JOSA-1', status: 'todo', assigneeAgentId: 'codex', projectId: 'p', title: 'queued' }];
+  const call = async (method, route, body) => {
+    writes.push([method, route, body]);
+    if (method === 'GET') return { statusCode: 200, json: issues[0] };
+    return { statusCode: 200, json: { id: 'probe-1', status: 'idle' } };
+  };
+  const report = {};
+  const state = {};
+  await runAgentErrorRecoverPass({
+    report, issues, agentsById: liveAgents, companyRuns: [{ agentId: 'codex', status: 'failed', error: 'upstream_timeout' }],
+    call, dryRun: false, writerKey: 'k', nowMs, state, notify: async (text) => notes.push(text),
+    options: { companyId: 'co', agentOpsProjectId: 'p', pcHealth: { ok: true, checkedAt: new Date(nowMs).toISOString() } },
+  });
+  assert.equal(liveAgents.get('codex').status, 'idle');
+  assert.ok(writes.some(([m, u]) => m === 'POST' && u.includes('/clear-error')));
+  assert.ok(writes.some(([m, u, body]) => m === 'PATCH' && u.includes('/api/issues/q1') && body.assigneeAgentId === 'cli'));
+  assert.equal(report.agentErrorRecover.rerouted.length, 1);
+});
+
+test('report mode and ESTOP write nothing; off switch skips the pass', async () => {
+  assert.equal(errorRecoverMode({}, { PAPERCLIP_AGENT_ERROR_RECOVER: 'off' }), 'off');
+  const writes = [];
+  const report = {};
+  await runAgentErrorRecoverPass({
+    report, issues: [], agentsById: new Map([['codex', agents[0]]]),
+    companyRuns: [{ agentId: 'codex', status: 'failed', error: 'timeout' }],
+    call: async (...args) => { writes.push(args); return { statusCode: 200 }; },
+    dryRun: true, writerKey: 'k', nowMs, state: {}, options: { pcHealth: null },
+  });
+  assert.deepEqual(writes, []);
+  const report2 = {};
+  await runAgentErrorRecoverPass({
+    report: report2, issues: [], agentsById: new Map([['codex', { ...agents[0] }]]),
+    companyRuns: [], call: async (...args) => { writes.push(args); return { statusCode: 200 }; },
+    dryRun: false, writerKey: 'k', estopFile: undefined, nowMs, state: {},
+    options: { agentErrorRecover: 'off' },
+  });
+  assert.equal(report2.agentErrorRecover.mode, 'off');
+  assert.equal(PROBE_TITLE('codex'), '[health-probe] codex');
+});

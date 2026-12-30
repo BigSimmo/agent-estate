@@ -79,6 +79,7 @@ This repository is the reviewable source snapshot. Merging a pull request update
 | `vm/services/paperclip-blocked-sort.mjs` | `/opt/paperclip/services/paperclip-blocked-sort.mjs` (used by the sweeper; install it first; does nothing until its switch is set) |
 | `vm/services/paperclip-seen-before.mjs` | `/opt/paperclip/services/paperclip-seen-before.mjs` (used by the sweeper; install it first; does nothing until its switch is set) |
 | `vm/services/paperclip-hygiene.mjs` | `/opt/paperclip/services/paperclip-hygiene.mjs` (imported by the sweeper; install it first) |
+| `vm/services/paperclip-agent-error-recover.mjs` | `/opt/paperclip/services/paperclip-agent-error-recover.mjs` (imported by the sweeper; install it first) |
 | `vm/services/paperclip-cost-ledger.mjs` | `/opt/paperclip/services/paperclip-cost-ledger.mjs` (imported by the sweeper; install it first) |
 | `vm/services/paperclip-vm-diagnostics.mjs` | `/opt/paperclip/services/paperclip-vm-diagnostics.mjs` |
 | `vm/services/paperclip-vm-diagnostics.service` | `/etc/systemd/system/` |

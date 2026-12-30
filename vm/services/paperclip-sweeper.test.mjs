@@ -1638,12 +1638,13 @@ test('auto-closes "Agent in error" alerts only after the agent is non-error for 
   });
   const nowMs = at('05:20:00');
   const input = { ...options, writerKey: 'synthetic', notify: async () => ({ sent: true }) };
+  const recoverWrites = () => writes().filter(([method, url]) => method === 'POST' && /\/clear-error$/.test(url));
   assert.deepEqual((await sweepOnce({ ...input, nowMs })).alertAutoClosed, []);
-  assert.deepEqual(writes(), []);
+  assert.deepEqual(recoverWrites().map(([, url]) => url), ['/api/agents/a2/clear-error']);
   assert.deepEqual((await sweepOnce({ ...input, nowMs: nowMs + 29 * 60 * 1000 })).alertAutoClosed, []);
-  assert.deepEqual(writes(), []);
   assert.deepEqual((await sweepOnce({ ...input, nowMs: nowMs + 31 * 60 * 1000 })).alertAutoClosed, ['ok']);
-  assert.deepEqual(writes().map(([method, url, body]) => [method, url, body.status, /non|not error/.test(body.comment)]),
+  assert.deepEqual(writes().filter(([method, url]) => method === 'PATCH' && url === '/api/issues/ok')
+    .map(([method, url, body]) => [method, url, body.status, /non|not error/.test(body.comment)]),
     [['PATCH', '/api/issues/ok', 'done', true]]);
 });
 
