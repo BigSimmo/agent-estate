@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
   assessInstanceEnvironment, classifyAgentError, errorRecoverMode, heartbeatFresh, pickHealthyAgent,
-  planAgentErrorRecover, recoverBackoffMs, runAgentErrorRecoverPass, settingsDriftAlerts, PROBE_TITLE,
+  planAgentErrorRecover, recoverBackoffMs, reviewAuthorNames, runAgentErrorRecoverPass, settingsDriftAlerts, PROBE_TITLE,
 } from './paperclip-agent-error-recover.mjs';
 
 const nowMs = Date.parse('2026-12-30T10:10:00Z');
@@ -130,8 +130,9 @@ test('live pass clears error, reroutes, probes, and notifies once', async () => 
   });
   assert.equal(liveAgents.get('codex').status, 'idle');
   assert.ok(writes.some(([m, u]) => m === 'POST' && u.includes('/clear-error')));
-  assert.ok(writes.some(([m, u, body]) => m === 'PATCH' && u.includes('/api/issues/q1') && body.assigneeAgentId === 'cli'));
-  assert.equal(report.agentErrorRecover.rerouted.length, 1);
+  assert.equal(writes.some(([m, u]) => m === 'PATCH' && u.includes('/api/issues/q1')), false);
+  assert.equal(report.agentErrorRecover.rerouted.length, 0);
+  assert.equal(report.agentErrorRecover.rerouteReportOnly.length, 1);
 });
 
 test('setup_failed and managed-sandbox errors are config faults, not retries', () => {
@@ -216,6 +217,105 @@ test('human-only review is not rerouted; a later successful recovery resets retr
     issues: [], nowMs, state: { agentErrorRecover: { hermes: { retries: 2 } } },
   });
   assert.equal(cleared.recover[0].action, 'cleared');
+});
+
+test('failed clear-error counts toward backoff, and a fresh heartbeat does not reset it', async () => {
+  const liveAgents = new Map([
+    ['hermes', { id: 'hermes', name: 'hermes-cloud', status: 'error', lastHeartbeatAt: '2026-12-30T10:09:00Z' }],
+  ]);
+  const call = async (method, route) => {
+    if (method === 'POST' && route.includes('/clear-error')) return { statusCode: 503, json: {} };
+    if (method === 'GET') return { statusCode: 200, json: [] };
+    return { statusCode: 200, json: {} };
+  };
+  const state = {};
+  const runs = [{ agentId: 'hermes', status: 'failed', error: 'upstream_timeout', finishedAt: '2026-12-30T10:00:00Z' }];
+  for (let i = 0; i < 5; i += 1) {
+    await runAgentErrorRecoverPass({
+      report: {}, issues: [], agentsById: liveAgents, companyRuns: runs, call, dryRun: false, writerKey: 'k',
+      nowMs: nowMs + i * 1000, state, options: { companyId: 'co', pcHealth: { ok: true, checkedAt: new Date(nowMs).toISOString() } },
+    });
+  }
+  assert.equal(state.agentErrorRecover.hermes.retries, 1);
+  const idle = planAgentErrorRecover({
+    agents: [{ id: 'hermes', name: 'hermes-cloud', status: 'idle', lastHeartbeatAt: '2026-12-30T10:09:00Z' }],
+    runs, issues: [], nowMs: nowMs + 10_000,
+    state: { agentErrorRecover: { hermes: { retries: 1, lastAt: nowMs } } },
+  });
+  assert.equal(idle.recover.length, 0);
+});
+
+test('review author comes from AUTHOR-AGENT, and unknown authorship is not rerouted', () => {
+  const agentsById = new Map(agents.map((a) => [a.id, a]));
+  const named = { id: 'r3', identifier: 'JOSA-5', status: 'in_review', assigneeAgentId: 'hermes', projectId: 'p',
+    title: 'review', description: 'AUTHOR-AGENT: claude-cli\n', kvLabels: { kind: 'review' } };
+  const unknown = { id: 'r4', identifier: 'JOSA-6', status: 'in_review', assigneeAgentId: 'hermes', projectId: 'p',
+    title: 'review', kvLabels: { kind: 'review' } };
+  const plan = planAgentErrorRecover({ agents, runs: [], issues: [named, unknown], nowMs });
+  assert.equal(plan.reroute.some((r) => r.identifier === 'JOSA-6'), false);
+  const moved = plan.reroute.find((r) => r.identifier === 'JOSA-5');
+  assert.ok(moved);
+  assert.notEqual(moved.to, 'claude-cli');
+  assert.equal(reviewAuthorNames(named, agentsById).has('claude-cli'), true);
+});
+
+test('unread preflight does not recover, and healthy preflight requeues held tasks across sweeps', async () => {
+  const held = Array.from({ length: 9 }, (_, i) => ({
+    id: `b${i}`, identifier: `JOSA-3${i}`, status: 'blocked', assigneeAgentId: 'hermes', projectId: 'p', title: 'held',
+  }));
+  const unread = planAgentErrorRecover({
+    agents: [{ id: 'hermes', name: 'hermes-cloud', status: 'error' }, { id: 'codex', name: 'codex', status: 'error' }],
+    runs: [
+      { agentId: 'hermes', status: 'failed', errorCode: 'setup_failed', error: 'setup_failed' },
+      { agentId: 'codex', status: 'failed', errorCode: 'setup_failed', error: 'setup_failed' },
+    ],
+    issues: held, nowMs,
+    state: { agentErrorRecover: { configFault: true, configFaultIssues: held.map((i) => i.id), configFaultAgents: ['hermes', 'codex'] } },
+  });
+  assert.equal(unread.recovering, false);
+  assert.equal(unread.requeue.length, 0);
+
+  const healthy = {
+    instanceExperimental: { enableManagedSandboxOnly: false },
+    environments: [{ id: 'local', driver: 'local', status: 'active' }],
+  };
+  const first = planAgentErrorRecover({
+    agents: [{ id: 'hermes', name: 'hermes-cloud', status: 'error' }, { id: 'codex', name: 'codex', status: 'error' }],
+    runs: [
+      { agentId: 'hermes', status: 'failed', errorCode: 'setup_failed', error: 'setup_failed' },
+      { agentId: 'codex', status: 'failed', errorCode: 'setup_failed', error: 'setup_failed' },
+    ],
+    issues: held, nowMs, ...healthy,
+    state: { agentErrorRecover: { configFault: true, configFaultIssues: held.map((i) => i.id), configFaultAgents: ['hermes', 'codex'] } },
+  });
+  assert.equal(first.recovering, true);
+  assert.equal(first.requeue.length, 8);
+
+  const writes = [];
+  const call = async (method, route, body) => {
+    writes.push([method, route, body]);
+    if (method === 'GET' && route.includes('/api/issues/')) {
+      const id = route.split('/').pop();
+      return { statusCode: 200, json: held.find((i) => i.id === id) };
+    }
+    if (method === 'GET') return { statusCode: 200, json: [] };
+    return { statusCode: 200, json: { status: 'idle' } };
+  };
+  const state = { agentErrorRecover: { configFault: true, configFaultIssues: held.map((i) => i.id), configFaultAgents: ['hermes', 'codex'] } };
+  const liveAgents = new Map([
+    ['hermes', { id: 'hermes', name: 'hermes-cloud', status: 'error' }],
+    ['codex', { id: 'codex', name: 'codex', status: 'error' }],
+  ]);
+  await runAgentErrorRecoverPass({
+    report: {}, issues: held, agentsById: liveAgents, companyRuns: [], call, dryRun: false, writerKey: 'k', nowMs, state,
+    options: { companyId: 'co', pcHealth: { ok: true, checkedAt: new Date(nowMs).toISOString() }, ...healthy },
+  });
+  assert.equal(state.agentErrorRecover.configFaultIssues.length, 1);
+  await runAgentErrorRecoverPass({
+    report: {}, issues: held, agentsById: liveAgents, companyRuns: [], call, dryRun: false, writerKey: 'k', nowMs, state,
+    options: { companyId: 'co', pcHealth: { ok: true, checkedAt: new Date(nowMs).toISOString() }, ...healthy },
+  });
+  assert.equal(state.agentErrorRecover.configFaultIssues.length, 0);
 });
 
 test('live pass does not overwrite a newer assignee, and probes use the env project id', async () => {

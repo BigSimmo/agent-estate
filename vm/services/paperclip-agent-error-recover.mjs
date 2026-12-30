@@ -165,12 +165,28 @@ export function recoverBackoffMs(count) {
   return RECOVER_BACKOFF_MS[Math.min(Math.max(count, 0), RECOVER_BACKOFF_MS.length - 1)];
 }
 
-function reviewAuthorName(issue, agentsById) {
+/** Author names for review work. Same sources as the sweeper: labels, return assignee, AUTHOR-AGENT. */
+export function reviewAuthorNames(issue, agentsById) {
+  const names = new Set();
+  const add = (ref) => {
+    const text = lower(ref);
+    if (!text) return;
+    names.add(text);
+    for (const agent of agentsById?.values?.() ?? []) {
+      if (lower(agent?.id) === text && agent?.name) names.add(lower(agent.name));
+    }
+  };
   const kv = kvOf(issue);
-  const named = lower(kv.author || kv.handoff_from);
-  if (named) return named;
+  add(kv.author);
+  add(kv.handoff_from);
   const back = issue?.executionState?.returnAssignee?.agentId;
-  return back ? lower(agentsById.get(back)?.name) : '';
+  if (back) add(agentsById?.get?.(back)?.name || back);
+  add(/^\s*AUTHOR-AGENT:\s*([A-Za-z0-9._-]+)/im.exec(String(issue?.description ?? ''))?.[1]);
+  return names;
+}
+
+function reviewAuthorName(issue, agentsById) {
+  return [...reviewAuthorNames(issue, agentsById)][0] || '';
 }
 
 function isReviewWork(issue) {
@@ -182,11 +198,13 @@ function isReviewWork(issue) {
 export function pickHealthyAgent(issue, agents, { nowMs, pcState, agentsById }) {
   const pool = workingAgents(agents, { nowMs, pcState, allAgents: agents });
   if (isReviewWork(issue)) {
-    const author = reviewAuthorName(issue, agentsById);
+    const authors = reviewAuthorNames(issue, agentsById);
+    if (authors.size === 0) return null;
+    const author = [...authors][0];
     const byName = new Map(pool.map((a) => [lower(a.name), a]));
     const reviewer = pickReviewer(author, byName, nowMs);
-    if (reviewer && lower(reviewer.name) !== author) return reviewer;
-    return pool.find((a) => lower(a.name) !== author && !SKIP_AGENTS.has(lower(a.name))) ?? null;
+    if (reviewer && !authors.has(lower(reviewer.name))) return reviewer;
+    return pool.find((a) => !authors.has(lower(a.name)) && !SKIP_AGENTS.has(lower(a.name))) ?? null;
   }
   const owner = issue?.assigneeAgentId ? agentsById.get(issue.assigneeAgentId) : null;
   const ownerName = lower(owner?.name);
@@ -252,12 +270,15 @@ export function planAgentErrorRecover({ agents, runs, issues, nowMs, state = {},
     if (!agent?.id || SKIP_AGENTS.has(lower(agent.name)) || agent.status === 'paused') return false;
     return classifyAgentError({ agent, run: lastRunForAgent(runs, agent.id), pcDown }).class === 'config_fault';
   });
-  const instanceFault = assessment.healthy === false || runFaultAgents.length >= 2;
+  // A confirmed healthy preflight wins over old setup_failed runs. An unread preflight
+  // does not count as recovery, and two current setup failures still hold the gate.
+  const instanceFault = assessment.healthy === false
+    || (assessment.healthy == null && (Boolean(memory.configFault) || runFaultAgents.length >= 2));
   const configFault = instanceFault
     ? { active: true, setting: assessment.setting || (runFaultAgents.length ? 'setup_failed' : MANAGED_SANDBOX_SETTING),
       cause: assessment.cause || 'Several agents failed during setup or because the chosen environment is not available.' }
     : { active: false, setting: null, cause: null };
-  const recovering = Boolean(memory.configFault) && !configFault.active && assessment.healthy !== false;
+  const recovering = (Boolean(memory.configFault) || (memory.configFaultIssues || []).length > 0) && assessment.healthy === true;
 
   if (configFault.active) {
     const key = `instance:config_fault:${configFault.setting}`;
@@ -288,8 +309,9 @@ export function planAgentErrorRecover({ agents, runs, issues, nowMs, state = {},
     const name = lower(agent?.name);
     if (!agent?.id || SKIP_AGENTS.has(name) || agent.status === 'paused') continue;
     const run = lastRunForAgent(runs, agent.id);
-    const lastOk = SUCCEEDED.has(run?.status) || (heartbeatFresh(agent, nowMs) && agent.status !== 'error');
     const entry = memory[agent.id] || { retries: 0, lastAt: 0, incident: null };
+    const successAt = Date.parse(run?.finishedAt || run?.completedAt || run?.updatedAt || '');
+    const lastOk = SUCCEEDED.has(run?.status) && (!entry.lastAt || (Number.isFinite(successAt) && successAt > entry.lastAt));
 
     if (agent.status !== 'error') {
       if ((entry.incident || entry.retries) && lastOk) recover.push({ agentId: agent.id, name: agent.name, action: 'cleared', class: 'healthy' });
@@ -348,7 +370,8 @@ export function planAgentErrorRecover({ agents, runs, issues, nowMs, state = {},
       if (pcOnlyJob(issue) && PC_SEATS.has(lower(owner?.name)) && pcDown) continue;
       const target = pickHealthyAgent(issue, list.filter((a) => a.status !== 'error'), { nowMs, pcState, agentsById });
       if (!target || target.id === issue.assigneeAgentId) continue;
-      if (isReviewWork(issue) && lower(target.name) === reviewAuthorName(issue, agentsById)) continue;
+      if (isReviewWork(issue) && (reviewAuthorNames(issue, agentsById).size === 0
+        || reviewAuthorNames(issue, agentsById).has(lower(target.name)))) continue;
       reroute.push({ issueId: issue.id, identifier: issue.identifier || issue.id, from: owner?.name, fromId: issue.assigneeAgentId,
         to: target.name, toId: target.id, reason: `owner_${owner?.status || 'error'}` });
     }
@@ -446,40 +469,42 @@ export async function runAgentErrorRecoverPass({ report, issues, agentsById, com
         lastAt: nowMs, incident: item.action === 'clear_offline' ? incidentKey(item.agentId, 'pc_offline') : prev.incident };
       out.recover.push(item);
     } catch (error) {
+      const prev = memory[item.agentId] || { retries: 0 };
+      memory[item.agentId] = { retries: item.action === 'clear_retry' ? (prev.retries || 0) + 1 : prev.retries || 0,
+        lastAt: nowMs, incident: prev.incident };
       out.failures.push({ agentId: item.agentId, reason: String(error?.message || error).slice(0, 80) });
     }
   }
 
-  for (const item of plan.reroute) {
-    try {
-      const route = `/api/issues/${encodeURIComponent(item.issueId)}`;
-      const current = await call('GET', route);
-      if (current.statusCode !== 200 || current.json?.id !== item.issueId) throw new Error('issue_state_unavailable');
-      if (skipIssue(current.json, nowMs) || current.json.assigneeAgentId !== item.fromId || current.json.assigneeAgentId === item.toId) continue;
-      const patched = await call('PATCH', route, { assigneeAgentId: item.toId,
-        comment: `Sweeper: ${item.from} cannot run (${item.reason}); moved to ${item.to}.` });
-      if (!(patched?.statusCode >= 200 && patched.statusCode < 300)) throw new Error(`HTTP ${patched?.statusCode || 0}`);
-      out.rerouted.push(item);
-    } catch (error) {
-      out.failures.push({ issueId: item.issueId, reason: String(error?.message || error).slice(0, 80) });
-    }
-  }
+  // Paperclip 2026.1117.0 can precondition a backlog-to-todo status change only.
+  // An assignee PATCH has no compare field, so a live move stays report-only.
+  out.rerouteReportOnly = plan.reroute;
 
+  const requeuedIds = new Set();
   for (const item of plan.requeue) {
     try {
       const route = `/api/issues/${encodeURIComponent(item.issueId)}`;
       const current = await call('GET', route);
       if (current.statusCode !== 200 || current.json?.id !== item.issueId) throw new Error('issue_state_unavailable');
-      if (skipRequeue(current.json, nowMs)) continue;
+      if (skipRequeue(current.json, nowMs)) { requeuedIds.add(item.issueId); continue; }
       const patched = await call('PATCH', route, { status: 'todo',
         comment: 'Sweeper: instance configuration is healthy again; re-queued this blocked task.' });
       if (!(patched?.statusCode >= 200 && patched.statusCode < 300)) throw new Error(`HTTP ${patched?.statusCode || 0}`);
+      requeuedIds.add(item.issueId);
       out.requeued.push(item);
     } catch (error) {
       out.failures.push({ issueId: item.issueId, reason: String(error?.message || error).slice(0, 80) });
     }
   }
-  if (plan.recovering) { memory.configFaultIssues = []; memory.configFaultAgents = []; }
+  if (plan.recovering) {
+    memory.configFaultIssues = (memory.configFaultIssues || []).filter((id) => !requeuedIds.has(id));
+    if (memory.configFaultIssues.length === 0) {
+      memory.configFault = false;
+      memory.configFaultAgents = [];
+    } else {
+      memory.configFault = true;
+    }
+  }
 
   const projectId = options.agentOpsProjectId ?? process.env.PAPERCLIP_AGENT_OPS_PROJECT_ID;
   for (const item of plan.probes) {
