@@ -3,6 +3,8 @@
  No secrets here: drill-via-agentvault.mjs asks agentvault to inject each key into one child process. Which vault items,
  folders and launcher to use is read from -ConfigPath, a file on this PC that is not in the repo.
  Posting to the hub is OFF unless -Post is given.
+ Failure alert is ON: a nonzero exit routes one generic RED note to Josh through the installed notifier. -NoAlert turns it
+ off. -AlertOnFailure is still accepted, so tasks registered with it keep working; it changes nothing now.
  Exit codes: 0 ok, 1 a backup failed to restore or clean-up is incomplete, 2 bad arguments or config, 3 the result
  could not be posted to the hub, 127 = script or node not found.
 #>
@@ -12,11 +14,12 @@ param(
   [Parameter(Mandatory)][string]$ReceiptDir,
   [switch]$Post,
   [switch]$AlertOnFailure,
+  [switch]$NoAlert,
   [string]$HubUrl = 'https://edge.joshsimpson.me/api/backup-gate'
 )
 $ErrorActionPreference = 'Stop'
 function Complete-Drill([int]$Code) {
-  if ($AlertOnFailure -and $Code -ne 0) {
+  if (-not $NoAlert -and $Code -ne 0) {
     try {
       $ErrorActionPreference = 'Stop'
       # The installed copy, not this checkout's: its ward, clinic and off mode, queue and log live beside it.
