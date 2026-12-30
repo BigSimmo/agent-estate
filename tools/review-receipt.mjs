@@ -59,8 +59,9 @@ export function reviewReceipt({ claim, issue, run, comment, pr }) {
   // Some adapters publish the final result after the process exits. Require its actual run ID.
   const verdict = findVerdict([comment], { reviewerId: agentId, head });
   const lines = comment.body.trim().split(/\r?\n/);
-  if (lines[0] === '[' + reviewer + '] Completed run:') lines.shift();
-  if (reviewer === 'hermes-local' && lines[0] === '[hermes-local] Run result:' &&
+  const openClaw = /^\[(openclaw-(?:local|cloud))\] Completed(?: \([a-zA-Z0-9_./:+-]{1,160}\))?:$/.exec(lines[0]);
+  if (openClaw?.[1] === reviewer || lines[0] === '[' + reviewer + '] Completed run:') lines.shift();
+  else if (reviewer === 'hermes-local' && lines[0] === '[hermes-local] Run result:' &&
       lines[1] === 'Status: in_review') lines.splice(0, 2);
   const [line, name, ...rest] = lines;
   requireMatch(verdict && line === 'REVIEW: ' + verdict.verdict.toUpperCase() + ' ' + head &&
