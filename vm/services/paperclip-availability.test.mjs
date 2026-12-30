@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdirSync, readFileSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import fs, { mkdirSync, readFileSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { launchBlocked, adapterRefusal, trialAgents, snapshot, refreshAvailability, availabilityBlocked } from './paperclip-availability.mjs';
@@ -173,4 +173,12 @@ test('launcher blocks before dispatch, serializes trials, and recovers only from
   mkdirSync(view+'.'+process.pid+'.tmp');
   assert.equal(publish([],due+5000)[0].availability.blocked,false);
   assert.equal(JSON.parse(readFileSync(path)).checkedAt,due+5000);
+  const stat = fs.statSync;
+  t.mock.method(fs, 'statSync', (file,...args) => {
+    if (file === root+'/prepare' || file === root+'/enabled') throw Object.assign(new Error('denied'),{code:'EACCES'});
+    return stat(file,...args);
+  });
+  refreshAvailability({agents,runs:[],nowMs:due+6000,root});
+  assert.equal(JSON.parse(readFileSync(path)).checkedAt,due+6000);
+  assert.equal(await launchBlocked({},async()=>null,due+6000,root),true);
 });

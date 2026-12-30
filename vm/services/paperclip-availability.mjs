@@ -148,7 +148,9 @@ export function refreshAvailability({agents, runs, nowMs, dryRun, root = launchR
   // Only seats explicitly configured as drawing on this credit balance. A positive balance
   // says nothing about a separate plan/rate limit. Never treat account credits as a percentage.
   const creditSeats = agents.filter(a => groups[lower(a.name)] === 'chatgpt-credits');
-  const publish = availabilityMode() === 'on' && (enabled(root, 'prepare') || enabled(root));
+  let publish = false;
+  try { publish = availabilityMode() === 'on' && (enabled(root, 'prepare') || enabled(root)); }
+  catch { console.error('[availability] launcher markers inaccessible'); }
   let launchProbes = {};
   if (publish) {
     try { launchProbes = readReservations(root + '/trials/reservations.json'); }
