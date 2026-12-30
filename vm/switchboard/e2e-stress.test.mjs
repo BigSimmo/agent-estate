@@ -21,6 +21,7 @@ import {
   verifyOwnerApprovalV2, withOwnerApprovalLine,
 } from '../../pc/adapters/owner-approval.mjs'
 import { checkCoreContent, checkObjectCoreContent } from '../../pc/worker/vendor/patient-filter.mjs'
+import { summarizePass } from '../../pc/scripts/switchboard-e2e-verify.mjs'
 
 const ENGINE_PATH = 'D:\\Worktrees\\codex-cloud-switchboard-1227\\servers\\switchboard\\engine.mjs'
 const HAS_ENGINE = existsSync(ENGINE_PATH)
@@ -887,4 +888,41 @@ test('7b. new Switchboard E2E files contain zero static SECRET_PATTERNS literals
       assert.deepEqual(src.match(rx) ?? [], [], `${file} must have zero static ${name} matches`)
     }
   }
+})
+
+test('7c. summarizePass enforces hermesCloudConfigOk and flags uncleaned synthetic Paperclip issues', () => {
+  const makePassingReport = () => ({
+    live: {
+      workerNegativeAuth: { ok: true },
+      localConnectors: [{ ok: true }],
+      cloudInfrastructure: { paperclipCloudService: 'active', hermesCloudConfigOk: true },
+      dotDeterministicRefusal: { ok: true },
+      liveAsks: { hermes_cloud: { ok: true } },
+      paperclip: { help: { ok: true } },
+      tellAndNotes: { ok: true },
+      cancel: { ok: true },
+      excludedAgents: { dot: { ok: true } },
+    },
+    teardown: {
+      ok: true,
+      createdPaperclipIssuesRequiringOwnerOrBoardCancel: [],
+    },
+    failures: [],
+  })
+
+  const good = makePassingReport()
+  assert.equal(summarizePass(good), true)
+  assert.deepEqual(good.failures, [])
+
+  const badHermesCfg = makePassingReport()
+  badHermesCfg.live.cloudInfrastructure.hermesCloudConfigOk = false
+  assert.equal(summarizePass(badHermesCfg), false)
+  assert.ok(badHermesCfg.failures.includes('live.cloudInfrastructure.hermesCloudConfigOk'))
+
+  const uncleanedIssue = makePassingReport()
+  uncleanedIssue.teardown.ok = false
+  uncleanedIssue.teardown.createdPaperclipIssuesRequiringOwnerOrBoardCancel = ['JOSA-9999']
+  assert.equal(summarizePass(uncleanedIssue), false)
+  assert.ok(uncleanedIssue.failures.includes('teardown'))
+  assert.ok(uncleanedIssue.failures.includes('teardown.createdPaperclipIssuesRequiringOwnerOrBoardCancel'))
 })

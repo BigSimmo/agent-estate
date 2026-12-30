@@ -37,7 +37,7 @@ function usageText() {
     '',
     'Options:',
     '  --no-again                 Bypass switchboard-mcp.mjs -again 2x retry multiplier (direct Worker HTTPS with CredMan keys)',
-    '  --include-paperclip-create Include 1 bounded synthetic paperclip "create for hermes-cloud:" round-trip (with teardown)',
+    '  --include-paperclip-create Include 1 bounded synthetic paperclip "create for hermes-cloud:" round-trip (requires board/owner cancel; teardown reports incomplete cleanup)',
     '  --connector-dir <path>     Override connector dir (or set SWITCHBOARD_CONNECTOR_DIR; default C:\\Users\\joshs\\Tools\\Switchboard\\connect)',
     '  --run-id <id>              Synthetic request_id prefix (default: e2e-20261229-<timestamp>)',
     '  --json                     Emit structured JSON report to stdout',
@@ -765,6 +765,15 @@ async function runTeardown(ctx) {
   // 3. Check processes, holds, spend locks, cloud-line service
   const systemState = inspectProcessesAndFiles();
 
+  // 4. Flag any synthetic Paperclip issues that Switchboard cannot close itself
+  if (createdPaperclipIssues.length > 0) {
+    errors.push({
+      step: 'paperclip_issue_cleanup',
+      issues: [...createdPaperclipIssues],
+      error: 'Created synthetic Paperclip issue(s) cannot be closed via Switchboard and require explicit board/owner cancellation',
+    });
+  }
+
   return {
     ok: errors.length === 0 && systemState.ok,
     notesCleared,
@@ -1155,13 +1164,14 @@ async function runStressPhase(ctx) {
   return checks;
 }
 
-function summarizePass(report) {
+export function summarizePass(report) {
   if (report.dryRun) return true;
   const failures = [];
   if (report.live) {
     if (!report.live.workerNegativeAuth?.ok) failures.push('live.workerNegativeAuth');
     if (!report.live.localConnectors?.every((c) => c.ok)) failures.push('live.localConnectors');
     if (report.live.cloudInfrastructure?.paperclipCloudService !== 'active') failures.push('live.cloudInfrastructure.paperclipCloudService');
+    if (report.live.cloudInfrastructure?.hermesCloudConfigOk !== true) failures.push('live.cloudInfrastructure.hermesCloudConfigOk');
     if (!report.live.dotDeterministicRefusal?.ok) failures.push('live.dotDeterministicRefusal');
     for (const [k, v] of Object.entries(report.live.liveAsks ?? {})) if (!v.ok) failures.push(`live.liveAsks.${k}`);
     for (const [k, v] of Object.entries(report.live.paperclip ?? {})) if (!v.ok) failures.push(`live.paperclip.${k}`);
@@ -1173,6 +1183,9 @@ function summarizePass(report) {
     for (const [k, v] of Object.entries(report.stress)) if (!v?.ok) failures.push(`stress.${k}`);
   }
   if (report.teardown && !report.teardown.ok) failures.push('teardown');
+  if (report.teardown?.createdPaperclipIssuesRequiringOwnerOrBoardCancel?.length) {
+    failures.push('teardown.createdPaperclipIssuesRequiringOwnerOrBoardCancel');
+  }
   report.failures = failures;
   return failures.length === 0;
 }
@@ -1237,6 +1250,10 @@ export async function runVerify(argv = process.argv.slice(2)) {
   } else {
     process.stdout.write(`Switchboard E2E verify (${opts.runId}): ${report.ok ? 'PASS' : 'FAIL'}\n`);
     process.stdout.write(`  rateBudget: maxPair=${report.rateBudget.maxPairCount}/${report.rateBudget.pairLimit} totalAsks=${report.rateBudget.totalAsks} totalTells=${report.rateBudget.totalTells}\n`);
+    const pendingBoardIssues = report.teardown?.createdPaperclipIssuesRequiringOwnerOrBoardCancel ?? [];
+    if (pendingBoardIssues.length) {
+      process.stdout.write(`  manualCleanupRequired: cancel Paperclip issue(s) ${pendingBoardIssues.join(', ')}\n`);
+    }
     if (report.failures.length) process.stdout.write(`  failures: ${report.failures.join(', ')}\n`);
   }
   return { exitCode: report.ok ? 0 : 1, report };
