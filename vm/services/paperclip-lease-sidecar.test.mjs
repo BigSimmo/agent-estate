@@ -413,9 +413,11 @@ test('a stalled poll scan does not block an unrelated heartbeat or completion', 
     const { leaseId } = (await poll(call, 'cloud-key')).json.lease;
     for (const id of ['slow-1', 'slow-2', 'slow-3']) await register(call, 'hermes-cloud', id);
     const scanning = poll(call, 'cloud-key');
+    // The scan stays stalled until `finally`, so any finite deadline proves the mutation did not wait for it.
+    // 750 ms was too tight for slow Windows CI runners; 5 s keeps the proof and stops the false failure.
     const mutate = (action, body) => Promise.race([
       call('POST', `/worker-leases/${leaseId}/${action}`, { token: 'cloud-key', body }),
-      delay(750, null, { ref: false }),
+      delay(5000, null, { ref: false }),
     ]);
     try {
       await entered.promise;
@@ -2715,6 +2717,62 @@ test('a late completion keeps the expired lease until the ledger rewrite succeed
       });
       assert.equal(done.status, 200, 'the same proven success settles after the ledger lock clears');
       assert.equal((await runStatus(call, 'late-ledger')).json.status, 'done');
+    });
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('collect-lease-loss serves only a proven expired synthetic receipt after adoption', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'paperclip-loss-'));
+  let now = Date.now();
+  const opts = { stateFile: join(dir, 'state.json'), estopFile: join(dir, 'stop'), nowFn: () => now };
+  const runId = 'lost-after-boot';
+  const path = '/admin/collect-lease-loss';
+  const ended = { companyId: 'default', status: 'failed', finishedAt: new Date(now).toISOString() };
+  try {
+    await withSidecar(opts, async (call) => {
+      await register(call, 'codex', runId);
+      const lease = (await poll(call, 'pc-key')).json.lease;
+      assert.equal((await call('POST', '/worker-leases/' + lease.leaseId + '/heartbeat', { token: 'pc-key' })).status, 200);
+    });
+    await withSidecar(opts, async (call) => {
+      registeredRuns.set(runId, 'codex');
+      const collect = (apply = true, id = runId) => call('POST', path, { token: 'pc-key', body: { runId: id, apply } });
+      const count = async () => (await drain(call)).json.terminalUncollected;
+      assert.equal((await drain(call)).json.adoptedRuns, 1);
+      now += 30 * 60_000;
+      await poll(call, 'pc-key');
+      assert.equal(await count(), 1);
+      assert.equal((await call('POST', path, { body: { runId, apply: true } })).status, 401);
+      assert.equal((await collect()).json.reason, 'late_completion_pending');
+      now += 6 * 60_000;
+      for (const [patch, reason] of [
+        [{ companyId: null }, 'board_receipt_unreadable'],
+        [{ status: 'succeeded' }, 'board_run_not_failed'],
+        [{ finishedAt: new Date(now).toISOString() }, 'board_run_too_recent'],
+      ]) {
+        boardRuns.set(runId, { ...ended, ...patch });
+        assert.equal((await collect()).json.reason, reason);
+      }
+      boardRuns.set(runId, ended);
+      writeFileSync(opts.estopFile, 'stop');
+      assert.equal((await collect()).status, 503);
+      rmSync(opts.estopFile);
+      const preview = await collect(false);
+      assert.equal(preview.json.outcome.outcomeKind, 'lease_lost');
+      assert.equal(await count(), 1);
+      await register(call, 'codex', 'real');
+      const lease = (await poll(call, 'pc-key')).json.lease;
+      assert.equal((await call('POST', '/worker-leases/' + lease.leaseId + '/complete', {
+        token: 'pc-key', body: { exitCode: 0, summary: 'kept' },
+      })).status, 200);
+      assert.equal((await collect(true, 'real')).json.reason, 'not_synthetic_loss');
+      assert.equal(await count(), 2);
+      assert.deepEqual((await collect()).json, preview.json);
+      assert.equal(await count(), 1);
+      assert.equal((await collect()).json.reason, 'not_awaiting_collection');
+      assert.equal((await call('GET', '/remote-runs/real', { token: 'codex' })).json.summary, 'kept');
+      assert.equal(await count(), 0);
+      assert.equal((await call('GET', '/remote-runs/' + runId, { token: 'codex' })).json.status, 'failed');
     });
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });

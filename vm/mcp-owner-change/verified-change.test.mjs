@@ -190,7 +190,7 @@ for (const executor of CHANNELS) {
   });
 }
 
-test("expired approval is refused and the issue is unchanged", () => {
+test("an approval past expires_at still applies when the task has not changed", () => {
   const board = createIsolatedBoard();
   const req = editRequest(board, "grok-bot", {
     record: typedRecord({
@@ -204,9 +204,8 @@ test("expired approval is refused and the issue is unchanged", () => {
       saidAt: "2026-12-27T13:00:00+00:00",
     }),
   });
-  assert.throws(() => applyVerifiedOwnerChange(board, req), (err) => err.code === "expired");
-  assert.equal(board.issues.get("JOSA-EDIT").title, "Ordinary fixture edit");
-  assert.equal(board.mutations, 0);
+  applyVerifiedOwnerChange(board, req);
+  assert.equal(board.issues.get("JOSA-EDIT").title, "Ordinary fixture edit, approved");
 });
 
 test("forged approval is refused", () => {

@@ -105,35 +105,35 @@ test("all 7 held command categories refuse card taps and accept typed approvals"
 
     // Card tap (low risk, matching question) -> REFUSED
     const cardLow = findOwnerApprovalForRun([comment(mkCard({ risk: "low" }))], {
-      issue: ISSUE, target: "cloud", publicKeys: keys, now: NOW, question: QUESTION, heldCommandReason: expectedReason,
+      issue: ISSUE, activity: [], target: "cloud", publicKeys: keys, now: NOW, question: QUESTION, heldCommandReason: expectedReason,
     });
     assert.equal(cardLow.ok, false, `${label} card(low) refused`);
     assert.equal(cardLow.reason, "hard-line-needs-typed-words", `${label} card(low) code`);
 
     // Card tap (without question, as in run-openclaw.mjs) -> REFUSED with hard-line-needs-typed-words
     const cardNoQ = findOwnerApprovalForRun([comment(mkCard({ risk: "low" }))], {
-      issue: ISSUE, target: "cloud", publicKeys: keys, now: NOW, heldCommandReason: expectedReason,
+      issue: ISSUE, activity: [], target: "cloud", publicKeys: keys, now: NOW, heldCommandReason: expectedReason,
     });
     assert.equal(cardNoQ.ok, false, `${label} card(no question) refused`);
     assert.equal(cardNoQ.reason, "hard-line-needs-typed-words", `${label} card(no question) code`);
 
     // Card tap (hard_line risk) -> REFUSED
     const cardHard = findOwnerApprovalForRun([comment(mkCard({ risk: "hard_line" }))], {
-      issue: ISSUE, target: "cloud", publicKeys: keys, now: NOW, question: QUESTION, heldCommandReason: expectedReason,
+      issue: ISSUE, activity: [], target: "cloud", publicKeys: keys, now: NOW, question: QUESTION, heldCommandReason: expectedReason,
     });
     assert.equal(cardHard.ok, false, `${label} card(hard_line) refused`);
     assert.equal(cardHard.reason, "hard-line-needs-typed-words", `${label} card(hard_line) code`);
 
     // Typed approval (low risk, mirroring admin-core.mjs:271-276) -> ACCEPTED
     const typedLow = findOwnerApprovalForRun([comment(signRec({ id: `typed-${label}`, risk: "low" }))], {
-      issue: ISSUE, target: "cloud", publicKeys: keys, now: NOW, heldCommandReason: expectedReason,
+      issue: ISSUE, activity: [], target: "cloud", publicKeys: keys, now: NOW, heldCommandReason: expectedReason,
     });
     assert.equal(typedLow.ok, true, `${label} typed(low) accepted`);
     assert.equal(typedLow.heldReason, expectedReason);
 
     // Typed approval (hard_line risk) -> ACCEPTED
     const typedHard = findOwnerApprovalForRun([comment(signRec({ id: `typed-hl-${label}`, risk: "hard_line" }))], {
-      issue: ISSUE, target: "cloud", publicKeys: keys, now: NOW, heldCommandReason: expectedReason,
+      issue: ISSUE, activity: [], target: "cloud", publicKeys: keys, now: NOW, heldCommandReason: expectedReason,
     });
     assert.equal(typedHard.ok, true, `${label} typed(hard_line) accepted`);
   }
@@ -144,20 +144,20 @@ test("ordinary non-held commands return empty reason and accept both card taps a
     assert.equal(detectHeldCommandReason(prompt), "", prompt);
   }
   const cardOk = findOwnerApprovalForRun([comment(mkCard({ risk: "low" }))], {
-    issue: ISSUE, target: "cloud", publicKeys: keys, now: NOW, question: QUESTION, heldCommandReason: null,
+    issue: ISSUE, activity: [], target: "cloud", publicKeys: keys, now: NOW, question: QUESTION, heldCommandReason: null,
   });
   assert.equal(cardOk.ok, true, cardOk.reason);
   assert.equal(cardOk.heldReason, null);
 
   // Without question on ordinary command, card still fails card-question-mismatch (unchanged run-path contract)
   const cardNoQ = findOwnerApprovalForRun([comment(mkCard({ risk: "low" }))], {
-    issue: ISSUE, target: "cloud", publicKeys: keys, now: NOW, heldCommandReason: null,
+    issue: ISSUE, activity: [], target: "cloud", publicKeys: keys, now: NOW, heldCommandReason: null,
   });
   assert.equal(cardNoQ.ok, false);
   assert.equal(cardNoQ.reason, "card-question-mismatch");
 
   const typedOk = findOwnerApprovalForRun([comment(signRec({ id: "ord-typed", risk: "low" }))], {
-    issue: ISSUE, target: "cloud", publicKeys: keys, now: NOW, heldCommandReason: null,
+    issue: ISSUE, activity: [], target: "cloud", publicKeys: keys, now: NOW, heldCommandReason: null,
   });
   assert.equal(typedOk.ok, true, typedOk.reason);
 });
@@ -165,7 +165,7 @@ test("ordinary non-held commands return empty reason and accept both card taps a
 test("withOwnerApprovalLine integration: ordinary stays unheld, held requires typed approval", () => {
   // Ordinary + card tap with matching question -> ACCEPTED
   const ordCard = withOwnerApprovalLine(ORDINARY_CASES[0], [comment(mkCard())], {
-    issue: ISSUE, target: "cloud", publicKeys: keys, now: NOW, question: QUESTION,
+    issue: ISSUE, activity: [], target: "cloud", publicKeys: keys, now: NOW, question: QUESTION,
   });
   assert.ok(ordCard.line);
   assert.equal(ordCard.reason, null);
@@ -173,7 +173,7 @@ test("withOwnerApprovalLine integration: ordinary stays unheld, held requires ty
 
   // Ordinary + typed -> ACCEPTED
   const ordTyped = withOwnerApprovalLine(ORDINARY_CASES[0], [comment(signRec())], {
-    issue: ISSUE, target: "cloud", publicKeys: keys, now: NOW,
+    issue: ISSUE, activity: [], target: "cloud", publicKeys: keys, now: NOW,
   });
   assert.ok(ordTyped.line);
   assert.equal(ordTyped.heldReason, null);
@@ -181,7 +181,7 @@ test("withOwnerApprovalLine integration: ordinary stays unheld, held requires ty
   // Held (auto-detected) + card tap -> REFUSED, onRefusal called with hard-line-needs-typed-words
   const refusals = [];
   const heldCard = withOwnerApprovalLine("Please run tailscale down on this PC", [comment(mkCard())], {
-    issue: ISSUE, target: "cloud", publicKeys: keys, now: NOW, question: QUESTION,
+    issue: ISSUE, activity: [], target: "cloud", publicKeys: keys, now: NOW, question: QUESTION,
     onRefusal: (code, id) => refusals.push([code, id]),
   });
   assert.equal(heldCard.line, null);
@@ -191,7 +191,7 @@ test("withOwnerApprovalLine integration: ordinary stays unheld, held requires ty
 
   // Held (auto-detected) + typed -> ACCEPTED
   const heldTyped = withOwnerApprovalLine("Please run tailscale down on this PC", [comment(signRec({ id: "hc-typed-int" }))], {
-    issue: ISSUE, target: "cloud", publicKeys: keys, now: NOW,
+    issue: ISSUE, activity: [], target: "cloud", publicKeys: keys, now: NOW,
   });
   assert.ok(heldTyped.line);
   assert.equal(heldTyped.reason, null);
@@ -199,7 +199,7 @@ test("withOwnerApprovalLine integration: ordinary stays unheld, held requires ty
 
   // Explicit heldCommandReason: null suppresses auto-detection (used by run-openclaw.mjs after scanning rawPrompt)
   const suppressed = withOwnerApprovalLine("note: tailscale down", [comment(mkCard())], {
-    issue: ISSUE, target: "cloud", publicKeys: keys, now: NOW, question: QUESTION, heldCommandReason: null,
+    issue: ISSUE, activity: [], target: "cloud", publicKeys: keys, now: NOW, question: QUESTION, heldCommandReason: null,
   });
   assert.ok(suppressed.line);
   assert.equal(suppressed.heldReason, null);
@@ -211,27 +211,27 @@ test("security refusal order is preserved on held commands", () => {
   const tampered = mkCard();
   tampered.card.option = "Yes, definitely";
   assert.equal(findOwnerApprovalForRun([comment(tampered)], {
-    issue: ISSUE, target: "cloud", publicKeys: keys, now: NOW, question: QUESTION, heldCommandReason: held,
+    issue: ISSUE, activity: [], target: "cloud", publicKeys: keys, now: NOW, question: QUESTION, heldCommandReason: held,
   }).reason, "bad-signature");
 
   const expired = mkCard({ said_at: "2026-12-20T09:00:00+08:00", expires_at: "2026-12-20T02:00:00+00:00" });
   assert.equal(findOwnerApprovalForRun([comment(expired)], {
-    issue: ISSUE, target: "cloud", publicKeys: keys, now: NOW, question: QUESTION, heldCommandReason: held,
-  }).reason, "expired");
+    issue: ISSUE, activity: [], target: "cloud", publicKeys: keys, now: NOW, question: QUESTION, heldCommandReason: held,
+  }).reason, "hard-line-needs-typed-words");
 
   const estop = mkCard({ card: { id: "card-e", question: "Release the ESTOP?", option: "Yes" } });
   assert.equal(findOwnerApprovalForRun([comment(estop)], {
-    issue: ISSUE, target: "cloud", publicKeys: keys, now: NOW, question: "Release the ESTOP?", heldCommandReason: held,
+    issue: ISSUE, activity: [], target: "cloud", publicKeys: keys, now: NOW, question: "Release the ESTOP?", heldCommandReason: held,
   }).reason, "estop-josh-only");
 
   // Out-of-scope valid card on held command still refuses with hard-line-needs-typed-words (matching verifyOwnerApprovalV2 order)
   const wrongScope = mkCard({ scope: { targets: ["JOSA-OTHER"], steps: [RUN_STEP] } });
   assert.equal(findOwnerApprovalForRun([comment(wrongScope)], {
-    issue: ISSUE, target: "cloud", publicKeys: keys, now: NOW, question: QUESTION, heldCommandReason: held,
+    issue: ISSUE, activity: [], target: "cloud", publicKeys: keys, now: NOW, question: QUESTION, heldCommandReason: held,
   }).reason, "hard-line-needs-typed-words");
 
   // V2_HARD_LINES remains closed (matches approval_record.py and owner-record.mjs)
-  assert.equal(verifyOwnerApprovalV2(signRec(), { target: ISSUE.identifier, step: RUN_STEP, hard_line: "held-command" }, {
+  assert.equal(verifyOwnerApprovalV2(signRec(), { target: ISSUE.identifier, step: RUN_STEP, hard_line: "held-command", activity: [] }, {
     publicKeys: keys, agent: "openclaw-cloud", now: NOW,
   }).reason, "unknown-hard-line");
 });
@@ -251,7 +251,7 @@ test("run-openclaw.mjs wires detectHeldCommandReason(rawPrompt) into withOwnerAp
 
 // Josh, 22 Dec 2026 (job 29): disk, boot and restore-point tasks are the unrecoverable-delete hard line.
 test("disk tasks need a typed record signed as a hard line; the other six held kinds are unchanged", () => {
-  const opts = { issue: ISSUE, target: "cloud", publicKeys: keys, now: NOW, question: QUESTION };
+  const opts = { issue: ISSUE, activity: [], target: "cloud", publicKeys: keys, now: NOW, question: QUESTION };
   for (const text of [HELD_CASES[3][1], "please run: cmd /c format d: /q /y", "CLEAR-DISK -Number 1", "cmd /c disk^part /s x.txt", "Reset-PhysicalDisk x"]) {
     assert.equal(detectHardLine(text), "unrecoverable-delete", text);
     assert.equal(detectHeldCommandReason(text), HELD_CASES[3][2], text);
@@ -286,7 +286,7 @@ test("disk forms, whole-drive deletes, raw writes and read-only checks are class
 });
 
 test("an unsigned relayed comment never answers a disk command; other prompts are unchanged", () => {
-  const issue = { issueId: "i1", issueIdentifier: "JOSA-1" };
+  const issue = { issueId: "i1", issueIdentifier: "JOSA-1", activity: [] };
   const said = new Date(NOW - 60_000).toISOString();
   const relay = allow => ({ id: "c1", issueId: "i1", authorUserId: JOSH_USER_ID, authorAgentId: null, createdAt: said,
     body: `${MARKER}\nplan: JOSA-1\nallow: ${allow}\nscope: tidy up\nwords: "yes"\nsaid_in: Claude, project x\nsaid_at: ${said}` });
@@ -303,14 +303,14 @@ test("an unsigned relayed comment never answers a disk command; other prompts ar
 test("a used hard-line approval is spent on the task once, and a full-length request hash is a normal claim key", async () => {
   const text = "Clear-Disk -Number 1";
   const out = withOwnerApprovalLine(text, [comment(signRec({ id: "hard-once", risk: "hard_line", words: "yes, wipe the disk" }))],
-    { issue: ISSUE, target: "cloud", publicKeys: keys, now: NOW, ledgerPath: ledger });
+    { issue: ISSUE, activity: [], target: "cloud", publicKeys: keys, now: NOW, ledgerPath: ledger });
   assert.ok(out.match);
   const docs = new Map();
   const fetchApi = async url => { const key = url.split("/").at(-1); if (docs.has(key)) return { status: 409 }; docs.set(key, 1); return { status: 201, body: { key, latestRevisionNumber: 1 } }; };
   const claim = match => claimOwnerApprovalOnTask(match, { issueId: ISSUE.id, fetchApi, ledgerPath: ledger });
   assert.equal((await claim(out.match)).ok, true);
   assert.equal((await claim(out.match)).reason, "already-used");
-  assert.equal(withOwnerApprovalLine(text, [comment(out.record)], { issue: ISSUE, target: "cloud", publicKeys: keys, now: NOW, ledgerPath: ledger }).reason, "already-used");
+  assert.equal(withOwnerApprovalLine(text, [comment(out.record)], { issue: ISSUE, activity: [], target: "cloud", publicKeys: keys, now: NOW, ledgerPath: ledger }).reason, "already-used");
   const long = { claimKey: `rec-1|admin-request:aaaaaaaa:${"0123456789abcdef".repeat(4)}|admin-run` };
   assert.match(usedDocumentKey(long.claimKey), /^zz-approval-used-[a-p]{40}$/);
   assert.equal((await claim(long)).ok, true);

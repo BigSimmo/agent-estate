@@ -13,7 +13,7 @@ import {
   verifyOwnerCloseApprovalHeader,
 } from './paperclip-owner-approval-v2.mjs';
 import {
-  readEstop, estopFile, isWeakSecret, requireStrongSecret, textHasValidProof, findStoredAssigneeProof, commentsSinceCheckout, hasStalledClosure,
+  readEstop, estopFile, isWeakSecret, requireStrongSecret, textHasValidProof, findStoredAssigneeProof, commentsSinceCheckout, completeProofList, hasStalledClosure,
   allowAgentTaskOps, storedAssigneeProofRefusal, isCompletionProof, terminalStatusRefusal, latestHumanStatusChange, TERMINAL_ISSUE_STATUSES, ownerClosesOnly, ownerMarks, takenFromOwner,
 } from './paperclip-ops-common.mjs';
 let redactObjectPatientData;
@@ -1153,9 +1153,7 @@ export function createGuardProxyServer(userOptions = {}) {
     }
     const res = await upstreamRequest(opts.upstreamHost, opts.upstreamPort, 'GET',
       `/api/issues/${encodeURIComponent(issueId)}/activity`, fwd).catch(() => null);
-    return res?.statusCode === 200
-      ? (Array.isArray(res.json) ? res.json : Array.isArray(res.json?.items) ? res.json.items : null)
-      : null;
+    return completeProofList(res, 'activity');
   }
 
   // G31 reopens waiting for their after-write check, keyed by the request's headers object.
@@ -1282,7 +1280,12 @@ export function createGuardProxyServer(userOptions = {}) {
     return key ? { authorization: `Bearer ${key}` } : reqHeaders;
   }
 
-  function validateSignedOwnerCloseApproval(reqHeaders, issue, closeStep, pendingApprovals) {
+  async function validateSignedOwnerCloseApproval(reqHeaders, issue, closeStep, pendingApprovals, callerHeaders) {
+    // Approvals no longer lapse by time, so the task's activity decides whether it changed after Josh signed.
+    // Only read when a signed approval header is present; unreadable activity refuses the approval.
+    const activity = reqHeaders?.['x-paperclip-owner-approval']
+      ? await readIssueActivity(issue.id, callerHeaders ?? {})
+      : undefined;
     const verdict = verifyOwnerCloseApprovalHeader({
       rawHeader: reqHeaders?.['x-paperclip-owner-approval'],
       issue,
@@ -1291,6 +1294,7 @@ export function createGuardProxyServer(userOptions = {}) {
       ledgerPath: opts.ownerApprovalLedgerPath,
       inFlight: inFlightOwnerApprovals,
       pendingApprovals,
+      activity,
     });
     if (!verdict.ok) return false;
     if (!verdict.reusedInRequest && pendingApprovals) {
@@ -1356,7 +1360,7 @@ export function createGuardProxyServer(userOptions = {}) {
       needsOwner = takenFromOwner(fullIssue, activity);
     }
     if (!needsOwner) return null;
-    if (allowSignedApproval && validateSignedOwnerCloseApproval(reqHeaders, fullIssue, closeStep, pendingApprovals)) return null;
+    if (allowSignedApproval && await validateSignedOwnerCloseApproval(reqHeaders, fullIssue, closeStep, pendingApprovals, lookupHeaders(caller, reqHeaders))) return null;
     return OWNER_CLOSES_REFUSAL;
   }
 
@@ -1482,10 +1486,11 @@ export function createGuardProxyServer(userOptions = {}) {
           // and the proof must be scoped to the whole assignment (scope=assignment, JOSA-543 format).
           const activity = await upstreamRequest(opts.upstreamHost, opts.upstreamPort, 'GET',
             `/api/issues/${encodeURIComponent(issueId)}/activity`, { authorization: reqHeaders.authorization });
-          if (activity.statusCode !== 200 || !Array.isArray(activity.json)) {
+          const activityRows = completeProofList(activity, 'activity');
+          if (!activityRows) {
             return { status: 422, payload: { error: 'issue_activity_unavailable' } };
           }
-          const currentComments = commentsSinceCheckout(ctx.issue, activity.json, ctx.comments);
+          const currentComments = commentsSinceCheckout(ctx.issue, activityRows, ctx.comments);
           const statusOnly = Object.keys(bodyObj).length === 1;
           const proof = statusOnly && findStoredAssigneeProof(ctx.issue, currentComments);
           if (!proof) {
@@ -2097,8 +2102,8 @@ export function createGuardProxyServer(userOptions = {}) {
           // runs read. Never infer authority from a stale snapshot. The owner
           // must authorise interruption of this task at the time of closure.
           if (scopedClose) {
-            const approved = validateSignedOwnerCloseApproval(
-              req.headers, currentIssue, requestedCloseStatus, pendingApprovals);
+            const approved = await validateSignedOwnerCloseApproval(
+              req.headers, currentIssue, requestedCloseStatus, pendingApprovals, lookupHeaders(caller, req.headers));
             // Inspect only the same signed bytes accepted by the v2 verifier.
             const scope = approved && JSON.parse(Buffer.from(
               req.headers['x-paperclip-owner-approval'], 'base64').toString('utf8')).scope;

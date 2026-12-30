@@ -56,6 +56,7 @@ As recorded in [money-and-limits.md](money-and-limits.md) (20 Dec 2026), two sid
 | `PAPERCLIP_NOTIFY_TELEGRAM_TOKEN` | `secret` | `""` | — | Always masked. |
 | `PAPERCLIP_AUTOMATION_CHECK` | `boolean` | `true` | — | Automation register check toggle. |
 | `PAPERCLIP_AUTOMATION_CHECK_INTERVAL_MS` | `ms` | `3600000` | `60000..86400000` | Minimum interval between register checks. |
+| `PAPERCLIP_AGENT_ERROR_RECOVER` | `enum` | `on` | `on/report/off` | Recover agents left in error. Config faults alert once and do not retry. Never changes instance settings. |
 
 ## Guard Proxy Task-Ops Settings (F18)
 

@@ -1,7 +1,8 @@
 // JOSA-306 follow-up: the plan-key run lookup and the wait budget of run-hermes-cloud.mjs.
 import test from "node:test";
 import assert from "node:assert/strict";
-import { admittedCloudRunFromComments, cloudWaitBudget } from "../run-hermes-cloud.mjs";
+import { admittedCloudRunFromComments, cloudWaitBudget, readIssueActivity } from "../run-hermes-cloud.mjs";
+import { completeProofList } from "../paperclip-run-helper.mjs";
 
 const RUN = "run_" + "a".repeat(32);
 const OTHER = "run_" + "b".repeat(32);
@@ -67,4 +68,15 @@ test("the dispatch wait leaves room for a status check and the report", () => {
   assert.ok(late.waitSeconds * 1000 + 20_000 < late.processTimeoutMs);
   assert.ok(late.processTimeoutMs <= 435_000 - 50_000);
   assert.deepEqual(cloudWaitBudget(10_000), { waitSeconds: 5, processTimeoutMs: 1000 });
+});
+
+test("approval activity refuses a partial or cursor-bearing page", async () => {
+  const complete = await readIssueActivity("issue-1", async () => ({ ok: true, status: 200, body: [{ action: "issue.updated" }] }));
+  assert.equal(complete.length, 1);
+  const partial = await readIssueActivity("issue-1", async () => ({
+    ok: true, status: 200, body: { activity: [{ action: "issue.updated" }], hasMore: true, nextCursor: "c2" },
+  }));
+  assert.equal(partial, null);
+  assert.equal(completeProofList({ statusCode: 200, json: { activity: [], complete: false } }, "activity"), null);
+  assert.deepEqual(completeProofList({ statusCode: 200, json: { activity: [] } }, "activity"), []);
 });

@@ -726,8 +726,8 @@ export function evaluate({ pr, files, comments, reviews, config, sameDiff = [], 
   // Josh decides a disagreement: after two rounds his words, given after the last verdict, settle it, on any PR.
   if (!ownerWordsHold && !reviewer && (cutoff ? capped : !lowRisk)) {
     const lastVerdictAt = [cutoff, verdicts.at(-1)?.at || ''].sort().at(-1);
-    if (ownerOverride(comments, head, author, lastVerdictAt, pr.number) && selfReviewed(comments, head, author, authorAgent)) {
-      return { state: 'success', description: clip(`OWNER-OVERRIDE (Josh's words) + SELF-REVIEW by ${authorAgent} for ${headSha.slice(0, 12)}`) };
+    if (ownerOverride(comments, head, author, lastVerdictAt, pr.number) && (reviewer || selfReviewed(comments, head, author, authorAgent))) {
+      return { state: 'success', description: clip(`OWNER-OVERRIDE (Josh's words) + ${reviewer ? `independent approval by ${reviewer}` : `SELF-REVIEW by ${authorAgent}`} for ${headSha.slice(0, 12)}`) };
     }
   }
   // A trusted REVIEW: CHANGES holds even a low-risk PR (an exempt bot's included) until it is approved or closed.
@@ -751,6 +751,7 @@ export function evaluate({ pr, files, comments, reviews, config, sameDiff = [], 
     }
     return { state: 'success', description: clip(`independent approval by ${reviewer} + JOSH-WORDS for ${headSha.slice(0, 12)}`) };
   }
+  // An independent approval of this head is enough: SELF-REVIEW is only the fallback when no other reviewer approved.
   if (reviewer) return { state: 'success', description: clip(`independent approval for ${headSha.slice(0, 12)} by ${reviewer}`) };
   // A Codex state never carries over (its security review is per head): only the exact head's clean state counts.
   if (!topLevel && !all && !cutoff && codexClean(comments, headSha) && selfReviewed(comments, head, author, authorAgent)) {

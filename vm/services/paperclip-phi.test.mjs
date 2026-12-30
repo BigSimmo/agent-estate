@@ -345,11 +345,9 @@ for (const c of b3Cases) {
 }
 
 test('checkPaperclipPhi routes through canonical core filter and fails closed (JOSA-1092)', () => {
-  // Canonical-only non-patient core block (made-up bank code)
+  // Josh, 30 Dec 2026: a lone bank code is Josh's own data, a notice only, so it passes.
   const bank = checkPaperclipPhi('Transfer details: BSB 012-345');
-  assert.equal(bank.blocked, true);
-  assert.equal(bank.tier, 'paperclip');
-  assert.ok(bank.reasons.includes('bank_account'), JSON.stringify(bank));
+  assert.equal(bank.blocked, false, JSON.stringify(bank));
 
   // Canonical-only secret block combined with local UMRN+name preserves both signals
   const secretCase = b3Cases.find((c) => c.kind === 'secret');
@@ -401,7 +399,6 @@ test('checkStoreSendEgress and redactForStoreSend stay at least as strict (JOSA-
     'NDIS participant no: 123456789',
     'DVA file no: WX123456',
     'MHA order ref: MHA-2026-01',
-    'Transfer details: BSB 012-345',
     secretText,
   ]) {
     const egress = checkStoreSendEgress(blockedText);
@@ -481,13 +478,19 @@ test('Item 8: 1 synthetic record across 5 callers — only listed signed-in own 
   assert.equal(forged.hidden, true);
   assert.equal(forged.value, null);
 
-  // Secrets, bank/card, Medicare, and TFN stay blocked even for caller #1.
+  // Secrets stay blocked even for caller #1. Josh, 30 Dec 2026: his own lone Medicare, bank and TFN
+  // numbers are notices only, so they reach his listed own agent.
   const listed = { verified: true, verificationMethod: 'bearer_token', agentId: 'hermes-cloud', expiresAt: future };
-  for (const blockedPayload of [
-    { note: 'api_key = sk-proj-AbCdEfGhIjKlMnOpQrStUvWx012345' },
+  for (const ownPayload of [
     { note: 'Medicare: 2123 45678 1' },
     { note: 'Transfer BSB 012-345' },
     { note: 'TFN: 123 456 782' },
+  ]) {
+    const res = applyItem8RoutePolicy(ownPayload, listed, { nowMs });
+    assert.equal(res.allowed, true, JSON.stringify(ownPayload));
+  }
+  for (const blockedPayload of [
+    { note: 'api_key = sk-proj-AbCdEfGhIjKlMnOpQrStUvWx012345' },
   ]) {
     const res = applyItem8RoutePolicy(blockedPayload, listed, { nowMs });
     assert.equal(res.allowed, false, JSON.stringify(blockedPayload));
@@ -588,5 +591,30 @@ test('Item 8: a write is refused when a fixed field holds a masked hospital numb
       assert.equal(res.allowed, false, JSON.stringify(payload));
       assert.equal(res.value, null);
     }
+  }
+});
+
+test('false alarm: a long task description with "Re-run" and short commit ids is not patient data', () => {
+  const desc = [
+    '1. Merge #581 (merge e6836968) and #578 (merged as a1d45197).',
+    '2. Re-run the failing tests on the VM, then re-check sign-in.',
+    '3. Head commit: c0123456. Revert to sha b7654321 if health fails.',
+    '4. From the review: keep the 20 s read timeout.',
+  ].join('\n');
+  const verdict = checkPaperclipPhi(desc);
+  assert.equal(verdict.blocked, false, verdict.reasons.join(','));
+});
+
+test('still blocks: real patient records next to the new exemptions', () => {
+  for (const record of [
+    'Patient: Jane Citizen, UMRN A1234567, admitted today.',
+    'Name: Jane Citizen\nUMRN: A1234567',
+    'Re: Jane Citizen A1234567 discharge',
+    'Re - Jane Citizen A1234567 discharge',
+    'Patient: Jane Citizen\nmerge A1234567',
+    'Patient: Jane Citizen\nUMRN a1234567',
+    'Patient: Jane Citizen\nnote a1234567',
+  ]) {
+    assert.equal(checkPaperclipPhi(record).blocked, true, record);
   }
 });

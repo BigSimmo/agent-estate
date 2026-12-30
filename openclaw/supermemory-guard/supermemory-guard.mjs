@@ -170,8 +170,9 @@ function selfTest(check) {
   const mustBlock = {
     'a name beside a hospital number': `Patient: Jane Citizen, UMRN ${number}`,
     'a name and a hospital number in separate fields': { name: 'Jane Citizen', umrn: number },
-    'a Medicare number in JSON text': JSON.stringify({ medicareNumber: card }),
-    'a Medicare number in a field': { medicare: card },
+    // Josh, 30 Dec 2026: a lone Medicare number is a notice only, so these carry a made-up name.
+    'a name and a Medicare number in JSON text': JSON.stringify({ name: 'Jane Citizen', medicareNumber: card }),
+    'a name and a Medicare number in fields': { patient: { name: 'Jane Citizen' }, medicare: card },
     'a password': `password: ${['Zebra', 'Quartz', '8841'].join('-')}`,
   };
   for (const [label, value] of Object.entries(mustBlock)) {

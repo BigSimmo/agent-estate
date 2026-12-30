@@ -354,6 +354,8 @@ export function applyVerifiedOwnerChange(board, input) {
   const request = {
     target: issue.identifier,
     step: boundStep({ action, change, issue, executor, requestId }),
+    // boundStep signs the issue snapshot and the version check above refuses a changed issue.
+    snapshotBound: true,
   };
   const keys = publicKeys instanceof Map ? publicKeys : loadOwnerPublicKeys({ path: publicKeys });
   const verified = verifyOwnerApprovalV2(record, request, {

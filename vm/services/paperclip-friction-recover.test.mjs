@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
   EXHAUSTED_NOTICE, PROOF_REQUEST_MARKER, RETRY_RECOVER_MARKER, hasProofRequest, isRetryStrand,
-  missingProofBlock, recoverCount, runMissingProofPass, runRetryRecoverPass,
+  missingProofBlock, recoverCount, runMissingProofPass, runRetryRecoverPass, boardUserHold,
 } from './paperclip-friction-recover.mjs';
 
 const NOW = Date.parse('2026-12-30T06:00:00Z');
@@ -49,6 +49,7 @@ function harness({ issue = blocked(), comments = [exhausted()], activity = [], e
 
 test('retry strand matches Paperclip exhaustion comments and the sweeper retry-cap marker', () => {
   assert.equal(isRetryStrand(blocked(), [exhausted()]), true);
+  assert.equal(isRetryStrand(blocked({ blockedTransitionAt: ago(2) }), [exhausted(ago(5))]), false);
   assert.equal(isRetryStrand(blocked(), [{ id: 'm', body: '[retry-cap I87] prior_status=in_progress', createdAt: ago(3) }]), true);
   assert.equal(isRetryStrand(blocked(), [{ id: 'x', authorAgentId: 'a1', body: 'Status: blocked\nNeed a key.', createdAt: ago(1) }]), false);
   assert.equal(EXHAUSTED_NOTICE.test('automatic repair attempts exhausted'), true);
@@ -103,7 +104,7 @@ test('retry recover: assignment-scoped proof closes; preflight proof does not; t
   assert.equal(unfinished.writes[0][2].status, 'todo', 'a proof line beside unfinished work is not completion');
   unfinished.cleanup();
 
-  // With agent task ops allowed (the default) no owner hold keeps a stranded clinical task blocked.
+  // With agent task ops allowed (the default) no owner mark keeps a stranded clinical task blocked.
   const clinical = harness({ issue: blocked({ labels: [{ name: 'Clinical' }], kvLabels: { needs: 'josh' } }) });
   await clinical.recover();
   assert.deepEqual(clinical.report.retryRecover.held, []);
@@ -134,6 +135,50 @@ test('retry recover: backoff, recover cap, lock, ESTOP, report mode and a missin
   assert.deepEqual(capped.writes, []);
   capped.cleanup();
 
+  const lostProofIssue = blocked();
+  const firstProofComments = [
+    exhausted(ago(20)),
+    { id: 'r1', body: `${RETRY_RECOVER_MARKER} 1`, createdAt: ago(15) },
+    { id: 'r2', body: `${RETRY_RECOVER_MARKER} 2`, createdAt: ago(8) },
+    { id: 'r3', body: `${RETRY_RECOVER_MARKER} 3`, createdAt: ago(4) },
+    exhausted(ago(3)),
+    { id: 'old', authorAgentId: 'a1', createdAt: ago(6), body: PROOF },
+    { id: 'now', authorAgentId: 'a1', createdAt: ago(2), body: PROOF },
+  ];
+  const laterProofComments = firstProofComments.filter((comment) => comment.id !== 'now');
+  let proofReads = 0;
+  const lostProof = harness({ issue: lostProofIssue, comments: firstProofComments, activity: [{ action: 'issue.checked_out', createdAt: ago(2.5) }] });
+  await runRetryRecoverPass({ report: lostProof.report, issues: [lostProofIssue], call: async (method, route, body) => {
+    if (method !== 'GET') lostProof.writes.push([method, route, body]);
+    if (route.endsWith('/comments')) {
+      proofReads++;
+      return { statusCode: 200, json: proofReads === 1 ? firstProofComments : laterProofComments };
+    }
+    if (route.endsWith('/activity')) return { statusCode: 200, json: [{ action: 'issue.checked_out', createdAt: ago(2.5) }] };
+    return { statusCode: 200, json: lostProofIssue };
+  }, dryRun: false, writerKey: 'k', estopFile: join(lostProof.dir, 'estop'), nowMs: NOW, options: { retryCap: 'apply', allowAgentTaskOps: true } });
+  assert.deepEqual(lostProof.writes, []);
+  assert.equal(lostProof.report.retryRecover.held[0].reason, 'recover_cap');
+  lostProof.cleanup();
+
+  const freshNoticeIssue = blocked();
+  const firstNotice = [exhausted(ago(3))];
+  const laterNotice = [exhausted(ago(3)), exhausted(ago(0.2))];
+  let noticeReads = 0;
+  const freshNotice = harness({ issue: freshNoticeIssue, comments: firstNotice });
+  await runRetryRecoverPass({ report: freshNotice.report, issues: [freshNoticeIssue], call: async (method, route, body) => {
+    if (method !== 'GET') freshNotice.writes.push([method, route, body]);
+    if (route.endsWith('/comments')) {
+      noticeReads++;
+      return { statusCode: 200, json: noticeReads === 1 ? firstNotice : laterNotice };
+    }
+    if (route.endsWith('/activity')) return { statusCode: 200, json: [] };
+    return { statusCode: 200, json: freshNoticeIssue };
+  }, dryRun: false, writerKey: 'k', estopFile: join(freshNotice.dir, 'estop'), nowMs: NOW, options: { retryCap: 'apply', allowAgentTaskOps: true } });
+  assert.deepEqual(freshNotice.writes, []);
+  assert.equal(freshNotice.report.retryRecover.held[0].reason, 'backoff');
+  freshNotice.cleanup();
+
   const locked = harness({ issue: blocked({ executionRunId: 'run-live' }) });
   await locked.recover();
   assert.equal(locked.report.retryRecover.held[0].reason, 'execution_locked');
@@ -150,6 +195,187 @@ test('retry recover: backoff, recover cap, lock, ESTOP, report mode and a missin
   assert.equal(report.report.retryRecover.candidates[0].action, 'requeue');
   assert.deepEqual(report.writes, []);
   report.cleanup();
+});
+
+test('retry recover: Josh waits and open-task waits stay held like owner-closes-only', async () => {
+  const joshPc = harness({
+    issue: blocked({ unblockDescriptor: { owner: 'board', action: "Waiting for Josh's PC to come back online. press Retry" } }),
+  });
+  await joshPc.recover();
+  assert.deepEqual(joshPc.writes, []);
+  assert.equal(joshPc.report.retryRecover.held[0].reason, 'owner_closes_only');
+  joshPc.cleanup();
+
+  const typed = harness({
+    comments: [exhausted(), { id: 'w', createdAt: ago(2), body: 'unblock owner: Josh. Waiting on a typed yes.' }],
+  });
+  await typed.recover();
+  assert.deepEqual(typed.writes, []);
+  assert.equal(typed.report.retryRecover.held[0].reason, 'owner_closes_only');
+  typed.cleanup();
+
+  const approval = harness({
+    issue: blocked({ unblockDescriptor: { owner: { userId: 'josh' }, action: 'Waiting on an approval. press Retry' } }),
+  });
+  await approval.recover();
+  assert.equal(approval.report.retryRecover.held[0].reason, 'owner_closes_only');
+  approval.cleanup();
+
+  assert.equal(boardUserHold(blocked({ unblockDescriptor: { action: "Waiting for Josh's PC to come back online" } })), 'owner_closes_only');
+
+  const resolvedIssue = blocked({ unblockDescriptor: { action: 'press Retry to let the agent continue' } });
+  const resolvedWait = harness({
+    issue: resolvedIssue,
+    comments: [
+      { id: 'w', createdAt: ago(8), body: 'Waiting for Josh to confirm the approach.' },
+      { id: 'ok', createdAt: ago(6), authorUserId: 'josh', body: 'Confirmed. Please continue.' },
+      exhausted(ago(3)),
+    ],
+  });
+  assert.equal(isRetryStrand(resolvedIssue, [
+    { id: 'w', createdAt: ago(8), body: 'Waiting for Josh to confirm the approach.' },
+    { id: 'ok', createdAt: ago(6), authorUserId: 'josh', body: 'Confirmed. Please continue.' },
+    exhausted(ago(3)),
+  ]), true);
+  assert.equal(boardUserHold(resolvedIssue, [
+    { id: 'w', createdAt: ago(8), body: 'Waiting for Josh to confirm the approach.' },
+    { id: 'ok', createdAt: ago(6), authorUserId: 'josh', body: 'Confirmed. Please continue.' },
+    exhausted(ago(3)),
+  ]), null);
+  await resolvedWait.recover();
+  assert.equal(resolvedWait.writes[0][2].status, 'todo');
+  resolvedWait.cleanup();
+
+  const currentWait = harness({
+    comments: [exhausted(ago(3)), { id: 'w', createdAt: ago(2), body: 'Waiting for Josh to confirm the approach.' }],
+  });
+  await currentWait.recover();
+  assert.deepEqual(currentWait.writes, []);
+  assert.equal(currentWait.report.retryRecover.held[0].reason, 'owner_closes_only');
+  currentWait.cleanup();
+
+  const resolvedInEpisode = blocked({ unblockDescriptor: { action: 'press Retry to let the agent continue' } });
+  const resolvedEpisodeComments = [
+    exhausted(ago(4)),
+    { id: 'w', createdAt: ago(3), body: 'Waiting for Josh to confirm the approach.' },
+    { id: 'ok', createdAt: ago(2.5), authorUserId: 'josh', body: 'Confirmed. Please continue.' },
+  ];
+  assert.equal(boardUserHold(resolvedInEpisode, resolvedEpisodeComments, 'josh'), null);
+  assert.equal(boardUserHold(resolvedInEpisode, [
+    exhausted(ago(4)),
+    { id: 'w', createdAt: ago(3), body: 'Waiting for Josh to confirm the approach.' },
+    { id: 'ok', createdAt: ago(2.5), authorUserId: 'josh', body: '[wait-release] confirmed' },
+  ], 'josh'), null);
+  const resolvedEpisode = harness({ issue: resolvedInEpisode, comments: resolvedEpisodeComments, options: { boardUserId: 'josh' } });
+  await resolvedEpisode.recover();
+  assert.equal(resolvedEpisode.writes[0][2].status, 'todo');
+  resolvedEpisode.cleanup();
+
+  const keptBlocked = blocked({ unblockDescriptor: { action: 'press Retry to let the agent continue' } });
+  const keptComments = [
+    exhausted(ago(4)),
+    { id: 'w', createdAt: ago(3), body: 'Waiting for Josh to confirm the approach.' },
+    { id: 'no', createdAt: ago(2), authorUserId: 'josh', body: 'Keep this blocked. Do not continue yet.' },
+  ];
+  assert.equal(boardUserHold(keptBlocked, keptComments, 'josh'), 'owner_closes_only');
+  const kept = harness({ issue: keptBlocked, comments: keptComments, options: { boardUserId: 'josh' } });
+  await kept.recover();
+  assert.deepEqual(kept.writes, []);
+  assert.equal(kept.report.retryRecover.held[0].reason, 'owner_closes_only');
+  kept.cleanup();
+
+  const ownerIssue = blocked({ unblockDescriptor: { action: 'press Retry to let the agent continue' } });
+  const wait = { id: 'w', createdAt: ago(3), body: 'Waiting for Josh to confirm the approach.' };
+  assert.equal(boardUserHold(ownerIssue, [exhausted(ago(4)), wait,
+    { id: 'no', createdAt: ago(2), authorUserId: 'josh', body: 'I do not confirm.' }], 'josh'), 'owner_closes_only');
+  assert.equal(boardUserHold(ownerIssue, [exhausted(ago(4)), wait,
+    { id: 'ok', createdAt: ago(2), authorUserId: 'someone-else', body: 'Confirmed. Please continue.' }], 'josh'), 'owner_closes_only');
+  assert.equal(boardUserHold(ownerIssue, [exhausted(ago(4)), wait,
+    { id: 'ok', createdAt: ago(2.5), authorUserId: 'josh', body: 'Confirmed. Please continue.' },
+    { id: 'no', createdAt: ago(2), authorUserId: 'josh', body: 'Keep this blocked.' }], 'josh'), 'owner_closes_only');
+
+  const editedIssue = blocked({
+    blockedTransitionAt: ago(5),
+    updatedAt: ago(0.2),
+    unblockDescriptor: { action: 'finished without accepted completion proof' },
+  });
+  assert.equal(boardUserHold(editedIssue, [
+    { id: 'w', createdAt: ago(4), body: 'Waiting for Josh to confirm the approach.' },
+  ]), 'owner_closes_only');
+
+  assert.equal(boardUserHold(ownerIssue, [exhausted(ago(4)), wait,
+    { id: 'q', createdAt: ago(2), authorUserId: 'josh', body: 'Can you confirm which approach you mean?' }], 'josh'), 'owner_closes_only');
+  assert.equal(boardUserHold(ownerIssue, [exhausted(ago(4)), wait,
+    { id: 'c', createdAt: ago(2), authorUserId: 'josh', body: 'If the plan is ready, please continue.' }], 'josh'), 'owner_closes_only');
+  assert.equal(boardUserHold(ownerIssue, [exhausted(ago(4)), wait,
+    { id: 'c', createdAt: ago(2), authorUserId: 'josh', body: 'They said "please continue" but I have not decided.' }], 'josh'), 'owner_closes_only');
+
+  const noticeAfterWait = blocked({
+    blockedTransitionAt: ago(5),
+    unblockDescriptor: { action: 'press Retry to let the agent continue' },
+  });
+  assert.equal(boardUserHold(noticeAfterWait, [
+    { id: 'w', createdAt: ago(4), body: 'Waiting for Josh to confirm the approach.' },
+    exhausted(ago(3)),
+  ]), 'owner_closes_only');
+
+  const supersededWait = blocked({
+    blockedTransitionAt: ago(2),
+    unblockDescriptor: { action: 'press Retry to let the agent continue' },
+  });
+  assert.equal(boardUserHold(supersededWait, [
+    exhausted(ago(6)),
+    { id: 'w', createdAt: ago(4), body: 'Waiting for Josh to confirm the approach.' },
+  ]), null);
+
+  const openIssue = blocked({ unblockDescriptor: { action: 'press Retry' } });
+  const openWait = harness({
+    issue: openIssue,
+    comments: [exhausted(), { id: 'd', createdAt: ago(2), body: 'waiting on JOSA-1167' }],
+  });
+  const openIssues = [openIssue, { id: 'dep', identifier: 'JOSA-1167', status: 'in_progress' }];
+  await runRetryRecoverPass({ report: openWait.report, issues: openIssues, call: async (method, route, body) => {
+    if (method !== 'GET') openWait.writes.push([method, route, body]);
+    if (route.endsWith('/comments')) return { statusCode: 200, json: [exhausted(), { id: 'd', createdAt: ago(2), body: 'waiting on JOSA-1167' }] };
+    if (route.endsWith('/activity')) return { statusCode: 200, json: [] };
+    return { statusCode: 200, json: openIssues.find((row) => route.includes(row.id) || route.includes(row.identifier)) || openIssue };
+  }, dryRun: false, writerKey: 'k', estopFile: join(openWait.dir, 'estop'), nowMs: NOW, options: { retryCap: 'apply', allowAgentTaskOps: true } });
+  assert.deepEqual(openWait.writes, []);
+  assert.equal(openWait.report.retryRecover.held[0].reason, 'waiting_on_open_task');
+  openWait.cleanup();
+
+  const closedIssue = blocked({ unblockDescriptor: { action: 'press Retry' } });
+  const closedWait = harness({
+    issue: closedIssue,
+    comments: [exhausted(), { id: 'd', createdAt: ago(2), body: 'waiting on JOSA-1167' }],
+  });
+  const closedIssues = [closedIssue, { id: 'dep', identifier: 'JOSA-1167', status: 'done' }];
+  await runRetryRecoverPass({ report: closedWait.report, issues: closedIssues, call: async (method, route, body) => {
+    if (method !== 'GET') closedWait.writes.push([method, route, body]);
+    if (route.endsWith('/comments')) return { statusCode: 200, json: [exhausted(), { id: 'd', createdAt: ago(2), body: 'waiting on JOSA-1167' }] };
+    if (route.endsWith('/activity')) return { statusCode: 200, json: [] };
+    if (method === 'PATCH') return { statusCode: 200, json: { ...closedIssue, ...body } };
+    return { statusCode: 200, json: closedIssues.find((row) => route.includes(row.id) || route.includes(row.identifier)) || closedIssue };
+  }, dryRun: false, writerKey: 'k', estopFile: join(closedWait.dir, 'estop'), nowMs: NOW, options: { retryCap: 'apply', allowAgentTaskOps: true } });
+  assert.equal(closedWait.writes[0][2].status, 'todo');
+  closedWait.cleanup();
+
+  const staleDepIssue = blocked({ unblockDescriptor: { action: 'press Retry to let the agent continue' } });
+  const staleDepComments = [
+    { id: 'd', createdAt: ago(8), body: 'waiting on JOSA-1167' },
+    exhausted(ago(3)),
+  ];
+  const staleDep = harness({ issue: staleDepIssue, comments: staleDepComments });
+  const staleDepIssues = [staleDepIssue, { id: 'dep', identifier: 'JOSA-1167', status: 'in_progress' }];
+  await runRetryRecoverPass({ report: staleDep.report, issues: staleDepIssues, call: async (method, route, body) => {
+    if (method !== 'GET') staleDep.writes.push([method, route, body]);
+    if (route.endsWith('/comments')) return { statusCode: 200, json: staleDepComments };
+    if (route.endsWith('/activity')) return { statusCode: 200, json: [] };
+    if (method === 'PATCH') return { statusCode: 200, json: { ...staleDepIssue, ...body } };
+    return { statusCode: 200, json: staleDepIssues.find((row) => route.includes(row.id) || route.includes(row.identifier)) || staleDepIssue };
+  }, dryRun: false, writerKey: 'k', estopFile: join(staleDep.dir, 'estop'), nowMs: NOW, options: { retryCap: 'apply', allowAgentTaskOps: true } });
+  assert.equal(staleDep.writes[0][2].status, 'todo');
+  staleDep.cleanup();
 });
 
 test('missing proof: a hermes-cloud proof-less block is asked once; a later request is not repeated', async () => {
@@ -195,16 +421,37 @@ test('missing proof: valid proof closes; unrelated blocked tasks are unchanged; 
   assert.deepEqual(other.writes, []);
   other.cleanup();
 
-  // With agent task ops allowed (the default) no owner hold keeps a stranded task blocked.
+  // With agent task ops allowed (the default) no owner mark keeps a stranded task blocked.
   const josh = harness({ issue: { ...issue, kvLabels: { needs: 'josh' } } });
   await josh.proof();
   assert.deepEqual(josh.report.missingProof.held, []);
   josh.cleanup();
 
   // PAPERCLIP_GUARD_ALLOW_AGENT_TASK_OPS=0 restores the legacy hold.
-  const strict = harness({ issue: { ...issue, kvLabels: { needs: 'josh' } }, options: { allowAgentTaskOps: false } });
-  await strict.proof();
-  assert.equal(strict.report.missingProof.held[0].reason, 'owner_closes_only');
-  assert.deepEqual(strict.writes, []);
-  strict.cleanup();
+  const strictJosh = harness({ issue: { ...issue, kvLabels: { needs: 'josh' } }, options: { allowAgentTaskOps: false } });
+  await strictJosh.proof();
+  assert.equal(strictJosh.report.missingProof.held[0].reason, 'owner_closes_only');
+  assert.deepEqual(strictJosh.writes, []);
+  strictJosh.cleanup();
+
+  const lateWaitIssue = blocked({
+    unblockDescriptor: { action: 'finished without accepted completion proof' },
+  });
+  const firstComments = [{ id: 'r', authorAgentId: 'a1', createdAt: ago(1),
+    body: '[hermes-cloud] Cloud run run_x returned a diagnostic receipt (not task completion):\nRecovered and heartbeating.' }];
+  const laterComments = [...firstComments, { id: 'w', createdAt: ago(0.1), body: 'Waiting for Josh to confirm the approach.' }];
+  let commentReads = 0;
+  const lateWait = harness({ issue: lateWaitIssue, comments: firstComments });
+  await runMissingProofPass({ report: lateWait.report, issues: [lateWaitIssue], call: async (method, route, body) => {
+    if (method !== 'GET') lateWait.writes.push([method, route, body]);
+    if (route.endsWith('/comments')) {
+      commentReads++;
+      return { statusCode: 200, json: commentReads === 1 ? firstComments : laterComments };
+    }
+    if (route.endsWith('/activity')) return { statusCode: 200, json: [] };
+    return { statusCode: 200, json: lateWaitIssue };
+  }, dryRun: false, writerKey: 'k', estopFile: join(lateWait.dir, 'estop'), nowMs: NOW, options: { proofRequest: 'on', allowAgentTaskOps: true } });
+  assert.deepEqual(lateWait.writes, []);
+  assert.equal(lateWait.report.missingProof.held[0].reason, 'owner_closes_only');
+  lateWait.cleanup();
 });

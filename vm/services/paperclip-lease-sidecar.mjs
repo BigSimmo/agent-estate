@@ -1073,11 +1073,21 @@ export function createLeaseSidecarServer(userOptions = {}) {
   // Why an admitted run cannot be settled as an orphan, or null when nothing here still owns it. An orphan is a
   // ledger row with no outcome whose live record, lease and adoptable record are all gone (for example a queued run
   // lost to a restart), so no worker or shim can ever finish it and it blocks drain readiness for good.
-  function orphanBlocker(runId) {
+  function orphanBlocker(runId, collectLoss) {
     const key = sha(runId);
     const saved = store.findRemoteRun(key);
     if (!saved) return 'run_not_in_ledger';
-    if (saved.status) return 'already_settled';
+    if (collectLoss) {
+      if (saved.status !== 'failed' || saved.exitCode !== 1 || saved.outcomeKind !== 'lease_lost' ||
+          terminalSummaries.has(key)) return 'not_synthetic_loss';
+      if (!unservedTerminal.has(runId)) return 'not_awaiting_collection';
+      for (const { lease, expiredAt } of expiredLeases.values()) {
+        if (lease.runId === runId && !(opts.nowFn() - expiredAt > opts.lateCompletionGraceMs)) return 'late_completion_pending';
+      }
+      for (const { lease } of cancelledLeases.values()) {
+        if (lease.runId === runId) return 'cancelled_lease';
+      }
+    } else if (saved.status) return 'already_settled';
     if (remoteRuns.has(runId)) return 'live_record';
     if (Object.values(store.state.activeLeases).some((l) => l.runId === runId)) return 'lease_present';
     // Read directly: listAdoptable() hides a read error, and an unreadable record must block, not pass.
@@ -1089,22 +1099,34 @@ export function createLeaseSidecarServer(userOptions = {}) {
 
   // Settle one orphan run from Paperclip's own receipt. Only a run Paperclip already ended without success, long
   // enough ago for its shim to have gone, qualifies. The ledger row stays, so the run id can never run again.
-  async function settleOrphanRun(runId, apply) {
+  async function settleOrphanRun(runId, apply, collectLoss, res) {
     const refuse = (statusCode, reason, extra) => ({ statusCode, body: { error: 'reconciliation_required', reason, runId, ...extra } });
     const stopped = () => shutdown.signal.aborted || readEstop(opts.estopFile).active;
     if (stopped()) return { statusCode: 503, body: { error: 'estop_active' } };
-    const before = orphanBlocker(runId);
+    const before = orphanBlocker(runId, collectLoss);
     if (before) return refuse(before === 'run_not_in_ledger' ? 404 : 409, before);
     const run = await boardRead(`/api/heartbeat-runs/${encodeURIComponent(runId)}`, shutdown.signal);
-    if (run?.id !== runId || (run.companyId && run.companyId !== opts.companyId)) return refuse(502, 'board_receipt_unreadable');
+    if (run?.id !== runId || ((collectLoss || run.companyId) && run.companyId !== opts.companyId)) return refuse(502, 'board_receipt_unreadable');
     const receipt = { status: run.status, agentId: run.agentId ?? null, finishedAt: run.finishedAt ?? null };
     if (!ORPHAN_BOARD_STATUSES.has(run.status)) return refuse(409, 'board_run_not_failed', { receipt });
     const finishedAt = typeof run.finishedAt === 'string' ? Date.parse(run.finishedAt) : NaN;
     if (!(opts.nowFn() - finishedAt >= ORPHAN_MIN_AGE_MS)) return refuse(409, 'board_run_too_recent', { receipt });
     // The board read takes time: prove again that nothing picked the run up and no stop was set meanwhile.
     if (stopped()) return { statusCode: 503, body: { error: 'estop_active' } };
-    const after = orphanBlocker(runId);
+    const after = orphanBlocker(runId, collectLoss);
     if (after) return refuse(409, after);
+    if (collectLoss) {
+      const outcome = { status: 'failed', exitCode: 1, outcomeKind: 'lease_lost', summary: FIXED_RUN_SUMMARIES.lease_lost };
+      // Like a normal result poll, only count a finished response. Never rewrite the replay fence.
+      if (apply) res.once('finish', () => {
+        try {
+          if (stopped() || orphanBlocker(runId, true)) return;
+          unservedTerminal.delete(runId);
+          opts.log(`[sidecar] collected synthetic lease loss for ${runId} (board status=${run.status})`);
+        } catch { /* Uncertain state keeps the drain hold. */ }
+      });
+      return { statusCode: 200, body: { ok: true, runId, eligible: true, receipt, outcome } };
+    }
     if (!apply) return { statusCode: 200, body: { ok: true, runId, eligible: true, settled: false, receipt } };
     if (!store.finishRemoteRun({ runId, tokenHash: null }, 'failed', 1, 'lease_lost')) throw runStateUnavailable();
     opts.log(`[sidecar] orphan run ${runId} settled as failed/lease_lost (board status=${run.status} finishedAt=${run.finishedAt})`);
@@ -2323,11 +2345,12 @@ export function createLeaseSidecarServer(userOptions = {}) {
       }
 
       // One run per call. Checks only, unless the caller sends apply: true.
-      if (method === 'POST' && pathname === '/admin/settle-orphan-run') {
+      const collectLoss = pathname === '/admin/collect-lease-loss';
+      if (method === 'POST' && (pathname === '/admin/settle-orphan-run' || collectLoss)) {
         const body = await readJsonBody(req, opts.requestTimeoutMs, shutdown.signal);
         if (!stateId(body?.runId)) return sendJson(res, 400, { error: 'runId_required' });
         if (!store.runLedger) throw runStateUnavailable();
-        const result = await withLock(() => settleOrphanRun(body.runId, body.apply === true));
+        const result = await withLock(() => settleOrphanRun(body.runId, body.apply === true, collectLoss, res));
         return sendJson(res, result.statusCode, result.body);
       }
 

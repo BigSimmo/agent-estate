@@ -127,6 +127,15 @@ test('valid independent approval for head -> success naming reviewer', () => {
   assert.equal(r.state, 'success');
   assert.match(r.description, /agent-two/);
 });
+test('independent approval of the same head needs no SELF-REVIEW', () => {
+  const approve = comment(`REVIEW: APPROVE ${HEAD}\nREVIEWER: agent-two`);
+  const r = run({ comments: [approve] });
+  assert.equal(r.state, 'success');
+  assert.match(r.description, /independent approval/);
+  assert.equal(run({ comments: [approve, SELF] }).state, 'success');
+  const otherLogin = comment(`REVIEW: APPROVE ${HEAD}`, { user: { login: 'other-human', type: 'User' }, author_association: 'COLLABORATOR' });
+  assert.equal(run({ comments: [otherLogin] }).state, 'success');
+});
 test('short sha approval -> failure (full 40-char sha required)', () => {
   assert.equal(run({ comments: [comment(`REVIEW: APPROVE ${HEAD.slice(0, 8)}\nREVIEWER: agent-two`)] }).state, 'failure');
   assert.equal(run({ comments: [comment(`REVIEW: APPROVE ${HEAD.slice(0, 39)}\nREVIEWER: agent-two`)] }).state, 'failure');

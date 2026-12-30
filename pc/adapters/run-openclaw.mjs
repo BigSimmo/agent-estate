@@ -13,6 +13,7 @@ import {
   isMentionWakeReason,
   ownerClosesOnly,
   ownsActiveIssue,
+  completeProofList,
   paperclipFetch,
   parseWrapperArgs,
   reportRunResult,
@@ -1119,9 +1120,13 @@ let prompt = await (async () => {
     if (!keys.size) return noRecord();
     // Only the newest 100 comments are read, and only the first marker in each comment.
     const res = await paperclipFetch(`/issues/${encodeURIComponent(brief.issue.id)}/comments?order=desc&limit=100`);
-    const list = res.ok ? (Array.isArray(res.body) ? res.body : res.body?.comments) : null;
+    const list = completeProofList({ statusCode: res?.ok ? 200 : (res?.status || 0), json: res?.body }, 'comments');
+    // Approvals no longer lapse by time, so the task's activity decides whether it changed since the approval.
+    // An unreadable or partial activity list is passed as missing, and the approval is refused.
+    const act = await paperclipFetch('/issues/' + encodeURIComponent(brief.issue.id) + '/activity').catch(() => null);
+    const activity = completeProofList({ statusCode: act?.ok ? 200 : (act?.status || 0), json: act?.body }, 'activity');
     const out = withOwnerApprovalLine(boardPrompt, list, {
-      issue: brief.issue, target, publicKeys: keys, heldCommandReason, hard_line,
+      issue: brief.issue, activity, target, publicKeys: keys, heldCommandReason, hard_line,
       onRefusal: (code, id) => process.stderr.write(`[run-openclaw] owner approval refused: ${code} (record ${id || "?"})${code === "ledger-unreadable"
         ? `; every approval on this computer is refused until this file is readable, one JSON object per line: ${defaultRunLedgerPath()}` : ""}\n`),
     });
