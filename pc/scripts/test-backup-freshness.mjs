@@ -205,6 +205,7 @@ test('the scheduled workflow passes every variable the monitor reads', async () 
   assert.deepEqual(passed.map(match => match[1]).sort(), wanted);
   for (const [, name, secret] of passed) if (secret) assert.equal(secret, name);
   assert.ok(wanted.includes('BACKUP_READ_TOKEN'));
+  assert.match(workflow, /concurrency:\n  group: backup-freshness\n  cancel-in-progress: false\n/);
 });
 
 test('a proof run tightens only the R2 limit and rejects a bad number', () => {

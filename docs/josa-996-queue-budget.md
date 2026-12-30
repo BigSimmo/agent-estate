@@ -32,8 +32,9 @@ run's start, so time spent waiting for a free PC slot used up the 15-minute budg
    - A todo or wakeup candidate waits for any remote lease in its project.
    Cloud-lane leases count toward the project and repo limits. `PAPERCLIP_PROJECT_WIP=1` restores one job per project.
 5. **Slow Paperclip no longer refuses runs (20 Dec 2026).** The registration token check (`GET /api/agents/me`,
-   outside the claim lock) waits up to 12 s (`PAPERCLIP_SIDECAR_UPSTREAM_TIMEOUT_MS`), not 5 s. Claim-loop reads
-   keep the short 5 s limit, so one slow read can't stall the claim lock. The VM launcher
+   outside the claim lock) waits up to 20 s (`PAPERCLIP_SIDECAR_UPSTREAM_TIMEOUT_MS`), not 5 s. Board reads
+   wait up to 15 s (`PAPERCLIP_SIDECAR_BOARD_READ_TIMEOUT_MS`). Other lock-held reads keep the short 5 s
+   limit. The VM launcher
    (`paperclip-remote-run.mjs`) waits up to 30 s for the sidecar (cap raised from 5 s). Any 5xx the sidecar returns
    is logged to its journal with method, route (ids masked), error name, code and redacted text. Deploy the
    launcher and the sidecar together.

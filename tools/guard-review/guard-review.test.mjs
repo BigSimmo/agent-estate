@@ -1279,3 +1279,26 @@ test('processPr: a hold posted while it was working is never covered by a succes
   assert.equal(result.state, 'failure');
   assert.deepEqual(posted, ['pending', 'pending', 'failure']);
 });
+
+test('JOSA-2139: writer App can report a tested fix only on its own PR under the same agent', () => {
+  const changes = (sha, n) => botComment(`REVIEW: CHANGES ${sha}\nREVIEWER: agent-two`, AGENTS_BOT, at(n));
+  const two = [changes(OLD, 1), changes(THIRD, 2)];
+  const note = botComment(closed(HEAD, 3).body, AGENTS_BOT, at(3));
+  const app = { login: AGENTS_BOT, type: 'Bot' };
+  const check = (receipt = note, user = app, rounds = two, extra = {}) => go2({
+    pr: { ...pr(), user }, comments: [...rounds, receipt], ...extra,
+  }).state;
+  assert.equal(check(), 'success');
+  assert.equal(check(note, app, two.slice(0, 1)), 'failure');
+  assert.equal(check(note, app, two, { changedSince: [] }), 'failure');
+  assert.equal(check(note, app, two, { files: ['tools/guard-review/guard-review.mjs'] }), 'failure');
+  assert.equal(check(note, { ...app, type: 'User' }), 'failure');
+  assert.equal(check({ ...note, user: { ...app, type: 'User' } }), 'failure');
+  assert.equal(check({ ...note, author_association: 'NONE' }), 'failure');
+  assert.equal(check({ ...note, body: note.body.replace('agent-one', 'agent-two') }), 'failure');
+  assert.equal(check({ ...note, body: note.body.replace(HEAD, OLD) }), 'failure');
+  assert.equal(check({ ...note, body: note.body.replace('TEST:', 'OMITTED:') }), 'failure');
+  for (const user of [{ ...app, login: 'other[bot]' }, { ...REVIEW_APP, type: 'Bot' }]) {
+    assert.equal(check({ ...note, user }, user), 'failure');
+  }
+});

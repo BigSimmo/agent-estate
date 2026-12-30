@@ -36,9 +36,11 @@ const envMs = (name, fallback) => {
 const DEFAULT_QUEUE_TTL_MS = envMs('PAPERCLIP_QUEUE_TTL_MS', 5 * 60_000);
 const DEFAULT_REQUEST_TIMEOUT_MS = 5_000;
 // The registration token check (GET /api/agents/me). 5 s was too short when the VM was busy: token checks took a
-// 1.8 s median and often over 5 s on 20 Dec, and every timeout refused a run with HTTP 500. Claim-loop reads keep
-// the short requestTimeoutMs. Keep this plus the roster refresh (2 x 5 s) under the launcher's 30 s cap.
-const DEFAULT_UPSTREAM_TIMEOUT_MS = 12_000;
+// 1.8 s median and often over 5 s on 20 Dec, and every timeout refused a run with HTTP 500. Raised to 20 s on
+// 30 Dec 2026 after live timeouts still produced 500s. Keep this plus the roster refresh (2 x 5 s) under the
+// launcher's 30 s cap. Board reads use a separate 15 s limit so a slow Paperclip is not treated as "no".
+const DEFAULT_UPSTREAM_TIMEOUT_MS = 20_000;
+const DEFAULT_BOARD_READ_TIMEOUT_MS = 15_000;
 const MAX_REQUEST_BODY_BYTES = 256 * 1024;
 const MAX_REMOTE_RUNS = 1024;
 const MAX_REMOTE_RUN_FENCES = 65_536;
@@ -187,6 +189,13 @@ function requestJson(host, port, method, reqPath, headers, body, signal, socketT
     if (payload !== null) req.write(payload);
     req.end();
   });
+}
+
+// Token-check timeouts, connection failures and Paperclip 5xx/429 are upstream trouble, not a bad token.
+function isUpstreamTransient(err) {
+  return err?.name === 'AbortError' || err?.name === 'TimeoutError' || err?.code === 'upstream_unavailable' ||
+    err?.code === 'ABORT_ERR' || err?.message === 'board request timed out' ||
+    ['ECONNREFUSED', 'ECONNRESET', 'ETIMEDOUT', 'EPIPE', 'UND_ERR_CONNECT_TIMEOUT'].includes(err?.code);
 }
 
 function safeBearerMatch(authHeader, expectedToken) {
@@ -565,6 +574,8 @@ export function createLeaseSidecarServer(userOptions = {}) {
     requestTimeoutMs: userOptions.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS,
     upstreamTimeoutMs: userOptions.upstreamTimeoutMs ?? userOptions.requestTimeoutMs ??
       cfg.PAPERCLIP_SIDECAR_UPSTREAM_TIMEOUT_MS ?? DEFAULT_UPSTREAM_TIMEOUT_MS,
+    boardReadTimeoutMs: userOptions.boardReadTimeoutMs ?? userOptions.requestTimeoutMs ??
+      cfg.PAPERCLIP_SIDECAR_BOARD_READ_TIMEOUT_MS ?? DEFAULT_BOARD_READ_TIMEOUT_MS,
     heartbeatIntervalMs: userOptions.heartbeatIntervalMs ?? DEFAULT_HEARTBEAT_INTERVAL_MS,
     pcAgents: userOptions.pcAgents ? new Set(userOptions.pcAgents) : DEFAULT_PC_AGENTS,
     remotePcAgents: userOptions.remotePcAgents
@@ -617,6 +628,7 @@ export function createLeaseSidecarServer(userOptions = {}) {
     PAPERCLIP_COMPANY_ID: opts.companyId,
     PAPERCLIP_ESTOP_FILE: opts.estopFile,
     PAPERCLIP_SIDECAR_UPSTREAM_TIMEOUT_MS: opts.upstreamTimeoutMs,
+    PAPERCLIP_SIDECAR_BOARD_READ_TIMEOUT_MS: opts.boardReadTimeoutMs,
     PAPERCLIP_SIDECAR_REMOTE_RUNS_ONLY: opts.remoteRunsOnly,
     PAPERCLIP_PC_CLAIMS_CLOUD_AGENTS: opts.pcClaimsCloudAgents,
     PAPERCLIP_PC_GLOBAL_WIP: opts.maxPcGlobalWip,
@@ -1038,8 +1050,8 @@ export function createLeaseSidecarServer(userOptions = {}) {
     };
   }
 
-  // Lock-held claim reads keep the short limit so one slow read cannot stall the claim loop; only the registration
-  // token check (outside the claim lock) passes the longer upstreamTimeoutMs.
+  // Token check (outside the claim lock) uses upstreamTimeoutMs. Board reads use boardReadTimeoutMs.
+  // Other lock-held reads keep the short requestTimeoutMs unless a caller passes a longer limit.
   function httpJson(host, port, method, reqPath, headers = {}, body = null, signal = shutdown.signal,
     timeoutMs = opts.requestTimeoutMs) {
     return requestJson(host, port, method, reqPath, headers, body,
@@ -1366,8 +1378,8 @@ export function createLeaseSidecarServer(userOptions = {}) {
     return candidates;
   }
 
-  async function boardRead(path, signal) {
-    const response = await httpJson(opts.paperclipHost, opts.paperclipPort, 'GET', path, automationHeaders(), null, signal).catch(() => null);
+  async function boardRead(path, signal, timeoutMs = opts.boardReadTimeoutMs) {
+    const response = await httpJson(opts.paperclipHost, opts.paperclipPort, 'GET', path, automationHeaders(), null, signal, timeoutMs).catch(() => null);
     return response?.statusCode === 200 ? response.json : null;
   }
 
@@ -1755,12 +1767,25 @@ export function createLeaseSidecarServer(userOptions = {}) {
           pending.count++;
           pendingRegistrations.set(pendingKey, pending);
           try {
-            const ident = await (opts.verifyRunToken
-              ? opts.verifyRunToken(token, runId)
-              : httpJson(opts.paperclipHost, opts.paperclipPort, 'GET', '/api/agents/me',
-                  { authorization: `Bearer ${token}`, 'x-paperclip-run-id': runId }, null, shutdown.signal,
-                  opts.upstreamTimeoutMs).then((r) =>
-                  r.statusCode === 200 && r.json?.id ? { agentId: r.json.id } : null));
+            let ident;
+            try {
+              ident = await (opts.verifyRunToken
+                ? opts.verifyRunToken(token, runId)
+                : httpJson(opts.paperclipHost, opts.paperclipPort, 'GET', '/api/agents/me',
+                    { authorization: `Bearer ${token}`, 'x-paperclip-run-id': runId }, null, shutdown.signal,
+                    opts.upstreamTimeoutMs).then((r) => {
+                      if (r.statusCode === 200 && r.json?.id) return { agentId: r.json.id };
+                      if (r.statusCode >= 500 || r.statusCode === 429) {
+                        const err = new Error(`upstream_${r.statusCode}`);
+                        err.code = 'upstream_unavailable';
+                        throw err;
+                      }
+                      return null;
+                    }));
+            } catch (err) {
+              if (isUpstreamTransient(err)) return sendJson(res, 503, { error: 'upstream_timeout' });
+              throw err;
+            }
             if (!ident?.agentId) return sendJson(res, 401, { error: 'run_token_invalid' });
             await refreshAgentRoster().catch(() => {});
             const agentSlug = resolveAgentSlug(ident.agentId);

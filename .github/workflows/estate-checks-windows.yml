@@ -14,6 +14,9 @@ on:
     branches: [review-base]
 permissions:
   contents: read
+concurrency:
+  group: estate-checks-windows-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
 jobs:
   windows:
     uses: ./.github/workflows/estate-checks.yml
