@@ -23,7 +23,6 @@ export const RECOVER_BACKOFF_MS = Object.freeze([5 * 60_000, 15 * 60_000, 45 * 6
 export const PROBE_STALE_MS = 2 * HOUR_MS;
 export const PROBE_EVERY_MS = 2 * HOUR_MS;
 export const REROUTE_MAX_PER_SWEEP = 6;
-export const REQUEUE_MAX_PER_SWEEP = 8;
 export const HOLD_READ_MAX_PER_SWEEP = 8;
 const KNOWN_ISSUE_STATUS = new Set(['backlog', 'todo', 'in_progress', 'in_review', 'blocked', 'done', 'cancelled', 'canceled']);
 export const PROBE_TITLE = (name) => `[health-probe] ${name}`;
@@ -398,8 +397,9 @@ export function planAgentErrorRecover({ agents, runs, issues, nowMs, state = {},
   }
 
   if (recovering) {
+    // Collect every eligible hold. The live pass rotates and caps the reads, so a
+    // later blocked task is not left out of re-queue just because it was ninth.
     for (const issue of Array.isArray(issues) ? issues : []) {
-      if (requeue.length >= REQUEUE_MAX_PER_SWEEP) break;
       if (skipRequeue(issue, nowMs)) continue;
       if (!issueHeldByConfigFault(issue, runs, recorded)) continue;
       requeue.push({ issueId: issue.id, identifier: issue.identifier || issue.id, fromStatus: 'blocked' });

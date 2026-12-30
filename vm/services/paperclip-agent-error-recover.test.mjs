@@ -309,7 +309,7 @@ test('unread preflight does not recover, and healthy preflight requeues held tas
     state: { agentErrorRecover: { configFault: true, configFaultIssues: held.map((i) => i.id), configFaultAgents: ['hermes', 'codex'] } },
   });
   assert.equal(first.recovering, true);
-  assert.equal(first.requeue.length, 8);
+  assert.equal(first.requeue.length, 9);
 
   const writes = [];
   const call = async (method, route, body) => {
@@ -509,6 +509,41 @@ test('eight failing re-queue reads do not starve a later hold that has left bloc
   assert.equal(reads.length, 8);
   await pass();
   assert.equal(reads.includes('b8'), true);
+  assert.equal(state.agentErrorRecover.configFaultIssues.includes('b8'), false);
+});
+
+test('a ninth blocked hold is re-queued after eight persistent read failures', async () => {
+  const blocked = Array.from({ length: 9 }, (_, i) => ({
+    id: `b${i}`, identifier: `JOSA-5${i}`, status: 'blocked', assigneeAgentId: 'hermes', projectId: 'p', title: 'held',
+  }));
+  const healthy = {
+    instanceExperimental: { enableManagedSandboxOnly: false },
+    environments: [{ id: 'local', driver: 'local', status: 'active' }],
+  };
+  const writes = [];
+  const call = async (method, route, body) => {
+    writes.push([method, route, body]);
+    if (method === 'GET' && route.includes('/api/issues/')) {
+      const id = route.split('/').pop();
+      if (id !== 'b8') return { statusCode: 503, json: {} };
+      return { statusCode: 200, json: blocked[8] };
+    }
+    if (method === 'GET') return { statusCode: 200, json: [] };
+    return { statusCode: 200, json: { status: 'idle' } };
+  };
+  const state = { agentErrorRecover: {
+    configFault: true,
+    configFaultIssues: blocked.map((issue) => issue.id),
+    configFaultAgents: ['hermes'],
+  } };
+  const pass = () => runAgentErrorRecoverPass({
+    report: {}, issues: blocked, agentsById: new Map([['hermes', { id: 'hermes', name: 'hermes-cloud', status: 'error' }]]),
+    companyRuns: [], call, dryRun: false, writerKey: 'k', nowMs, state,
+    options: { companyId: 'co', pcHealth: { ok: true, checkedAt: new Date(nowMs).toISOString() }, ...healthy },
+  });
+  await pass();
+  await pass();
+  assert.equal(writes.some(([method, route]) => method === 'PATCH' && route.includes('/api/issues/b8')), true);
   assert.equal(state.agentErrorRecover.configFaultIssues.includes('b8'), false);
 });
 
