@@ -345,11 +345,9 @@ for (const c of b3Cases) {
 }
 
 test('checkPaperclipPhi routes through canonical core filter and fails closed (JOSA-1092)', () => {
-  // Canonical-only non-patient core block (made-up bank code)
+  // Josh, 30 Dec 2026: a lone bank code is Josh's own data, a notice only, so it passes.
   const bank = checkPaperclipPhi('Transfer details: BSB 012-345');
-  assert.equal(bank.blocked, true);
-  assert.equal(bank.tier, 'paperclip');
-  assert.ok(bank.reasons.includes('bank_account'), JSON.stringify(bank));
+  assert.equal(bank.blocked, false, JSON.stringify(bank));
 
   // Canonical-only secret block combined with local UMRN+name preserves both signals
   const secretCase = b3Cases.find((c) => c.kind === 'secret');
@@ -401,7 +399,6 @@ test('checkStoreSendEgress and redactForStoreSend stay at least as strict (JOSA-
     'NDIS participant no: 123456789',
     'DVA file no: WX123456',
     'MHA order ref: MHA-2026-01',
-    'Transfer details: BSB 012-345',
     secretText,
   ]) {
     const egress = checkStoreSendEgress(blockedText);
@@ -481,13 +478,19 @@ test('Item 8: 1 synthetic record across 5 callers — only listed signed-in own 
   assert.equal(forged.hidden, true);
   assert.equal(forged.value, null);
 
-  // Secrets, bank/card, Medicare, and TFN stay blocked even for caller #1.
+  // Secrets stay blocked even for caller #1. Josh, 30 Dec 2026: his own lone Medicare, bank and TFN
+  // numbers are notices only, so they reach his listed own agent.
   const listed = { verified: true, verificationMethod: 'bearer_token', agentId: 'hermes-cloud', expiresAt: future };
-  for (const blockedPayload of [
-    { note: 'api_key = sk-proj-AbCdEfGhIjKlMnOpQrStUvWx012345' },
+  for (const ownPayload of [
     { note: 'Medicare: 2123 45678 1' },
     { note: 'Transfer BSB 012-345' },
     { note: 'TFN: 123 456 782' },
+  ]) {
+    const res = applyItem8RoutePolicy(ownPayload, listed, { nowMs });
+    assert.equal(res.allowed, true, JSON.stringify(ownPayload));
+  }
+  for (const blockedPayload of [
+    { note: 'api_key = sk-proj-AbCdEfGhIjKlMnOpQrStUvWx012345' },
   ]) {
     const res = applyItem8RoutePolicy(blockedPayload, listed, { nowMs });
     assert.equal(res.allowed, false, JSON.stringify(blockedPayload));

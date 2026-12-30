@@ -2012,10 +2012,10 @@ test('Item 8: active guard proxy REST and MCP routes mask verified allowlisted o
   const secretJson = await secretRes.json();
   assert.equal(secretJson.error, 'phi_blocked');
   assert.equal(secretJson.outcome, 'blocked_core');
-  const medRes = await send('/api/issues', { description: 'Medicare: 2123 45678 1' }, { authorization: 'Bearer own-agent-tok' });
-  assert.equal(medRes.status, 422);
-  assert.equal((await medRes.json()).error, 'phi_blocked');
   assert.equal(forwarded.length, before, 'refused writes must never reach upstream');
+  // Josh, 30 Dec 2026: a lone Medicare number is a notice only, so the own agent's write goes through.
+  const medRes = await send('/api/issues', { description: 'Medicare: 2123 45678 1' }, { authorization: 'Bearer own-agent-tok' });
+  assert.notEqual(medRes.status, 422);
 
   // 5. With paperclip_privacy_filter off (Josh #12, the default) an own agent's write is forwarded as written; an
   // unverified caller is still refused.
@@ -2030,7 +2030,7 @@ test('Item 8: active guard proxy REST and MCP routes mask verified allowlisted o
   assert.equal(offRest.headers.get('x-paperclip-patient-masked'), null);
   assert.deepEqual(JSON.parse(forwarded.at(-1).body), patientBody);
   assert.equal((await send('/api/issues', patientBody, { authorization: 'Bearer unlisted-tok' })).status, 422);
-  assert.equal(forwarded.length, before + 1);
+  assert.equal(forwarded.length, before + 2); // the lone Medicare write in step 4, and this one
 });
 
 test('Item 8: the static board key still gets masked writes through when PAPERCLIP_BOARD_USER_ID is set', { skip: !vendorStaged }, async (t) => {
@@ -2050,9 +2050,12 @@ test('Item 8: the static board key still gets masked writes through when PAPERCL
       assert.ok(sent.includes('Follow up plan unchanged.'));
       assert.ok(!sent.includes('Test Person') && !sent.includes('Z9999999'));
     }
-    // Identity numbers stay refused for the board key; a wrong key or another user's session (even one named
-    // "board") gets nothing through.
-    assert.equal((await send('/api/issues', { description: 'Medicare: 2123 45678 1' }, key)).status, 422);
+    // A name beside a Medicare number is masked for the board key like any patient detail; a wrong key or another
+    // user's session (even one named "board") gets nothing through.
+    const named = await send('/api/issues', { description: 'Patient: Avery Example Medicare: 2123 45678 1' }, key);
+    assert.equal(named.status, 200);
+    const maskedMedicare = forwarded.pop();
+    assert.ok(!maskedMedicare.includes('2123 45678') && !maskedMedicare.includes('Avery Example'));
     for (const headers of [{ authorization: `Bearer ${'c'.repeat(32)}` }, { cookie: 'someone-else' }, { cookie: 'board' }]) {
       assert.equal((await send('/api/issues', patient, headers)).status, 422, JSON.stringify(headers));
     }
