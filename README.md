@@ -86,6 +86,9 @@ This repository is the reviewable source snapshot. Merging a pull request update
 | `vm/services/paperclip-inbox-drain.mjs` | `/opt/paperclip/services/paperclip-inbox-drain.mjs` |
 | `vm/services/paperclip-inbox-drain.service`, `vm/services/paperclip-inbox-drain.timer` | `/etc/systemd/system/` |
 | `vm/scripts/paperclip-r2-restore-drill.mjs` | `/opt/paperclip/scripts/paperclip-r2-restore-drill.mjs` |
+| `vm/scripts/paperclip-db-hot-indexes.mjs` | `/opt/paperclip/scripts/paperclip-db-hot-indexes.mjs` (dry-run unless `--apply`; see `docs/paperclip-db-load.md`) |
+| `vm/scripts/paperclip-heartbeat-snapshot-retention.mjs` | `/opt/paperclip/scripts/paperclip-heartbeat-snapshot-retention.mjs` (dry-run unless `--apply`) |
+| `vm/scripts/paperclip-pg-stat-statements.mjs` | `/opt/paperclip/scripts/paperclip-pg-stat-statements.mjs` (never restarts Postgres) |
 | `vm/scripts/paperclip-r2-restore-drill.service`, `vm/scripts/paperclip-r2-restore-drill.timer` | `/etc/systemd/system/` |
 | `vm/services/paperclip-failed-run-notes.mjs` | `/opt/paperclip/services/paperclip-failed-run-notes.mjs` (imported by the sweeper; install it first) |
 | `vm/services/paperclip-hub-cleared-alerts.mjs` | `/opt/paperclip/services/paperclip-hub-cleared-alerts.mjs` (imported by the sweeper; install it first) |

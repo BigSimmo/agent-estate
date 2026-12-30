@@ -20,6 +20,19 @@ test('classifies timeout, quota, workspace and PC-offline errors', () => {
   assert.equal(classifyAgentError({ agent: agents[0], run: { status: 'failed', error: 'usage limit reached' } }).class, 'permanent');
   assert.equal(classifyAgentError({ agent: agents[0], run: { status: 'failed', error: 'adapter missing' }, pcDown: true }).class, 'pc_offline');
   assert.match(classifyAgentError({ agent: agents[1], run: { status: 'failed', error: 'The task\'s workspace could not be used' } }).cause, /workspace/);
+  assert.equal(classifyAgentError({ agent: agents[1], run: { status: 'failed', error: 'queue_unclaimed' } }).class, 'transient');
+  assert.match(classifyAgentError({ agent: agents[1], run: { status: 'failed', stderrExcerpt: '[remote-run] lease_lost' } }).cause, /too busy/);
+});
+
+test('two agents failing from server load raise one overload alert', () => {
+  const runs = [
+    { agentId: 'hermes', status: 'failed', error: 'queue_unclaimed' },
+    { agentId: 'claw', status: 'failed', error: 'lease_lost' },
+  ];
+  const first = planAgentErrorRecover({ agents, runs, issues: [], nowMs, state: {} });
+  assert.equal(first.alerts.filter((alert) => alert.class === 'overload').length, 1);
+  const again = planAgentErrorRecover({ agents, runs, issues: [], nowMs, state: { agentErrorRecover: { overloadIncident: 'instance:overload' } } });
+  assert.equal(again.alerts.filter((alert) => alert.class === 'overload').length, 0);
 });
 
 test('PC offline clears to idle and does not raise an error alert', () => {

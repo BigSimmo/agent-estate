@@ -27,7 +27,8 @@ export const REQUEUE_MAX_PER_SWEEP = 8;
 export const PROBE_TITLE = (name) => `[health-probe] ${name}`;
 export const MANAGED_SANDBOX_SETTING = 'enableManagedSandboxOnly';
 
-const TRANSIENT = /(?:time[_\s-]*out|timed[_\s-]*out|etimedout|deadline[_\s-]*exceeded|upstream[_\s-]*timeout|econnreset|econnrefused|enotfound|socket hang up|http\s*[:=]?\s*50[234]|bad gateway|gateway timeout|temporar(?:y|ily)|try again|queue_unclaimed|lease[_\s-]+lost|worker[_\s-]+shutdown|workspace could not be used|workspace_validation_failed|not a git checkout|no exit code)/i;
+const TRANSIENT = /(?:time[_\s-]*out|timed[_\s-]*out|etimedout|deadline[_\s-]*exceeded|upstream[_\s-]*timeout|econnreset|econnrefused|enotfound|socket hang up|http\s*[:=]?\s*50[0234]|bad gateway|gateway timeout|temporar(?:y|ily)|try again|queue_unclaimed|lease[_\s-]+lost|board_not_ready|lock timeout|canceling statement due to lock timeout|worker[_\s-]+shutdown|workspace could not be used|workspace_validation_failed|not a git checkout|no exit code)/i;
+const OVERLOAD = /(?:queue_unclaimed|lease[_\s-]+lost|board_not_ready|lock timeout|canceling statement due to lock timeout|http\s*[:=]?\s*500)/i;
 const PC_OFFLINE = /(?:pc (?:is )?(?:offline|asleep|unreachable)|josh'?s pc|pc worker|pc route|waiting for josh'?s pc|host unreachable|ssh.*(?:timed? ?out|refused|unreachable))/i;
 const PERMANENT = /(?:usage|rate|quota)[_\s-]+limit|insufficient[_\s-]+quota|quota.{0,40}(?:exceeded|exhausted|reached)|too many requests|http\s*[:=]?\s*429|unauthori[sz]ed|invalid[_\s-]+(?:api[_\s-]+)?key|expired[_\s-]+(?:token|credential)|401|403|adapter.+(?:missing|not found)|enoent/i;
 const CONFIG_FAULT = /(?:setup_failed|managed sandbox|enableManagedSandboxOnly|ManagedSandboxUnavailable|Refusing to fall back to local execution|no active managed sandbox|environment.+(?:missing|unavailable|incompatible|not found))/i;
@@ -128,10 +129,12 @@ export function classifyAgentError({ agent, run, pcDown = false, instanceFault =
   if (!run || TRANSIENT.test(text) || run?.status === 'timed_out' || String(run?.exitCode) === '124') {
     const timeout = /time[_\s-]*out|upstream/i.test(text) || run?.status === 'timed_out';
     const workspace = /workspace/i.test(text);
+    const overload = OVERLOAD.test(text);
     return { class: 'transient', cause: workspace
       ? 'The task workspace could not be used, so the agent did not start.'
-      : timeout ? 'The last run timed out or the gateway did not answer in time.'
-        : 'The last run failed for a temporary reason.' };
+      : overload ? 'The Paperclip server was too busy to claim or finish the run.'
+        : timeout ? 'The last run timed out or the gateway did not answer in time.'
+          : 'The last run failed for a temporary reason.' };
   }
   if (FAILED.has(run?.status) || agent?.status === 'error') {
     return { class: 'transient', cause: 'The last run failed; Paperclip left the agent in error.' };
@@ -268,6 +271,18 @@ export function planAgentErrorRecover({ agents, runs, issues, nowMs, state = {},
     if (memory.instanceIncident === drift.key) continue;
     alerts.push(drift);
   }
+  const overloadAgents = list.filter((agent) => {
+    if (!agent?.id || SKIP_AGENTS.has(lower(agent.name)) || agent.status !== 'error') return false;
+    return OVERLOAD.test(runErrorText(lastRunForAgent(runs, agent.id)));
+  });
+  const overloadActive = !configFault.active && overloadAgents.length >= 2;
+  if (overloadActive) {
+    const key = 'instance:overload';
+    if (memory.overloadIncident !== key) {
+      alerts.push({ agentId: 'instance', name: 'instance', class: 'overload', key,
+        cause: 'Several agents failed because the Paperclip server was too busy to claim or finish runs.' });
+    }
+  }
 
   for (const agent of list) {
     const name = lower(agent?.name);
@@ -356,7 +371,7 @@ export function planAgentErrorRecover({ agents, runs, issues, nowMs, state = {},
     ? list.filter((agent) => agent?.status === 'error' && !SKIP_AGENTS.has(lower(agent.name))).map((agent) => agent.id)
     : [];
 
-  return { recover, reroute, requeue, probes, alerts, offline, pcState, configFault, snapshot, holdIssues, holdAgents, recovering };
+  return { recover, reroute, requeue, probes, alerts, offline, pcState, configFault, snapshot, holdIssues, holdAgents, recovering, overloadActive };
 }
 
 async function clearError(call, agentId) {
@@ -489,8 +504,10 @@ export async function runAgentErrorRecoverPass({ report, issues, agentsById, com
   for (const alert of plan.alerts) {
     if (alert.agentId === 'instance') {
       if (memory.instanceIncident === alert.key && alert.class === 'config_fault') continue;
+      if (memory.overloadIncident === alert.key && alert.class === 'overload') continue;
       if (alert.class === 'settings_drift' && (memory.driftIncidents || []).includes(alert.key)) continue;
       if (alert.class === 'config_fault') memory.instanceIncident = alert.key;
+      if (alert.class === 'overload') memory.overloadIncident = alert.key;
       if (alert.class === 'settings_drift') memory.driftIncidents = [...(memory.driftIncidents || []), alert.key].slice(-20);
     } else {
       const prev = memory[alert.agentId] || {};
@@ -503,5 +520,6 @@ export async function runAgentErrorRecoverPass({ report, issues, agentsById, com
     }
   }
   if (!plan.configFault.active && memory.instanceIncident?.startsWith('instance:config_fault:')) delete memory.instanceIncident;
+  if (!plan.overloadActive && memory.overloadIncident) delete memory.overloadIncident;
   return out;
 }
