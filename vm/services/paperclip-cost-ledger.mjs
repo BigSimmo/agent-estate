@@ -1,7 +1,7 @@
 // Cost-per-task ledger. Records model tier, token spend, duration and outcome (done/cancelled)
 // per Paperclip run so routine triage can route to cheaper models. Tokens and timings only:
 // no prompt, reply, title or patient text is stored.
-import { appendFileSync, existsSync, mkdirSync, readFileSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, readFileSync, statSync } from 'node:fs';
 import { dirname } from 'node:path';
 
 export const DEFAULT_LEDGER_PATH = '/var/lib/paperclip-cost/ledger.jsonl';
@@ -60,7 +60,7 @@ export function runRecord(run, { issue, agent } = {}) {
 }
 
 export function readLedger(path = DEFAULT_LEDGER_PATH) {
-  if (!path || !existsSync(path)) return [];
+  if (!path || !existsSync(path) || !statSync(path).isFile()) return [];
   const rows = [];
   for (const line of readFileSync(path, 'utf8').split('\n')) {
     if (!line.trim()) continue;
@@ -104,7 +104,7 @@ export function chooseModelRole({ kind, summary } = {}) {
   return kind === 'triage' && preferLightForTriage(summary || []) ? 'light' : 'default';
 }
 
-export async function runCostLedgerPass({ report, issues, agentsById, companyRuns, dryRun, options = {}, state }) {
+export async function runCostLedgerPass({ report, issues, agentsById, companyRuns, dryRun, options = {}, state, call }) {
   const path = options.costLedgerPath ?? process.env.PAPERCLIP_COST_LEDGER ?? DEFAULT_LEDGER_PATH;
   const out = report.costLedger = { path, recorded: 0, skipped: 0, preferLightTriage: false };
   const seen = new Set(state.costLedgerSeen ?? []);
@@ -112,18 +112,30 @@ export async function runCostLedgerPass({ report, issues, agentsById, companyRun
   const fresh = [];
   for (const run of Array.isArray(companyRuns) ? companyRuns : []) {
     if (!run?.id || seen.has(run.id) || !TERMINAL.has(run.status)) { out.skipped += 1; continue; }
-    const issue = issueById.get(run.issueId || run.contextSnapshot?.issueId);
+    const issueId = run.issueId || run.contextSnapshot?.issueId;
+    let issue = issueById.get(issueId);
+    if (!issue && issueId && typeof call === 'function') {
+      const res = await call('GET', `/api/issues/${encodeURIComponent(issueId)}`).catch(() => null);
+      const body = res?.json?.issue ?? res?.json;
+      if (res?.statusCode === 200 && body?.id === issueId) {
+        issue = body;
+        issueById.set(issueId, issue);
+      }
+    }
     const agent = agentsById?.get?.(run.agentId);
     const rec = runRecord(run, { issue, agent });
     if (!rec) { out.skipped += 1; continue; }
     fresh.push(rec);
-    seen.add(run.id);
   }
   if (!dryRun && fresh.length) {
-    try { out.recorded = appendRecords(path, fresh); }
-    catch (err) { out.error = String(err?.message ?? err).slice(0, 80); }
+    try {
+      out.recorded = appendRecords(path, fresh);
+      for (const rec of fresh) seen.add(rec.runId);
+    } catch (err) {
+      out.error = String(err?.message ?? err).slice(0, 80);
+    }
   } else {
-    out.recorded = dryRun ? 0 : 0;
+    out.recorded = 0;
     out.preview = fresh.length;
   }
   if (!dryRun) state.costLedgerSeen = [...seen].slice(-2000);

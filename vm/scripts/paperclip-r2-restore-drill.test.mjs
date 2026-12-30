@@ -49,9 +49,15 @@ if [ "$1" = copyto ]; then cp "${enc}" "$3"; exit 0; fi
 exit 1
 `, { mode: 0o755 });
   const pgRestore = join(dir, 'pg_restore');
-  writeFileSync(pgRestore, '#!/bin/sh\necho "; dump"\necho "1; 0 0 TABLE DATA public issues paperclip"\nexit 0\n', { mode: 0o755 });
+  writeFileSync(pgRestore, '#!/bin/sh\nif [ "$1" = --list ]; then echo "; dump"; echo "1; 0 0 TABLE DATA public issues paperclip"; exit 0; fi\nexit 0\n', { mode: 0o755 });
+  const createdb = join(dir, 'createdb');
+  const dropdb = join(dir, 'dropdb');
+  const psql = join(dir, 'psql');
+  writeFileSync(createdb, '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+  writeFileSync(dropdb, '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+  writeFileSync(psql, '#!/bin/sh\necho 4\nexit 0\n', { mode: 0o755 });
   const report = await runDrill({
-    apply: true, rclone, age: 'age', tar: 'tar', pgRestore, workRoot: dir,
+    apply: true, rclone, age: 'age', tar: 'tar', pgRestore, createdb, dropdb, psql, workRoot: dir,
     env: { PATH: process.env.PATH, PAPERCLIP_BACKUP_AGE_IDENTITY_FILE: ident },
   });
   const printed = JSON.stringify(report);
@@ -59,5 +65,6 @@ exit 1
   assert.equal(readFileSync(ident, 'utf8').includes('AGE-SECRET-KEY-'), true);
   assert.equal(report.ok, true, report.reason);
   assert.equal(report.files >= 1, true);
-  assert.equal(report.rows.issues, 1);
+  assert.equal(report.rows.issues, 4);
+  assert.equal(report.rows.agents, 4);
 });

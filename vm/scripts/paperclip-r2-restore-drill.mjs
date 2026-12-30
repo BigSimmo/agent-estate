@@ -71,6 +71,9 @@ export async function runDrill({
   age = 'age',
   tar = 'tar',
   pgRestore = 'pg_restore',
+  createdb = 'createdb',
+  dropdb = 'dropdb',
+  psql = 'psql',
 } = {}) {
   const checkedAt = new Date().toISOString();
   const result = { checkedAt, ok: false, kind: KIND, apply, files: 0, rows: {}, reason: null };
@@ -132,9 +135,28 @@ export async function runDrill({
     if (!dump) throw new Error('dump_missing');
     const toc = run(pgRestore, ['--list', dump], { timeout: 60_000 });
     if (toc.status !== 0) throw new Error('dump_unreadable');
-    result.rows = countDumpRows(toc.stdout);
     result.tocEntries = toc.stdout.split('\n').filter((l) => l && !l.startsWith(';')).length;
     if (result.tocEntries < 1) throw new Error('dump_empty');
+    // Isolated restore: --list only reads the table of contents, so damaged row data would still look fine.
+    const db = `drill_${process.pid}_${Date.now()}`;
+    const pgEnv = { PATH: env.PATH, PGHOST: env.PAPERCLIP_DRILL_PGHOST || env.PGHOST, PGPORT: env.PAPERCLIP_DRILL_PGPORT || env.PGPORT, PGUSER: env.PAPERCLIP_DRILL_PGUSER || env.PGUSER };
+    const created = run(createdb, [db], { timeout: 30_000, env: pgEnv });
+    if (created.status !== 0) throw new Error('createdb_failed');
+    try {
+      const restored = run(pgRestore, ['--exit-on-error', '--no-owner', '--no-privileges', '-d', db, dump], { timeout: 300_000, env: pgEnv });
+      if (restored.status !== 0) throw new Error('restore_failed');
+      const counts = {};
+      for (const table of ['issues', 'agents', 'projects']) {
+        const q = run(psql, ['-d', db, '-At', '-c', `SELECT count(*) FROM ${table}`], { timeout: 30_000, env: pgEnv });
+        if (q.status !== 0) throw new Error('row_count_failed');
+        const n = Number(String(q.stdout).trim());
+        if (!Number.isInteger(n) || n < 0) throw new Error('row_count_unreadable');
+        counts[table] = n;
+      }
+      result.rows = counts;
+    } finally {
+      run(dropdb, ['--if-exists', db], { timeout: 30_000, env: pgEnv });
+    }
     result.ok = true;
   } catch (err) {
     result.ok = false;

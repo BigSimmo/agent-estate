@@ -31,6 +31,14 @@ test('human-only review tasks are not auto-assigned', () => {
   assert.equal(plan.skipped[0].reason, 'human_review_only');
 });
 
+test('deferred project tasks are not assigned', () => {
+  const plan = planAssignments([
+    issue({ id: 'd', identifier: 'JOSA-9', title: 'Fix the code', projectId: 'deferred' }),
+  ], agents, { nowMs: now, deferredIds: new Set(['deferred']) });
+  assert.equal(plan.planned.length, 0);
+  assert.equal(plan.skipped[0].reason, 'deferred');
+});
+
 test('routes unowned todo and in_review by keywords and review fallback', () => {
   assert.equal(pickOwner(issue({ title: 'Fix the code' }), agents).agent.name, 'codex');
   assert.equal(pickOwner(issue({ title: 'Windows PC slow' }), agents).agent.name, 'hermes-local');

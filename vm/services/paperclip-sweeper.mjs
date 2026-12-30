@@ -3755,10 +3755,22 @@ export async function sweepOnce(options = {}) {
   if (runPasses) await runNightSafePass(passCtx);
   if (runPasses) await runDailyCheckJobPass(passCtx);
   if (runPasses) {
-    try { await runHygienePass({ ...passCtx, deferredIds: new Set() }); }
-    catch (error) { report.hygiene = { error: String(error?.message || error).slice(0, 120) }; }
-    try { await runCostLedgerPass({ report, issues, agentsById, companyRuns, dryRun, options, state }); }
-    catch (error) { report.costLedger = { error: String(error?.message || error).slice(0, 120) }; }
+    try {
+      const projects = await call('GET', `${companyPath}/projects`);
+      if (projects.statusCode !== 200 || !Array.isArray(projects.json)) throw new Error('projects unavailable');
+      const deferredIds = new Set(projects.json.filter((p) => String(p?.name || '').trim().toLowerCase() === 'deferred')
+        .map((p) => p.id));
+      await runHygienePass({ ...passCtx, deferredIds });
+    } catch (error) {
+      report.hygiene = { skipped: 'projects_unavailable', error: String(error?.message || error).slice(0, 120) };
+    }
+    try {
+      const terminal = new Set(['succeeded', 'failed', 'cancelled', 'timed_out', 'done']);
+      const needsClosed = Array.isArray(companyRuns) && companyRuns.some((r) => terminal.has(r?.status));
+      const done = needsClosed ? await readIssues('done').catch(() => []) : [];
+      const cancelled = needsClosed ? await readIssues('cancelled').catch(() => []) : [];
+      await runCostLedgerPass({ report, issues: [...issues, ...done, ...cancelled], agentsById, companyRuns, dryRun, options, state, call });
+    } catch (error) { report.costLedger = { error: String(error?.message || error).slice(0, 120) }; }
   }
   // F16: weekly agent lounge task (PAPERCLIP_AGENT_LOUNGE=on; off by default). Idempotent: creates this
   // week's task if absent and closes other open lounge tasks. Needs the writer credential; dry runs write nothing.
