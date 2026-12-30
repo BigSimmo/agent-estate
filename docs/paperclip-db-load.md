@@ -26,7 +26,11 @@ Undo: restore `heartbeat_runs` from the latest backup. The trim cannot be revers
 
 ## Session polling
 
-`GET /api/auth/get-session` is the Paperclip sign-in check. This repository and the Edge Hub search found no estate loop that calls it every 2 seconds. The lease sidecar, sweeper and workers use bearer keys. The guard proxy calls `get-session` only when a browser cookie arrives, and it caches that answer for 10 seconds. Paperclip 2026.1117.0's own session query has no 2-second refresh. The 30 Dec traffic was attributed to a Windows browser. Throttling it in the guard proxy would be a guard change and needs Josh's exact words. Closing extra Paperclip tabs on the Windows PC is the action that does not change a guard.
+`GET /api/auth/get-session` is the Paperclip sign-in check. At 8:27 PM AWST on 30 Dec 2026 there was no Paperclip browser tab on Josh's PC. The only Chrome was the Hermes Colab profile, with a Colab notebook and `about:blank`. A Windows browser user-agent therefore does not by itself mean a tab.
+
+The caller has to be named from the VM access log: source IP, user-agent, and the session matched to a user or agent. This cloud checkout cannot read that log. SSH to `paperclip-cloud` closes, and the diagnostics port returns an empty reply. Until that log is read, the process stays unidentified.
+
+Proposed fix, not applied: once the log names the caller, cache a successful `get-session` answer on the VM for about 15 seconds, keyed by a hash of the session cookie, and do not change Josh's PC. The guard proxy already caches its own lookup for 10 seconds, but only for requests that pass through it. Putting a new limit in the guard proxy is a guard change and needs Josh's exact words. Do not deploy between 20:30 and 03:30 AWST.
 
 ## VM size
 
