@@ -2624,6 +2624,7 @@ export async function sweepOnce(options = {}) {
     httpJson(paperclipHost, paperclipPort, method, route, headers, body,
       isIssueList(method, route) ? issueListTimeoutMs : timeoutMs);
   const dryRun = Boolean(options.dryRun) || options.closeOnly === true;
+  const fastPasses = options.fastPasses === true;
   const applyProvenClose = !options.dryRun && options.applyProvenClose === true;
   const reassignMode = stuckReassignMode(options);
 
@@ -3149,7 +3150,8 @@ export async function sweepOnce(options = {}) {
   for (const [id, completedAt] of Object.entries(state.noProofReopened)) {
     if (nowMs - Date.parse(completedAt) > NO_PROOF_STATE_KEEP_MS) delete state.noProofReopened[id];
   }
-  if (writerKey && proofMode !== 'off') {
+  if (fastPasses) report.fastPasses = true;
+  if (writerKey && proofMode !== 'off' && !fastPasses) {
     try {
       for (const issue of doneWithoutProofCandidates(await readIssues('done'), state, nowMs, options)) {
         if (trackingOnly(issue)) continue;
@@ -3207,7 +3209,7 @@ export async function sweepOnce(options = {}) {
 
   // Blocked-issue proof reads (activity + comments) are read-only: fetch them in bounded parallel up front.
   // Lease reads that gate writes are not touched here.
-  const blockedToRead = issues.filter((issue) => issue.status === 'blocked' && issue.assigneeAgentId &&
+  const blockedToRead = fastPasses ? [] : issues.filter((issue) => issue.status === 'blocked' && issue.assigneeAgentId &&
     !held.has(issue.id) && !alertClosed.has(issue.id) &&
     !(issue.id === briefIssueId || (staleCanaryIds.has(issue.id) && !isB10StuckCanary(issue))));
   const proofEndpoints = ['activity', 'comments'];
@@ -3257,7 +3259,7 @@ export async function sweepOnce(options = {}) {
       }
     }
 
-    if (issue.status === 'blocked' && issue.assigneeAgentId) {
+    if (!fastPasses && issue.status === 'blocked' && issue.assigneeAgentId) {
       const issuePath = `/api/issues/${encodeURIComponent(issue.id)}`;
       const [activity, comments] = blockedProofReads.get(issue.id) ?? [null, null];
       const identifier = issue.identifier || issue.id;
@@ -3368,6 +3370,8 @@ export async function sweepOnce(options = {}) {
         if (usage) continue;
       }
     }
+
+    if (fastPasses) continue;
 
     const labels = Array.isArray(issue.labels) ? issue.labels.map((l) => (typeof l === 'string' ? l : l?.name)).filter(Boolean) : [];
 
@@ -3593,6 +3597,18 @@ export async function sweepOnce(options = {}) {
     } else if (decision.action === 'escalate') {
       recordEscalation(issue, decision.reason);
     }
+  }
+
+  if (fastPasses) {
+    if (!dryRun) {
+      state.lastFastSweepAt = new Date(nowMs).toISOString();
+      try {
+        saveSweeperState(stateFile, state);
+      } catch (e) {
+        console.error('[paperclip-sweeper] could not save state:', e.message);
+      }
+    }
+    return report;
   }
 
   // 2c-quater. Review router: any agent but the author reviews; a silent reviewer is replaced after 30 minutes.
@@ -4245,6 +4261,7 @@ export function parseSweeperArgs(argv) {
   const apply = argv.includes('--apply');
   const applyUsageRetry = argv.includes('--apply-usage-retry');
   const explicitDry = argv.includes('--dry-run');
+  const fastPasses = argv.includes('--fast-passes');
   const defaultedToPreview = !explicitDry && !daemon && !apply && !applyUsageRetry;
   const dryRun = explicitDry || defaultedToPreview;
   if (argv.includes('--retry-cap-undo')) {
@@ -4267,6 +4284,7 @@ export function parseSweeperArgs(argv) {
     applyUsageRetry,
     applyProvenClose: apply,
     closeOnly: apply && !daemon && !applyUsageRetry,
+    ...(fastPasses ? { fastPasses: true } : {}),
   };
 }
 
@@ -4301,14 +4319,14 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
       .then((r) => { withheld = r.automationCheckOverdue === true; return r; })
       .then((r) => {
         logQueuedHolds(r.queuedHolds);
-        console.log(`[paperclip-sweeper] ${JSON.stringify({ dryRun: dry, defaultedToPreview, outOfCredits: r.outOfCredits, usageRetries: r.usageRetries, usageRetryReconciliation: r.usageRetryReconciliation, usageRetryExhausted: r.usageRetryExhausted, usageChecksUnavailable: r.usageChecksUnavailable, stale48h: r.stale48h, stale72h: r.stale72h, stale7d: r.stale7d, provenButBlocked: r.provenButBlocked, provenCloseCandidates: r.provenCloseCandidates, provenClosed: r.provenClosed, provenCloseRefused: r.provenCloseRefused, provenCloseIneligible: r.provenCloseIneligible, proofChecksUnavailable: r.proofChecksUnavailable, runsChecked: r.runsChecked, keyWarnings: r.keyWarnings, agentDrift: (r.agentDrift || []).map((c) => `${c.identifier}:${c.reason}`), rewoken: r.rewoken, escalated: r.escalated.length, newNotify: r.notified, released: r.forceReleased.length, expiredLeaseCandidates: r.expiredLeaseCandidates, leaseCheckUnavailable: r.leaseCheckUnavailable, replayHeld: r.replayHeld, unconfirmedWrites: r.unconfirmedWrites, pendingReconciliation: r.pendingReconciliation, morningBrief: Boolean(r.morningBrief), morningBriefError: r.morningBriefError, morningBriefSkipped: r.morningBriefSkipped, spendPublished: Boolean(r.spendSummary), spendError: r.spendError, spendSkipped: r.spendSkipped, staleCanaryCandidates: r.staleCanaryCandidates, expiredTests: r.expiredTests, testExpiryFailures: r.testExpiryFailures, testExpiryStoppedRuns: r.testExpiryStoppedRuns, alertAutoClosed: r.alertAutoClosed, alertAutoCloseFailures: r.alertAutoCloseFailures, hubClearedAlerts: r.hubClearedAlerts, staleLocks: r.staleLocks ? { enabled: r.staleLocks.enabled, candidates: r.staleLocks.candidates.map((c) => c.identifier), released: r.staleLocks.released.map((c) => c.identifier), held: r.staleLocks.held.length, failures: r.staleLocks.failures, error: r.staleLocks.error } : undefined, stuckReassign: r.stuckReassign ? { enabled: r.stuckReassign.enabled, write: r.stuckReassign.write, candidates: r.stuckReassign.candidates.map((c) => `${c.identifier}:${c.fromAgentName}->${c.toAgentName}`), reassigned: r.stuckReassign.reassigned.map((c) => `${c.identifier}:${c.fromAgentName}->${c.toAgentName}`), refused: r.stuckReassign.refused, held: r.stuckReassign.held.length, failures: r.stuckReassign.failures } : undefined, automation: r.automationCheck ? { stale: r.automationCheck.stale, created: r.automationCheck.created, closed: r.automationCheck.closed, skipped: r.automationCheck.skipped, failures: r.automationCheck.failures, failed: r.automationCheck.failed, unreadable: r.automationCheck.unreadable, paused: r.automationCheck.paused, complete: r.automationCheck.complete, hub: r.automationCheck.hub, registerCheck: r.automationCheck.registerCheck } : undefined, automationCheckError: r.automationCheckError, automationCheckOverdue: r.automationCheckOverdue, taskHygiene: r.taskHygiene, ownerSuggestions: r.ownerSuggestions, backlogDigest: r.backlogDigest, ...(r.selfAssign ? { selfAssign: { planned: r.selfAssign.planned.length, assigned: r.selfAssign.assigned.length, failures: r.selfAssign.failures.length } } : {}), ...(r.repairSelfcheck ? { repairSelfcheck: { recorded: r.repairSelfcheck.recorded.length, checked: r.repairSelfcheck.checked, escalated: r.repairSelfcheck.escalated } } : {}), ...(r.nightShift ? { nightShift: { held: r.nightShift.held.length } } : {}), repeatBlock: r.repeatBlock, failedRunNotes: r.failedRunNotes, retryCap: r.retryCap && { mode: r.retryCap.mode, count: r.retryCap.count, capped: r.retryCapped, candidates: (r.retryCap.candidates || []).map((c) => c.identifier), scanned: r.retryCap.scanned, commentReads: r.retryCap.commentReads, readLimitHit: r.retryCap.readLimitHit, timeBudgetHit: r.retryCap.timeBudgetHit, failures: r.retryCap.failures.length }, closeRequests: r.closeRequests && { enabled: r.closeRequests.enabled, requested: r.closeRequests.requested.length, closed: r.closeRequests.closed.map((c) => `${c.issueId}:${c.status}`), held: r.closeRequests.held, failures: r.closeRequests.failures, error: r.closeRequests.error }, freshness: r.freshness && { planned: r.freshness.planned, applied: r.freshness.applied, skipped: r.freshness.skipped, failed: r.freshness.failed, escalations: r.freshness.escalations }, reviewRouter: reviewRouterLog(r.reviewRouter), reviewHandover: r.reviewHandover, boardCadence: r.boardCadence, proofClose: r.proofClose, secondCheck: r.secondCheck, paidPause: r.paidPause, nightSafe: r.nightSafe, dailyCheckJob: r.dailyCheckJob, blockedSort: r.blockedSort, seenBefore: r.seenBefore, openclawGuards: r.openclawGuards, openclawVersion: r.openclawVersion })}`);
+        console.log(`[paperclip-sweeper] ${JSON.stringify({ dryRun: dry, defaultedToPreview, ...(r.fastPasses ? { fastPasses: true } : {}), outOfCredits: r.outOfCredits, usageRetries: r.usageRetries, usageRetryReconciliation: r.usageRetryReconciliation, usageRetryExhausted: r.usageRetryExhausted, usageChecksUnavailable: r.usageChecksUnavailable, stale48h: r.stale48h, stale72h: r.stale72h, stale7d: r.stale7d, provenButBlocked: r.provenButBlocked, provenCloseCandidates: r.provenCloseCandidates, provenClosed: r.provenClosed, provenCloseRefused: r.provenCloseRefused, provenCloseIneligible: r.provenCloseIneligible, proofChecksUnavailable: r.proofChecksUnavailable, runsChecked: r.runsChecked, keyWarnings: r.keyWarnings, agentDrift: (r.agentDrift || []).map((c) => `${c.identifier}:${c.reason}`), rewoken: r.rewoken, escalated: r.escalated.length, newNotify: r.notified, released: r.forceReleased.length, expiredLeaseCandidates: r.expiredLeaseCandidates, leaseCheckUnavailable: r.leaseCheckUnavailable, replayHeld: r.replayHeld, unconfirmedWrites: r.unconfirmedWrites, pendingReconciliation: r.pendingReconciliation, morningBrief: Boolean(r.morningBrief), morningBriefError: r.morningBriefError, morningBriefSkipped: r.morningBriefSkipped, spendPublished: Boolean(r.spendSummary), spendError: r.spendError, spendSkipped: r.spendSkipped, staleCanaryCandidates: r.staleCanaryCandidates, expiredTests: r.expiredTests, testExpiryFailures: r.testExpiryFailures, testExpiryStoppedRuns: r.testExpiryStoppedRuns, alertAutoClosed: r.alertAutoClosed, alertAutoCloseFailures: r.alertAutoCloseFailures, hubClearedAlerts: r.hubClearedAlerts, staleLocks: r.staleLocks ? { enabled: r.staleLocks.enabled, candidates: r.staleLocks.candidates.map((c) => c.identifier), released: r.staleLocks.released.map((c) => c.identifier), held: r.staleLocks.held.length, failures: r.staleLocks.failures, error: r.staleLocks.error } : undefined, stuckReassign: r.stuckReassign ? { enabled: r.stuckReassign.enabled, write: r.stuckReassign.write, candidates: r.stuckReassign.candidates.map((c) => `${c.identifier}:${c.fromAgentName}->${c.toAgentName}`), reassigned: r.stuckReassign.reassigned.map((c) => `${c.identifier}:${c.fromAgentName}->${c.toAgentName}`), refused: r.stuckReassign.refused, held: r.stuckReassign.held.length, failures: r.stuckReassign.failures } : undefined, automation: r.automationCheck ? { stale: r.automationCheck.stale, created: r.automationCheck.created, closed: r.automationCheck.closed, skipped: r.automationCheck.skipped, failures: r.automationCheck.failures, failed: r.automationCheck.failed, unreadable: r.automationCheck.unreadable, paused: r.automationCheck.paused, complete: r.automationCheck.complete, hub: r.automationCheck.hub, registerCheck: r.automationCheck.registerCheck } : undefined, automationCheckError: r.automationCheckError, automationCheckOverdue: r.automationCheckOverdue, taskHygiene: r.taskHygiene, ownerSuggestions: r.ownerSuggestions, backlogDigest: r.backlogDigest, ...(r.selfAssign ? { selfAssign: { planned: r.selfAssign.planned.length, assigned: r.selfAssign.assigned.length, failures: r.selfAssign.failures.length } } : {}), ...(r.repairSelfcheck ? { repairSelfcheck: { recorded: r.repairSelfcheck.recorded.length, checked: r.repairSelfcheck.checked, escalated: r.repairSelfcheck.escalated } } : {}), ...(r.nightShift ? { nightShift: { held: r.nightShift.held.length } } : {}), repeatBlock: r.repeatBlock, failedRunNotes: r.failedRunNotes, retryCap: r.retryCap && { mode: r.retryCap.mode, count: r.retryCap.count, capped: r.retryCapped, candidates: (r.retryCap.candidates || []).map((c) => c.identifier), scanned: r.retryCap.scanned, commentReads: r.retryCap.commentReads, readLimitHit: r.retryCap.readLimitHit, timeBudgetHit: r.retryCap.timeBudgetHit, failures: r.retryCap.failures.length }, closeRequests: r.closeRequests && { enabled: r.closeRequests.enabled, requested: r.closeRequests.requested.length, closed: r.closeRequests.closed.map((c) => `${c.issueId}:${c.status}`), held: r.closeRequests.held, failures: r.closeRequests.failures, error: r.closeRequests.error }, freshness: r.freshness && { planned: r.freshness.planned, applied: r.freshness.applied, skipped: r.freshness.skipped, failed: r.freshness.failed, escalations: r.freshness.escalations }, reviewRouter: reviewRouterLog(r.reviewRouter), reviewHandover: r.reviewHandover, boardCadence: r.boardCadence, proofClose: r.proofClose, secondCheck: r.secondCheck, paidPause: r.paidPause, nightSafe: r.nightSafe, dailyCheckJob: r.dailyCheckJob, blockedSort: r.blockedSort, seenBefore: r.seenBefore, openclawGuards: r.openclawGuards, openclawVersion: r.openclawVersion })}`);
       })
       .catch((err) => {
         failed = true;
         console.error('[paperclip-sweeper] error:', err.message);
         if (!daemon) process.exitCode = 1;
       })
-      .finally(() => pingSweeperHealthcheck({ failed, withheld }));
+      .finally(() => { if (!sweepOptions.fastPasses) return pingSweeperHealthcheck({ failed, withheld }); });
   };
   await run();
   if (daemon) {

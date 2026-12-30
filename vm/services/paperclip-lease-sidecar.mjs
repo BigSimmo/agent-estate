@@ -718,6 +718,41 @@ export function createLeaseSidecarServer(userOptions = {}) {
   }
   const shutdown = new AbortController();
   let pollFence = new AbortController();
+  const wakeupWaiters = new Set();
+  let wakeupSeq = 0;
+  function notifyPollWaiters(reason = 'notify') {
+    wakeupSeq += 1;
+    const waiters = [...wakeupWaiters];
+    wakeupWaiters.clear();
+    for (const wake of waiters) {
+      try { wake(reason); } catch { /* ignore listener errors */ }
+    }
+    return waiters.length;
+  }
+  function waitForWakeup(ms, pollSignal, seqBefore) {
+    if (pollSignal.aborted) return Promise.reject(pollSignal.reason ?? new Error('aborted'));
+    if (wakeupSeq !== seqBefore) return Promise.resolve('notified');
+    return new Promise((resolve, reject) => {
+      let settled = false;
+      const cleanup = () => {
+        clearTimeout(timer);
+        wakeupWaiters.delete(onWake);
+        pollSignal.removeEventListener('abort', onAbort);
+      };
+      const finish = (fn, arg) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        fn(arg);
+      };
+      const onWake = (reason) => finish(resolve, reason);
+      const onAbort = () => finish(reject, pollSignal.reason ?? new Error('aborted'));
+      const timer = setTimeout(() => finish(resolve, 'timeout'), Math.max(0, ms));
+      timer.unref?.();
+      wakeupWaiters.add(onWake);
+      pollSignal.addEventListener('abort', onAbort, { once: true });
+    });
+  }
   const terminalRunStatuses = new Set(['done', 'failed', 'cancelled']);
   const unservedTerminal = new Set();
   let unservedOverflow = false;
@@ -1809,6 +1844,7 @@ export function createLeaseSidecarServer(userOptions = {}) {
             }
             rec.queueTimer = setTimeout(() => expireQueued(rec, rec.queueDeadline),
               Math.max(0, rec.queueDeadline - queuedAt)).unref();
+            notifyPollWaiters('remote_run_queued');
             return sendJson(res, 202, { ok: true, status: 'queued', agentSlug });
           } finally {
             if (--pending.count === 0) pendingRegistrations.delete(pendingKey);
@@ -1952,6 +1988,14 @@ export function createLeaseSidecarServer(userOptions = {}) {
         });
       }
 
+      if (method === 'POST' && pathname === '/worker-leases/notify') {
+        const body = await readJsonBody(req, opts.requestTimeoutMs, shutdown.signal);
+        const rawReason = typeof body?.reason === 'string' ? body.reason.trim() : '';
+        const reason = rawReason.replace(/[^a-zA-Z0-9._:-]/g, '').slice(0, 64) || 'notify';
+        const woken = notifyPollWaiters(reason);
+        return sendJson(res, 200, { ok: true, woken, reason });
+      }
+
       if (method === 'GET' && pathname === '/worker-leases/poll') {
         const disconnected = new AbortController();
         res.once('close', () => disconnected.abort());
@@ -1984,12 +2028,14 @@ export function createLeaseSidecarServer(userOptions = {}) {
         const lane = ['pc', 'cloud'].includes(requestedLane) ? requestedLane : null;
         const scope = claimScopeFor(worker, lane);
         lastPoll[lane === 'cloud' ? `${scope.profile}:${lane}` : scope.profile] = { at: opts.nowFn(), workerId: String(urlObj.searchParams.get('workerId') || '').slice(0, 80) };
+        let seqBefore = wakeupSeq;
         let result = await tryClaimWork(agentId, scope, signal, checkPoll);
         if (result.ok && !result.lease && waitMs > 0) {
           const pollStepMs = opts.pollIntervalMs ?? 1500;
           const deadline = Date.now() + waitMs;
           while (result.ok && !result.lease && Date.now() < deadline) {
-            await delay(Math.max(0, Math.min(pollStepMs, deadline - Date.now())), undefined, { signal }).catch(checkPoll);
+            await waitForWakeup(Math.min(pollStepMs, deadline - Date.now()), signal, seqBefore).catch(checkPoll);
+            seqBefore = wakeupSeq;
             result = await tryClaimWork(agentId, scope, signal, checkPoll);
           }
         }
@@ -2200,6 +2246,7 @@ export function createLeaseSidecarServer(userOptions = {}) {
   const close = server.close.bind(server);
   server.close = (callback) => {
     shutdown.abort();
+    notifyPollWaiters('shutdown');
     for (const rec of remoteRuns.values()) {
       if (rec.status === 'queued') stopRun(rec, 'failed', 1, null, 'sidecar shutting down before claim');
     }

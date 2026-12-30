@@ -5269,3 +5269,79 @@ test('retry cap (antigravity): completedWork auto-closes respect cfg.maxPerRun a
   assert.equal(report.report.retryCap.candidates.length, 3);
   assert.ok(report.report.retryCap.candidates.every((c) => c.action === 'close_done'));
 });
+
+test('fast-passes (F17): parseSweeperArgs and sweepOnce run recovery passes and skip slow digests/audits', async (t) => {
+  const parsed = parseSweeperArgs(['node', 'paperclip-sweeper.mjs', '--apply-usage-retry', '--fast-passes']);
+  assert.equal(parsed.fastPasses, true);
+  assert.equal(parsed.dryRun, false);
+  assert.equal(parsed.applyUsageRetry, true);
+  assert.equal(parsed.closeOnly, false);
+
+  const { createServer } = await import('node:http');
+  const hits = [];
+  const server = createServer((req, res) => {
+    const url = new URL(req.url, 'http://127.0.0.1');
+    hits.push(`${req.method} ${url.pathname}`);
+    res.setHeader('content-type', 'application/json');
+    if (url.pathname === '/worker-leases/status') {
+      return res.end(JSON.stringify({ ok: true, activeLeases: [{ leaseId: 'L-exp', issueId: 'I-exp', expiresAt: 1 }] }));
+    }
+    if (url.pathname.endsWith('/agents')) return res.end(JSON.stringify([{ id: 'a1', name: 'codex', status: 'idle' }]));
+    if (url.pathname.includes('/heartbeat-runs')) return res.end(JSON.stringify([]));
+    if (url.pathname.includes('/issues')) {
+      const st = url.searchParams.get('status') || '';
+      if (st.includes('blocked')) {
+        return res.end(JSON.stringify([
+          { id: 'I-blocked', identifier: 'JOSA-B1', status: 'blocked', assigneeAgentId: 'a1', updatedAt: '2026-12-01T00:00:00Z' },
+        ]));
+      }
+      return res.end(JSON.stringify([]));
+    }
+    return res.end(JSON.stringify({}));
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => server.close());
+  const port = server.address().port;
+  const state = {};
+  const { mkdtempSync, rmSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  const tempDir = mkdtempSync(join(tmpdir(), 'sweeper-fast-'));
+  t.after(() => rmSync(tempDir, { recursive: true, force: true }));
+  const res = await sweepOnce({
+    paperclipPort: port,
+    sidecarPort: port,
+    companyId: 'c1',
+    writerKey: 'writer-key-fixture',
+    briefIssueId: 'daily-1',
+    agentOpsProjectId: 'ops-1',
+    spendIssueId: 'hub-1',
+    stateFile: join(tempDir, 'state.json'),
+    nowMs: Date.parse('2026-12-29T00:00:00Z'), // 08:00 AWST: brief & spend would be due in full sweep
+    fastPasses: true,
+    forceDigest: true,
+    forceSpotAudit: true,
+    state,
+    notify: async () => { throw new Error('fast pass must not send slow digests'); },
+  });
+
+  assert.equal(res.fastPasses, true);
+  assert.deepEqual(res.expiredLeaseCandidates, [{ leaseId: 'L-exp', issueId: 'I-exp' }]);
+  assert.ok(res.staleLocks);
+  assert.ok(res.queuedHolds);
+  assert.ok(res.closeRequests);
+  assert.ok(res.hubClearedAlerts);
+  assert.ok(res.retryCap);
+  assert.ok(res.repeatBlock);
+  // Slow digests/audits skipped:
+  assert.equal(res.morningBrief, null);
+  assert.equal(res.spendSummary, undefined);
+  assert.deepEqual(res.spotAuditIds, []);
+  assert.equal(res.automationCheck, undefined);
+  assert.equal(res.taskHygiene, undefined);
+  assert.equal(res.ownerSuggestions, undefined);
+  assert.equal(res.reviewRouter, undefined);
+  assert.equal(state.lastSweepAt, undefined);
+  assert.ok(state.lastFastSweepAt);
+  assert.equal(hits.some((h) => h.includes('/I-blocked/activity')), false);
+});
