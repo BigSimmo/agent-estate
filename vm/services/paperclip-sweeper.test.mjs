@@ -1218,7 +1218,7 @@ test('a failed task-list read saves an unknown brief, and a later sweep replaces
 
 test('open-issues read retries a transient startup failure and then succeeds', async (t) => {
   assert.equal(OPEN_ISSUES_RETRY_WINDOW_MS, 60_000);
-  assert.equal(OPEN_ISSUES_RETRY_INTERVAL_MS, 5_000);
+  assert.equal(OPEN_ISSUES_RETRY_INTERVAL_MS, 20_000);
   let companyReads = 0;
   const { options } = await mockSweep(t, {
     '/api/companies/company/issues': () => (++companyReads < 3
@@ -1234,7 +1234,7 @@ test('open-issues read retries a transient startup failure and then succeeds', a
     openIssuesRetrySleep: async (ms) => { waits.push(ms); },
   });
   assert.ok(companyReads >= 3);
-  assert.deepEqual(waits, [5_000, 5_000]);
+  assert.deepEqual(waits, [20_000, 20_000]);
   assert.deepEqual(report.stale48h, []);
 });
 
@@ -1269,10 +1269,12 @@ test('open-issues read retries a connection error and a non-JSON reply, then suc
   assert.ok(reads >= 3);
 });
 
-test('open-issues read still fails after the retry window when Paperclip stays unavailable', async (t) => {
+test('open-issues read stops after three attempts when Paperclip stays unavailable', async (t) => {
+  let primaryReads = 0;
+  let compatibilityReads = 0;
   const { options } = await mockSweep(t, {
-    '/api/companies/company/issues': { statusCode: 502, error: 'upstream_error' },
-    '/api/issues': { statusCode: 502, error: 'upstream_error' },
+    '/api/companies/company/issues': () => { primaryReads++; return { statusCode: 502, error: 'upstream_error' }; },
+    '/api/issues': () => { compatibilityReads++; return { statusCode: 502, error: 'upstream_error' }; },
   });
   let now = 0;
   const waits = [];
@@ -1284,11 +1286,33 @@ test('open-issues read still fails after the retry window when Paperclip stays u
     openIssuesRetryClock: () => now,
     openIssuesRetrySleep: async (ms) => { waits.push(ms); now += ms; },
   }), /Could not read open Paperclip issues/);
-  assert.ok(waits.length >= 1);
-  assert.ok(now >= 60_000);
+  assert.equal(primaryReads, 3);
+  assert.equal(compatibilityReads, 0);
+  assert.deepEqual(waits, [5_000, 5_000]);
 });
 
-test('open-issues read fails immediately on HTTP 4xx without retrying', async (t) => {
+test('open-issues read counts the legacy endpoint against the same three attempts', async (t) => {
+  const reads = [];
+  const { options } = await mockSweep(t, {
+    '/api/companies/company/issues': () => {
+      reads.push('company');
+      return { statusCode: 404, error: 'not_found' };
+    },
+    '/api/issues': () => {
+      reads.push('legacy');
+      return { statusCode: 502, error: 'upstream_error' };
+    },
+  });
+  await assert.rejects(sweepOnce({
+    ...options,
+    automationCheck: false,
+    openIssuesRetryWindowMs: 60_000,
+    openIssuesRetrySleep: async () => {},
+  }), /Could not read open Paperclip issues/);
+  assert.deepEqual(reads, ['company', 'legacy', 'legacy']);
+});
+
+test('open-issues read fails immediately on HTTP 401 without retrying', async (t) => {
   let reads = 0;
   const refuse = () => {
     reads += 1;
@@ -1307,7 +1331,7 @@ test('open-issues read fails immediately on HTTP 4xx without retrying', async (t
     openIssuesRetrySleep: async (ms) => { waits.push(ms); },
   }), /Could not read open Paperclip issues/);
   assert.deepEqual(waits, []);
-  assert.equal(reads, 2);
+  assert.equal(reads, 1);
 });
 
 test('the 07:00 brief lists assignment evidence and usage retries held for review, by identifier only', () => {
@@ -5268,4 +5292,80 @@ test('retry cap (antigravity): completedWork auto-closes respect cfg.maxPerRun a
   assert.deepEqual(report.patches, []);
   assert.equal(report.report.retryCap.candidates.length, 3);
   assert.ok(report.report.retryCap.candidates.every((c) => c.action === 'close_done'));
+});
+
+test('fast-passes (F17): parseSweeperArgs and sweepOnce run recovery passes and skip slow digests/audits', async (t) => {
+  const parsed = parseSweeperArgs(['node', 'paperclip-sweeper.mjs', '--apply-usage-retry', '--fast-passes']);
+  assert.equal(parsed.fastPasses, true);
+  assert.equal(parsed.dryRun, false);
+  assert.equal(parsed.applyUsageRetry, true);
+  assert.equal(parsed.closeOnly, false);
+
+  const { createServer } = await import('node:http');
+  const hits = [];
+  const server = createServer((req, res) => {
+    const url = new URL(req.url, 'http://127.0.0.1');
+    hits.push(`${req.method} ${url.pathname}`);
+    res.setHeader('content-type', 'application/json');
+    if (url.pathname === '/worker-leases/status') {
+      return res.end(JSON.stringify({ ok: true, activeLeases: [{ leaseId: 'L-exp', issueId: 'I-exp', expiresAt: 1 }] }));
+    }
+    if (url.pathname.endsWith('/agents')) return res.end(JSON.stringify([{ id: 'a1', name: 'codex', status: 'idle' }]));
+    if (url.pathname.includes('/heartbeat-runs')) return res.end(JSON.stringify([]));
+    if (url.pathname.includes('/issues')) {
+      const st = url.searchParams.get('status') || '';
+      if (st.includes('blocked')) {
+        return res.end(JSON.stringify([
+          { id: 'I-blocked', identifier: 'JOSA-B1', status: 'blocked', assigneeAgentId: 'a1', updatedAt: '2026-12-01T00:00:00Z' },
+        ]));
+      }
+      return res.end(JSON.stringify([]));
+    }
+    return res.end(JSON.stringify({}));
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => server.close());
+  const port = server.address().port;
+  const state = {};
+  const { mkdtempSync, rmSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  const tempDir = mkdtempSync(join(tmpdir(), 'sweeper-fast-'));
+  t.after(() => rmSync(tempDir, { recursive: true, force: true }));
+  const res = await sweepOnce({
+    paperclipPort: port,
+    sidecarPort: port,
+    companyId: 'c1',
+    writerKey: 'writer-key-fixture',
+    briefIssueId: 'daily-1',
+    agentOpsProjectId: 'ops-1',
+    spendIssueId: 'hub-1',
+    stateFile: join(tempDir, 'state.json'),
+    nowMs: Date.parse('2026-12-29T00:00:00Z'), // 08:00 AWST: brief & spend would be due in full sweep
+    fastPasses: true,
+    forceDigest: true,
+    forceSpotAudit: true,
+    state,
+    notify: async () => { throw new Error('fast pass must not send slow digests'); },
+  });
+
+  assert.equal(res.fastPasses, true);
+  assert.deepEqual(res.expiredLeaseCandidates, [{ leaseId: 'L-exp', issueId: 'I-exp' }]);
+  assert.ok(res.staleLocks);
+  assert.ok(res.queuedHolds);
+  assert.ok(res.closeRequests);
+  assert.ok(res.hubClearedAlerts);
+  assert.ok(res.retryCap);
+  assert.ok(res.repeatBlock);
+  // Slow digests/audits skipped:
+  assert.equal(res.morningBrief, null);
+  assert.equal(res.spendSummary, undefined);
+  assert.deepEqual(res.spotAuditIds, []);
+  assert.equal(res.automationCheck, undefined);
+  assert.equal(res.taskHygiene, undefined);
+  assert.equal(res.ownerSuggestions, undefined);
+  assert.equal(res.reviewRouter, undefined);
+  assert.equal(state.lastSweepAt, undefined);
+  assert.ok(state.lastFastSweepAt);
+  assert.equal(hits.some((h) => h.includes('/I-blocked/activity')), false);
 });

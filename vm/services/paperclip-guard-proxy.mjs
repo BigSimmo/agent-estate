@@ -854,22 +854,87 @@ export function createEstopRelayServer({
   });
 }
 
+function parseTaskOpsList(raw) {
+  if (raw instanceof Set) return new Set([...raw].map((v) => lower(String(v).trim())).filter(Boolean));
+  if (Array.isArray(raw)) return new Set(raw.map((v) => lower(String(v).trim())).filter(Boolean));
+  return new Set(String(raw ?? '').split(',').map((s) => s.trim().toLowerCase()).filter(Boolean));
+}
+
+/**
+ * Granular per-agent and per-project task-ops fast-path decision (F18).
+ * - Clinical, private, and owner-marked tasks (ownerMarks(fullIssue).length > 0) ALWAYS fail closed (false).
+ * - Empty allow/deny lists preserve merged PR #566 behavior identically.
+ * - Project denylist always blocks fast-path; non-empty allowlists restrict fast-path to listed entries only.
+ * - Fails closed (false) when project scoping is configured and project metadata is missing.
+ */
+export function allowAgentTaskOpsFor(caller, fullIssue, opts = {}) {
+  if (!opts?.allowAgentTaskOps) return false;
+  if (fullIssue && ownerMarks(fullIssue).length > 0) return false;
+
+  const agentAllow = opts.taskOpsAgentAllowlist instanceof Set ? opts.taskOpsAgentAllowlist : parseTaskOpsList(opts.taskOpsAgentAllowlist);
+  const projAllow = opts.taskOpsProjectAllowlist instanceof Set ? opts.taskOpsProjectAllowlist : parseTaskOpsList(opts.taskOpsProjectAllowlist);
+  const projDeny = opts.taskOpsProjectDenylist instanceof Set ? opts.taskOpsProjectDenylist : parseTaskOpsList(opts.taskOpsProjectDenylist);
+
+  const hasProjectLists = projAllow.size > 0 || projDeny.size > 0;
+  if (hasProjectLists && !fullIssue) return false;
+
+  const projectKeys = new Set();
+  if (fullIssue) {
+    for (const candidate of [
+      fullIssue.projectId,
+      fullIssue.project?.id,
+      fullIssue.project?.slug,
+      fullIssue.project?.urlKey,
+      fullIssue.project?.name,
+    ]) {
+      const v = String(candidate ?? '').trim().toLowerCase();
+      if (v) projectKeys.add(v);
+    }
+  }
+  if (projDeny.size > 0) {
+    if (fullIssue?.projectId && !fullIssue.project?.name && !fullIssue.project?.slug && !fullIssue.project?.urlKey) {
+      return false;
+    }
+    for (const key of projectKeys) {
+      if (projDeny.has(key)) return false;
+    }
+  }
+  if (projAllow.size > 0) {
+    if (projectKeys.size === 0) return false;
+    let matched = false;
+    for (const key of projectKeys) {
+      if (projAllow.has(key)) { matched = true; break; }
+    }
+    if (!matched) return false;
+  }
+  if (agentAllow.size > 0) {
+    const callerRole = lower(caller?.role).trim();
+    if (callerRole === 'board' && !caller?.connector) return true;
+    const callerKeys = [caller?.agentSlug, caller?.agentId]
+      .map((v) => String(v ?? '').trim().toLowerCase())
+      .filter(Boolean);
+    if (callerKeys.length === 0 || !callerKeys.some((k) => agentAllow.has(k))) return false;
+  }
+  return true;
+}
+
 export function createGuardProxyServer(userOptions = {}) {
+  const env = userOptions.env ?? process.env;
   const operatorAgentIds = parseOperatorAgentIds(
-    userOptions.operatorAgentIds ?? process.env.PAPERCLIP_OPERATOR_AGENT_IDS ?? '',
+    userOptions.operatorAgentIds ?? env.PAPERCLIP_OPERATOR_AGENT_IDS ?? '',
   );
-  const chatCloseDoor = userOptions.chatCloseDoor ?? switchOn(process.env.PAPERCLIP_CHAT_CLOSE_DOOR);
+  const chatCloseDoor = userOptions.chatCloseDoor ?? switchOn(env.PAPERCLIP_CHAT_CLOSE_DOOR);
   const chatWriteRateLimit = parseNonNegativeInt(
-    userOptions.chatWriteRateLimit ?? process.env.PAPERCLIP_CHAT_WRITE_RATE_LIMIT,
+    userOptions.chatWriteRateLimit ?? env.PAPERCLIP_CHAT_WRITE_RATE_LIMIT,
     20,
   );
   const chatWriteWindowMs = parsePositiveInt(
-    userOptions.chatWriteWindowMs ?? process.env.PAPERCLIP_CHAT_WRITE_WINDOW_MS,
+    userOptions.chatWriteWindowMs ?? env.PAPERCLIP_CHAT_WRITE_WINDOW_MS,
     600_000,
   );
   const strictRunlessClose = userOptions.strictRunlessClose ?? (
-    process.env.PAPERCLIP_GUARD_STRICT_RUNLESS_CLOSE !== undefined
-      ? switchOn(process.env.PAPERCLIP_GUARD_STRICT_RUNLESS_CLOSE)
+    env.PAPERCLIP_GUARD_STRICT_RUNLESS_CLOSE !== undefined
+      ? switchOn(env.PAPERCLIP_GUARD_STRICT_RUNLESS_CLOSE)
       : (Boolean(chatCloseDoor) && operatorAgentIds.size > 0)
   );
   const opts = {
@@ -877,22 +942,26 @@ export function createGuardProxyServer(userOptions = {}) {
     port: userOptions.port ?? DEFAULT_PORT,
     upstreamHost: userOptions.upstreamHost ?? DEFAULT_UPSTREAM_HOST,
     upstreamPort: userOptions.upstreamPort ?? DEFAULT_UPSTREAM_PORT,
-    automationKey: userOptions.automationKey ?? process.env.PAPERCLIP_AUTOMATION_KEY ?? '',
+    automationKey: userOptions.automationKey ?? env.PAPERCLIP_AUTOMATION_KEY ?? '',
     estopFile: userOptions.estopFile ?? estopFile(),
-    boardUserId: (userOptions.boardUserId ?? process.env.PAPERCLIP_BOARD_USER_ID ?? '').trim(),
-    boardKey: userOptions.boardKey ?? process.env.PAPERCLIP_BOARD_KEY ?? '',
+    boardUserId: (userOptions.boardUserId ?? env.PAPERCLIP_BOARD_USER_ID ?? '').trim(),
+    boardKey: userOptions.boardKey ?? env.PAPERCLIP_BOARD_KEY ?? '',
     githubWebhookSecret:
-      userOptions.githubWebhookSecret ?? process.env.PAPERCLIP_GITHUB_WEBHOOK_SECRET ?? '',
+      userOptions.githubWebhookSecret ?? env.PAPERCLIP_GITHUB_WEBHOOK_SECRET ?? '',
     // PAPERCLIP_GUARD_AGENT_REOPEN=0 restores board-only reopening of cancelled/done issues.
     // G31 agent reopen is OFF unless PAPERCLIP_GUARD_AGENT_REOPEN=1 (Codex review of PR 293): Paperclip has no
     // conditional status write, so the owner-decision check cannot be made atomic with the reopen. The re-read
     // and after-write repair below narrow the race but do not close it.
-    agentReopen: userOptions.agentReopen ?? switchOnExplicit(process.env.PAPERCLIP_GUARD_AGENT_REOPEN),
+    agentReopen: userOptions.agentReopen ?? switchOnExplicit(env.PAPERCLIP_GUARD_AGENT_REOPEN),
     // PAPERCLIP_GUARD_UPLOADS=0 restores the blanket refusal of non-JSON attachment uploads.
-    uploads: userOptions.uploads ?? switchOn(process.env.PAPERCLIP_GUARD_UPLOADS),
+    uploads: userOptions.uploads ?? switchOn(env.PAPERCLIP_GUARD_UPLOADS),
     // PAPERCLIP_GUARD_ALLOW_AGENT_TASK_OPS=0 restores legacy owner/proof/terminal/assignee/automation holds.
-    allowAgentTaskOps: allowAgentTaskOps(userOptions),
-    operatorKey: userOptions.operatorKey ?? process.env.PAPERCLIP_SWEEPER_WRITER_KEY ?? '',
+    allowAgentTaskOps: allowAgentTaskOps(userOptions, env),
+    // Optional F18 scoping lists (all unset/empty = 100% identical to merged PR #566).
+    taskOpsAgentAllowlist: parseTaskOpsList(userOptions.taskOpsAgentAllowlist ?? env.PAPERCLIP_GUARD_TASK_OPS_AGENT_ALLOWLIST),
+    taskOpsProjectAllowlist: parseTaskOpsList(userOptions.taskOpsProjectAllowlist ?? env.PAPERCLIP_GUARD_TASK_OPS_PROJECT_ALLOWLIST),
+    taskOpsProjectDenylist: parseTaskOpsList(userOptions.taskOpsProjectDenylist ?? env.PAPERCLIP_GUARD_TASK_OPS_PROJECT_DENYLIST),
+    operatorKey: userOptions.operatorKey ?? env.PAPERCLIP_SWEEPER_WRITER_KEY ?? '',
     operatorAgentIds,
     // Interactive chat close-door for stuck/in_progress issues + runaway cap + strict runless close guards.
     chatCloseDoor: Boolean(chatCloseDoor),
@@ -1226,21 +1295,40 @@ export function createGuardProxyServer(userOptions = {}) {
     return true;
   }
 
+  const hasTaskOpsLists =
+    opts.taskOpsAgentAllowlist.size > 0 ||
+    opts.taskOpsProjectAllowlist.size > 0 ||
+    opts.taskOpsProjectDenylist.size > 0;
+
+  async function resolveFullIssueForPolicy(issue, caller, reqHeaders) {
+    if (!issue?.id) return { issue: null, failed: true };
+    if (issue.projectId && !issue.project?.name) {
+      const res = await upstreamRequest(opts.upstreamHost, opts.upstreamPort, 'GET',
+        `/api/projects/${encodeURIComponent(issue.projectId)}`, forwardAuthHeaders(lookupHeaders(caller, reqHeaders))).catch(() => null);
+      if (res?.statusCode !== 200 || !res.json?.name) return { issue, failed: true };
+      return { issue: { ...issue, project: res.json }, failed: false };
+    }
+    return { issue, failed: false };
+  }
+
+  async function ensureProjectForTaskOps(ctx, caller, reqHeaders) {
+    if (!hasTaskOpsLists || !ctx?.issue) return ctx?.issue ?? null;
+    const resolved = await resolveFullIssueForPolicy(ctx.issue, caller, reqHeaders);
+    if (!resolved.failed && resolved.issue) ctx.issue = resolved.issue;
+    return resolved.failed ? ctx.issue : resolved.issue;
+  }
+
   async function ownerCloseRefusal(issue, caller, reqHeaders, closeStep = 'close', pendingApprovals = null, { allowSignedApproval = true } = {}) {
     if (!actorNeedsOwnerGuard(caller)) return null;
     if (!issue?.id) return LOOKUP_REFUSAL;
     // Resolve project metadata first so a clinical/private project mark can never be bypassed by allowAgentTaskOps or a signed approval.
-    let fullIssue = issue;
-    if (issue.projectId && !issue.project?.name) {
-      const res = await upstreamRequest(opts.upstreamHost, opts.upstreamPort, 'GET',
-        `/api/projects/${encodeURIComponent(issue.projectId)}`, forwardAuthHeaders(lookupHeaders(caller, reqHeaders))).catch(() => null);
-      if (res?.statusCode !== 200 || !res.json?.name) return LOOKUP_REFUSAL;
-      fullIssue = { ...issue, project: res.json };
-    }
-    // Clinical, private, or explicitly owner-marked tasks are ALWAYS Josh-only — never overridable by flag or signed approval.
+    const resolved = await resolveFullIssueForPolicy(issue, caller, reqHeaders);
+    if (resolved.failed) return LOOKUP_REFUSAL;
+    const fullIssue = resolved.issue;
+    // Clinical, private, or explicitly owner-marked tasks are ALWAYS Josh-only — never overridable by flag, allowlist, or signed approval.
     if (ownerMarks(fullIssue).length > 0) return OWNER_CLOSES_REFUSAL;
-    // Routine non-clinical/non-private tasks close with zero friction when allowAgentTaskOps is on.
-    if (opts.allowAgentTaskOps) return null;
+    // Routine non-clinical/non-private tasks close with zero friction when allowed by allowAgentTaskOps + F18 allow/denylists.
+    if (allowAgentTaskOpsFor(caller, fullIssue, opts)) return null;
     // His login also makes the connector's own tasks, so there only the marks and who holds it now decide. A run session is an agent.
     const marksOnly = caller.connector && !caller.runSession && caller.role !== 'agent';
     const his = marksOnly ? (it) => ownerMarks(it).length > 0 || Boolean(it.assigneeUserId && !it.assigneeAgentId) : ownerClosesOnly;
@@ -1287,7 +1375,9 @@ export function createGuardProxyServer(userOptions = {}) {
       if (lower(body.mode) !== 'cancel') return null;
       if (!opts.allowAgentTaskOps) return OWNER_CLOSES_REFUSAL;
       const ctx = known ?? await fetchIssueContext(opts.upstreamHost, opts.upstreamPort, decodeURIComponent(match[1]), lookupHeaders(caller, reqHeaders));
-      return await ownerCloseRefusal(ctx.issue, caller, reqHeaders, 'cancelled', pendingApprovals);
+      const fullIssue = await ensureProjectForTaskOps(ctx, caller, reqHeaders);
+      if (!allowAgentTaskOpsFor(caller, fullIssue, opts)) return OWNER_CLOSES_REFUSAL;
+      return await ownerCloseRefusal(fullIssue, caller, reqHeaders, 'cancelled', pendingApprovals);
     }
     const request = ['body', 'text', 'comment'].map((key) => CLOSE_REQUEST_RE.exec(String(body[key] ?? ''))?.[1]).find(Boolean);
     const done = tail === '/claim/complete' || lower(request) === 'done' ||
@@ -1297,11 +1387,12 @@ export function createGuardProxyServer(userOptions = {}) {
     const ctx = known ?? await fetchIssueContext(opts.upstreamHost, opts.upstreamPort, decodeURIComponent(match[1]), lookupHeaders(caller, reqHeaders));
     if (closes) {
       const closeStep = tail === '/cancel' ? 'cancelled' : done ? 'done' : lower(body.status || request || 'close');
-      const refusal = await ownerCloseRefusal(ctx.issue, caller, reqHeaders, closeStep, pendingApprovals, {
+      const fullIssue = await ensureProjectForTaskOps(ctx, caller, reqHeaders);
+      const refusal = await ownerCloseRefusal(fullIssue, caller, reqHeaders, closeStep, pendingApprovals, {
         allowSignedApproval: tail !== '/comments',
       });
       if (refusal) return refusal;
-      if (!opts.allowAgentTaskOps && done && caller.connector) {
+      if (!allowAgentTaskOpsFor(caller, fullIssue, opts) && done && caller.connector) {
         await loadOpenChildren(opts.upstreamHost, opts.upstreamPort, ctx, lookupHeaders(caller, reqHeaders));
         const proofCheck = checkIssueWideProofAndChildren(ctx, body, caller);
         if (!proofCheck.ok) return { status: 422, payload: proofCheck };
@@ -1324,6 +1415,9 @@ export function createGuardProxyServer(userOptions = {}) {
 
       const ownerRefusal = await inspectOwnerTask(method, pathname, bodyObj, caller, reqHeaders, ctx, pendingApprovals);
       if (ownerRefusal) return ownerRefusal;
+
+      const fullIssue = await ensureProjectForTaskOps(ctx, caller, reqHeaders);
+      const taskOpsAllowed = allowAgentTaskOpsFor(caller, fullIssue, opts);
 
       const existingChat =
         ctx.issue?.originating_chat ?? ctx.issue?.metadata?.originating_chat ?? null;
@@ -1351,7 +1445,7 @@ export function createGuardProxyServer(userOptions = {}) {
           await loadOpenChildren(opts.upstreamHost, opts.upstreamPort, ctx, readHeaders);
           const proofCheck = checkIssueWideProofAndChildren(ctx, bodyObj, caller, { allowMissingProof: false });
           if (!proofCheck.ok) return { status: 422, payload: proofCheck };
-        } else if (opts.allowAgentTaskOps) {
+        } else if (taskOpsAllowed) {
           // Still enforce forged_pr_merged_url_proof even when agent task ops are allowed.
           const proofCheck = checkIssueWideProofAndChildren(ctx, bodyObj, caller, { allowMissingProof: true, allowOpenChildren: true });
           if (!proofCheck.ok) return { status: 422, payload: proofCheck };
@@ -1418,7 +1512,7 @@ export function createGuardProxyServer(userOptions = {}) {
       // human's latest cancelled/done decision (a comment wake can move it to in_progress in core).
       // Fails closed for the status field only: if the issue or its activity cannot be read, the
       // status change is refused (409) and the agent can retry or comment instead.
-      if ((runlessStrict || (!opts.allowAgentTaskOps && caller.role !== 'board' && !caller.taskTool)) &&
+      if ((runlessStrict || (!taskOpsAllowed && caller.role !== 'board' && !caller.taskTool)) &&
           Object.hasOwn(bodyObj, 'status')) {
         const refusal = await nonBoardStatusRefusal(issueId, ctx.issue, bodyObj.status, reqHeaders, caller, bodyObj);
         if (refusal) return refusal;
@@ -1427,7 +1521,7 @@ export function createGuardProxyServer(userOptions = {}) {
       // Paperclip already refuses a move to blocked that names nobody and nothing to unblock it, so only the reason is
       // checked here: with the change, or in the agent's own comment just before it. The connector's own task tools
       // have no field for one.
-      if (!opts.allowAgentTaskOps && !['board', 'paperclip-automation', 'github-webhook'].includes(caller.role) && (!caller.taskTool || caller.runSession) &&
+      if (!taskOpsAllowed && !['board', 'paperclip-automation', 'github-webhook'].includes(caller.role) && (!caller.taskTool || caller.runSession) &&
           lower(bodyObj.status) === 'blocked' && lower(ctx.issue?.status) !== 'blocked' &&
           !String(bodyObj.comment ?? '').trim() &&
           !ctx.comments.some((c) => caller.agentId && c?.authorAgentId === caller.agentId && Date.now() - Date.parse(c.createdAt) < 600_000)) {
@@ -1452,11 +1546,13 @@ export function createGuardProxyServer(userOptions = {}) {
     if (checkoutMatch && caller.role !== 'board') {
       const issueId = decodeURIComponent(checkoutMatch[1]);
       const ctx = await fetchIssueContext(opts.upstreamHost, opts.upstreamPort, issueId, readHeaders);
-      if (!opts.allowAgentTaskOps && ctx.issue && TERMINAL_ISSUE_STATUSES.has(String(ctx.issue.status || '').toLowerCase())) {
+      const fullIssue = await ensureProjectForTaskOps(ctx, caller, reqHeaders);
+      const checkoutAllowed = allowAgentTaskOpsFor(caller, fullIssue, opts);
+      if (!checkoutAllowed && ctx.issue && TERMINAL_ISSUE_STATUSES.has(String(ctx.issue.status || '').toLowerCase())) {
         return terminalStatusResponse(issueId, caller, 'issue_terminal_status', ctx.issue.status, 'checkout');
       }
       // Checkout takes a task off a person without a trace, which would hide that it was his (takenFromOwner).
-      if (!opts.allowAgentTaskOps && ctx.issue?.assigneeUserId) return PERSON_REFUSAL;
+      if (!checkoutAllowed && ctx.issue?.assigneeUserId) return PERSON_REFUSAL;
     }
 
     const commentMatch =
@@ -1467,12 +1563,14 @@ export function createGuardProxyServer(userOptions = {}) {
         const ctx = await fetchIssueContext(opts.upstreamHost, opts.upstreamPort, issueId, readHeaders);
         // Fail closed: unknown/missing issue is treated like in_review (no upstream 404 leak, no proof => 422)
         if (!ctx.issue || ctx.issue?.status === 'in_review') {
-          const refusal = await ownerCloseRefusal(ctx.issue, caller, reqHeaders, 'done', pendingApprovals, {
+          const fullIssue = await ensureProjectForTaskOps(ctx, caller, reqHeaders);
+          const refusal = await ownerCloseRefusal(fullIssue, caller, reqHeaders, 'done', pendingApprovals, {
             allowSignedApproval: false,
           });
           if (refusal) return refusal;
-          if (!opts.allowAgentTaskOps) await loadOpenChildren(opts.upstreamHost, opts.upstreamPort, ctx, readHeaders);
-          const proofCheck = checkIssueWideProofAndChildren(ctx, bodyObj, caller, { allowMissingProof: opts.allowAgentTaskOps, allowOpenChildren: opts.allowAgentTaskOps });
+          const commentAllowed = allowAgentTaskOpsFor(caller, fullIssue, opts);
+          if (!commentAllowed) await loadOpenChildren(opts.upstreamHost, opts.upstreamPort, ctx, readHeaders);
+          const proofCheck = checkIssueWideProofAndChildren(ctx, bodyObj, caller, { allowMissingProof: commentAllowed, allowOpenChildren: commentAllowed });
           if (!proofCheck.ok) return { status: 422, payload: proofCheck };
         }
       }
@@ -1486,11 +1584,13 @@ export function createGuardProxyServer(userOptions = {}) {
       if (closes || lower(bodyObj.sourceIssueStatus) === 'cancelled') {
         const issueId = decodeURIComponent(recoveryMatch[1]);
         const ctx = await fetchIssueContext(opts.upstreamHost, opts.upstreamPort, issueId, readHeaders);
-        const refusal = await ownerCloseRefusal(ctx.issue, caller, reqHeaders, closes ? 'done' : 'cancelled', pendingApprovals);
+        const fullIssue = await ensureProjectForTaskOps(ctx, caller, reqHeaders);
+        const refusal = await ownerCloseRefusal(fullIssue, caller, reqHeaders, closes ? 'done' : 'cancelled', pendingApprovals);
         if (refusal) return refusal;
         if (!closes) return null;
-        if (!opts.allowAgentTaskOps) await loadOpenChildren(opts.upstreamHost, opts.upstreamPort, ctx, readHeaders);
-        const proofCheck = checkIssueWideProofAndChildren(ctx, bodyObj, caller, { allowMissingProof: opts.allowAgentTaskOps, allowOpenChildren: opts.allowAgentTaskOps });
+        const recoveryAllowed = allowAgentTaskOpsFor(caller, fullIssue, opts);
+        if (!recoveryAllowed) await loadOpenChildren(opts.upstreamHost, opts.upstreamPort, ctx, readHeaders);
+        const proofCheck = checkIssueWideProofAndChildren(ctx, bodyObj, caller, { allowMissingProof: recoveryAllowed, allowOpenChildren: recoveryAllowed });
         if (!proofCheck.ok) return { status: 422, payload: proofCheck };
       }
     }

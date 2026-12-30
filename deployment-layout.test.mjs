@@ -122,3 +122,20 @@ test('every local module the installed cloud worker imports is copied beside it'
   assert.ok(deps.includes('hub-checkin.mjs'));
   for (const dep of deps) assert.ok(beside.has(dep), `paperclip-cloud-worker.mjs imports ${dep}, which install-worker.sh does not copy`);
 });
+
+test('every local module the installed lease sidecar imports is copied to /opt/paperclip/services/', () => {
+  const script = readFileSync(new URL('./vm/worker/install-worker.sh', import.meta.url), 'utf8');
+  const installed = new Set([...script.matchAll(/^run install .*\/opt\/paperclip\/services\/$/gm)].flatMap(([line]) => line.match(/[\w.-]+\.mjs/g) ?? []));
+  assert.ok(installed.has('paperclip-lease-sidecar.mjs'));
+  const seen = new Set();
+  const visit = name => {
+    if (seen.has(name)) return;
+    seen.add(name);
+    const text = readFileSync(source(name), 'utf8');
+    for (const [, dep] of text.matchAll(/^(?:import|export)\b[^;]*?from ['"]\.\/([\w.-]+\.mjs)['"]/gm)) visit(dep);
+  };
+  visit('paperclip-lease-sidecar.mjs');
+  for (const dep of seen) {
+    assert.ok(installed.has(dep), `paperclip-lease-sidecar.mjs imports ${dep}, which install-worker.sh does not copy to /opt/paperclip/services/`);
+  }
+});
