@@ -24,6 +24,8 @@ export const PROBE_STALE_MS = 2 * HOUR_MS;
 export const PROBE_EVERY_MS = 2 * HOUR_MS;
 export const REROUTE_MAX_PER_SWEEP = 6;
 export const REQUEUE_MAX_PER_SWEEP = 8;
+export const HOLD_READ_MAX_PER_SWEEP = 8;
+const KNOWN_ISSUE_STATUS = new Set(['backlog', 'todo', 'in_progress', 'in_review', 'blocked', 'done', 'cancelled', 'canceled']);
 export const PROBE_TITLE = (name) => `[health-probe] ${name}`;
 export const MANAGED_SANDBOX_SETTING = 'enableManagedSandboxOnly';
 
@@ -230,8 +232,13 @@ function skipIssue(issue, nowMs) {
   return null;
 }
 
+function knownIssueStatus(issue) {
+  return KNOWN_ISSUE_STATUS.has(issue?.status);
+}
+
 function skipRequeue(issue, nowMs) {
   if (!issue || PROTECTED_IDENTIFIERS.has(issue.identifier)) return 'protected';
+  if (!knownIssueStatus(issue)) return 'unread';
   if (issue.status !== 'blocked') return 'status';
   if (isLocked(issue)) return 'locked';
   if (handsOff(issue, nowMs)) return handsOff(issue, nowMs);
@@ -242,7 +249,7 @@ function skipRequeue(issue, nowMs) {
 // A checkout lock or a later revisit date can clear. Dropping the hold then would
 // lose the task. A status change, a protected task, or a Josh/private hold means
 // this pass must not re-queue it, so the hold can end.
-const TEMPORARY_REQUEUE_HOLD = new Set(['locked', 'parked_until_later']);
+const TEMPORARY_REQUEUE_HOLD = new Set(['locked', 'parked_until_later', 'unread']);
 
 function requeueHoldEnds(reason) {
   return Boolean(reason) && !TEMPORARY_REQUEUE_HOLD.has(reason);
@@ -494,12 +501,28 @@ export async function runAgentErrorRecoverPass({ report, issues, agentsById, com
   out.rerouteReportOnly = plan.reroute;
 
   const requeuedIds = new Set();
+  const seen = new Map();
+  let holdReads = 0;
+  const readHold = async (issueId) => {
+    if (seen.has(issueId)) return seen.get(issueId);
+    if (holdReads >= HOLD_READ_MAX_PER_SWEEP) return undefined;
+    holdReads += 1;
+    try {
+      const read = await call('GET', `/api/issues/${encodeURIComponent(issueId)}`);
+      const issue = read?.statusCode === 200 && read.json?.id === issueId && knownIssueStatus(read.json) ? read.json : null;
+      seen.set(issueId, issue);
+      return issue;
+    } catch {
+      seen.set(issueId, null);
+      return null;
+    }
+  };
   for (const item of plan.requeue) {
     try {
       const route = `/api/issues/${encodeURIComponent(item.issueId)}`;
-      const current = await call('GET', route);
-      if (current.statusCode !== 200 || current.json?.id !== item.issueId) throw new Error('issue_state_unavailable');
-      const hold = skipRequeue(current.json, nowMs);
+      const current = await readHold(item.issueId);
+      if (!current) throw new Error('issue_state_unavailable');
+      const hold = skipRequeue(current, nowMs);
       if (hold) {
         if (requeueHoldEnds(hold)) requeuedIds.add(item.issueId);
         continue;
@@ -514,23 +537,25 @@ export async function runAgentErrorRecoverPass({ report, issues, agentsById, com
     }
   }
   if (plan.recovering) {
-    // A recorded hold can leave the re-queue list when the task is no longer blocked.
-    // Re-read each remaining id. An absent board row, or a failed read, is not proof the hold ended.
-    const pending = [];
-    for (const id of memory.configFaultIssues || []) {
-      if (requeuedIds.has(id)) continue;
-      let current = null;
-      try {
-        const read = await call('GET', `/api/issues/${encodeURIComponent(id)}`);
-        if (read?.statusCode === 200 && read.json?.id === id) current = read.json;
-      } catch {
-        current = null;
-      }
-      if (!current) { pending.push(id); continue; }
+    // Reconcile recorded holds, including tasks that are no longer re-queue candidates.
+    // Reuse this sweep's reads. A missing status, failed read, or unchecked id stays pending.
+    const ids = memory.configFaultIssues || [];
+    const start = ids.length ? (Number(memory.configFaultReconcileAt) || 0) % ids.length : 0;
+    const order = ids.length ? ids.slice(start).concat(ids.slice(0, start)) : [];
+    const ended = new Set();
+    let checked = 0;
+    for (const id of order) {
+      if (requeuedIds.has(id)) { ended.add(id); checked += 1; continue; }
+      const current = await readHold(id);
+      if (current === undefined) continue;
+      checked += 1;
+      if (!current) continue;
       const hold = skipRequeue(current, nowMs);
-      if (!hold || !requeueHoldEnds(hold)) pending.push(id);
+      if (hold && requeueHoldEnds(hold)) ended.add(id);
     }
+    const pending = ids.filter((id) => !ended.has(id) && !requeuedIds.has(id));
     memory.configFaultIssues = pending;
+    memory.configFaultReconcileAt = pending.length ? (start + checked) % Math.max(pending.length, 1) : 0;
     // Confirmed config health comes from the preflight, not from leftover hold ids.
     memory.configFault = plan.configFault.active;
     if (pending.length === 0) memory.configFaultAgents = [];

@@ -419,6 +419,62 @@ test('an unread hold stays recorded when the task is missing from the board list
   assert.equal(state.agentErrorRecover.configFault, false);
 });
 
+test('a fresh read with no recognised status keeps the hold', async () => {
+  const held = { id: 'b1', identifier: 'JOSA-3', status: 'blocked', assigneeAgentId: 'hermes', projectId: 'p', title: 'held' };
+  const healthy = {
+    instanceExperimental: { enableManagedSandboxOnly: false },
+    environments: [{ id: 'local', driver: 'local', status: 'active' }],
+  };
+  const writes = [];
+  const call = async (method, route, body) => {
+    writes.push([method, route, body]);
+    if (method === 'GET' && route.includes('/api/issues/b1')) return { statusCode: 200, json: { id: 'b1', identifier: 'JOSA-3' } };
+    if (method === 'GET') return { statusCode: 200, json: [] };
+    return { statusCode: 200, json: { status: 'idle' } };
+  };
+  const state = { agentErrorRecover: { configFault: true, configFaultIssues: ['b1'], configFaultAgents: ['hermes'] } };
+  await runAgentErrorRecoverPass({
+    report: {}, issues: [held], agentsById: new Map([['hermes', { id: 'hermes', name: 'hermes-cloud', status: 'error' }]]),
+    companyRuns: [], call, dryRun: false, writerKey: 'k', nowMs, state,
+    options: { companyId: 'co', pcHealth: { ok: true, checkedAt: new Date(nowMs).toISOString() }, ...healthy },
+  });
+  assert.deepEqual(state.agentErrorRecover.configFaultIssues, ['b1']);
+  assert.equal(writes.some(([method, route]) => method === 'PATCH' && route.includes('/api/issues/b1')), false);
+  assert.equal(writes.filter(([method, route]) => method === 'GET' && route.includes('/api/issues/b1')).length, 1);
+});
+
+test('hold reconciliation reads a bounded slice and rotates on the next sweep', async () => {
+  const ids = Array.from({ length: 20 }, (_, i) => `h${i}`);
+  const healthy = {
+    instanceExperimental: { enableManagedSandboxOnly: false },
+    environments: [{ id: 'local', driver: 'local', status: 'active' }],
+  };
+  const reads = [];
+  const call = async (method, route) => {
+    if (method === 'GET' && route.includes('/api/issues/')) {
+      reads.push(route.split('/').pop());
+      return { statusCode: 503, json: {} };
+    }
+    if (method === 'GET') return { statusCode: 200, json: [] };
+    return { statusCode: 200, json: { status: 'idle' } };
+  };
+  const state = { agentErrorRecover: { configFault: true, configFaultIssues: ids, configFaultAgents: ['hermes'] } };
+  const pass = () => runAgentErrorRecoverPass({
+    report: {}, issues: [], agentsById: new Map([['hermes', { id: 'hermes', name: 'hermes-cloud', status: 'error' }]]),
+    companyRuns: [], call, dryRun: false, writerKey: 'k', nowMs, state,
+    options: { companyId: 'co', pcHealth: { ok: true, checkedAt: new Date(nowMs).toISOString() }, ...healthy },
+  });
+  await pass();
+  assert.equal(reads.length, 8);
+  assert.deepEqual(state.agentErrorRecover.configFaultIssues, ids);
+  const first = reads.slice();
+  reads.length = 0;
+  await pass();
+  assert.equal(reads.length, 8);
+  assert.equal(reads.some((id) => first.includes(id)), false);
+  assert.deepEqual(state.agentErrorRecover.configFaultIssues, ids);
+});
+
 test('live pass does not overwrite a newer assignee, and probes use the env project id', async () => {
   const writes = [];
   const liveAgents = new Map([
