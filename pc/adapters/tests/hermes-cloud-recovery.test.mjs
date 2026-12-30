@@ -1,7 +1,7 @@
 // JOSA-306 follow-up: the plan-key run lookup and the wait budget of run-hermes-cloud.mjs.
 import test from "node:test";
 import assert from "node:assert/strict";
-import { admittedCloudRunFromComments, cloudWaitBudget, readIssueActivity } from "../run-hermes-cloud.mjs";
+import { admittedCloudRunFromComments, cloudWaitBudget, confirmUnsentBlock, localDispatchFailure, readIssueActivity } from "../run-hermes-cloud.mjs";
 import { completeProofList } from "../paperclip-run-helper.mjs";
 
 const RUN = "run_" + "a".repeat(32);
@@ -9,6 +9,40 @@ const OTHER = "run_" + "b".repeat(32);
 const ME = "agent-me";
 const PLAN = "PAPERCLIP-59101d22-0b7c-4ad1-9b0e-506fe62515d6-7";
 const c = (body, authorAgentId = ME, extra = {}) => ({ body, authorAgentId, ...extra });
+
+test("only local pre-spawn evidence identifies an unsent dispatch", () => {
+  const res = { exitCode: 1, timedOut: false, stderr: "Connection refused" };
+  const localReceipt = { local_failure: "ssh_spawn_failed", plan_id: PLAN };
+  const args = { res, planId: PLAN, isWindows: false };
+  assert.equal(localDispatchFailure({ ...args, localReceipt }), "ssh_spawn_failed");
+  assert.equal(localDispatchFailure({ ...args, isWindows: true, localReceipt }), null);
+  assert.equal(localDispatchFailure({ ...args, receipt: localReceipt }), null);
+  assert.equal(localDispatchFailure({ ...args, planId: PLAN + "0", localReceipt }), null);
+  assert.equal(localDispatchFailure({ ...args, receipt: { run_id: RUN }, localReceipt }), null);
+  assert.equal(localDispatchFailure({ ...args, res: { ...res, timedOut: true }, localReceipt }), null);
+  assert.equal(localDispatchFailure({ ...args, res: { ...res, spawnFailed: true } }), "launcher_spawn_failed");
+  assert.equal(localDispatchFailure(args), null);
+});
+
+test("only a confirmed board block settles a locally unsent dispatch", async () => {
+  const issue = { id: "issue", statusVersion: 7, assigneeAgentId: ME };
+  let recordedAction;
+  const args = { issue, planId: PLAN, reason: "ssh_spawn_failed",
+    report: async (_issue, note, status, options) => {
+      assert.equal(status, "blocked");
+      assert.match(note, /was not sent because the local SSH process could not start/);
+      recordedAction = options.unblockAction;
+      return true;
+    },
+  };
+  const current = (overrides) => ({ ...issue, status: "blocked", statusVersion: 8,
+    unblockDescriptor: { owner: { agentId: ME }, action: recordedAction }, ...overrides });
+  assert.equal(await confirmUnsentBlock({ ...args, request: async () => ({ ok: true, body: current() }) }), true);
+  for (const overrides of [{ status: "in_progress" }, { assigneeAgentId: "other" }, { unblockDescriptor: {} }, { statusVersion: 9 }]) {
+    assert.equal(await confirmUnsentBlock({ ...args, request: async () => ({ ok: true, body: current(overrides) }) }), false);
+  }
+  assert.equal(await confirmUnsentBlock({ ...args, report: async () => false, request: async () => assert.fail("unexpected read") }), false);
+});
 // This branch's pending marker: the plan is on the dispatch line under the header.
 const marker = (run, plan) => `[hermes-cloud] Cloud run ${run} is still running on Hermes Cloud.\n` +
   `[hermes-cloud-dispatch] plan=${plan} issueVersion=7\nCollect the existing run before retrying.`;

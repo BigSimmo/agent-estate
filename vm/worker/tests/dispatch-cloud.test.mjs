@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import {
-  CallerIdentityError, canonicalSigningBytes, checkSensitive, dispatch, loadSigningKey, parseArgs, signDispatchPayload, sshArgs,
+  CallerIdentityError, canonicalSigningBytes, checkSensitive, dispatch, loadSigningKey, parseArgs, signDispatchPayload, sshArgs, sshRun,
 } from "../adapters/dispatch-cloud.mjs";
 
 const clear = () => ({ frozen: false, reason: "" });
@@ -318,6 +318,28 @@ test("flow: a pre-admission failure is reported, not retried through an inbox", 
     assert.equal(result.ok, false);
     assert.match(result.error, /Connection refused/);
     assert.equal(h.sent.length, 0);
+  } finally { h.done(); }
+});
+
+test("flow: only a local SSH spawn failure writes the plan's no-send receipt", async () => {
+  const h = harness();
+  const receiptfile = join(h.dir, "receipt.json");
+  const args = { ...base, prompt: "hello there", receiptfile };
+  try {
+    const missing = join(h.dir, "nonexistent-ssh");
+    const { result, code } = await dispatch(args, { ...h.opts,
+      runSsh: (payload, options) => sshRun(payload, { ...options, env: { HERMES_CLOUD_SSH_EXE: missing } }),
+    });
+    assert.equal(code, 1);
+    assert.equal(result.error, "Local SSH process could not start");
+    const marker = { local_failure: "ssh_spawn_failed", plan_id: base.planid };
+    assert.deepEqual(JSON.parse(readFileSync(receiptfile, "utf8")), marker);
+    rmSync(receiptfile);
+
+    await dispatch(args, { ...h.opts, runSsh: async () => ({ lines: [JSON.stringify(marker)], rc: 255 }) });
+    assert.throws(() => readFileSync(receiptfile), { code: "ENOENT" });
+    await dispatch(args, { ...h.opts, runSsh: async () => ({ lines: [], timedOut: true, rc: null }) });
+    assert.throws(() => readFileSync(receiptfile), { code: "ENOENT" });
   } finally { h.done(); }
 });
 
