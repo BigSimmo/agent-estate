@@ -25,6 +25,9 @@ import { assignmentCompletionEvidence, assignmentEvidencePlan } from './papercli
 import { isPaidTask, paidAgentNames, autoHandoffNote, checkHandoff, evaluateRepair, handoffBySkillEnabled, handoffNoteMode, loungeEnabled, LOUNGE_DESCRIPTION, LOUNGE_PREFIX, nightShiftEnabled, nightShiftGate, nightWindow, onPlan, pickAgentBySkill, planHoldEnabled, planLounge, planSelfAssign, recordRepair, repairGraceMs, repairSelfcheckEnabled, selfAssignEnabled, selfAssignExclusion, selfAssignMax, skillReasonLine, unprovenRepairComment } from './paperclip-discipline.mjs';
 import { FRESHNESS_LIMITS, applyFreshness, backlogExempt, freshnessEnabled, pcRouteState, planFreshness, pruneFreshnessState, readPcHealth } from './paperclip-freshness.mjs';
 import { humanReviewOnly, runReviewHandoverPass, usesReviewHandover } from './paperclip-review-handover.mjs';
+import { adapterRefusal, availabilityMode, availabilityBlocked, trialAgents, refreshAvailability, limited, low } from './paperclip-availability.mjs';
+import { availabilityAlerts } from './paperclip-availability-alerts.mjs';
+import { requiredSkills } from './paperclip-discipline.mjs';
 import { agentsOutOfCredits } from './paperclip-agent-credits.mjs';
 import { runHubClearedAlertsPass } from './paperclip-hub-cleared-alerts.mjs';
 import { runFailedRunNotes } from './paperclip-failed-run-notes.mjs';
@@ -338,7 +341,7 @@ export function selectFallbackAgent(issue, agentsById, priorOwnerIds = []) {
   const candidates = [];
   for (const agent of agentsById.values()) {
     if (!agent || typeof agent.id !== 'string' || !agent.id) continue;
-    if (agent.id === issue?.assigneeAgentId) continue;
+    if (limited(agent) || agent.id === issue?.assigneeAgentId) continue;
     if (agent.type === 'user' || agent.kind === 'user' || agent.isHuman === true) continue;
     const name = String(agent.name || '').trim().toLowerCase();
     if (!FALLBACK_LIVE_ROLE_SET.has(name) || NO_REWAKE_AGENT_NAMES.has(name)) continue;
@@ -355,7 +358,7 @@ export function selectFallbackAgent(issue, agentsById, priorOwnerIds = []) {
   }
 
   candidates.sort((a, b) =>
-    a.sameRole - b.sameRole ||
+    a.sameRole - b.sameRole || low(a.agent) - low(b.agent) ||
     a.prior - b.prior ||
     a.busy - b.busy ||
     a.rank - b.rank ||
@@ -563,6 +566,11 @@ export function classifyStaleIssue(issue, agentsById, nowMs, state = { rewakes: 
   if (agent && SELF_POLLING_AGENT_NAMES.has(name) && agent.status !== 'paused' && agent.status !== 'error') {
     if (issue.visibility === 'private') return age >= STALE_HOURS.ownerCannotRun ? { action: 'escalate', reason: `private_task_agent_cannot_run(${safeName})` } : { action: null };
     return age >= STALE_HOURS.ownerCannotRun ? { action: 'escalate', reason: `self_polling_owner_idle(${safeName})` } : { action: null };
+  }
+  if (limited(agent)) {
+    if (s !== 'todo' || issue.startedAt || issue.visibility === 'private' || !reassignEnabled ||
+        workingAgentsMode() !== 'on' || agent.status === 'paused') return { action: null };
+    return { action: 'reassign', reason: 'allowance_unavailable' };
   }
   const ownerCannotRun = Boolean(agent && (agent.status === 'paused' || agent.status === 'error' || NO_REWAKE_AGENT_NAMES.has(name)));
   // Agents are never woken on private tasks (Paperclip skips those wakes), so such a task needs Josh.
@@ -1663,8 +1671,8 @@ function resolveRota(rota, agentsById) {
 }
 
 /** True when the agent cannot take a review: paused/error/terminated/pending_approval, or its newest run hit a usage limit that has not reset. */
-function reviewerOutOfUsage(agent, latestRun, nowMs) {
-  if (REVIEW_UNUSABLE_STATUSES.has(String(agent?.status || '').trim().toLowerCase())) return true;
+function reviewerOutOfUsage(agent, latestRun, nowMs, selecting = true) {
+  if ((selecting && limited(agent)) || REVIEW_UNUSABLE_STATUSES.has(String(agent?.status || '').trim().toLowerCase())) return true;
   if (!latestRun) return false;
   // Typed Claude quota failures are left to Paperclip for retries, but the agent is still out of usage meanwhile:
   // read them without the claude-cli carve-out, and assume an hour when no reset time is given.
@@ -2006,6 +2014,7 @@ export async function askReviewer({ reviewer, prLink = null, issue, ...deps }) {
     const comments = deps.comments ?? null;
     const acted = (comments || []).some((c) => !c?.deletedAt && c?.authorAgentId === reviewer.id && Date.parse(c.createdAt) > existing.at) ||
       runsForIssue.some((r) => r?.agentId === reviewer.id && Date.parse(r.startedAt || r.createdAt) > existing.at);
+    if (limited(reviewer) && acted && !reviewerOutOfUsage(reviewer, latestRunByAgent.get(reviewer.id), nowMs, false)) return 'accepted';
     // Out of usage wins over an earlier acknowledgement: a reviewer who stopped mid-review is replaced.
     if (reviewerOutOfUsage(reviewer, latestRunByAgent.get(reviewer.id), nowMs)) return 'out_of_usage';
     if (acted) return 'accepted';
@@ -2137,7 +2146,7 @@ export async function runReviewRouterPass({ report, issues, call, dryRun, writer
       if (entry.acceptedBy && current && entry.acceptedBy === current.id && authors.has(current.id)) { if (!dry) entry.acceptedBy = null; }
       // An accepted reviewer who is now paused or out of usage is replaced like any other.
       if (entry.acceptedBy && current && entry.acceptedBy === current.id &&
-          reviewerOutOfUsage(current, latestRunByAgent.get(current.id), nowMs)) { if (!dry) entry.acceptedBy = null; }
+          reviewerOutOfUsage(current, latestRunByAgent.get(current.id), nowMs, false)) { if (!dry) entry.acceptedBy = null; }
       if (entry.acceptedBy && current && entry.acceptedBy === current.id) { rr.accepted.push(identifier); continue; }
       // A reviewer found on the board with no ask on record starts its 30 minutes now (no stampede on first run).
       if (current && !authors.has(current.id) && entry.asked.at(-1)?.agentId !== current.id) {
@@ -2419,7 +2428,7 @@ async function publishUnknownBrief({ call, issueId, projectId, nowMs }) {
   });
 }
 
-export function formatMorningBrief({ issues, completed, failures, agents, joshUserId, cost, spendSummary, nowMs, held = {} }) {
+export function formatMorningBrief({ availability = [], issues, completed, failures, agents, joshUserId, cost, spendSummary, nowMs, held = {} }) {
   const { dateStr, dayOfWeek } = toAwstParts(nowMs);
   const yesterday = Date.parse(toAwstParts(nowMs - DAY_MS).dateStr) - AWST_OFFSET_MS;
   const counts = new Map();
@@ -2463,6 +2472,12 @@ export function formatMorningBrief({ issues, completed, failures, agents, joshUs
   if (spendSummary) section('Spend meter', [spendSummary]);
   section('Deferred due', deferred.sort((a, b) => a.kvLabels.revisit.localeCompare(b.kvLabels.revisit))
     .map((i) => `- ${issueLine(i)} — ${i.kvLabels.revisit}`));
+  const limitedAgents = availability.filter(a => a.blocked || a.reason === 'low');
+  if (limitedAgents.length) section('Agent allowances', limitedAgents.map(a =>
+    '- ' + briefText(a.name) + ' — ' + a.reason.replaceAll('_', ' ') +
+    (Number.isFinite(a.remainingPercent) ? ' (' + a.remainingPercent + '% left)' : '') +
+    (Number.isFinite(a.remainingCredits) ? ' (' + a.remainingCredits + ' credits left)' : '') +
+    (a.until ? ' · reset ' + new Date(a.until).toLocaleString('en-AU', { timeZone: 'Australia/Perth' }) + ' AWST' : '')));
   section('What broke that agents could not fix', failures.slice(0, 3).map((entry) => `- ${entry}`));
   // JOSA-543 sweeper holds (formerly in the 08:30 digest): identifiers only, never comment text.
   const heldIds = (ids) => [...new Set((ids || []).filter((id) => /^[A-Z0-9-]+$/i.test(id ?? '')))];
@@ -2581,7 +2596,7 @@ async function publishMorningBrief({ call, companyPath, readIssues, issues, stat
         blocked: current.filter((i) => i.assigneeAgentId === agent.id && i.status === 'blocked').length });
     }
   }
-  report.morningBrief = formatMorningBrief({ issues: current, completed, failures, agents,
+  report.morningBrief = formatMorningBrief({ availability: availabilityMode() === 'on' ? report.availability : [], issues: current, completed, failures, agents,
     joshUserId: briefing.joshUserId, cost: briefing.cost, spendSummary: briefing.spendSummary, nowMs, held: {
       assignmentEvidence: report.provenButBlocked,
       usageRetryReconciliation: report.usageRetryReconciliation.map((entry) => entry.identifier),
@@ -3190,6 +3205,46 @@ export async function sweepOnce(options = {}) {
   const { dateStr: todayAwst, hour } = toAwstParts(nowMs);
   const openIds = new Set(issues.filter((i) => !alertClosed.has(i.id)).map((i) => i.id));
   const newEscalations = [];
+  const availability = availabilityMode();
+  if (availability !== 'off' && agentsById.size) {
+    const feed = Array.isArray(companyRuns) ? companyRuns : [];
+    const runs = [...feed];
+    // List responses sometimes omit the typed error. Enrich at most one recent failure per agent.
+    const latest = new Map();
+    for (const run of feed) {
+      if (!run?.agentId || !agentsById.has(run.agentId) || !run.id || run.status !== 'failed' ||
+          (run.errorCode && run.errorCode !== 'adapter_failed') || run.errorMessage) continue;
+      const at = Date.parse(run.finishedAt);
+      if (at <= nowMs && nowMs - at <= 24 * HOUR_MS &&
+          (!latest.has(run.agentId) || at > Date.parse(latest.get(run.agentId).finishedAt))) latest.set(run.agentId, run);
+    }
+    const missing = [...latest.values()];
+    await mapLimit(missing, READ_CONCURRENCY, async r => {
+      const issueId = r.issueId || r.contextSnapshot?.issueId;
+      if (r.errorCode === 'adapter_failed' && issueId) {
+        const response = await call('GET', '/api/issues/' + encodeURIComponent(issueId) + '/comments').catch(() => null);
+        if (response?.statusCode === 200) {
+          const event = adapterRefusal(r, agentsById.get(r.agentId), response.json?.comments ?? response.json);
+          if (event) runs.push(event);
+        }
+        return;
+      }
+      const res = await paperclip('GET', '/api/heartbeat-runs/' + encodeURIComponent(r.id), authHeaders).catch(() => null);
+      if (res?.statusCode === 200 && res.json?.id === r.id && res.json.agentId === r.agentId && res.json.status === 'failed')
+        runs.push({ ...res.json, finishedAt: r.finishedAt });
+    });
+    try {
+      const rows = refreshAvailability({ agents: [...agentsById.values()], runs, nowMs, dryRun });
+      report.availability = rows.map(({name, status, availability}) => ({ name:sanitizeAgentLabel(name, 'unknown'), status, ...availability }));
+      if (availability === 'on') for (const row of rows)
+        agentsById.get(row.id).availability = { ...row.availability, pool: row.key };
+    } catch {
+      report.availabilityError = 'snapshot_unavailable';
+      // Keep unrelated monitoring running. Unknown state must never initiate a handover.
+      if (availability === 'on') for (const agent of agentsById.values())
+        agent.availability = { blocked:true, reason:'unknown' };
+    }
+  }
   const backlogDigest = [];
 
   const recordEscalation = (issue, reason) => {
@@ -3349,7 +3404,7 @@ export async function sweepOnce(options = {}) {
         const usage = decideUsageRetry(run, priorRetry, nowMs, agentsById.get(issue.assigneeAgentId)?.name);
         const identifier = issue.identifier || issue.id;
         if (usage === 'exhausted') report.usageRetryExhausted.push(identifier);
-        if (usage === 'retry') {
+        if (usage === 'retry' && !limited(agentsById.get(issue.assigneeAgentId))) {
           const checked = await checkWake(issue, { run });
           if (!checked) {
             report.usageChecksUnavailable.push(identifier);
@@ -3400,6 +3455,11 @@ export async function sweepOnce(options = {}) {
       const identifier = issue.identifier || issue.id;
       const age = hoursSince(issue.updatedAt || issue.createdAt, nowMs);
       const currentOwner = issue.assigneeAgentId ? agentsById.get(issue.assigneeAgentId) : null;
+      const quotaMove = limited(currentOwner);
+      if (quotaMove && (report.availabilityError || !availabilityBlocked(currentOwner, nowMs) || issue.status !== 'todo' || issue.startedAt || currentOwner.status === 'paused' || workingAgentsMode() !== 'on')) {
+        sr.held.push({ issueId: issue.id, identifier, reason: 'allowance_hold' });
+        continue;
+      }
       const ownerBlocked = Boolean(currentOwner && (currentOwner.status === 'paused' || currentOwner.status === 'error' ||
         NO_REWAKE_AGENT_NAMES.has(String(currentOwner.name || '').trim().toLowerCase())));
       const seatUnclaimed = decision.reason === 'queue_unclaimed';
@@ -3428,17 +3488,21 @@ export async function sweepOnce(options = {}) {
       }
       const prevReassign = state.reassignments[issue.id] || { count: 0, priorOwners: [] };
       const select = (pool) => {
-        const eligible = handoffBySkillEnabled(options) ? [...pool.values()].filter((ag) => ag && ag.type !== 'user' && ag.kind !== 'user' && ag.isHuman !== true &&
+        const eligible = (quotaMove || handoffBySkillEnabled(options)) ? [...pool.values()].filter((ag) => ag && ag.type !== 'user' && ag.kind !== 'user' && ag.isHuman !== true &&
           FALLBACK_LIVE_ROLE_SET.has(String(ag.name || '').trim().toLowerCase()) &&
           !NO_REWAKE_AGENT_NAMES.has(String(ag.name || '').trim().toLowerCase()) &&
           FALLBACK_ELIGIBLE_STATUSES.has(String(ag.status || '').trim().toLowerCase())) : [];
-        const skillPick = pickAgentBySkill(issue, eligible, prevReassign.priorOwners || []);
+        const permitted = quotaMove ? eligible.filter(a => !isPaidTask(issue, a, paidAgentNames(options))) : eligible;
+        const skillPick = pickAgentBySkill(issue, permitted, prevReassign.priorOwners || []);
+        if (quotaMove && requiredSkills(issue).length) return skillPick;
+        if (quotaMove) pool = new Map([currentOwner, ...permitted].map(a => [a.id, a]));
         return skillPick ?? { agent: selectFallbackAgent(issue, pool, prevReassign.priorOwners || []) };
       };
       const picked = chooseFallback({ issue, agentsById, pcState, seatUnclaimed, outOfUsage, nowMs, select });
       const skillPick = picked?.reason ? picked : null;
       const target = picked?.agent;
-      if (!target) {
+      if (!target || (quotaMove && (isPaidTask(issue, target, paidAgentNames(options)) ||
+          (requiredSkills(issue).length && !pickAgentBySkill(issue, [target]))))) {
         sr.refused.push({ issueId: issue.id, identifier, reason: 'no_eligible_fallback_agent' });
         maybeEscalateAt24h();
         continue;
@@ -3536,7 +3600,7 @@ export async function sweepOnce(options = {}) {
       }
       // The old owner's claim ends first; nothing is handed on while any of it is left.
       const claimLeft = await cancelOldClaim({ issue: fresh, call, readLeases, estopFile: options.estopFile,
-        neverStarted: !readOnlyJob(fresh) && !isB10StuckCanary(fresh) });
+        neverStarted: quotaMove || (!readOnlyJob(fresh) && !isB10StuckCanary(fresh)) });
       if (claimLeft) {
         sr.held.push({ issueId: issue.id, identifier, reason: claimLeft });
         maybeEscalateAt24h();
@@ -3722,7 +3786,7 @@ export async function sweepOnce(options = {}) {
     try {
       const paidWaits = report.paidPause?.mode === 'on' && report.paidPause.atCap;
       const paidNames = paidAgentNames(options);
-      const eligible = [...agentsById.values()].filter((ag) => ag && !(paidWaits && isPaidTask({}, ag, paidNames)) && ag.type !== 'user' && ag.kind !== 'user' && ag.isHuman !== true &&
+      const seats = [...agentsById.values()].filter((ag) => ag && !(paidWaits && isPaidTask({}, ag, paidNames)) && ag.type !== 'user' && ag.kind !== 'user' && ag.isHuman !== true &&
         FALLBACK_LIVE_ROLE_SET.has(String(ag.name || '').trim().toLowerCase()) &&
         !NO_REWAKE_AGENT_NAMES.has(String(ag.name || '').trim().toLowerCase()) &&
         !SELF_POLLING_AGENT_NAMES.has(String(ag.name || '').trim().toLowerCase()));
@@ -3733,10 +3797,17 @@ export async function sweepOnce(options = {}) {
       const pcHealth = Object.hasOwn(options, 'pcHealth') ? options.pcHealth : readPcHealth();
       const pcUnavailable = pcRouteState([...agentsById.values()], pcHealth, nowMs) === 'down';
       const candidates = issues.filter((i) => openIds.has(i.id) && !held.has(i.id) && !issueReplayHold(i) && !leasedIds.has(i.id));
-      const plan = planSelfAssign({ issues: candidates, agents: eligible, activeByAgent, max: selfAssignMax(options), pcUnavailable,
+      const plan = planSelfAssign({ issues: candidates, agents: seats.filter(a => !limited(a)), activeByAgent, max: selfAssignMax(options), pcUnavailable,
         allAgents: [...agentsById.values()], nowMs, nightShift: nightOn ? { window: nightWin } : null,
         exclude: paidWaits ? (i) => (isPaidTask(i) ? 'paid_work_waiting' : null) : null });
-      sa.skipped = plan.skipped;
+      if (!plan.picks.length && availability === 'on' && !report.availabilityError && workingAgentsMode() === 'on') {
+        const trials = trialAgents(seats, issues, nowMs, Array.isArray(companyRuns) ? companyRuns : []).filter(a => !isPaidTask({}, a, paidNames));
+        const trial = planSelfAssign({ issues: candidates.filter(i => readOnlyJob(i) && !i.startedAt && !isPaidTask(i)),
+          agents: trials, activeByAgent, max: 1, pcUnavailable, allAgents: [...agentsById.values()], nowMs,
+          nightShift: nightOn ? { window: nightWin } : null });
+        plan.picks.push(...trial.picks);
+      }
+      sa.skipped = plan.skipped.filter(s => !plan.picks.some(p => (p.issue.identifier || p.issue.id) === s.identifier));
       if (nightOn) report.nightShift.selfAssignHeld = plan.skipped.filter((x) => x.reason === 'night_shift_hold').map((x) => x.identifier);
       for (const pick of plan.picks) {
         const identifier = pick.issue.identifier || pick.issue.id;
@@ -3752,6 +3823,10 @@ export async function sweepOnce(options = {}) {
         if (reread?.statusCode !== 200 || fresh?.id !== pick.issue.id) { fail('issue_state_unavailable'); continue; }
         if (fresh.assigneeAgentId || fresh.assigneeUserId || fresh.status !== pick.issue.status || executionLocked(fresh) ||
             issueReplayHold(fresh) || trackingOnly(fresh) || selfAssignExclusion(fresh)) { fail('issue_changed'); continue; }
+        if (pick.agent.availability?.trial && (!readOnlyJob(fresh) || fresh.startedAt || isPaidTask(fresh) ||
+            !sameRevision(pick.issue, fresh) || !pickAgentBySkill(fresh, [pick.agent]) || availabilityBlocked(pick.agent, nowMs))) {
+          fail('trial_no_longer_eligible'); continue;
+        }
         const patched = await call('PATCH', route, { assigneeAgentId: pick.agent.id, assigneeUserId: null }).catch(() => null);
         if (!patched || patched.statusCode < 200 || patched.statusCode >= 300) {
           fail(patched ? `HTTP ${patched.statusCode}` : 'request failed');
@@ -3848,6 +3923,9 @@ export async function sweepOnce(options = {}) {
     };
     const credits = await agentsOutOfCredits({ agents: [...agentsById.values()], issues, prior: state.agentCredits, get, companyId, nowMs })
       .catch(() => ({ out: new Set(), next: state.agentCredits }));
+    if (availability === 'on' && !report.availabilityError) {
+      for (const agent of agentsById.values()) if (limited(agent)) credits.out.add(agent.id);
+    }
     const { changes, next } = agentDriftChanges([...agentsById.values()], state.agentDrift || {}, nowMs, credits.out);
     report.agentDrift = changes;
     report.outOfCredits = [...credits.out].map((id) => agentsById.get(id)?.name || id);
@@ -3864,6 +3942,8 @@ export async function sweepOnce(options = {}) {
       report.agentErrorRecover = { error: String(error?.message || error).slice(0, 120) };
     }
   }
+
+  if (availability === 'on') availabilityAlerts({ state, agents: [...agentsById.values()], nowMs, newEscalations });
 
   // 2d. Notify once per new escalation; hold during Perth quiet hours and send after 07:00.
   if (!dryRun) state.pendingNotify = [...(state.pendingNotify || []), ...newEscalations];
@@ -4350,7 +4430,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
       .then((r) => { withheld = r.automationCheckOverdue === true; return r; })
       .then((r) => {
         logQueuedHolds(r.queuedHolds);
-        console.log(`[paperclip-sweeper] ${JSON.stringify({ dryRun: dry, defaultedToPreview, ...(r.fastPasses ? { fastPasses: true } : {}), outOfCredits: r.outOfCredits, usageRetries: r.usageRetries, usageRetryReconciliation: r.usageRetryReconciliation, usageRetryExhausted: r.usageRetryExhausted, usageChecksUnavailable: r.usageChecksUnavailable, stale48h: r.stale48h, stale72h: r.stale72h, stale7d: r.stale7d, provenButBlocked: r.provenButBlocked, provenCloseCandidates: r.provenCloseCandidates, provenClosed: r.provenClosed, provenCloseRefused: r.provenCloseRefused, provenCloseIneligible: r.provenCloseIneligible, proofChecksUnavailable: r.proofChecksUnavailable, runsChecked: r.runsChecked, keyWarnings: r.keyWarnings, agentDrift: (r.agentDrift || []).map((c) => `${c.identifier}:${c.reason}`), rewoken: r.rewoken, escalated: r.escalated.length, newNotify: r.notified, released: r.forceReleased.length, expiredLeaseCandidates: r.expiredLeaseCandidates, leaseCheckUnavailable: r.leaseCheckUnavailable, replayHeld: r.replayHeld, unconfirmedWrites: r.unconfirmedWrites, pendingReconciliation: r.pendingReconciliation, morningBrief: Boolean(r.morningBrief), morningBriefError: r.morningBriefError, morningBriefSkipped: r.morningBriefSkipped, spendPublished: Boolean(r.spendSummary), spendError: r.spendError, spendSkipped: r.spendSkipped, staleCanaryCandidates: r.staleCanaryCandidates, expiredTests: r.expiredTests, testExpiryFailures: r.testExpiryFailures, testExpiryStoppedRuns: r.testExpiryStoppedRuns, alertAutoClosed: r.alertAutoClosed, alertAutoCloseFailures: r.alertAutoCloseFailures, hubClearedAlerts: r.hubClearedAlerts, staleLocks: r.staleLocks ? { enabled: r.staleLocks.enabled, candidates: r.staleLocks.candidates.map((c) => c.identifier), released: r.staleLocks.released.map((c) => c.identifier), held: r.staleLocks.held.length, failures: r.staleLocks.failures, error: r.staleLocks.error } : undefined, stuckReassign: r.stuckReassign ? { enabled: r.stuckReassign.enabled, write: r.stuckReassign.write, candidates: r.stuckReassign.candidates.map((c) => `${c.identifier}:${c.fromAgentName}->${c.toAgentName}`), reassigned: r.stuckReassign.reassigned.map((c) => `${c.identifier}:${c.fromAgentName}->${c.toAgentName}`), refused: r.stuckReassign.refused, held: r.stuckReassign.held.length, failures: r.stuckReassign.failures } : undefined, automation: r.automationCheck ? { stale: r.automationCheck.stale, created: r.automationCheck.created, closed: r.automationCheck.closed, skipped: r.automationCheck.skipped, failures: r.automationCheck.failures, failed: r.automationCheck.failed, unreadable: r.automationCheck.unreadable, paused: r.automationCheck.paused, complete: r.automationCheck.complete, hub: r.automationCheck.hub, registerCheck: r.automationCheck.registerCheck } : undefined, automationCheckError: r.automationCheckError, automationCheckOverdue: r.automationCheckOverdue, taskHygiene: r.taskHygiene, ownerSuggestions: r.ownerSuggestions, backlogDigest: r.backlogDigest, ...(r.selfAssign ? { selfAssign: { planned: r.selfAssign.planned.length, assigned: r.selfAssign.assigned.length, failures: r.selfAssign.failures.length } } : {}), ...(r.repairSelfcheck ? { repairSelfcheck: { recorded: r.repairSelfcheck.recorded.length, checked: r.repairSelfcheck.checked, escalated: r.repairSelfcheck.escalated } } : {}), ...(r.nightShift ? { nightShift: { held: r.nightShift.held.length } } : {}), repeatBlock: r.repeatBlock, failedRunNotes: r.failedRunNotes, retryCap: r.retryCap && { mode: r.retryCap.mode, count: r.retryCap.count, capped: r.retryCapped, candidates: (r.retryCap.candidates || []).map((c) => c.identifier), scanned: r.retryCap.scanned, commentReads: r.retryCap.commentReads, readLimitHit: r.retryCap.readLimitHit, timeBudgetHit: r.retryCap.timeBudgetHit, failures: r.retryCap.failures.length }, closeRequests: r.closeRequests && { enabled: r.closeRequests.enabled, requested: r.closeRequests.requested.length, closed: r.closeRequests.closed.map((c) => `${c.issueId}:${c.status}`), held: r.closeRequests.held, failures: r.closeRequests.failures, error: r.closeRequests.error }, freshness: r.freshness && { planned: r.freshness.planned, applied: r.freshness.applied, skipped: r.freshness.skipped, failed: r.freshness.failed, escalations: r.freshness.escalations }, reviewRouter: reviewRouterLog(r.reviewRouter), reviewHandover: r.reviewHandover, boardCadence: r.boardCadence, proofClose: r.proofClose, secondCheck: r.secondCheck, paidPause: r.paidPause, nightSafe: r.nightSafe, dailyCheckJob: r.dailyCheckJob, blockedSort: r.blockedSort, seenBefore: r.seenBefore, openclawGuards: r.openclawGuards, openclawVersion: r.openclawVersion })}`);
+        console.log(`[paperclip-sweeper] ${JSON.stringify({ dryRun: dry, defaultedToPreview, ...(r.fastPasses ? { fastPasses: true } : {}), availability: r.availability, availabilityError: r.availabilityError, outOfCredits: r.outOfCredits, usageRetries: r.usageRetries, usageRetryReconciliation: r.usageRetryReconciliation, usageRetryExhausted: r.usageRetryExhausted, usageChecksUnavailable: r.usageChecksUnavailable, stale48h: r.stale48h, stale72h: r.stale72h, stale7d: r.stale7d, provenButBlocked: r.provenButBlocked, provenCloseCandidates: r.provenCloseCandidates, provenClosed: r.provenClosed, provenCloseRefused: r.provenCloseRefused, provenCloseIneligible: r.provenCloseIneligible, proofChecksUnavailable: r.proofChecksUnavailable, runsChecked: r.runsChecked, keyWarnings: r.keyWarnings, agentDrift: (r.agentDrift || []).map((c) => `${c.identifier}:${c.reason}`), rewoken: r.rewoken, escalated: r.escalated.length, newNotify: r.notified, released: r.forceReleased.length, expiredLeaseCandidates: r.expiredLeaseCandidates, leaseCheckUnavailable: r.leaseCheckUnavailable, replayHeld: r.replayHeld, unconfirmedWrites: r.unconfirmedWrites, pendingReconciliation: r.pendingReconciliation, morningBrief: Boolean(r.morningBrief), morningBriefError: r.morningBriefError, morningBriefSkipped: r.morningBriefSkipped, spendPublished: Boolean(r.spendSummary), spendError: r.spendError, spendSkipped: r.spendSkipped, staleCanaryCandidates: r.staleCanaryCandidates, expiredTests: r.expiredTests, testExpiryFailures: r.testExpiryFailures, testExpiryStoppedRuns: r.testExpiryStoppedRuns, alertAutoClosed: r.alertAutoClosed, alertAutoCloseFailures: r.alertAutoCloseFailures, hubClearedAlerts: r.hubClearedAlerts, staleLocks: r.staleLocks ? { enabled: r.staleLocks.enabled, candidates: r.staleLocks.candidates.map((c) => c.identifier), released: r.staleLocks.released.map((c) => c.identifier), held: r.staleLocks.held.length, failures: r.staleLocks.failures, error: r.staleLocks.error } : undefined, stuckReassign: r.stuckReassign ? { enabled: r.stuckReassign.enabled, write: r.stuckReassign.write, candidates: r.stuckReassign.candidates.map((c) => `${c.identifier}:${c.fromAgentName}->${c.toAgentName}`), reassigned: r.stuckReassign.reassigned.map((c) => `${c.identifier}:${c.fromAgentName}->${c.toAgentName}`), refused: r.stuckReassign.refused, held: r.stuckReassign.held.length, failures: r.stuckReassign.failures } : undefined, automation: r.automationCheck ? { stale: r.automationCheck.stale, created: r.automationCheck.created, closed: r.automationCheck.closed, skipped: r.automationCheck.skipped, failures: r.automationCheck.failures, failed: r.automationCheck.failed, unreadable: r.automationCheck.unreadable, paused: r.automationCheck.paused, complete: r.automationCheck.complete, hub: r.automationCheck.hub, registerCheck: r.automationCheck.registerCheck } : undefined, automationCheckError: r.automationCheckError, automationCheckOverdue: r.automationCheckOverdue, taskHygiene: r.taskHygiene, ownerSuggestions: r.ownerSuggestions, backlogDigest: r.backlogDigest, ...(r.selfAssign ? { selfAssign: { planned: r.selfAssign.planned.length, assigned: r.selfAssign.assigned.length, failures: r.selfAssign.failures.length } } : {}), ...(r.repairSelfcheck ? { repairSelfcheck: { recorded: r.repairSelfcheck.recorded.length, checked: r.repairSelfcheck.checked, escalated: r.repairSelfcheck.escalated } } : {}), ...(r.nightShift ? { nightShift: { held: r.nightShift.held.length } } : {}), repeatBlock: r.repeatBlock, failedRunNotes: r.failedRunNotes, retryCap: r.retryCap && { mode: r.retryCap.mode, count: r.retryCap.count, capped: r.retryCapped, candidates: (r.retryCap.candidates || []).map((c) => c.identifier), scanned: r.retryCap.scanned, commentReads: r.retryCap.commentReads, readLimitHit: r.retryCap.readLimitHit, timeBudgetHit: r.retryCap.timeBudgetHit, failures: r.retryCap.failures.length }, closeRequests: r.closeRequests && { enabled: r.closeRequests.enabled, requested: r.closeRequests.requested.length, closed: r.closeRequests.closed.map((c) => `${c.issueId}:${c.status}`), held: r.closeRequests.held, failures: r.closeRequests.failures, error: r.closeRequests.error }, freshness: r.freshness && { planned: r.freshness.planned, applied: r.freshness.applied, skipped: r.freshness.skipped, failed: r.freshness.failed, escalations: r.freshness.escalations }, reviewRouter: reviewRouterLog(r.reviewRouter), reviewHandover: r.reviewHandover, boardCadence: r.boardCadence, proofClose: r.proofClose, secondCheck: r.secondCheck, paidPause: r.paidPause, nightSafe: r.nightSafe, dailyCheckJob: r.dailyCheckJob, blockedSort: r.blockedSort, seenBefore: r.seenBefore, openclawGuards: r.openclawGuards, openclawVersion: r.openclawVersion })}`);
       })
       .catch((err) => {
         failed = true;

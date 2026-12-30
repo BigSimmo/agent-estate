@@ -57,6 +57,7 @@ const pinned = (issue) => labelNames(issue).some((l) => /(^|[^a-z])pin(ned)?([^a
  * proves that before the move. Pass the task without its queued claim (withoutLock), or the claim counts as a lock.
  */
 export function moveHold(issue, { owner, nowMs, pcState, mode = workingAgentsMode() } = {}) {
+  if (owner?.availability?.blocked && pinned(issue)) return 'pinned';
   if (readOnlyJob(issue)) return null;
   if (mode === 'off' || issue.status !== 'todo' || issue.startedAt || isLocked(issue) || pinned(issue) || stayPut(issue, nowMs) ||
       !ownerNotWorking(owner, { nowMs, pcState })) return 'not_marked_read_only';
@@ -98,7 +99,7 @@ export function chooseFallback({ issue, agentsById, pcState, seatUnclaimed = fal
     const pick = select(new Map([...(owner ? [owner] : []), ...group].map((a) => [a.id, a])));
     // OpenClaw Cloud suits short jobs only: its long answers can be lost.
     const claw = lower(kvOf(issue).size) === 'small' ? group.find((a) => lower(a.name) === 'openclaw-cloud' && a.status === 'idle') : null;
-    if (claw && pick?.agent?.status !== 'idle') return { agent: claw };
+    if (!owner?.availability?.blocked && claw && pick?.agent?.status !== 'idle') return { agent: claw };
     if (pick?.agent) return pick;
   }
   return null;

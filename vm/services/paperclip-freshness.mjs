@@ -92,7 +92,7 @@ function isHeld(issue) {
 
 /** An agent can take work: not paused/error and its last heartbeat is recent. */
 export function agentRunnable(agent, nowMs, limits = FRESHNESS_LIMITS) {
-  if (!agent || ['paused', 'error', 'terminated', 'pending_approval'].includes(agent.status)) return false;
+  if (!agent || agent.availability?.blocked || ['paused', 'error', 'terminated', 'pending_approval'].includes(agent.status)) return false;
   const beat = ms(agent.lastHeartbeatAt);
   return Number.isFinite(beat) && nowMs - beat <= limits.agentSilentMs;
 }
@@ -269,6 +269,7 @@ export function planFreshness({ issues, agents, nowMs, state = {}, pcHealth = nu
     if (nowMs - (memory[issue.id]?.uncertainAt || 0) < limits.uncertainHoldMs) continue; // reconcile first
     const kv = labels(issue);
     const owner = issue.assigneeAgentId ? agentsById.get(issue.assigneeAgentId) : null;
+    if (owner?.availability?.blocked) continue;
     const ownerName = String(owner?.name || '').toLowerCase();
     const idle = nowMs - ms(issue.updatedAt || issue.createdAt);
     const text = descriptorText(issue);

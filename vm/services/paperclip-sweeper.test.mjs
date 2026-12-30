@@ -5372,3 +5372,79 @@ test('fast-passes (F17): parseSweeperArgs and sweepOnce run recovery passes and 
   assert.ok(state.lastFastSweepAt);
   assert.equal(hits.some((h) => h.includes('/I-blocked/activity')), false);
 });
+
+test('cancelled retry cannot mask an earlier routed adapter credit refusal on first sweep', async t => {
+  const now = at('06:00:00');
+  const runs = [
+    {id:'retry',agentId:'ag-codex',status:'cancelled',finishedAt:new Date(now-1000).toISOString()},
+    {id:'refused',issueId:'old-job',agentId:'ag-codex',status:'failed',errorCode:'adapter_failed',
+      finishedAt:new Date(now-7200000).toISOString()},
+  ];
+  const mock = await reassignSweep(t,{issues:[],runs});
+  mock.routes['/api/issues/old-job/comments'] = [{authorType:'agent',authorAgentId:'ag-codex',
+    createdByRunId:'refused',issueId:'old-job',
+    body:'[HERMES_ROUTE cid=c1 hops=1 visited=codex mode=dispatch]\n[codex] Run exited 1:\nerror: Your AI credits balance is too low to continue.'}];
+  for (const [k,v] of Object.entries({PAPERCLIP_AVAILABILITY:'report',PAPERCLIP_AVAILABILITY_FILE:join(mock.estopDir,'snapshot')})) {
+    const before = process.env[k];
+    t.after(() => { if (before == null) delete process.env[k]; else process.env[k] = before; });
+    process.env[k] = v;
+  }
+  const report = await sweepOnce({...mock.options,nowMs:now});
+  assert.equal(report.availability.find(a => a.name === 'codex').reason,'no_credit');
+  assert.equal(mock.writes().length,0);
+});
+
+test('allowance hold moves only unstarted, unpinned, automated work and persists across a missing feed', async t => {
+  const now = at('06:00:00');
+  const issue = { id:'quota-task', identifier:'JOSA-11111', title:'Read public notes', status:'todo',
+    projectId:'ops', assigneeAgentId:'ag-codex', updatedAt:new Date(now - 60000).toISOString() };
+  const runs = [{ id:'refused', agentId:'ag-codex', status:'failed', errorCode:'provider_quota',
+    finishedAt:new Date(now - 10000).toISOString() }];
+  const mock = await reassignSweep(t, { issues:[issue], runs });
+  const env = { PAPERCLIP_WORKING_AGENTS:'on', PAPERCLIP_AVAILABILITY:'report',
+    PAPERCLIP_AVAILABILITY_FILE:join(mock.estopDir, 'availability.json') };
+  for (const [k,v] of Object.entries(env)) {
+    const before = process.env[k];
+    t.after(() => { if (before == null) delete process.env[k]; else process.env[k] = before; });
+    process.env[k] = v;
+  }
+  const sweep = () => sweepOnce({...mock.options, nowMs:now, stuckReassignApply:true,
+    pcHealth:{ok:true,checkedAt:new Date(now).toISOString()}});
+  mock.routes['/api/issues/quota-task/runs'] = [];
+  mock.routes['/api/issues/quota-task/activity'] = [];
+  const preview = await sweep();
+  assert.equal(preview.availability.find(a => a.name === 'codex').blocked,true);
+  assert.equal(mock.writes().length,0);
+  process.env.PAPERCLIP_AVAILABILITY = 'on';
+  runs.length = 0;
+  const current = mock.current[issue.id];
+  current.kvLabels.pinned = 'true';
+  await sweep();
+  delete current.kvLabels.pinned;
+  current.createdByUserId = 'person';
+  await sweep();
+  delete current.createdByUserId;
+  current.startedAt = issue.updatedAt;
+  await sweep();
+  delete current.startedAt;
+  current.metadata = {skills:['unavailable-skill']};
+  await sweep();
+  delete current.metadata;
+  assert.equal(mock.writes().length,0);
+  const result = await sweep();
+  assert.equal(result.stuckReassign.reassigned.length,1,JSON.stringify(result.stuckReassign));
+  assert.notEqual(mock.current[issue.id].assigneeAgentId,issue.assigneeAgentId);
+});
+
+test('shared allowance exhaustion alone cannot replace an accepted reviewer', async t => {
+  const agents = rrAgents();
+  const m = await routerSweep(t,{agents});
+  await m.sweep();
+  m.comments.push({authorAgentId:'id-hermes-cloud',body:'Looking now.',createdAt:new Date(m.options.nowMs+5*RR_MIN).toISOString()});
+  await m.sweep(10*RR_MIN);
+  const before = m.writes().length;
+  agents.find(a=>a.name==='hermes-cloud').availability = {blocked:true,reason:'plan_limit'};
+  const r = await m.sweep(45*RR_MIN);
+  assert.deepEqual(r.reviewRouter.accepted,['JOSA-1']);
+  assert.equal(m.writes().length,before);
+});

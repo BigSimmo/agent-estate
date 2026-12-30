@@ -82,20 +82,24 @@ test('registration conflict recovers only the authenticated matching run', async
   }
 });
 
-test('unclaimed queue reaches the sweeper without treating worker exit 75 as proof', async () => {
+test('only worker queue expiry is reported to the sweeper as unclaimed', async () => {
   const { classifyStaleIssue } = await import('./paperclip-sweeper.mjs');
-  for (const reason of ['queue_unclaimed', 'queue_wait_exceeded', undefined]) {
+  for (const [reason, code, expected] of [
+    ['queue_unclaimed', 75, 'queue_unclaimed'], ['queue_wait_exceeded', 75, 'queue_unclaimed'],
+    ['availability_hold', 69, undefined], [undefined, 75, undefined],
+  ]) {
     let stderrExcerpt = '';
     const exitCode = await runShim((req, res) => {
       if (req.method === 'POST') setTimeout(() => queued(res), 125);
-      else status(res, { status: 'failed', exitCode: 75, reason, summary: 'queue_unclaimed' });
+      else status(res, { status: 'failed', exitCode: code, reason, summary: 'queue_unclaimed' });
     }, child => child.stderr.on('data', chunk => { stderrExcerpt += chunk; }));
-    assert.equal(exitCode, 75);
+    assert.equal(exitCode, code);
+    if (reason === 'availability_hold') assert.match(stderrExcerpt, /^\[remote-run\] availability_hold$/m);
     const now = Date.now();
     const issue = { id: 'task', status: 'todo', updatedAt: new Date(now).toISOString() };
     const snapshot = { status: 'failed', exitCode, stderrExcerpt };
     const result = classifyStaleIssue(issue, new Map(), now, {}, new Map([[issue.id, snapshot]]));
-    assert.equal(result.reason, reason ? 'queue_unclaimed' : undefined);
+    assert.equal(result.reason, expected);
     assert.notEqual(result.action, 'rewake');
   }
 });

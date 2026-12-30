@@ -81,7 +81,7 @@ export function parseReset(text, failedAt) {
 const text = (v) => (typeof v === 'string' ? v : '');
 
 /** The credits notice in a failed run's full record, or null when it failed for any other or unclear reason. */
-export function creditsNotice(run, failedAt) {
+export function creditsNotice(run, failedAt, { includeShort = false } = {}) {
   if (run.status !== 'failed') return null;
   const result = run.resultJson && typeof run.resultJson === 'object' ? run.resultJson : {};
   const outputs = [run.error, run.errorMessage, result.errorMessage, run.stderrExcerpt ?? result.stderr, run.stdoutExcerpt ?? result.stdout];
@@ -92,7 +92,7 @@ export function creditsNotice(run, failedAt) {
   if (!line && !typed) return null;
   const until = (line ? parseReset(line, failedAt) : null)
     ?? (typed ? parseReset(`resets at ${text(result.retryNotBefore) || text(run.retryNotBefore)}`, failedAt) : null);
-  if (until !== null && until - failedAt < MIN_OUTAGE_MS) return null;
+  if (until !== null && until - failedAt < MIN_OUTAGE_MS) return includeShort ? { kind: 'rate_limited', until } : null;
   return { kind: line && !PLAN_LIMIT.test(line) ? 'no_credit' : 'plan_limit', until };
 }
 

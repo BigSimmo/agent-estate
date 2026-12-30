@@ -31,9 +31,37 @@ stopcheck() {
   [ ! -e "$p" ] && [ ! -L "$p" ] || die "the emergency stop is on; installing now would send a loud alert"
 }
 
+# Only the reviewed branch can grant an exception. Never read a working-tree
+# override or a caller-supplied flag. A streamed install can use a current clone as cwd.
+window_policy() {
+  local ref sha
+  ref=$(GIT_TERMINAL_PROMPT=0 timeout 10 git ls-remote --exit-code https://github.com/BigSimmo/agent-estate.git refs/heads/review-base) || return 1
+  sha=${ref%%[[:space:]]*}
+  [[ $sha =~ ^[0-9a-f]{40}$ ]] || return 1
+  git --no-replace-objects show "$sha:vm/services/paperclip-window-owner-approval.conf"
+}
+
+window() {
+  local now hm policy end stamp
+  now=$(TZ=AWST-8 date +%Y%m%d%H%M) || die "clock unavailable"
+  [[ $now =~ ^[0-9]{12}$ ]] || die "invalid clock"
+  hm=$((10#${now:8}))
+  if (( hm >= 330 && hm < 2030 )); then echo "Outside the nightly hold"; return; fi
+  policy=$(window_policy 2>/dev/null) || die "nightly hold 20:30-03:30 AWST (no verified exception)"
+  if [[ $policy == disabled ]]; then echo "Nightly hold disabled by owner"; return; fi
+  if [[ $policy =~ ^until[[:space:]]([0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2})$ ]]; then
+    end=${BASH_REMATCH[1]}
+    stamp=$(TZ=AWST-8 date -d "${end/T/ }" +%Y%m%d%H%M) || die "invalid expiry"
+    now=$(TZ=AWST-8 date +%Y%m%d%H%M) || die "clock unavailable"
+    if [[ $now =~ ^[0-9]{12}$ && $stamp =~ ^[0-9]{12}$ && $now < $stamp ]]; then
+      echo "Nightly hold suspended until $end AWST"; return
+    fi
+  fi
+  die "nightly hold 20:30-03:30 AWST"
+}
+
 check() {
-  local hm; hm=$((10#$(TZ=Australia/Perth date +%H%M)))
-  if (( hm >= 2030 || hm < 330 )); then [ "${1:-}" = readonly ] || die "no server changes 20:30-03:30 AWST"; fi
+  if [ "${1:-}" != readonly ]; then window; fi
   [ -f "$SVC/paperclip-ops-common.mjs" ] || die "ops-common missing"
   grep -q 'export function readEstop' "$SVC/paperclip-ops-common.mjs" || die "readEstop missing"
   stopcheck
@@ -131,6 +159,7 @@ verify() {
 }
 
 case "${1:-}" in
+  window) window ;;
   check) check readonly ;;
   install) install_all ;;
   verify) verify ;;
@@ -139,5 +168,5 @@ case "${1:-}" in
   unblock-telegram) unblock; systemctl daemon-reload; echo unblocked ;;
   loud-test) run --loud-test ;;
   undo) undo ;;
-  *) echo "usage: check|install|verify|loud-test|block-telegram|unblock-telegram|undo" >&2; exit 2 ;;
+  *) echo "usage: window|check|install|verify|loud-test|block-telegram|unblock-telegram|undo" >&2; exit 2 ;;
 esac
