@@ -2,6 +2,23 @@ import fs from 'node:fs';
 import { creditsNotice, parseReset } from './paperclip-agent-credits.mjs';
 
 const minute = 60000;
+// Persistent opt-in for VM launchers, which start afresh for every remote job.
+// The two service users have separate write directories. Neither needs access
+// to the other's control directory or credentials.
+const launchRoot = '/var/lib/paperclip-launch-gate';
+function enabled(root, marker = 'enabled') {
+  try { fs.statSync(root + '/' + marker); return true; }
+  catch (e) { if (e.code === 'ENOENT') return false; throw e; }
+}
+function readReservations(path) {
+  const entries = read(path, {});
+  const record = p => p && typeof p.runId === 'string' && typeof p.agentId === 'string' &&
+    typeof p.issueId === 'string' && Number.isFinite(p.claimedAt) && Number.isFinite(p.until);
+  if (!entries || typeof entries !== 'object' || Array.isArray(entries) ||
+      Object.values(entries).some(p => !record(p) || !Array.isArray(p.previous) || !p.previous.every(record)))
+    throw new Error('invalid launcher reservations');
+  return entries;
+}
 const file = () => process.env.PAPERCLIP_AVAILABILITY_FILE || '/var/lib/paperclip-control/availability.json';
 const lower = v => String(v ?? '').trim().toLowerCase();
 export const availabilityMode = () => ['report', 'on'].includes(process.env.PAPERCLIP_AVAILABILITY) ? process.env.PAPERCLIP_AVAILABILITY : 'off';
@@ -57,7 +74,7 @@ export function adapterRefusal(run, agent, comments) {
 }
 
 // Group only agents explicitly known to share a provider allowance. Agent names are never inferred from task text.
-export function snapshot({ agents, runs, prior = {}, nowMs, groups = {}, readings = {}, probes = {} }) {
+export function snapshot({ agents, runs, prior = {}, nowMs, groups = {}, readings = {}, probes = {}, launchProbes = {} }) {
   const pools = new Map(Object.entries(prior.pools || {}));
   const keys = new Map(agents.map(a => [a.id, typeof groups[lower(a.name)] === 'string' && groups[lower(a.name)]
     ? 'shared:' + groups[lower(a.name)] : 'agent:' + a.id]));
@@ -68,10 +85,13 @@ export function snapshot({ agents, runs, prior = {}, nowMs, groups = {}, reading
     if (!key || !Number.isFinite(at) || at > nowMs || nowMs - at > 35 * 86400000) continue;
     // Some adapters settle through a receipt with zero token counters. Only the exact
     // assigned job admitted by the lease trial can establish recovery that way.
-    const current = probes[key];
-    const trial = current?.runId === r.id ? current : current?.previous?.find(p => p.runId === r.id);
+    const matching = current => current?.runId === r.id ? current : current?.previous?.find(p => p.runId === r.id);
+    const trial = matching(probes[key]) ?? matching(launchProbes[key]);
+    const context = r.contextSnapshot || r.context_snapshot || {};
+    const issue = r.issueId || context.issueId || context.taskId;
     const verifiedTrial = trial?.runId && trial.runId === r.id && trial.agentId === r.agentId &&
-      trial.issueId && trial.issueId === (r.issueId || r.contextSnapshot?.issueId) &&
+      issue && ![context.issueId, context.taskId].some(v => v && v !== issue) &&
+      trial.issueId === issue &&
       trial.claimedAt <= at && ['assignment','automation'].includes(r.invocationSource) &&
       r.usageJson?.accountingReceiptReady === true && Boolean(r.usageJson?.accountingReceiptId);
     if (r.status === 'failed') {
@@ -119,7 +139,7 @@ export function snapshot({ agents, runs, prior = {}, nowMs, groups = {}, reading
   return { checkedAt: nowMs, agents: rows, pools: Object.fromEntries(pools) };
 }
 
-export function refreshAvailability({agents, runs, nowMs, dryRun, balanceFile = '/var/lib/paperclip-credit/balance.json'}) {
+export function refreshAvailability({agents, runs, nowMs, dryRun, root = launchRoot, balanceFile = '/var/lib/paperclip-credit/balance.json'}) {
   const path = file();
   const prior = read(path, {});
   const groups = read(path + '.groups', {});
@@ -128,7 +148,15 @@ export function refreshAvailability({agents, runs, nowMs, dryRun, balanceFile = 
   // Only seats explicitly configured as drawing on this credit balance. A positive balance
   // says nothing about a separate plan/rate limit. Never treat account credits as a percentage.
   const creditSeats = agents.filter(a => groups[lower(a.name)] === 'chatgpt-credits');
-  const data = snapshot({agents, runs, nowMs, prior, groups, readings, probes: read(path + '.probes', {})});
+  let publish = false;
+  try { publish = availabilityMode() === 'on' && (enabled(root, 'prepare') || enabled(root)); }
+  catch { console.error('[availability] launcher markers inaccessible'); }
+  let launchProbes = {};
+  if (publish) {
+    try { launchProbes = readReservations(root + '/trials/reservations.json'); }
+    catch { /* Unreadable reservations are never evidence of recovery. */ }
+  }
+  const data = snapshot({agents, runs, nowMs, prior, groups, readings, launchProbes, probes: read(path + '.probes', {})});
   if (creditSeats.length) {
     const key = 'shared:chatgpt-credits';
     const old = data.pools[key];
@@ -144,7 +172,20 @@ export function refreshAvailability({agents, runs, nowMs, dryRun, balanceFile = 
       }
     }
   }
-  if (!dryRun) save(path, data);
+  if (!dryRun) {
+    save(path, data);
+    if (publish) {
+      try {
+        save(root + '/view/status.json', { checkedAt: data.checkedAt,
+          agents: data.agents.map(({id,key,status,availability:{blocked,nextCheck,at}}) =>
+            ({id,key,status,availability:{blocked,nextCheck,at}})) });
+      } catch {
+        // The main snapshot remains authoritative even if the launch view
+        // cannot be published. The last view expires independently.
+        console.error('[availability] launcher view update failed');
+      }
+    }
+  }
   return data.agents;
 }
 
@@ -179,19 +220,56 @@ export function availabilityBlocked(agent, nowMs, { claim = false, runId, issueI
     const next = row.availability.nextCheck;
     if (!Number.isFinite(next) || nowMs < next || !row.key) return true;
     const probes = read(path + '.probes', {});
-    const prior = probes[row.key];
-    // Keep the receipt binding until at least one sweep can observe the attempt.
-    if (prior?.claimedAt >= data.checkedAt || nowMs < (prior?.until ?? prior ?? 0)) return true;
-    if (claim) {
-      // A slow job can settle after the next trial. Keep flat receipt bindings
-      // for the same 35-day evidence window, bounded by the 15-minute cadence.
-      const { previous = [], ...last } = prior ?? {};
-      const history = [last, ...previous].filter(p => p.runId && p.issueId &&
-        p.claimedAt > row.availability.at && nowMs - p.claimedAt <= 35 * 86400000);
-      save(path + '.probes', { ...probes, [row.key]: {
-        until: nowMs + 15 * minute, claimedAt: nowMs, agentId: row.id, runId, issueId, previous: history
-      } });
-    }
-    return false;
+    return reserve(row, data, probes, path + '.probes', nowMs, claim, runId, issueId);
+  } catch { return true; }
+}
+
+function reserve(row, data, probes, reservations, nowMs, claim, runId, issueId) {
+  const prior = probes[row.key];
+  // Keep the receipt binding until at least one sweep can observe the attempt.
+  if (prior?.claimedAt >= data.checkedAt || nowMs < (prior?.until ?? prior ?? 0)) return true;
+  if (claim) {
+    // A slow job can settle after the next trial. Keep flat receipt bindings
+    // for the same 35-day evidence window, bounded by the 15-minute cadence.
+    const { previous = [], ...last } = prior ?? {};
+    const history = [last, ...previous].filter(p => p.runId && p.issueId &&
+      p.claimedAt > row.availability.at && nowMs - p.claimedAt <= 35 * 86400000);
+    save(reservations, { ...probes, [row.key]: {
+      until: nowMs + 15 * minute, claimedAt: nowMs, agentId: row.id, runId, issueId, previous: history
+    } });
+  }
+  return false;
+}
+
+// Check before any registration. Never contact the provider or try another
+// identity on a hold. Only a due, assigned job can test a depleted pool.
+export async function launchBlocked(env, lookup, nowMs = Date.now(), root = launchRoot) {
+  try {
+    if (!enabled(root)) return false;
+    const path = root + '/view/status.json';
+    const data = read(path, null);
+    const id = env.PAPERCLIP_AGENT_ID;
+    const row = data?.agents?.find(a => id && a.id === id);
+    if (!Number.isFinite(data?.checkedAt) || Math.abs(nowMs - data.checkedAt) > 45 * minute ||
+        typeof row?.availability?.blocked !== 'boolean') return true;
+    if (!limited(row)) return false;
+    const next = row.availability.nextCheck;
+    if (!row.key || !env.PAPERCLIP_RUN_ID || !Number.isFinite(next) || nowMs < next ||
+        ['paused','terminated'].includes(row.status)) return true;
+    const run = await lookup();
+    if (run?.id !== env.PAPERCLIP_RUN_ID || run.agentId !== id || run.status !== 'running' ||
+        !['assignment','automation'].includes(run.invocationSource)) return true;
+    const context = run.contextSnapshot || run.context_snapshot || {};
+    const issueId = run.issueId || context.issueId || context.taskId;
+    if (!issueId || [context.issueId,context.taskId,env.PAPERCLIP_TASK_ID,env.PAPERCLIP_ISSUE_ID]
+        .some(v => v && v !== issueId)) return true;
+    const file = root + '/trials/reservations.json';
+    // Across short-lived launcher processes the directory creation is atomic.
+    // A crash leaves trials held for inspection, never a second admission.
+    fs.mkdirSync(file + '.lock');
+    try {
+      if (read(path, null)?.checkedAt !== data.checkedAt) return true;
+      return reserve(row, data, readReservations(file), file, nowMs, true, env.PAPERCLIP_RUN_ID, issueId);
+    } finally { fs.rmdirSync(file + '.lock'); }
   } catch { return true; }
 }

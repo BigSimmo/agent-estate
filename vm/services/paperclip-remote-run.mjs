@@ -10,6 +10,7 @@
 // Exit code mirrors the PC adapter's exit code. SIGTERM (run cancelled/timed out) cancels
 // the PC lease. The run token is never logged.
 
+import { launchBlocked } from "./paperclip-availability.mjs";
 import { setTimeout as delay } from "node:timers/promises";
 
 const SIDECAR = (process.env.PAPERCLIP_REMOTE_RUN_SIDECAR || "http://127.0.0.1:3102").replace(/\/+$/, "");
@@ -66,10 +67,28 @@ async function register(signal) {
 
 async function main() {
   if (!runId || !token) { log("missing PAPERCLIP_RUN_ID or run token; refusing"); return 2; }
+  // Only a due recovery trial needs the authenticated run lookup. Pin it to
+  // the local board proxy and never forward this run's identity on redirects.
+  const blocked = await launchBlocked(process.env, async () => {
+    const res = await fetch("http://127.0.0.1:3101/api/heartbeat-runs/" + encodeURIComponent(runId), {
+      redirect: "error", signal: AbortSignal.timeout(15000),
+      headers: { authorization: "Bearer " + token, "X-Paperclip-Run-Id": runId },
+    });
+    return res.ok ? res.json() : null;
+  });
+  if (blocked) { log("availability_hold"); return 69; }
   const stop = new AbortController();
   const path = `/remote-runs/${encodeURIComponent(runId)}`;
   let cancellation;
-  const cancel = () => cancellation ??= call("POST", `${path}/cancel`).catch(() => {});
+  const cancel = () => cancellation ??= (async () => {
+    const result = await call("POST", `${path}/cancel`);
+    // Only the original process can collect its own cancellation. A concurrent
+    // completion is not ours to discard. Leave it for normal result handling.
+    if (result.status !== 200 || result.json?.ok !== true || result.json.status !== "cancelled") return;
+    const receipt = await call("GET", path);
+    if (receipt.status !== 200 || receipt.json?.runId !== runId || receipt.json?.status !== "cancelled" ||
+        receipt.json?.ok !== true) log("cancellation receipt unconfirmed");
+  })().catch(() => log("cancellation receipt unconfirmed"));
   const onStop = () => {
     if (stop.signal.aborted) return;
     log("stop signal: cancelling PC lease");
