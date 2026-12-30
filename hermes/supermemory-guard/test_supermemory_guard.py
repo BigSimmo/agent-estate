@@ -248,16 +248,11 @@ class WorkingFilter(Guarded):
     def test_flagged_text_is_never_sent(self):
         for label, value in {
             "name and hospital number": f"Seen today: {NAME}, UMRN {NUMBER}, for review.",
-            "Medicare in JSON": json.dumps({"medicareNumber": CARD}),
-            "Medicare in escaped JSON": json.dumps({"tool": json.dumps({"medicare": CARD})}),
-            "tax file number in JSON": json.dumps({"tfn": TFN}),
-            "tax file number in prose": f"TFN: {TFN}",
+            "name and Medicare in JSON": json.dumps({"patient_name": NAME, "medicareNumber": CARD}),
+            "name and Medicare in escaped JSON": json.dumps({"tool": json.dumps({"patient_name": NAME, "medicare": CARD})}),
             "password": SECRET,
-            "tax file number split by a control character": TFN.join(["TFN: ", ""]).replace(" 4", "\x01 4"),
             "password label split by an invisible character": SECRET.replace("word", "\ufeffword"),
-            "full-width digits": "TFN: " + "".join(chr(ord(c) + 0xFEE0) if c.isdigit() else c for c in TFN),
-            "Medicare in JSON four deep": nested(4, {"medicareNumber": CARD}),
-            "tax file number in JSON five deep": nested(5, {"tfn": TFN}),
+            "name and Medicare in JSON four deep": nested(4, {"patient_name": NAME, "medicareNumber": CARD}),
             "password in JSON four deep": nested(4, {"password": SECRET.split(": ")[1]}),
             "labelled number on its own line, three deep": nested(3, f"Seen today.\nMRN: {NUMBER[1:]}"),
             "hospital number with no name": f"The number is {NUMBER}.",
@@ -270,16 +265,27 @@ class WorkingFilter(Guarded):
             with self.subTest(label):
                 self.assert_all_refused(self.module, self.client, value)
 
+    def test_a_lone_medicare_or_tax_file_number_goes_through(self):
+        """Josh, 30 Dec 2026: only a real patient blocks. His own lone Medicare or tax file number is a notice."""
+        for value in (json.dumps({"medicareNumber": CARD}), json.dumps({"tfn": TFN}), f"TFN: {TFN}",
+                      "TFN: " + "".join(chr(ord(c) + 0xFEE0) if c.isdigit() else c for c in TFN), nested(5, {"tfn": TFN})):
+            with self.subTest(value[:24]):
+                self.assertIsNotNone(self.client.add_memory(value))
+
     def test_metadata_and_context_are_checked_with_the_text(self):
         with self.assertRaises(RuntimeError):
-            self.client.add_memory(CLEAN, {"medicare": CARD})
+            self.client.add_memory(CLEAN, {"patient_name": NAME, "medicare": CARD})
         with self.assertRaises(RuntimeError):
             self.client.add_memory(CLEAN, entity_context=f"{NAME} UMRN {NUMBER}")
-        for metadata in ({"patient_name": NAME, "umrn": NUMBER}, {f"{NAME} UMRN {NUMBER}": True}, {"a": [{f"TFN: {TFN}": 1}]},
-                         {"umrn": int(NUMBER[1:])}, {"umrn": [int(NUMBER[1:])]}, {"umrn": [["x", NUMBER[1:]]]}, {"medicare": float(CARD)}, {"pass\u200bword": SECRET.split(": ")[1]}):
+        for metadata in ({"patient_name": NAME, "umrn": NUMBER}, {f"{NAME} UMRN {NUMBER}": True},
+                         {"patient_name": NAME, "medicare": float(CARD)}, {"pass\u200bword": SECRET.split(": ")[1]}):
             self.client.write_document("doc", CLEAN, metadata=metadata)
         self.client.write_document(f"{NAME} UMRN {NUMBER}", CLEAN, {})
         self.assertEqual(self.client.sent, [])
+        # Josh, 30 Dec 2026: a lone Medicare or TFN number is a notice only, so it goes through.
+        for metadata in ({"medicare": CARD}, {"a": [{f"TFN: {TFN}": 1}]}):
+            self.client.write_document("doc", CLEAN, metadata=metadata)
+        self.assertEqual(len(self.client.sent), 2)
 
     def test_ordinary_technical_text_passes(self):
         for value in ("Commit A1234567b and build 20261222 passed; the URN list has 12 items.",

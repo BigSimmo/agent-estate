@@ -111,14 +111,11 @@ test('ordinary text is sent unchanged, and saving is on through the guard switch
 test('flagged text is never sent', async (t) => {
   for (const [label, value] of Object.entries({
     'name and hospital number': `Seen today: ${NAME}, UMRN ${NUMBER}, for review.`,
-    'Medicare in JSON': JSON.stringify({ medicareNumber: CARD }),
-    'Medicare in escaped JSON': JSON.stringify({ tool: JSON.stringify({ medicare: CARD }) }),
-    'tax file number in JSON': JSON.stringify({ tfn: TFN }),
+    'name and Medicare in JSON': JSON.stringify({ patient_name: NAME, medicareNumber: CARD }),
+    'name and Medicare in escaped JSON': JSON.stringify({ tool: JSON.stringify({ patient_name: NAME, medicare: CARD }) }),
     password: SECRET,
-    'tax file number split by control characters': `TFN: ${TFN.replaceAll(' ', '\u0001 ')}`,
     'password label split by an invisible character': SECRET.replace('word', '\uFEFFword'),
-    'Medicare in JSON four deep': nested(4, { medicareNumber: CARD }),
-    'tax file number in JSON five deep': nested(5, { tfn: TFN }),
+    'name and Medicare in JSON four deep': nested(4, { patient_name: NAME, medicareNumber: CARD }),
     'password in JSON four deep': nested(4, { password: SECRET.split(': ')[1] }),
     'labelled number on its own line, three deep': nested(3, `Seen today.\nMRN: ${NUMBER.slice(1)}`),
     'hospital number with no name, as in the turn after the name': `Number is ${NUMBER}`,
@@ -134,8 +131,8 @@ test('flagged text is never sent', async (t) => {
       await assertAllRefused(p, value);
       assert.ok(p.warnings.length && !p.warnings.join(' ').includes(value));
       await assert.rejects(p.onEnd(turn(value, 'Noted.')));
-      await assert.rejects(p.client.addMemory(CLEAN, { medicare: CARD }));
-      await assert.rejects(p.client.addMemory(CLEAN, JSON.parse(`{"__proto__":{"medicare":"${CARD}"}}`)));
+      await assert.rejects(p.client.addMemory(CLEAN, { patient_name: NAME, medicare: CARD }));
+      await assert.rejects(p.client.addMemory(CLEAN, JSON.parse(`{"__proto__":{"patient_name":"${NAME}","medicare":"${CARD}"}}`)));
       await assert.rejects(p.client.addMemory(CLEAN, { [`${NAME} UMRN ${NUMBER}`]: true }));
       await assert.rejects(p.client.addMemory(CLEAN, { umrn: Number(NUMBER.slice(1)) }));
       await assert.rejects(p.client.addMemory(CLEAN, { umrn: [Number(NUMBER.slice(1))] }));
