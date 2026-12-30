@@ -65,6 +65,22 @@ for (const header of ['[openclaw-local] Completed:', '[openclaw-cloud] Run repor
     assert.throws(() => reviewReceipt(d), /ambiguous/);
   });
 }
+for (const extra of ['[openclaw-cloud] Completed:', ' [dot] Completed run:', '[hermes-local] Run result:',
+  '[openclaw-local] Reply received (not marked done):', 'text [openclaw-cloud] Run reported blocked:',
+  'Status: blocked', 'CANNOT-REVIEW']) {
+  test('reject additional result in evidence ' + extra, () => {
+    const d = sample('openclaw-cloud');
+    d.comment.body = '[openclaw-cloud] Completed:\n' + d.comment.body + '\n' + extra;
+    assert.throws(() => reviewReceipt(d), /ambiguous/);
+  });
+}
+for (const evidence of ['LGTM', 'worker.mjs:40', '[PROOF] checked worker.mjs:40', '[openclaw-local] Completed:']) {
+  test('reject insufficient evidence ' + evidence, () => {
+    const d = sample();
+    d.comment.body = d.comment.body.split('\n').slice(0, 2).join('\n') + '\n' + evidence;
+    assert.throws(() => reviewReceipt(d), /ambiguous/);
+  });
+}
 test('authenticated adapter envelope and explicit draft pilot', () => {
   const d = sample('codex');
   d.comment.body = '[codex] Completed run:\n' + d.comment.body + '\nReview covered the exit path.';
