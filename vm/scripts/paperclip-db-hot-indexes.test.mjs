@@ -12,7 +12,7 @@ test('a complete 2026.1117.0 index set only adds the coalesce lookup', () => {
   assert.deepEqual(plan.missingOfficial, []);
   assert.equal(plan.create.length, 1);
   assert.equal(plan.create[0].name, COALESCE_INDEX.name);
-  assert.match(plan.create[0].sql, /^CREATE INDEX CONCURRENTLY IF NOT EXISTS estate_/);
+  assert.match(plan.create[0].sql, /^CREATE INDEX CONCURRENTLY estate_/);
   assert.match(plan.create[0].sql, /coalesce\(context_snapshot ->> 'issueId'/);
 });
 
@@ -25,22 +25,61 @@ test('a missing official index gets an estate copy, never the Paperclip name', (
   assert.throws(() => createIndexSql('issues_company_status_idx', 'issues', 'company_id, status'), /official_index_name_refused|estate_index_name_required/);
 });
 
-test('rollback drops only estate indexes', () => {
-  const plan = planHotIndexes(official);
-  assert.ok(plan.rollback.every((step) => step.name.startsWith('estate_')));
-  assert.equal(dropIndexSql(COALESCE_INDEX.name), `DROP INDEX CONCURRENTLY IF EXISTS ${COALESCE_INDEX.name}`);
+const index = COALESCE_INDEX.name;
+const existing = { name: index, table: 'heartbeat_runs', oid: '123', valid: true };
+const catalog = OFFICIAL_HOT_INDEXES.map(({ name, table }) => ({ name, table, valid: true }));
+
+test('dry run is read only and writes require one specific candidate', () => {
+  const query = args => {
+    assert.match(args.at(-1), /^SELECT/);
+    return JSON.stringify(catalog);
+  };
+  assert.equal(runHotIndexes({ query }).planned.length, 1);
+  assert.throws(() => runHotIndexes({ query, apply: true }), /select_one/);
+  assert.throws(() => runHotIndexes({ query, apply: true, index: 'issues_pkey' }), /not_in_plan/);
+  assert.throws(() => runHotIndexes({ query, apply: true, rollback: true }), /select_one/);
   assert.throws(() => dropIndexSql('issues_company_status_idx'), /estate_index_name_required/);
 });
 
-test('dry-run does not execute CREATE, and apply runs only planned estate SQL', () => {
-  const calls = [];
-  const query = (args) => { calls.push(args.at(-1)); return official.join('\n'); };
-  const dry = runHotIndexes({ query });
-  assert.equal(dry.apply, false);
-  assert.equal(calls.some((sql) => sql.startsWith('CREATE')), false);
-  const applied = runHotIndexes({ apply: true, query, present: official });
-  assert.deepEqual(applied.done, [COALESCE_INDEX.name]);
-  assert.equal(calls.filter((sql) => sql.startsWith('CREATE')).length, 1);
+test('create and rollback check identity and preserve unrelated estate indexes', () => {
+  const other = { name: estateMirrorName(official[0]), table: 'issues', valid: true, oid: '1' };
+  const rows = [...catalog, other];
+  const query = args => {
+    const sql = args.at(-1);
+    if (sql.startsWith('SELECT')) return JSON.stringify(rows);
+    if (sql.startsWith('CREATE')) {
+      assert.equal(sql, createIndexSql(index, existing.table, COALESCE_INDEX.columns));
+      assert.ok(sql.includes(' ON public.heartbeat_runs '));
+      rows.push(existing);
+    } else {
+      assert.equal(sql, 'DROP INDEX CONCURRENTLY public.' + index);
+      assert.deepEqual(rows.pop(), { ...existing, valid: false });
+    }
+  };
+  const opts = { query, apply: true, index };
+  const result = runHotIndexes(opts);
+  assert.equal(result.oid, '123');
+  assert.throws(() => runHotIndexes(opts), /not_in_plan/);
+  assert.throws(() => runHotIndexes({ ...opts, rollback: true }), /receipt_required/);
+  assert.throws(() => runHotIndexes({ ...opts, rollback: true, oid: '999' }), /identity_changed/);
+  rows[0] = { ...rows[0], valid: false };
+  rows[rows.length - 1] = { ...existing, valid: false };
+  assert.throws(() => runHotIndexes({ ...opts, rollback: true, oid: '999' }), /identity_changed/);
+  runHotIndexes({ ...opts, rollback: true, oid: result.oid });
+  assert.equal(rows[0].valid, false);
+  rows[0] = catalog[0];
+  assert.deepEqual(rows, [...catalog, other]);
+});
+
+test('refuse invalid, misdirected and unconfirmed builds without retry', () => {
+  for (const bad of [{ valid: false }, { table: 'issues' }]) {
+    const query = () => JSON.stringify([...catalog, { ...existing, ...bad }]);
+    assert.throws(() => runHotIndexes({ query }), /invalid_index/);
+  }
+  let writes = 0;
+  const query = args => args.at(-1).startsWith('SELECT') ? JSON.stringify(catalog) : ++writes;
+  assert.throws(() => runHotIndexes({ query, index, apply: true }), /unconfirmed/);
+  assert.equal(writes, 1);
 });
 
 test('database URLs are redacted', () => {
