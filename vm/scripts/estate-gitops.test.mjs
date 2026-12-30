@@ -461,6 +461,7 @@ fi
       '--signin-check-cmd', 'test -f "$DEPLOY_LIVE_ROOT/opt/paperclip/services/paperclip-guard-proxy.mjs"',
       '--gh-bin', fakeGh,
       '--confirm-guard-approval',
+      '--activate-cmd', 'true',
       '--record-github',
       '--description', 'installed on vm: m3 test',
     ], { encoding: 'utf8' });
@@ -520,7 +521,7 @@ fi
   }
 });
 
-test('F7 regression: capture-live-config.sh redacts every assignment in multi-assignment systemd Environment= directives', () => {
+test('F7 regression: capture-live-config.sh redacts every assignment in multi-assignment and continued systemd Environment= directives', () => {
   const tmp = mkTmp('m3-capture-env-');
   try {
     const liveRoot = path.join(tmp, 'live');
@@ -539,6 +540,15 @@ test('F7 regression: capture-live-config.sh redacts every assignment in multi-as
         `Environment="TUNNEL_TOKEN=${SYNTHETIC_JWT}"`,
         'Environment=KEEP=ok \\',
         `  "CLIENT_SECRET=${SYNTHETIC_SECRET}"`,
+        'Environment="API_KEY=part1 \\',
+        `  ${SYNTHETIC_SECRET}" "KEEP_Q=ok"`,
+        'Environment=TOKEN="part1 \\',
+        `  ${SYNTHETIC_SECRET}"`,
+        'Environment="AUTH_KEY=part1 \\',
+        '# inline continuation comment',
+        `  ${SYNTHETIC_SECRET}"`,
+        'Environment=SECRET_VAL=part1\\',
+        `${SYNTHETIC_SECRET} KEEP_U=ok`,
         'ExecStart=/usr/bin/node /opt/paperclip/server.mjs',
       ].join('\n') + '\n',
     );
@@ -551,13 +561,18 @@ test('F7 regression: capture-live-config.sh redacts every assignment in multi-as
     const unit = fs.readFileSync(path.join(outApply, 'systemd/paperclip.service'), 'utf8');
     assert.ok(!unit.includes(SYNTHETIC_SECRET), 'secret leaked in captured systemd unit');
     assert.ok(!unit.includes(SYNTHETIC_JWT), 'JWT leaked in captured systemd unit');
+    assert.ok(!unit.includes('part1'), 'secret continuation prefix leaked in captured systemd unit');
     assert.match(unit, /^Environment=PORT=3100 "API_KEY="$/m);
     assert.match(unit, /^Environment="A=1" "TOKEN="$/m);
     assert.match(unit, /^Environment=HOST=127\.0\.0\.1 PASS= 'AUTH='$/m);
     assert.match(unit, /^Environment=LOG=info SECRET_VAL=$/m);
     assert.match(unit, /^Environment="CUSTOM_HEADER=<REDACTED>"$/m);
     assert.match(unit, /^Environment="TUNNEL_TOKEN="$/m);
-    assert.match(unit, /^Environment=KEEP=ok \\\n  "CLIENT_SECRET="$/m);
+    assert.match(unit, /^Environment=KEEP=ok "CLIENT_SECRET="$/m);
+    assert.match(unit, /^Environment="API_KEY=" "KEEP_Q=ok"$/m);
+    assert.match(unit, /^Environment=TOKEN=$/m);
+    assert.match(unit, /^Environment="AUTH_KEY="$/m);
+    assert.match(unit, /^Environment=SECRET_VAL= KEEP_U=ok$/m);
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
@@ -613,28 +628,51 @@ test('F8 regression: deploy-and-record.sh propagates manifest parser failures be
   }
 });
 
-test('F8 regression: deploy-and-record.sh requires sign-in check for guard-proxy deploys and rolls back without recording on failure or missing script', () => {
+test('F8 regression: deploy-and-record.sh requires activation and sign-in check for guard-proxy deploys and reactivates on rollback', () => {
   const tmp = mkTmp('m3-guard-signin-');
   try {
     const srcRoot = path.join(tmp, 'src');
     const liveRoot = path.join(tmp, 'live');
     const ghLog = path.join(tmp, 'gh-calls.jsonl');
+    const phaseLog = path.join(tmp, 'phases.log');
+    const runningFile = path.join(tmp, 'running.mjs');
     const fakeGh = path.join(tmp, 'fake-gh.sh');
+    const activateCmd = `echo "$DEPLOY_PHASE" >> "${phaseLog}" && cp "$DEPLOY_LIVE_ROOT/opt/paperclip/services/paperclip-guard-proxy.mjs" "${runningFile}"`;
 
     writeFile(path.join(srcRoot, 'vm/services/app.mjs'), 'export const version = 2;\n');
     writeFile(path.join(srcRoot, 'vm/services/paperclip-guard-proxy.mjs'), 'export const guard = 2;\n');
     writeFile(path.join(liveRoot, 'opt/paperclip/services/app.mjs'), 'export const version = 1;\n');
+    writeFile(path.join(liveRoot, 'opt/paperclip/services/paperclip-guard-proxy.mjs'), 'export const guard = 1;\n');
+    writeFile(runningFile, 'export const guard = 1;\n');
     writeFile(
       fakeGh,
       `#!/usr/bin/env bash
 set -euo pipefail
+if [[ "$*" == *"--input -"* ]]; then
+  cat >/dev/null
+fi
 echo "$@" >> "${ghLog}"
 echo '424242'
 `,
       0o755,
     );
 
-    // 1. Failing --signin-check-cmd rolls back and does NOT record a GitHub deployment.
+    // 0. Missing --activate-cmd is refused in both dry-run and apply without touching files.
+    for (const modeArgs of [['--dry-run'], ['--apply']]) {
+      const noActivate = spawnSync('bash', [
+        DEPLOY_SH,
+        ...modeArgs,
+        '--src-root', srcRoot,
+        '--live-root', liveRoot,
+        '--files', 'vm/services/paperclip-guard-proxy.mjs',
+        '--confirm-guard-approval',
+      ], { encoding: 'utf8' });
+      assert.notEqual(noActivate.status, 0);
+      assert.match(noActivate.stderr, /--activate-cmd/);
+      assert.equal(fs.readFileSync(path.join(liveRoot, 'opt/paperclip/services/paperclip-guard-proxy.mjs'), 'utf8'), 'export const guard = 1;\n');
+    }
+
+    // 1. Failing --signin-check-cmd rolls back, reactivates v1 with DEPLOY_PHASE=rollback, and does NOT record a GitHub deployment.
     const failCheck = spawnSync('bash', [
       DEPLOY_SH,
       '--apply',
@@ -643,18 +681,36 @@ echo '424242'
       '--files', 'vm/services/app.mjs,vm/services/paperclip-guard-proxy.mjs',
       '--commit', FULL_SHA,
       '--confirm-guard-approval',
-      '--signin-check-cmd', 'exit 1',
+      '--activate-cmd', activateCmd,
+      '--signin-check-cmd', `grep -q "guard = 2" "${runningFile}" && exit 1`,
       '--gh-bin', fakeGh,
       '--record-github',
     ], { encoding: 'utf8' });
     assert.notEqual(failCheck.status, 0);
     assert.match(failCheck.stderr, /sign-in check failed/);
-    assert.match(failCheck.stderr, /ROLLED BACK/);
+    assert.match(failCheck.stderr, /ROLLED BACK: previous files restored and reactivated/);
     assert.equal(fs.readFileSync(path.join(liveRoot, 'opt/paperclip/services/app.mjs'), 'utf8'), 'export const version = 1;\n');
-    assert.equal(fs.existsSync(path.join(liveRoot, 'opt/paperclip/services/paperclip-guard-proxy.mjs')), false);
+    assert.equal(fs.readFileSync(path.join(liveRoot, 'opt/paperclip/services/paperclip-guard-proxy.mjs'), 'utf8'), 'export const guard = 1;\n');
+    assert.equal(fs.readFileSync(runningFile, 'utf8'), 'export const guard = 1;\n');
+    assert.deepEqual(fs.readFileSync(phaseLog, 'utf8').trim().split('\n'), ['activate', 'rollback']);
     assert.equal(fs.existsSync(ghLog), false);
 
-    // 2. Missing vm/scripts/check-signin-passes.mjs (with no override) rolls back and does NOT record a GitHub deployment.
+    // 2. Failing reactivation on rollback reports ROLLBACK INCOMPLETE.
+    const failRollbackActivate = spawnSync('bash', [
+      DEPLOY_SH,
+      '--apply',
+      '--src-root', srcRoot,
+      '--live-root', liveRoot,
+      '--files', 'vm/services/paperclip-guard-proxy.mjs',
+      '--confirm-guard-approval',
+      '--activate-cmd', 'test "$DEPLOY_PHASE" = "activate"',
+      '--signin-check-cmd', 'exit 1',
+    ], { encoding: 'utf8' });
+    assert.notEqual(failRollbackActivate.status, 0);
+    assert.match(failRollbackActivate.stderr, /ROLLBACK INCOMPLETE/);
+    assert.equal(fs.readFileSync(path.join(liveRoot, 'opt/paperclip/services/paperclip-guard-proxy.mjs'), 'utf8'), 'export const guard = 1;\n');
+
+    // 3. Missing vm/scripts/check-signin-passes.mjs (with no override) rolls back and does NOT record a GitHub deployment.
     const missingCheck = spawnSync('bash', [
       DEPLOY_SH,
       '--apply',
@@ -663,17 +719,18 @@ echo '424242'
       '--files', 'vm/services/app.mjs,vm/services/paperclip-guard-proxy.mjs',
       '--commit', FULL_SHA,
       '--confirm-guard-approval',
+      '--activate-cmd', activateCmd,
       '--gh-bin', fakeGh,
       '--record-github',
     ], { encoding: 'utf8' });
     assert.notEqual(missingCheck.status, 0);
     assert.match(missingCheck.stderr, /missing required sign-in check script/);
-    assert.match(missingCheck.stderr, /ROLLED BACK/);
+    assert.match(missingCheck.stderr, /ROLLED BACK: previous files restored and reactivated/);
     assert.equal(fs.readFileSync(path.join(liveRoot, 'opt/paperclip/services/app.mjs'), 'utf8'), 'export const version = 1;\n');
-    assert.equal(fs.existsSync(path.join(liveRoot, 'opt/paperclip/services/paperclip-guard-proxy.mjs')), false);
+    assert.equal(fs.readFileSync(runningFile, 'utf8'), 'export const guard = 1;\n');
     assert.equal(fs.existsSync(ghLog), false);
 
-    // 3. Passing --signin-check-cmd installs and records GitHub deployment.
+    // 4. Passing activation + sign-in check verifies the newly activated version 2 and records GitHub deployment.
     const passCheck = spawnSync('bash', [
       DEPLOY_SH,
       '--apply',
@@ -682,15 +739,61 @@ echo '424242'
       '--files', 'vm/services/app.mjs,vm/services/paperclip-guard-proxy.mjs',
       '--commit', FULL_SHA,
       '--confirm-guard-approval',
-      '--signin-check-cmd', 'test -f "$DEPLOY_LIVE_ROOT/opt/paperclip/services/paperclip-guard-proxy.mjs"',
+      '--activate-cmd', activateCmd,
+      '--signin-check-cmd', `grep -q "guard = 2" "${runningFile}"`,
       '--gh-bin', fakeGh,
       '--record-github',
     ], { encoding: 'utf8' });
     assert.equal(passCheck.status, 0, passCheck.stderr);
+    assert.match(passCheck.stdout, /ACTIVATE OK/);
     assert.match(passCheck.stdout, /SIGN-IN CHECK OK/);
+    assert.match(passCheck.stdout, /--activate-cmd/);
     assert.equal(fs.readFileSync(path.join(liveRoot, 'opt/paperclip/services/app.mjs'), 'utf8'), 'export const version = 2;\n');
-    assert.equal(fs.existsSync(path.join(liveRoot, 'opt/paperclip/services/paperclip-guard-proxy.mjs')), true);
+    assert.equal(fs.readFileSync(runningFile, 'utf8'), 'export const guard = 2;\n');
     assert.equal(fs.existsSync(ghLog), true);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('F8 regression: deploy-and-record.sh maps existing systemd unit and drop-in sources to etc/systemd/system and rejects invalid unit paths', () => {
+  const tmp = mkTmp('m3-unit-map-');
+  try {
+    const srcRoot = path.join(tmp, 'src');
+    const liveRoot = path.join(tmp, 'live');
+    const unitFiles = [
+      'vm/services/paperclip-cloud-schedule-list.service',
+      'vm/services/paperclip-cloud-schedule-list.timer',
+      'vm/services/paperclip-hub-estop-relay.service.d/agent-socket.conf',
+      'vm/worker/systemd/paperclip-cloud-worker.service',
+    ];
+    for (const rel of unitFiles) {
+      writeFile(path.join(srcRoot, rel), '[Unit]\nDescription=unit\n');
+    }
+    writeFile(path.join(srcRoot, 'vm/worker/systemd/cloud-worker.env.example'), 'FOO=bar\n');
+
+    const dry = spawnSync('bash', [
+      DEPLOY_SH,
+      '--dry-run',
+      '--src-root', srcRoot,
+      '--live-root', liveRoot,
+      '--files', unitFiles.join(','),
+    ], { encoding: 'utf8' });
+    assert.equal(dry.status, 0, dry.stderr);
+    assert.match(dry.stdout, /vm\/services\/paperclip-cloud-schedule-list\.service -> etc\/systemd\/system\/paperclip-cloud-schedule-list\.service/);
+    assert.match(dry.stdout, /vm\/services\/paperclip-cloud-schedule-list\.timer -> etc\/systemd\/system\/paperclip-cloud-schedule-list\.timer/);
+    assert.match(dry.stdout, /vm\/services\/paperclip-hub-estop-relay\.service\.d\/agent-socket\.conf -> etc\/systemd\/system\/paperclip-hub-estop-relay\.service\.d\/agent-socket\.conf/);
+    assert.match(dry.stdout, /vm\/worker\/systemd\/paperclip-cloud-worker\.service -> etc\/systemd\/system\/paperclip-cloud-worker\.service/);
+
+    const badEnv = spawnSync('bash', [
+      DEPLOY_SH,
+      '--dry-run',
+      '--src-root', srcRoot,
+      '--live-root', liveRoot,
+      '--files', 'vm/worker/systemd/cloud-worker.env.example',
+    ], { encoding: 'utf8' });
+    assert.notEqual(badEnv.status, 0);
+    assert.match(badEnv.stderr, /unsupported file under vm\/worker\/systemd\//);
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }

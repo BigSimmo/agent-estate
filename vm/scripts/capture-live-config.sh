@@ -119,14 +119,18 @@ function redactSystemdEnvBody(body) {
     return safe;
   };
 
+  let lastWasSecret = false;
+  let pendingWs = '';
+
   while (i < body.length) {
     if (/\s/.test(body[i])) {
-      out += body[i];
+      pendingWs = lastWasSecret ? ' ' : pendingWs + body[i];
       i += 1;
       continue;
     }
     if (body[i] === '\\' && body.slice(i + 1).trim() === '') {
-      out += body.slice(i);
+      out += pendingWs + body.slice(i);
+      pendingWs = '';
       break;
     }
 
@@ -179,8 +183,13 @@ function redactSystemdEnvBody(body) {
     if (eq > 0) {
       const name = inner.slice(0, eq).trim();
       const val = inner.slice(eq + 1);
-      if (val !== '' && SECRET_NAME_RE.test(name)) {
-        redacted += 1;
+      if (SECRET_NAME_RE.test(name)) {
+        lastWasSecret = true;
+        if (val !== '') {
+          redacted += 1;
+        }
+        out += pendingWs;
+        pendingWs = '';
         if (leadingQuote) {
           out += firstQuoteClose !== -1 ? `${leadingQuote}${name}=${leadingQuote}` : `${leadingQuote}${name}=`;
         } else {
@@ -189,8 +198,21 @@ function redactSystemdEnvBody(body) {
         i = j;
         continue;
       }
+      lastWasSecret = false;
+      out += pendingWs + redactNonSecretValue(rawTok);
+      pendingWs = '';
+      i = j;
+      continue;
     }
-    out += redactNonSecretValue(rawTok);
+
+    if (lastWasSecret) {
+      redacted += 1;
+      pendingWs = pendingWs ? ' ' : '';
+      i = j;
+      continue;
+    }
+    out += pendingWs + redactNonSecretValue(rawTok);
+    pendingWs = '';
     i = j;
   }
 
@@ -199,24 +221,29 @@ function redactSystemdEnvBody(body) {
 
 function redactSystemdContent(text) {
   let redacted = 0;
-  let inEnvContinuation = false;
-  const lines = text.replace(/\r\n?/g, '\n').split('\n').map((line) => {
+  const rawLines = text.replace(/\r\n?/g, '\n').split('\n');
+  const outLines = [];
+
+  for (let idx = 0; idx < rawLines.length; idx += 1) {
+    const line = rawLines[idx];
     const envMatch = line.match(/^(\s*Environment\s*=)(.*)$/);
     if (envMatch) {
-      const res = redactSystemdEnvBody(envMatch[2]);
-      redacted += res.redacted;
-      inEnvContinuation = /\\\s*$/.test(line);
-      return `${envMatch[1]}${res.body}`;
-    }
-    if (inEnvContinuation) {
-      const trimmed = line.trim();
-      if (trimmed.startsWith('#') || trimmed.startsWith(';')) {
-        return line;
+      let logicalBody = envMatch[2];
+      while (/\\\s*$/.test(logicalBody)) {
+        logicalBody = logicalBody.replace(/[ \t]*\\\s*$/, '');
+        idx += 1;
+        while (idx < rawLines.length) {
+          const trimmed = rawLines[idx].trim();
+          if (!trimmed.startsWith('#') && !trimmed.startsWith(';')) break;
+          idx += 1;
+        }
+        if (idx >= rawLines.length) break;
+        logicalBody += ' ' + rawLines[idx].trimStart();
       }
-      const res = redactSystemdEnvBody(line);
+      const res = redactSystemdEnvBody(logicalBody);
       redacted += res.redacted;
-      inEnvContinuation = /\\\s*$/.test(line);
-      return res.body;
+      outLines.push(`${envMatch[1]}${res.body}`);
+      continue;
     }
 
     let outLine = line;
@@ -235,9 +262,9 @@ function redactSystemdContent(text) {
       redacted += 1;
       return '<REDACTED>';
     });
-    return outLine;
-  });
-  return { content: lines.join('\n'), redacted };
+    outLines.push(outLine);
+  }
+  return { content: outLines.join('\n'), redacted };
 }
 
 function unquoteEnvValue(raw) {
