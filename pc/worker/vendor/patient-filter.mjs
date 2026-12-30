@@ -1702,16 +1702,20 @@ function mergeSpans(spans) {
 
 export function redactPatientData(
   text,
-  { tier = 'store_send', spec, replacement = '[PATIENT_REDACTED]', switchName, switchState } = {},
+  { tier = 'store_send', spec, replacement = '[PATIENT_REDACTED]', switchName, switchState, maskNotices = false } = {},
 ) {
   if (typeof text !== 'string' || !text) {
     return { text: typeof text === 'string' ? text : '', redacted: false, reasons: [] };
   }
   const res = evaluateText(text, tier, spec, { switchName, switchState });
-  if (!res.blocked || !res.spans.length) {
+  // maskNotices (30 Dec 2026): a route that masks and passes (cloud mail) still hides a card, bank, tax file, passport
+  // or Medicare number on its own. Nothing is blocked for it.
+  const noticeSpans = maskNotices ? res.noticeSpans || [] : [];
+  const spans = [...(res.blocked ? res.spans : []), ...noticeSpans];
+  if (!spans.length) {
     return { text, redacted: false, reasons: [] };
   }
-  const merged = mergeSpans(res.spans);
+  const merged = mergeSpans(spans);
   let out = '';
   let cursor = 0;
   for (const [start, end] of merged) {
@@ -1719,7 +1723,7 @@ export function redactPatientData(
     cursor = end;
   }
   out += text.slice(cursor);
-  return { text: out, redacted: true, reasons: res.reasons };
+  return { text: out, redacted: true, reasons: res.blocked ? [...res.reasons, ...(maskNotices ? res.notices || [] : [])] : res.notices || [] };
 }
 
 // Whole-number fields (`{ mrn: 1234567 }`) are read as text so a numeric UMRN/MRN cannot skip the check.
@@ -1956,18 +1960,23 @@ function maskIdentifiers(text, c, replacement, found = []) {
  * - changed=true, blocked=false: `value` is the input with the name and number masked; send that instead.
  * - blocked=true: masking could not clear it; refuse the call.
  */
-export function redactObjectPatientData(value, { tier = PATIENT_WRITE_TIER, spec, replacement = PATIENT_MASK, maskCore = false, switchName, switchState } = {}) {
+export function redactObjectPatientData(value, { tier = PATIENT_WRITE_TIER, spec, replacement = PATIENT_MASK, maskCore = false, maskNotices = false, switchName, switchState } = {}) {
   const state = switchState ?? resolveSwitchState(switchName);
   const first = checkObjectPatientData(value, { tier, spec, switchState: state });
-  if (!first.blocked) return { value, changed: false, blocked: false, reasons: [] };
+  if (!first.blocked) {
+    // maskNotices (only the cloud mail route asks for it) also hides Josh's own numbers, and passes.
+    if (!maskNotices || !(first.notices || []).length) return { value, changed: false, blocked: false, reasons: [] };
+    const out = mapStrings(value, (s) => redactPatientData(s, { tier, spec, replacement, switchState: state, maskNotices: true }).text);
+    return { value: out, changed: true, blocked: false, reasons: first.notices };
+  }
   // Only a UMRN/MRN next to a name is masked; a secret, card, bank or ID number is refused (19 Dec 2026 core filter).
   // maskCore (internal routes, Josh 19 Dec 2026 20:10 AWST: mask and pass) masks those too; the default still refuses.
   if (!maskCore && hasCoreNonPatientReason(first.reasons)) return { value, changed: false, blocked: true, reasons: first.reasons };
   const resolvedSpec = isValidPatientSpec(spec) ? spec : loadPatientSpec();
-  const known = maskObjectFields(value, tier, knownSpellingsSpec(resolvedSpec), replacement, state);
+  const known = maskObjectFields(value, tier, knownSpellingsSpec(resolvedSpec), replacement, state, false, maskNotices);
   // Refused before the newer spellings were read: still refused.
   if (known.blocked) return { value, changed: false, blocked: true, reasons: first.reasons };
-  const { out, blocked } = maskObjectFields(value, tier, resolvedSpec, replacement, state, known.acrossFields);
+  const { out, blocked } = maskObjectFields(value, tier, resolvedSpec, replacement, state, known.acrossFields, maskNotices);
   return { value: blocked ? value : keepHidden(out, known.out, replacement), changed: !blocked, blocked, reasons: first.reasons };
 }
 
@@ -1993,10 +2002,10 @@ function keepHidden(now, earlier, replacement, depth = 0) {
 }
 
 // { out, blocked, acrossFields }. `acrossFields` (in and out): the numbers and name fields were masked in every field.
-function maskObjectFields(value, tier, spec, replacement, switchState, acrossFields = false) {
+function maskObjectFields(value, tier, spec, replacement, switchState, acrossFields = false, maskNotices = false) {
   const c = compileSpec(spec);
   // Pass 1: mask the matched name and number inside each text field.
-  let out = mapStrings(value, (s) => redactPatientData(s, { tier, spec, replacement, switchState }).text);
+  let out = mapStrings(value, (s) => redactPatientData(s, { tier, spec, replacement, switchState, maskNotices }).text);
   let { blocked } = checkObjectPatientData(out, { tier, spec, switchState });
   const across = blocked || acrossFields;
   if (across) {
