@@ -517,10 +517,23 @@ export async function runAgentErrorRecoverPass({ report, issues, agentsById, com
       return null;
     }
   };
+  // Rotate the shared read budget before re-queue or reconciliation. Otherwise eight
+  // failing re-queue reads can starve a later hold on every sweep.
+  const recordedIds = memory.configFaultIssues || [];
+  const readOrderIds = plan.recovering
+    ? [...new Set([...plan.requeue.map((item) => item.issueId), ...recordedIds])]
+    : [];
+  const readStart = readOrderIds.length ? (Number(memory.configFaultReconcileAt) || 0) % readOrderIds.length : 0;
+  const rotatedReads = readOrderIds.length ? readOrderIds.slice(readStart).concat(readOrderIds.slice(0, readStart)) : [];
+  for (const id of rotatedReads) {
+    if (holdReads >= HOLD_READ_MAX_PER_SWEEP) break;
+    await readHold(id);
+  }
   for (const item of plan.requeue) {
     try {
       const route = `/api/issues/${encodeURIComponent(item.issueId)}`;
       const current = await readHold(item.issueId);
+      if (current === undefined) continue;
       if (!current) throw new Error('issue_state_unavailable');
       const hold = skipRequeue(current, nowMs);
       if (hold) {
@@ -540,22 +553,17 @@ export async function runAgentErrorRecoverPass({ report, issues, agentsById, com
     // Reconcile recorded holds, including tasks that are no longer re-queue candidates.
     // Reuse this sweep's reads. A missing status, failed read, or unchecked id stays pending.
     const ids = memory.configFaultIssues || [];
-    const start = ids.length ? (Number(memory.configFaultReconcileAt) || 0) % ids.length : 0;
-    const order = ids.length ? ids.slice(start).concat(ids.slice(0, start)) : [];
     const ended = new Set();
-    let checked = 0;
-    for (const id of order) {
-      if (requeuedIds.has(id)) { ended.add(id); checked += 1; continue; }
-      const current = await readHold(id);
-      if (current === undefined) continue;
-      checked += 1;
+    for (const id of ids) {
+      if (requeuedIds.has(id)) { ended.add(id); continue; }
+      const current = seen.has(id) ? seen.get(id) : undefined;
       if (!current) continue;
       const hold = skipRequeue(current, nowMs);
       if (hold && requeueHoldEnds(hold)) ended.add(id);
     }
     const pending = ids.filter((id) => !ended.has(id) && !requeuedIds.has(id));
     memory.configFaultIssues = pending;
-    memory.configFaultReconcileAt = pending.length ? (start + checked) % Math.max(pending.length, 1) : 0;
+    memory.configFaultReconcileAt = readOrderIds.length ? (readStart + holdReads) % readOrderIds.length : 0;
     // Confirmed config health comes from the preflight, not from leftover hold ids.
     memory.configFault = plan.configFault.active;
     if (pending.length === 0) memory.configFaultAgents = [];

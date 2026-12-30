@@ -475,6 +475,43 @@ test('hold reconciliation reads a bounded slice and rotates on the next sweep', 
   assert.deepEqual(state.agentErrorRecover.configFaultIssues, ids);
 });
 
+test('eight failing re-queue reads do not starve a later hold that has left blocked', async () => {
+  const blocked = Array.from({ length: 8 }, (_, i) => ({
+    id: `b${i}`, identifier: `JOSA-4${i}`, status: 'blocked', assigneeAgentId: 'hermes', projectId: 'p', title: 'held',
+  }));
+  const moved = { id: 'b8', identifier: 'JOSA-48', status: 'todo', assigneeAgentId: 'hermes', projectId: 'p', title: 'held' };
+  const healthy = {
+    instanceExperimental: { enableManagedSandboxOnly: false },
+    environments: [{ id: 'local', driver: 'local', status: 'active' }],
+  };
+  const reads = [];
+  const call = async (method, route) => {
+    if (method === 'GET' && route.includes('/api/issues/')) {
+      const id = route.split('/').pop();
+      reads.push(id);
+      if (id === 'b8') return { statusCode: 200, json: moved };
+      return { statusCode: 503, json: {} };
+    }
+    if (method === 'GET') return { statusCode: 200, json: [] };
+    return { statusCode: 200, json: { status: 'idle' } };
+  };
+  const state = { agentErrorRecover: {
+    configFault: true,
+    configFaultIssues: [...blocked.map((issue) => issue.id), 'b8'],
+    configFaultAgents: ['hermes'],
+  } };
+  const pass = () => runAgentErrorRecoverPass({
+    report: {}, issues: [...blocked, moved], agentsById: new Map([['hermes', { id: 'hermes', name: 'hermes-cloud', status: 'error' }]]),
+    companyRuns: [], call, dryRun: false, writerKey: 'k', nowMs, state,
+    options: { companyId: 'co', pcHealth: { ok: true, checkedAt: new Date(nowMs).toISOString() }, ...healthy },
+  });
+  await pass();
+  assert.equal(reads.length, 8);
+  await pass();
+  assert.equal(reads.includes('b8'), true);
+  assert.equal(state.agentErrorRecover.configFaultIssues.includes('b8'), false);
+});
+
 test('live pass does not overwrite a newer assignee, and probes use the env project id', async () => {
   const writes = [];
   const liveAgents = new Map([
