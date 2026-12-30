@@ -2143,7 +2143,7 @@ const LIVE_AGENTS = [
 const agentsMap = (list = LIVE_AGENTS) => new Map(list.map((a) => [a.id, a]));
 
 test('the default review rota leaves out grokbot, which is out of credit; a setting can still name it', () => {
-  assert.deepEqual(reviewRota({}, {}), ['hermes-cloud', 'codex', 'claude-cli', 'antigravity', 'openclaw-cloud', 'claude-duet']);
+  assert.deepEqual(reviewRota({}, {}), ['hermes-cloud', 'codex', 'claude-cli', 'antigravity', 'openclaw-cloud']);
   assert.deepEqual(reviewRota({}, { SWEEPER_REVIEW_ROTA: 'grokbot,codex' }), ['grokbot', 'codex']);
 });
 
@@ -4174,7 +4174,7 @@ test('review router: no reassignment inside 30 minutes, reassignment to the next
   assert.equal(m.reviewerName(), 'claude-cli', 'codex is the author so the rota moves on to claude-cli');
   assert.equal(late.reviewRouter.reassigned[0].from, 'hermes-cloud');
   assert.equal(late.reviewRouter.reassigned[0].to, 'claude-cli');
-  assert.match(m.comments.at(-1).body, /Sweeper hand-off \(reassignment 2\/6\): reassigned from hermes-cloud to claude-cli/);
+  assert.match(m.comments.at(-1).body, /Sweeper hand-off \(reassignment 2\/5\): reassigned from hermes-cloud to claude-cli/);
   // The replaced reviewer's stage participant is swapped, not duplicated.
   assert.deepEqual(m.issue().executionPolicy.stages.map((s) => s.participants.map((p) => p.agentId)), [['id-claude-cli']]);
 });
@@ -4237,7 +4237,7 @@ test('review router: a busy first fallback is skipped for the next idle agent', 
   await m.sweep();
   await m.sweep(31 * RR_MIN);
   const exhausted = await m.sweep(62 * RR_MIN);
-  assert.equal(m.reviewerName(), 'claude-duet', 'busy antigravity is skipped; next idle fallback A–Z is claude-duet');
+  assert.equal(m.reviewerName(), 'hermes-cloud', 'busy antigravity is skipped; next idle fallback A–Z is hermes-cloud');
   assert.equal(exhausted.reviewRouter.reassigned.length, 1);
 });
 
@@ -4451,12 +4451,22 @@ test('review router: a new round starts when the only unasked agents are unavail
   assert.equal(m.reviewerName(), 'claude-cli');
   agents.find((a) => a.id === 'id-antigravity').status = 'paused';
   await m.sweep(62 * RR_MIN); // antigravity is unasked but paused
-  assert.equal(m.reviewerName(), 'claude-duet', 'unavailable remaining rota agent falls back to the next active non-author');
+  assert.equal(m.reviewerName(), 'hermes-cloud', 'unavailable remaining rota agent falls back to the next active non-author');
   const patches = m.patches().length;
   await m.sweep(6 * 60 * RR_MIN + RR_MIN);
   await m.sweep(6 * 60 * RR_MIN + 2 * RR_MIN);
   assert.equal(m.patches().length, patches, 'fallback lock stops another hand-off');
-  assert.equal(m.reviewerName(), 'claude-duet');
+  assert.equal(m.reviewerName(), 'hermes-cloud');
+});
+
+test('review router never assigns wake-based review work to self-polling claude-duet', async (t) => {
+  const agents = [...rrAgents(), rrAgent('claude-duet')];
+  const m = await routerSweep(t, { agents, routerOptions: { reviewRota: 'hermes-cloud,claude-cli,claude-duet' } });
+  await m.sweep();
+  await m.sweep(31 * RR_MIN);
+  const exhausted = await m.sweep(62 * RR_MIN);
+  assert.notEqual(m.reviewerName(), 'claude-duet');
+  assert.equal(exhausted.reviewRouter.reassigned.length >= 1, true);
 });
 
 test('review router: the fresh assignee is never asked to review (fresh author check)', async (t) => {

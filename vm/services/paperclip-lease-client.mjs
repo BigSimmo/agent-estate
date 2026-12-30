@@ -3,6 +3,9 @@
 // Node 24 ESM, zero external deps.
 
 export const DEFAULT_POLL_WAIT_SEC = 15;
+// Extra time after the sidecar's long-poll wait. 15 s was too short when claim-loop board reads ran 4–37 s
+// under VM load, and the PC abort then surfaced as "The operation was aborted due to timeout".
+export const DEFAULT_POLL_HEADROOM_MS = 45_000;
 export const DEFAULT_HEARTBEAT_TIMEOUT_MS = 10_000;
 export const DEFAULT_COMPLETION_TIMEOUT_MS = 15_000;
 export const DEFAULT_RELEASE_TIMEOUT_MS = 10_000;
@@ -80,25 +83,33 @@ export function createLeaseClient({
   } = {}) {
     const laneParam = lane === "cloud" || lane === "pc" ? `&lane=${lane}` : "";
     const url = `${baseUrl}/worker-leases/poll?wait=${waitSec}s&workerId=${encodeURIComponent(id)}${laneParam}`;
-    const pollTimeoutMs = callTimeoutMs ?? Math.max(15_000, (Number(waitSec) || DEFAULT_POLL_WAIT_SEC) * 1000 + 15_000);
+    const pollTimeoutMs = callTimeoutMs ?? Math.max(15_000, (Number(waitSec) || DEFAULT_POLL_WAIT_SEC) * 1000 + DEFAULT_POLL_HEADROOM_MS);
     const timeout = AbortSignal.timeout(pollTimeoutMs);
     const signal = stopSignal ? AbortSignal.any([stopSignal, timeout]) : timeout;
-    const res = await fetchFn(url, {
-      method: "GET",
-      headers: headers(),
-      redirect: "error",
-      signal,
-    });
-    if (res.status === 204) return { status: "idle", statusCode: 204 };
-    if (!res.ok) {
-      void res.body?.cancel?.().catch(() => {});
-      return { status: "poll_error", statusCode: res.status };
+    try {
+      const res = await fetchFn(url, {
+        method: "GET",
+        headers: headers(),
+        redirect: "error",
+        signal,
+      });
+      if (res.status === 204) return { status: "idle", statusCode: 204 };
+      if (!res.ok) {
+        void res.body?.cancel?.().catch(() => {});
+        return { status: "poll_error", statusCode: res.status };
+      }
+      const payload = await res.json();
+      const lease = payload?.lease ?? (payload?.leaseId ? payload : null);
+      const issue = payload?.issue ?? null;
+      if (!lease || !lease.leaseId) return { status: "idle", statusCode: res.status };
+      return { status: "leased", statusCode: res.status, lease, issue };
+    } catch (err) {
+      if (stopSignal?.aborted) throw err;
+      const timedOut = err?.name === "TimeoutError" || err?.name === "AbortError" ||
+        /aborted due to timeout/i.test(String(err?.message || err));
+      if (timedOut) return { status: "poll_error", statusCode: null, reason: "timeout" };
+      throw err;
     }
-    const payload = await res.json();
-    const lease = payload?.lease ?? (payload?.leaseId ? payload : null);
-    const issue = payload?.issue ?? null;
-    if (!lease || !lease.leaseId) return { status: "idle", statusCode: res.status };
-    return { status: "leased", statusCode: res.status, lease, issue };
   }
 
   async function heartbeat(

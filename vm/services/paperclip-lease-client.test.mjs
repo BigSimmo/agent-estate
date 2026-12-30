@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { createLeaseClient } from "./paperclip-lease-client.mjs";
+import { createLeaseClient, DEFAULT_POLL_HEADROOM_MS } from "./paperclip-lease-client.mjs";
 
 const future = () => Date.now() + 60_000;
 
@@ -167,4 +167,18 @@ test("release validates optional vs required disposition receipts and 409/410 fe
   assert.equal(fenced.ok, false);
   assert.equal(fenced.fenced, true);
   assert.equal(fenced.statusCode, 410);
+});
+
+test("poll timeout returns poll_error instead of throwing, with headroom past the wait", async () => {
+  assert.equal(DEFAULT_POLL_HEADROOM_MS, 45_000);
+  const client = createLeaseClient({
+    sidecarUrl: "http://sidecar.test",
+    fetchFn: async (_url, init) => {
+      await new Promise((_, reject) => {
+        init.signal.addEventListener("abort", () => reject(init.signal.reason ?? new Error("aborted")));
+      });
+    },
+  });
+  const result = await client.poll({ waitSec: 1, timeoutMs: 30 });
+  assert.deepEqual(result, { status: "poll_error", statusCode: null, reason: "timeout" });
 });

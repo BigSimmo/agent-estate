@@ -20,6 +20,7 @@ import {
   parseWrapperArgs,
   registerActiveRun,
   reportRunResult,
+  recordAdapterFinish,
   recordBridgeTelemetry,
   resolvePaperclipMcpBypass,
   resolvePaperclipTaskBrief,
@@ -266,18 +267,6 @@ if (!isPaperclipMode) {
     res.exitCode === 0 && !res.timedOut && !String(res.stdout || "").trim() && Boolean(String(res.stderr || "").trim());
   const effectiveExitCode = silentFailure ? 1 : res.exitCode;
 
-  recordBridgeTelemetry({
-    adapter: "run-codex",
-    model: `${model}:${reasoningEffort}`,
-    transport: "local_cli",
-    outcome: res.timedOut ? "timed_out" : effectiveExitCode === 0 ? "ok" : "error",
-    exitCode: effectiveExitCode,
-    durationMs: Date.now() - startedAt,
-    issueIdentifier: brief.issue?.identifier || brief.issue?.id || null,
-    worker: "codex",
-    ...(route.routePresent ? { correlationId: route.correlationId, routeHops: route.hops } : {}),
-  });
-
   let reported = true;
   if (brief.issue?.id) {
     let disposition = codexTaskDisposition({ ...res, exitCode: effectiveExitCode }, brief.issue);
@@ -299,5 +288,16 @@ if (!isPaperclipMode) {
     );
   }
 
-  process.exit(effectiveExitCode || (reported ? 0 : 1));
+  process.exit(recordAdapterFinish({
+    adapter: "run-codex",
+    model: `${model}:${reasoningEffort}`,
+    transport: "local_cli",
+    cliExitCode: effectiveExitCode,
+    reported,
+    timedOut: res.timedOut,
+    durationMs: Date.now() - startedAt,
+    issueIdentifier: brief.issue?.identifier || brief.issue?.id || null,
+    worker: "codex",
+    ...(route.routePresent ? { correlationId: route.correlationId, routeHops: route.hops } : {}),
+  }));
 }

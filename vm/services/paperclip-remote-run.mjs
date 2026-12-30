@@ -77,21 +77,30 @@ async function main() {
   try {
     let r;
     for (let attempt = 0, since = 0;; attempt++) {
-      try { r = await register(stop.signal); break; }
+      try { r = await register(stop.signal); }
       catch (err) {
         if (!transientError(err, stop.signal)) throw err;
         since ||= Date.now();
         if (Date.now() - since >= OUTAGE_MS) throw err;
         log("sidecar unreachable during registration; retrying");
         await delay(backoff(attempt), undefined, { signal: stop.signal });
+        continue;
       }
+      if (transientStatus(r.status)) {
+        since ||= Date.now();
+        if (Date.now() - since >= OUTAGE_MS) break;
+        log(`registration HTTP ${r.status}${r.json?.error ? ` ${r.json.error}` : ""}; retrying`);
+        await delay(backoff(attempt), undefined, { signal: stop.signal });
+        continue;
+      }
+      break;
     }
     if (r.status === 422) { log("agent is not PC-executable"); return 3; }
     const registrationConflict = r.status === 409;
     if (registrationConflict) {
       log("registration conflict; reading existing run status");
     } else if (![200, 202].includes(r.status) || r.json?.ok !== true) {
-      log(`registration not confirmed (HTTP ${r.status}); not resubmitting`);
+      log(`registration not confirmed (HTTP ${r.status}${r.json?.error ? ` ${r.json.error}` : ""}); not resubmitting`);
       if (r.status < 300 || r.status >= 500) await cancel();
       return 4;
     } else {

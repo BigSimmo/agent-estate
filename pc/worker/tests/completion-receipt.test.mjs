@@ -42,7 +42,7 @@ function fixture(respond, workerId = 'fixture-🌷-"') {
 
 function checkAttempt(f) {
   assert.equal(f.runs(), 1);
-  assert.equal(f.heartbeats.length, 1, "only the mandatory confirmation");
+  assert.equal(f.heartbeats.length, 2, "confirmation before spawn, then renewal before complete");
   assert.equal(f.calls.length, 1, "only one non-heartbeat request: no completion retry or release");
   assert.equal(f.calls[0].url, "http://sidecar.test/worker-leases/lease-1/complete");
   assert.equal(f.calls[0].method, "POST");
