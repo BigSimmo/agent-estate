@@ -41,9 +41,21 @@ Three checks, each with a 5-minute period and 15 minutes of grace. Keep the name
 
 A check that has never been pinged may never alert, so the install isn't finished until all three show a recent ping. Losing the hub for more than 10 minutes also stops the server's agents, so one fault can raise more than one alarm.
 
+## Paperclip change window
+
+The nightly hold runs from 20:30 inclusive to 03:30 exclusive in Perth. Josh can ask for any of these changes in chat.
+
+- “Override the Paperclip window until 11 pm tonight.” Convert the requested end to Perth time. For example, use `until 2026-12-30T23:00` for that evening. The exception starts at merge and expires at the stated minute.
+- “Remove the Paperclip window.” Use `disabled` until restored.
+- “Restore the Paperclip window.” Use `normal`. This is also the one-step undo.
+
+Change only the single line in `vm/services/paperclip-window-owner-approval.txt` through a PR to `review-base`. Absence means normal. The owner-approval filename requires independent review and Josh's own exact-head approval under [guard review](guard-review.md). Record the decision and expiry in Paperclip. Never infer an exception from a request to add this feature.
+
+Fetch the merged branch into a trusted checkout and run `bash vm/services/install-alert-routes.sh window` there immediately before each change. During restricted hours this reads the policy from the current remote commit using Git. Missing objects, unavailable Git access, expired or invalid settings keep the hold. A standalone installer without a checkout keeps the hold too. Recheck after a wait. This command checks timing only. Separate holds and safety checks still apply. It does not start jobs or restart services.
+
 ## Install
 
-`vm/services/install-alert-routes.sh` does the install, and undoes it if any step fails. It takes each file from a fixed commit, checks its hash, refuses to run between 20:30 and 03:30 or while the emergency stop is on, and never replaces a file that is already there and different.
+`vm/services/install-alert-routes.sh` does the install, and undoes it if any step fails. It takes each file from a fixed commit, checks its hash, respects the Paperclip change window and refuses to install while the emergency stop is on, and never replaces a file that is already there and different.
 
 1. Check there is no change hold on the server.
 2. Optional: create `/etc/paperclip/alert-routes.env`, owned by root, mode 0600, with `PUSHOVER_APP_TOKEN` and `PUSHOVER_USER_KEY` (both or neither), `HEALTHCHECKS_ALERT_ROUTES_PING_URL`, or all three. It can be added later; the next run picks it up. Take the values from 1Password. Never print them, and never put them on a command line. The Telegram settings are already in `/etc/paperclip/notify.env`, which the sweeper uses too.
