@@ -38,7 +38,7 @@ window_policy() {
   ref=$(GIT_TERMINAL_PROMPT=0 timeout 10 git ls-remote --exit-code https://github.com/BigSimmo/agent-estate.git refs/heads/review-base) || return 1
   sha=${ref%%[[:space:]]*}
   [[ $sha =~ ^[0-9a-f]{40}$ ]] || return 1
-  git --no-replace-objects show "$sha:vm/services/paperclip-window-owner-approval.txt"
+  git --no-replace-objects show "$sha:vm/services/paperclip-window-owner-approval.conf"
 }
 
 window() {

@@ -5,7 +5,7 @@ date() {
   if [[ $1 == +%Y%m%d%H%M ]]; then echo "$clock"; else command date "$@"; fi
 }
 git() {
-  if [[ $1 == --no-replace-objects && $2 == show && $3 == 1111111111111111111111111111111111111111:vm/services/paperclip-window-owner-approval.txt ]]; then
+  if [[ $1 == --no-replace-objects && $2 == show && $3 == 1111111111111111111111111111111111111111:vm/services/paperclip-window-owner-approval.conf ]]; then
     [[ $fixture != missing ]] || return 1
     echo "$fixture"
   else return 1; fi
