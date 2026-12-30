@@ -7,11 +7,11 @@
 // IF NOT EXISTS, so this tool never creates an official Paperclip index name.
 // If an official index is missing, it creates an estate_* copy of the same
 // columns. It also adds one coalesce index that 2026.1117.0 does not have.
-// Rollback drops only estate_* indexes.
+// Rollback requires the selected name and the OID returned by apply.
 //
 //   node paperclip-db-hot-indexes.mjs
-//   node paperclip-db-hot-indexes.mjs --apply
-//   node paperclip-db-hot-indexes.mjs --rollback
+//   node paperclip-db-hot-indexes.mjs --apply --index=NAME
+//   node paperclip-db-hot-indexes.mjs --rollback --index=NAME --oid=OID
 import { spawnSync } from 'node:child_process';
 import { pathToFileURL } from 'node:url';
 
@@ -53,12 +53,12 @@ export function createIndexSql(name, table, columns) {
   if (RESERVED_PAPERCLIP_INDEXES.includes(name) || OFFICIAL_HOT_INDEXES.some((row) => row.name === name)) {
     throw new Error('official_index_name_refused');
   }
-  return `CREATE INDEX CONCURRENTLY IF NOT EXISTS ${name} ON ${table} (${columns})`;
+  return `CREATE INDEX CONCURRENTLY ${name} ON public.${table} (${columns})`;
 }
 
 export function dropIndexSql(name) {
   if (!/^estate_[a-z0-9_]+$/.test(name)) throw new Error('estate_index_name_required');
-  return `DROP INDEX CONCURRENTLY IF EXISTS ${name}`;
+  return `DROP INDEX CONCURRENTLY public.${name}`;
 }
 
 export function planHotIndexes(presentNames = []) {
@@ -67,7 +67,7 @@ export function planHotIndexes(presentNames = []) {
   const create = [];
   if (!present.has(COALESCE_INDEX.name)) {
     create.push({
-      name: COALESCE_INDEX.name,
+      name: COALESCE_INDEX.name, table: COALESCE_INDEX.table,
       sql: createIndexSql(COALESCE_INDEX.name, COALESCE_INDEX.table, COALESCE_INDEX.columns),
       reason: COALESCE_INDEX.reason,
     });
@@ -76,14 +76,14 @@ export function planHotIndexes(presentNames = []) {
     const name = estateMirrorName(row.name);
     if (present.has(name)) continue;
     create.push({
-      name,
+      name, table: row.table,
       sql: createIndexSql(name, row.table, row.columns),
       reason: `Official index ${row.name} is missing. An estate copy avoids blocking a later Paperclip migration that recreates ${row.name} without IF NOT EXISTS.`,
     });
   }
-  const rollback = [COALESCE_INDEX.name, ...OFFICIAL_HOT_INDEXES.map((row) => estateMirrorName(row.name))]
-    .filter((name, i, all) => all.indexOf(name) === i)
-    .map((name) => ({ name, sql: dropIndexSql(name) }));
+  const rollback = [COALESCE_INDEX, ...OFFICIAL_HOT_INDEXES.map(row => ({ ...row, name: estateMirrorName(row.name) }))]
+    .filter(row => present.has(row.name))
+    .map(({ name, table }) => ({ name, table, sql: dropIndexSql(name) }));
   return { schema: PAPERCLIP_SCHEMA, missingOfficial: missingOfficial.map((row) => row.name), create, rollback };
 }
 
@@ -96,39 +96,58 @@ export function redactDbText(text) {
 
 function psql(args, env = process.env) {
   const bin = env.PAPERCLIP_PSQL || 'psql';
-  const result = spawnSync(bin, ['-v', 'ON_ERROR_STOP=1', '-At', ...args], {
-    encoding: 'utf8', timeout: 120_000, env,
+  if (!env.PGDATABASE || !/^[a-zA-Z0-9_-]+$/.test(env.PGDATABASE)) throw new Error('explicit_PGDATABASE_required');
+  const result = spawnSync(bin, ['-X', '-w', '-d', env.PGDATABASE, '-v', 'ON_ERROR_STOP=1', '-At', ...args], {
+    encoding: 'utf8', timeout: 120_000,
+    env: { ...env, PGOPTIONS: '-c search_path=pg_catalog -c lock_timeout=3s -c statement_timeout=90s' },
   });
   if (result.status !== 0) throw new Error(redactDbText(result.stderr || result.stdout || 'psql_failed'));
   return result.stdout;
 }
 
-export function readPresentIndexes(query = psql) {
-  const out = query(['-c', "SELECT indexname FROM pg_indexes WHERE schemaname = 'public'"]);
-  return out.split('\n').map((line) => line.trim()).filter(Boolean);
+export function readIndexCatalog(query = psql) {
+  const sql = `SELECT coalesce(json_agg(json_build_object(
+    'name', c.relname, 'table', t.relname, 'oid', c.oid::text,
+    'valid', i.indisvalid AND i.indisready AND i.indislive)), '[]')
+    FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid
+    JOIN pg_class t ON t.oid = i.indrelid
+    WHERE c.relnamespace = 'public'::regnamespace`;
+  return JSON.parse(query(['-c', sql]));
 }
 
-export function runHotIndexes({ apply = false, rollback = false, query = psql, present } = {}) {
-  const names = present ?? readPresentIndexes(query);
-  const plan = planHotIndexes(names);
-  const report = { ok: true, apply, rollback, schema: plan.schema, missingOfficial: plan.missingOfficial, planned: [], done: [] };
+export function runHotIndexes({ apply = false, rollback = false, query = psql, index, oid } = {}) {
+  if (apply && !index) throw new Error('select_one_index');
+  if (rollback && (!index || !/^[1-9][0-9]*$/.test(oid ?? ''))) throw new Error('rollback_receipt_required');
+  if (!rollback && oid != null) throw new Error('unexpected_oid');
+  const catalog = readIndexCatalog(query);
+  const plan = planHotIndexes(catalog.map(row => row.name));
   const steps = rollback ? plan.rollback : plan.create;
-  report.planned = steps.map((step) => step.sql);
-  if (!apply && !rollback) return report;
-  if (rollback && !apply) {
-    report.note = 'rollback SQL listed only; pass --apply --rollback to drop estate indexes';
-    return report;
+  const selected = steps.filter(step => !index || step.name === index);
+  if (index && selected.length !== 1) throw new Error('index_not_in_plan');
+  const tracked = new Map([...OFFICIAL_HOT_INDEXES, ...plan.rollback].map(row => [row.name, row.table]));
+  if (!rollback && catalog.some(row => tracked.has(row.name) && (row.valid !== true || tracked.get(row.name) !== row.table))) throw new Error('invalid_index_reconcile_first');
+  if (rollback && !catalog.some(row => row.name === index && row.table === selected[0].table && row.oid === oid)) {
+    throw new Error('rollback_identity_changed');
   }
-  for (const step of steps) {
-    query(['-c', step.sql]);
-    report.done.push(step.name);
+  const report = { ok: true, apply, rollback, schema: plan.schema, missingOfficial: plan.missingOfficial,
+    planned: selected.map(step => step.sql), done: [] };
+  if (!apply) return report;
+  query(['-c', selected[0].sql]);
+  const after = readIndexCatalog(query).find(row => row.name === index);
+  const target = selected[0];
+  if (rollback ? after : !after?.valid || after.table !== target.table || !after.oid) {
+    throw new Error('index_state_unconfirmed_do_not_retry');
   }
+  if (!rollback) report.oid = after.oid;
+  report.done.push(index);
   return report;
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   try {
     const report = runHotIndexes({
+      index: process.argv.find(arg => arg.startsWith('--index='))?.slice(8),
+      oid: process.argv.find(arg => arg.startsWith('--oid='))?.slice(6),
       apply: process.argv.includes('--apply'),
       rollback: process.argv.includes('--rollback'),
     });

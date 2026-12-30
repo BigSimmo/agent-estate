@@ -10,9 +10,9 @@ Dry-run is the default. It lists official hot indexes that are missing, and the 
 
 - If the official indexes are present, the only new index is `estate_heartbeat_runs_ctx_issue_or_task_created_idx`. Version 2026.1117.0 indexes `context_snapshot->>'issueId'` and `->>'taskId'` separately, so a `coalesce(...)` lookup cannot use either one.
 - If an official hot index is missing, the tool creates an `estate_` copy of those columns. It never creates the official name.
-- `--apply` creates the planned indexes. `--rollback --apply` drops only `estate_*` indexes.
+Set PGDATABASE explicitly and check the host, database, schema, workload, free space, backup and existing equivalent indexes before applying. Keep other schema changes out of this window. The catalog checks names, tables and validity only. Confirm actual demand from a query plan before selecting one candidate.
 
-Undo: `node /opt/paperclip/scripts/paperclip-db-hot-indexes.mjs --rollback --apply`.
+Use `--apply --index=NAME` for one planned index. Save the returned OID with the database identity. For undo on the same database, preview `--rollback --index=NAME --oid=OID` and add `--apply` to execute. The OID detects replacements within the same database. It does not prove who created the index. Use only the receipt from this change. If interrupted, inspect the catalog for a partial build before any retry.
 
 ## Old run snapshots (`vm/scripts/paperclip-heartbeat-snapshot-retention.mjs`)
 
