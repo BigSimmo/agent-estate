@@ -1,0 +1,200 @@
+{
+  "schemaVersion": 1,
+  "package": "@paperclipai/server",
+  "version": "2026.1207.0",
+  "source": "package-dir",
+  "summary": {
+    "total": 11,
+    "applies": 5,
+    "already-applied": 0,
+    "obsolete": 0,
+    "broken": 1,
+    "non-server-target": 5
+  },
+  "exitCode": 1,
+  "patches": [
+    {
+      "id": "pc/scripts/ensure-claude-acp-quota-patch.mjs",
+      "path": "pc/scripts/ensure-claude-acp-quota-patch.mjs",
+      "classification": "non-server",
+      "status": "non-server-target",
+      "mode": "static-skip",
+      "targets": [],
+      "reason": "Targets @paperclipai/adapter-claude-local (not @paperclipai/server) and imports missing excluded helper(s): ./patch-common.mjs",
+      "evidence": {
+        "missingImports": [
+          "./patch-common.mjs"
+        ]
+      }
+    },
+    {
+      "id": "pc/scripts/ensure-durable-prp-limit-patch.mjs",
+      "path": "pc/scripts/ensure-durable-prp-limit-patch.mjs",
+      "classification": "non-server",
+      "status": "non-server-target",
+      "mode": "static-skip",
+      "targets": [],
+      "reason": "PC-side overlay importing missing excluded helper(s) (./patch-common.mjs); cannot execute standalone against @paperclipai/server in CI",
+      "evidence": {
+        "missingImports": [
+          "./patch-common.mjs"
+        ]
+      }
+    },
+    {
+      "id": "pc/scripts/ensure-mcp-oauth-resource-patch.mjs",
+      "path": "pc/scripts/ensure-mcp-oauth-resource-patch.mjs",
+      "classification": "non-server",
+      "status": "non-server-target",
+      "mode": "static-skip",
+      "targets": [],
+      "reason": "PC-side overlay importing missing excluded helper(s) (./patch-common.mjs); cannot execute standalone against @paperclipai/server in CI",
+      "evidence": {
+        "missingImports": [
+          "./patch-common.mjs"
+        ]
+      }
+    },
+    {
+      "id": "pc/scripts/ensure-oauth-reliability-patch.mjs",
+      "path": "pc/scripts/ensure-oauth-reliability-patch.mjs",
+      "classification": "non-server",
+      "status": "non-server-target",
+      "mode": "static-skip",
+      "targets": [],
+      "reason": "PC-side overlay importing missing excluded helper(s) (./patch-common.mjs); cannot execute standalone against @paperclipai/server in CI",
+      "evidence": {
+        "missingImports": [
+          "./patch-common.mjs"
+        ]
+      }
+    },
+    {
+      "id": "pc/scripts/ensure-windows-codex-auth-patch.mjs",
+      "path": "pc/scripts/ensure-windows-codex-auth-patch.mjs",
+      "classification": "non-server",
+      "status": "non-server-target",
+      "mode": "static-skip",
+      "targets": [],
+      "reason": "PC-side overlay importing missing excluded helper(s) (./patch-common.mjs); cannot execute standalone against @paperclipai/server in CI",
+      "evidence": {
+        "missingImports": [
+          "./patch-common.mjs"
+        ]
+      }
+    },
+    {
+      "id": "vm/dot-reliability/ensure-dot-accept-window-patch.mjs",
+      "path": "vm/dot-reliability/ensure-dot-accept-window-patch.mjs",
+      "classification": "server",
+      "status": "applies",
+      "mode": "anchor-and-syntax",
+      "targets": [
+        "modules/external-agents/dot.js"
+      ],
+      "reason": "Anchor matched once and patched output passed node --check (direct --apply requires root for hardcoded /root/audit-fix-backups backup dir)",
+      "evidence": {
+        "anchorCount": 1,
+        "syntaxOk": true,
+        "rootOnlyApply": true
+      }
+    },
+    {
+      "id": "vm/mcp-operator/ensure-mcp-operator-patch.mjs",
+      "path": "vm/mcp-operator/ensure-mcp-operator-patch.mjs",
+      "classification": "server",
+      "status": "applies",
+      "mode": "anchor-and-syntax",
+      "targets": [
+        "services/public-mcp/capabilities.js",
+        "routes/public-mcp.js",
+        "services/public-mcp/operator-capabilities.js"
+      ],
+      "reason": "All 5 anchors matched once and output passed node --check (runtime app.js import load skipped: unpacked tarball lacks node_modules)",
+      "evidence": {
+        "anchorCount": 5,
+        "syntaxOk": true,
+        "loadCheck": "skipped-no-node-modules"
+      }
+    },
+    {
+      "id": "vm/mcp-owner-change/ensure-mcp-owner-change-patch.mjs",
+      "path": "vm/mcp-owner-change/ensure-mcp-owner-change-patch.mjs",
+      "classification": "server",
+      "status": "broken",
+      "mode": "anchor-and-syntax",
+      "targets": [
+        "services/public-mcp/capabilities.js",
+        "routes/public-mcp.js",
+        "services/public-mcp/owner-change-capabilities.js",
+        "services/public-mcp/verified-change.mjs",
+        "services/public-mcp/owner-approval.mjs"
+      ],
+      "reason": "Anchor mismatch in routes/public-mcp.js: if (!call && agentConnection) throw new McpOAuthError(\"access_denied\", \"This tool is unavailable on the agent connection.\");",
+      "evidence": {
+        "anchorFailures": [
+          {
+            "file": "routes/public-mcp.js",
+            "anchor": "if (!call && agentConnection) throw new McpOAuthError(\"access_denied\", \"This tool is unavailable on the agent connection.\");",
+            "count": 0,
+            "expected": 1,
+            "actualLine": ": agentConnection ? (() => { throw new McpOAuthError(\"access_denied\", \"This tool is unavailable on the agent connection.\"); })() : await execute(token, request.params.name, request.params.arguments ?? {});"
+          }
+        ],
+        "loadCheck": "skipped-no-node-modules"
+      }
+    },
+    {
+      "id": "vm/mcp-task-ops/ensure-mcp-task-ops-patch.mjs",
+      "path": "vm/mcp-task-ops/ensure-mcp-task-ops-patch.mjs",
+      "classification": "server",
+      "status": "applies",
+      "mode": "subprocess",
+      "targets": [
+        "routes/issues.js"
+      ],
+      "reason": "mcp-task-ops: applied (anchors apply with --allow-unverified-sha; KNOWN_LIVE_SHA256 pin differs from pristine tarball)",
+      "evidence": {
+        "shaMismatch": {
+          "expected": "504bcee0a60a2dab4e3f992b0069b7daaf667256b938369779493918e2338726",
+          "actual": "bbbfd0f1ac76b9c71bc64e381173a75f46e4867b233cab434eb97c48799d1927"
+        },
+        "stdout": "mcp-task-ops: applied",
+        "syntaxOk": true
+      }
+    },
+    {
+      "id": "vm/services/patch-claude-process-quota.mjs",
+      "path": "vm/services/patch-claude-process-quota.mjs",
+      "classification": "server",
+      "status": "applies",
+      "mode": "subprocess",
+      "targets": [
+        "adapters/process/execute.js"
+      ],
+      "reason": "Claude quota patch installed",
+      "evidence": {
+        "stdout": "Claude quota patch installed",
+        "syntaxOk": true
+      }
+    },
+    {
+      "id": "vm/services/patch-dot-offer-expiry.mjs",
+      "path": "vm/services/patch-dot-offer-expiry.mjs",
+      "classification": "server",
+      "status": "applies",
+      "mode": "subprocess",
+      "targets": [
+        "services/native-runtime/native-session-executor.js",
+        "services/continuation-cause.js",
+        "services/heartbeat/run-completion.js",
+        "services/heartbeat/agent-status.js"
+      ],
+      "reason": "Staged all 4 service overlays cleanly and passed node --check",
+      "evidence": {
+        "filesPatched": 4,
+        "syntaxOk": true
+      }
+    }
+  ]
+}
