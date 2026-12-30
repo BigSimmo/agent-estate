@@ -1,0 +1,10 @@
+[Unit]
+Description=Run Paperclip fast recovery sweep every 5 minutes (F17)
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=5min
+AccuracySec=15s
+
+[Install]
+WantedBy=timers.target

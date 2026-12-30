@@ -3527,3 +3527,126 @@ test('interactive chat close-door consumes single-use signed owner approvals bef
   assert.equal((await replay.json()).error, 'owner_closes_only');
   assert.equal(events.length, 0, 'replayed approval never triggers operatorKey calls');
 });
+
+test('F18 allowAgentTaskOpsFor: empty lists match PR #566, clinical/owner marks fail closed, allow/deny lists scope fast path', {
+  skip: vendorStaged ? false : 'vendor patient filter not staged',
+}, async () => {
+  const { allowAgentTaskOpsFor } = await import('./paperclip-guard-proxy.mjs');
+  const codex = { role: 'agent', agentSlug: 'codex', agentId: 'a-codex' };
+  const other = { role: 'agent', agentSlug: 'grokbot', agentId: 'a-grok' };
+  const boardWeb = { role: 'board', userId: 'josh' };
+  const routine = { id: 'i1', title: 'Tidy scripts', projectId: 'p-ops', project: { id: 'p-ops', slug: 'agent-ops', name: 'Agent Ops' } };
+  const clinical = { id: 'i2', title: 'Review quetiapine dose', projectId: 'p-ops', project: { id: 'p-ops', slug: 'agent-ops', name: 'Agent Ops' } };
+  const deniedProj = { id: 'i3', title: 'Rotate keys', projectId: 'p-sec', project: { id: 'p-sec', slug: 'security', name: 'Security' } };
+  const otherProj = { id: 'i4', title: 'Draft docs', projectId: 'p-other', project: { id: 'p-other', slug: 'docs', name: 'Docs' } };
+
+  // Global flag off always returns false.
+  assert.equal(allowAgentTaskOpsFor(codex, routine, { allowAgentTaskOps: false }), false);
+  // Empty lists preserve PR #566 behavior (true for routine, false for clinical/owner).
+  assert.equal(allowAgentTaskOpsFor(codex, routine, { allowAgentTaskOps: true }), true);
+  assert.equal(allowAgentTaskOpsFor(other, routine, { allowAgentTaskOps: true }), true);
+  assert.equal(allowAgentTaskOpsFor(codex, clinical, { allowAgentTaskOps: true }), false);
+
+  // Clinical / owner-marked tasks ALWAYS fail closed even when both agent and project are allowlisted.
+  const scoped = {
+    allowAgentTaskOps: true,
+    taskOpsAgentAllowlist: new Set(['codex']),
+    taskOpsProjectAllowlist: new Set(['agent-ops']),
+    taskOpsProjectDenylist: new Set(['security']),
+  };
+  assert.equal(allowAgentTaskOpsFor(codex, clinical, scoped), false);
+  assert.equal(allowAgentTaskOpsFor(codex, routine, scoped), true);
+  assert.equal(allowAgentTaskOpsFor(other, routine, scoped), false);
+  assert.equal(allowAgentTaskOpsFor(codex, otherProj, scoped), false);
+  assert.equal(allowAgentTaskOpsFor(codex, deniedProj, scoped), false);
+  assert.equal(allowAgentTaskOpsFor(boardWeb, routine, scoped), true);
+
+  // Denylist overrides allowlist when the same project appears in both.
+  assert.equal(allowAgentTaskOpsFor(codex, routine, {
+    ...scoped,
+    taskOpsProjectDenylist: new Set(['agent-ops']),
+  }), false);
+
+  // Fails closed when project scoping is configured and project metadata or issue is missing.
+  assert.equal(allowAgentTaskOpsFor(codex, null, scoped), false);
+  assert.equal(allowAgentTaskOpsFor(codex, { id: 'i5', title: 'Unknown proj', projectId: 'p-x' }, {
+    allowAgentTaskOps: true,
+    taskOpsProjectDenylist: new Set(['security']),
+  }), false);
+});
+
+test('F18 guard proxy HTTP: allow/denylist restricts fast-path close to listed agents/projects while clinical always fails closed', {
+  skip: vendorStaged ? false : 'vendor patient filter not staged',
+}, async (t) => {
+  const { createGuardProxyServer } = await import('./paperclip-guard-proxy.mjs');
+  const projects = {
+    'p-ops': { id: 'p-ops', slug: 'agent-ops', name: 'Agent Ops' },
+    'p-deny': { id: 'p-deny', slug: 'billing-core', name: 'Billing Core' },
+    'p-other': { id: 'p-other', slug: 'sandbox', name: 'Sandbox' },
+  };
+  const issues = {
+    'ops-routine': { id: 'ops-routine', title: 'Refactor helper', status: 'in_progress', projectId: 'p-ops', assigneeAgentId: 'a-codex' },
+    'ops-clinical': { id: 'ops-clinical', title: 'Update lithium monitoring sheet', status: 'in_progress', projectId: 'p-ops', assigneeAgentId: 'a-codex' },
+    'deny-routine': { id: 'deny-routine', title: 'Update billing note', status: 'in_progress', projectId: 'p-deny', assigneeAgentId: 'a-codex' },
+    'other-routine': { id: 'other-routine', title: 'Tidy sandbox', status: 'in_progress', projectId: 'p-other', assigneeAgentId: 'a-codex' },
+  };
+  const upstream = createServer((req, res) => {
+    res.setHeader('content-type', 'application/json');
+    if (req.url === '/api/agents/me') {
+      const tok = req.headers.authorization;
+      if (tok === 'Bearer codex-tok') return res.end(JSON.stringify({ id: 'a-codex', slug: 'codex' }));
+      if (tok === 'Bearer grok-tok') return res.end(JSON.stringify({ id: 'a-grok', slug: 'grokbot' }));
+      res.statusCode = 401;
+      return res.end('{}');
+    }
+    const projMatch = req.url.match(/^\/api\/projects\/([^/?]+)$/);
+    if (projMatch && projects[projMatch[1]]) return res.end(JSON.stringify(projects[projMatch[1]]));
+    const actMatch = req.url.match(/^\/api\/issues\/([^/?]+)\/activity$/);
+    if (actMatch) return res.end(JSON.stringify([]));
+    const comMatch = req.url.match(/^\/api\/issues\/([^/?]+)\/comments$/);
+    if (comMatch) return res.end(JSON.stringify([]));
+    const issueMatch = req.url.match(/^\/api\/issues\/([^/?]+)$/);
+    if (issueMatch && issues[issueMatch[1]]) {
+      if (req.method === 'PATCH') return res.end(JSON.stringify({ ...issues[issueMatch[1]], status: 'done' }));
+      return res.end(JSON.stringify(issues[issueMatch[1]]));
+    }
+    if (req.url.startsWith('/api/companies/') && req.url.includes('/issues')) return res.end(JSON.stringify([]));
+    return res.end(JSON.stringify([]));
+  });
+  await new Promise((resolve) => upstream.listen(0, '127.0.0.1', resolve));
+  const proxy = createGuardProxyServer({
+    upstreamPort: upstream.address().port,
+    estopFile: '/nonexistent/f18-estop',
+    allowAgentTaskOps: true,
+    taskOpsAgentAllowlist: 'codex',
+    taskOpsProjectAllowlist: 'p-ops,p-deny',
+    taskOpsProjectDenylist: 'billing-core',
+  });
+  await new Promise((resolve) => proxy.listen(0, '127.0.0.1', resolve));
+  t.after(() => { proxy.close(); upstream.close(); });
+  const base = `http://127.0.0.1:${proxy.address().port}`;
+  const closeWithoutProof = (issueId, token) => fetch(`${base}/api/issues/${issueId}`, {
+    method: 'PATCH',
+    headers: { 'content-type': 'application/json', authorization: `Bearer ${token}` },
+    body: JSON.stringify({ status: 'done' }),
+  });
+
+  // Allowlisted agent + allowlisted non-clinical project -> allowed without proof (PR #566 fast path).
+  assert.equal((await closeWithoutProof('ops-routine', 'codex-tok')).status, 200);
+  // Allowlisted agent + clinical task in allowlisted project -> ALWAYS refused (owner_closes_only).
+  const clinRes = await closeWithoutProof('ops-clinical', 'codex-tok');
+  assert.equal(clinRes.status, 422);
+  assert.equal((await clinRes.json()).error, 'owner_closes_only');
+  // Non-allowlisted agent -> falls back to legacy proof check (422).
+  const unallowedAgent = await closeWithoutProof('ops-routine', 'grok-tok');
+  assert.equal(unallowedAgent.status, 422);
+  assert.equal((await unallowedAgent.json()).error, 'missing_issue_wide_proof');
+  // Denylisted project (even though listed in allowlist by ID) -> falls back to legacy proof check (422).
+  const deniedProject = await closeWithoutProof('deny-routine', 'codex-tok');
+  assert.equal(deniedProject.status, 422);
+  assert.equal((await deniedProject.json()).error, 'missing_issue_wide_proof');
+  // Non-allowlisted project -> falls back to legacy proof check (422).
+  const otherProject = await closeWithoutProof('other-routine', 'codex-tok');
+  assert.equal(otherProject.status, 422);
+  assert.equal((await otherProject.json()).error, 'missing_issue_wide_proof');
+});

@@ -2341,3 +2341,45 @@ for (const [name, token, runId, timeoutMs] of [
     assert.doesNotThrow(() => new LeaseStore(stateFile).runLedger?.db.close());
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
+
+test('GET /worker-leases/poll wakes in under 200ms on remote-run admission and authenticated notify', async () => {
+  await withSidecar({ pollIntervalMs: 1500 }, async (call) => {
+    // 1. Unauthenticated notify is rejected.
+    const unauth = await call('POST', '/worker-leases/notify', { body: { reason: 'probe' } });
+    assert.equal(unauth.status, 401);
+
+    // 2. Waiting poll wakes in <200ms on POST /remote-runs queue admission (no 1500ms step sleep).
+    const start1 = Date.now();
+    const waitPoll1 = call('GET', '/worker-leases/poll?wait=5s&workerId=fast-w1', { token: 'pc-key' });
+    await delay(30);
+    const adm = await register(call, 'codex', 'fast-wake-1');
+    assert.equal(adm.status, 202);
+    const res1 = await waitPoll1;
+    const elapsed1 = Date.now() - start1;
+    assert.equal(res1.status, 200);
+    assert.equal(res1.json.lease?.runId, 'fast-wake-1');
+    assert.ok(elapsed1 < 200, `expected <200ms wakeup on admission, got ${elapsed1}ms`);
+
+    // 3. Authenticated POST /worker-leases/notify wakes a waiting poller in <200ms.
+    agentStatus.set('codex', 'paused');
+    try {
+      const adm2 = await register(call, 'codex', 'fast-wake-2');
+      assert.equal(adm2.status, 202);
+      const waitPoll2 = call('GET', '/worker-leases/poll?wait=5s&workerId=fast-w2', { token: 'pc-key' });
+      await delay(30);
+      agentStatus.set('codex', 'idle');
+      const start2 = Date.now();
+      const notifyRes = await call('POST', '/worker-leases/notify', { token: 'pc-key', body: { reason: 'agent_unpaused' } });
+      assert.equal(notifyRes.status, 200);
+      assert.equal(notifyRes.json.ok, true);
+      assert.ok(notifyRes.json.woken >= 1);
+      const res2 = await waitPoll2;
+      const elapsed2 = Date.now() - start2;
+      assert.equal(res2.status, 200);
+      assert.equal(res2.json.lease?.runId, 'fast-wake-2');
+      assert.ok(elapsed2 < 200, `expected <200ms wakeup on notify, got ${elapsed2}ms`);
+    } finally {
+      agentStatus.delete('codex');
+    }
+  });
+});

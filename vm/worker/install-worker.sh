@@ -13,6 +13,7 @@ id paperclip-worker >/dev/null 2>&1 || run useradd --system --home /var/lib/pape
 run chown -R paperclip-worker:paperclip-worker /var/lib/paperclip-worker /var/log/paperclip-worker
 
 run install -m 0644 "$ROOT/vm/worker/paperclip-cloud-worker.mjs" "$ROOT/vm/worker/hub-checkin.mjs" "$W/"
+run install -m 0644 "$ROOT/vm/services/paperclip-lease-client.mjs" "$W/"
 run install -m 0755 "$ROOT/vm/worker/fetch-cloud-secrets.sh" "$ROOT/vm/worker/start-gate.sh" "$W/"
 run install -m 0644 "$ROOT/vm/worker/adapters/dispatch-cloud.mjs" "$ROOT/vm/worker/adapters/watchdog_gw.py" "$ROOT/vm/worker/adapters/openclaw-credit-balance.py" "$W/adapters/"
 # The shared PC adapters run unchanged on Linux (platform branches inside them).
@@ -23,7 +24,7 @@ done
 # fallback path does not exist under /opt, so the parser is installed beside the worker's copy of the helper.
 run install -m 0644 "$ROOT/vm/services/paperclip-completion-evidence.mjs" "$W/adapters/"
 # The worker imports ../services/*, which resolves to /opt/paperclip/services (already deployed beside the sidecar).
-run install -m 0644 "$ROOT/vm/services/paperclip-lease-sidecar.mjs" "$ROOT/vm/services/paperclip-ops-common.mjs" /opt/paperclip/services/
+run install -m 0644 "$ROOT/vm/services/paperclip-lease-sidecar.mjs" "$ROOT/vm/services/paperclip-ops-common.mjs" "$ROOT/vm/services/paperclip-config-schema.mjs" /opt/paperclip/services/
 run install -m 0644 "$ROOT/vm/worker/systemd/paperclip-cloud-worker.service" /etc/systemd/system/
 [ -e /etc/paperclip/cloud-worker.env ] || run install -m 0640 -o root -g paperclip-worker "$ROOT/vm/worker/systemd/cloud-worker.env.example" /etc/paperclip/cloud-worker.env
 run systemctl daemon-reload

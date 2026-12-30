@@ -1,0 +1,56 @@
+name: Patch compatibility weekly check
+on:
+  schedule:
+    - cron: '0 1 * * 1' # Monday 01:00 UTC (09:00 AWST)
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Paperclip @paperclipai/server version to check (semver or "latest")
+        type: string
+        required: false
+        default: latest
+permissions:
+  contents: read
+concurrency:
+  group: patch-compat-weekly
+  cancel-in-progress: false
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1 (node24)
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0 (node24)
+        with:
+          node-version: 24
+      - name: Check patch compatibility against @paperclipai/server
+        id: compat
+        env:
+          TARGET_VERSION: ${{ inputs.version || 'latest' }}
+        run: |
+          set -euo pipefail
+          if [[ "$TARGET_VERSION" != "latest" && ! "$TARGET_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.+-]+)?$ ]]; then
+            echo "Invalid version input: $TARGET_VERSION" >&2
+            exit 2
+          fi
+          mkdir -p patch-compat-out
+          node tools/patch-compat/check-patches.mjs \
+            --version "$TARGET_VERSION" \
+            --json-out patch-compat-out/report.json \
+            --md-out patch-compat-out/report.md
+      - name: Publish compatibility summary
+        if: always()
+        run: |
+          if [ -f patch-compat-out/report.md ]; then
+            cat patch-compat-out/report.md >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "Patch compatibility report was not produced." >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: always()
+        with:
+          name: patch-compat-report
+          path: patch-compat-out
+          retention-days: 30

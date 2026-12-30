@@ -31,6 +31,12 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           DOCS_READ_TOKEN: ${{ secrets.DOCS_READ_TOKEN }}
         run: bash registry/weekly.sh registry-weekly-out
+      - name: Append overdue renewals summary
+        if: always()
+        run: |
+          if [ -s registry-weekly-out/renewals_overdue.md ]; then
+            cat registry-weekly-out/renewals_overdue.md >> "$GITHUB_STEP_SUMMARY"
+          fi
       - name: Archive candidates report (read-only, F114)
         env:
           GH_TOKEN: ${{ github.token }}
