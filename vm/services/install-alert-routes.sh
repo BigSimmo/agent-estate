@@ -31,14 +31,20 @@ stopcheck() {
   [ ! -e "$p" ] && [ ! -L "$p" ] || die "the emergency stop is on; installing now would send a loud alert"
 }
 
-# Only the reviewed branch can grant an exception. Never read a working-tree
-# override or a caller-supplied flag. A streamed install can use a current clone as cwd.
+# A cloud Git mirror may lag behind a revocation. Ask GitHub for the current
+# reviewed commit and pin the policy read to it. Never follow a redirect.
 window_policy() {
-  local ref sha
-  ref=$(GIT_TERMINAL_PROMPT=0 timeout 10 git ls-remote --exit-code https://github.com/BigSimmo/agent-estate.git refs/heads/review-base) || return 1
-  sha=${ref%%[[:space:]]*}
-  [[ $sha =~ ^[0-9a-f]{40}$ ]] || return 1
-  git --no-replace-objects show "$sha:vm/services/paperclip-window-owner-approval.conf"
+  local sha reply
+  sha=$(curl -q -fsS --max-time 10 --max-filesize 128 -H 'Accept: application/vnd.github.sha' \
+    -H 'Cache-Control: no-cache' "https://api.github.com/repos/BigSimmo/agent-estate/commits/review-base?check=$(date +%s)" \
+    -w ':%{http_code}') || return 1
+  [[ $sha =~ ^([0-9a-f]{40}):200$ ]] || return 1
+  sha=${BASH_REMATCH[1]}
+  reply=$(curl -q -fsS --max-time 10 --max-filesize 128 \
+    "https://raw.githubusercontent.com/BigSimmo/agent-estate/$sha/vm/services/paperclip-window-owner-approval.conf" \
+    -w ':%{http_code}') || return 1
+  [[ $reply == *:200 ]] || return 1
+  printf '%s' "${reply%:200}"
 }
 
 window() {

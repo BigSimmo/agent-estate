@@ -36,3 +36,54 @@ export function availabilityAlerts({ state, agents, nowMs, newEscalations }) {
   }
   state.availabilityOutages = [...active];
 }
+
+// The general digest shows only 15 entries. Preserve each transition in order
+// across quiet hours and restarts, including an outage that resolved overnight.
+export async function deliverAllowanceNotices(state, notify, format, checkpoint, canSend) {
+  const queue = state.pendingAllowanceNotices;
+  if (!queue?.length) return;
+  checkpoint();
+  while (queue.length && canSend()) {
+    const result = await notify(format([queue[0]]));
+    if (!result?.sent) break;
+    queue.shift();
+    checkpoint();
+  }
+}
+
+export const cardTitle = 'Paperclip agent allowance status';
+export const cardHeader = 'Managed by the Paperclip sweeper. Last change shown below.';
+
+// Only update a dedicated, unassigned backlog card. Human notes and assignment
+// changes retire the card from management. Verify the saved result before success.
+export async function publishAllowanceStatus(call, id, rows, getComments, stopped) {
+  if (!/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(id) || !rows?.length) return 'unavailable';
+  const path = '/api/issues/' + id;
+  const get = async () => {
+    const res = await call('GET', path);
+    return res?.statusCode === 200 ? res.json?.issue ?? res.json : null;
+  };
+  const card = await get();
+  if (card?.id !== id || card.title !== cardTitle || card.status !== 'backlog' || card.assigneeAgentId ||
+      card.assigneeUserId || card.archivedAt || card.description !== cardHeader) return 'held';
+  const lines = rows.map(row => {
+    const reason = row.blocked ? OUTAGE_TITLES.get(row.reason) ?? 'Unavailable' :
+      row.reason === 'low' ? 'Low allowance' : row.reason === 'available' ? 'Available' : 'No verified reading';
+    const reset = row.blocked && Number.isFinite(row.until) ? ' - expected reset ' + perthTime.format(row.until) + ' AWST' : '';
+    return '- ' + row.name + ' - ' + reason + reset;
+  }).sort();
+  // Append only. Even a note added between the read and the write is preserved.
+  const heading = '## Agent allowance update\n\n';
+  const body = heading + lines.join('\n');
+  const route = path + '/comments';
+  const comments = await getComments(route);
+  if (!comments) return 'unconfirmed';
+  const last = comments.filter(c => !c.deletedAt && c.body?.startsWith(heading))
+    .sort((a,b) => Date.parse(b.createdAt) - Date.parse(a.createdAt))[0];
+  if (last?.body === body) return 'current';
+  if (stopped()) return 'held';
+  const saved = await call('POST', route, { body });
+  const commentId = saved?.json?.comment?.id ?? saved?.json?.id;
+  if (!(saved?.statusCode >= 200 && saved.statusCode < 300) || !commentId) return 'unconfirmed';
+  return (await getComments(route))?.some(c => c.id === commentId && c.body === body) ? 'updated' : 'unconfirmed';
+}

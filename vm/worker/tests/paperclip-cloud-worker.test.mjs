@@ -428,6 +428,11 @@ for (const scenario of ["wrong lease", "missing lease", "lease expires before re
         fetchFn: side.fetchFn, completionRetryMs: scenario === "lease expires before retry" ? 600 : 1,
       });
       const result = await worker.executeLease(remoteLease(), { runnerOverride: () => ({ exitCode: 0, stdout: "ok" }) });
+      if (scenario === "lease expires before retry") {
+        assert.equal(attempts, 2, "heartbeats continue through completion so a slow proof can retry");
+        assert.equal(result.status, "completed");
+        return;
+      }
       assert.equal(attempts, 1);
       assert.equal(result.status, "completion_unresolved");
       assert.equal(worker.unresolvedCompletions, 1);
@@ -688,7 +693,7 @@ test("boot housekeeping does not reap an old run with an unresolved completion",
     const restarted = makeWorker(sb, { fetchFn: side.fetchFn });
     assert.deepEqual(restarted.boot().reaped, []);
     assert.equal(existsSync(r.runDir), true);
-    assert.deepEqual(side.calls.map(({ path }) => path), ["/worker-leases/lease-1/heartbeat", "/worker-leases/lease-1/complete"],
+    assert.deepEqual(side.calls.map(({ path }) => path), ["/worker-leases/lease-1/heartbeat", "/worker-leases/lease-1/heartbeat", "/worker-leases/lease-1/complete"],
       "boot does not replay or release the unresolved completion");
   } finally { sb.done(); }
 });
@@ -966,7 +971,7 @@ writeFileSync("evidence", "synthetic evidence");`);
       // Stop during pre-spawn confirmation for release, or while the completion reply is in flight.
       const preload = `const fetchSidecar = globalThis.fetch;
       const settlement = ${JSON.stringify(settlement)};
-      const expected = ['poll', 'heartbeat', settlement];
+      const expected = ${JSON.stringify(releasing ? ['poll', 'heartbeat', settlement] : ['poll', 'heartbeat', 'heartbeat', settlement])};
       globalThis.fetch = async (url, init) => {
         const action = new URL(url).pathname.split('/').at(-1);
         if (action !== expected.shift()) {

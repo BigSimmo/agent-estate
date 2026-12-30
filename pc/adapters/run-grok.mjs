@@ -8,6 +8,7 @@ import {
   isMentionWakeReason,
   ownsActiveIssue,
   parseWrapperArgs,
+  recordAdapterFinish,
   recordBridgeTelemetry,
   reportRunResult,
   resolvePaperclipTaskBrief,
@@ -159,18 +160,6 @@ if (!isPaperclipMode) {
     res.exitCode === 0 && !res.timedOut && !String(res.stdout || "").trim() && Boolean(String(res.stderr || "").trim());
   const effectiveExitCode = silentFailure ? 1 : res.exitCode;
 
-  recordBridgeTelemetry({
-    adapter: "run-grok",
-    model: modelLabel,
-    transport: "local_cli",
-    outcome: res.timedOut ? "timed_out" : effectiveExitCode === 0 ? "ok" : "error",
-    exitCode: effectiveExitCode,
-    durationMs: Date.now() - startedAt,
-    issueIdentifier: brief.issue?.identifier || brief.issue?.id || null,
-    worker: "grokbot",
-    ...(route.routePresent ? { correlationId: route.correlationId, routeHops: route.hops } : {}),
-  });
-
   let reported = true;
   if (brief.issue?.id) {
     let summary = effectiveExitCode === 0
@@ -190,5 +179,16 @@ if (!isPaperclipMode) {
     );
   }
 
-  process.exit(effectiveExitCode || (reported ? 0 : 1));
+  process.exit(recordAdapterFinish({
+    adapter: "run-grok",
+    model: modelLabel,
+    transport: "local_cli",
+    cliExitCode: effectiveExitCode,
+    reported,
+    timedOut: res.timedOut,
+    durationMs: Date.now() - startedAt,
+    issueIdentifier: brief.issue?.identifier || brief.issue?.id || null,
+    worker: "grokbot",
+    ...(route.routePresent ? { correlationId: route.correlationId, routeHops: route.hops } : {}),
+  }));
 }

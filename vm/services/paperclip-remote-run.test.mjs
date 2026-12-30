@@ -171,9 +171,75 @@ test('an outage longer than the window still fails and cancels', async () => {
   assert.ok(cancels >= 1);
 });
 
+test('registration HTTP 503 is retried and a later 202 proceeds', async () => {
+  let posts = 0;
+  const code = await runShim((req, res) => {
+    if (req.method === 'POST' && !req.url.endsWith('/cancel')) {
+      if (++posts < 3) return res.writeHead(503).end(JSON.stringify({ error: 'upstream_timeout' }));
+      return queued(res);
+    }
+    status(res, { status: 'done', exitCode: 0 });
+  }, undefined, 1000, { PAPERCLIP_REMOTE_RUN_BACKOFF_MS: '5', PAPERCLIP_REMOTE_RUN_OUTAGE_MS: '3000' });
+  assert.equal(code, 0);
+  assert.equal(posts, 3);
+});
+
+test('persistent registration HTTP 500 still exits 4 and logs the status', async () => {
+  let stderr = '';
+  const code = await runShim((req, res) => {
+    if (req.method === 'POST' && !req.url.endsWith('/cancel')) return res.writeHead(500).end(JSON.stringify({ error: 'sidecar_error' }));
+    res.writeHead(200).end('{}');
+  }, (child) => child.stderr.on('data', (chunk) => { stderr += chunk; }), 1000, {
+    PAPERCLIP_REMOTE_RUN_BACKOFF_MS: '5', PAPERCLIP_REMOTE_RUN_OUTAGE_MS: '1000',
+  });
+  assert.equal(code, 4);
+  assert.match(stderr, /registration not confirmed \(HTTP 500/);
+});
+
+test('a lease_lost status stays open until a later proven success or the grace window ends', async () => {
+  let polls = 0;
+  const recovered = await runShim((req, res) => {
+    if (req.method === 'POST') queued(res);
+    else {
+      polls += 1;
+      status(res, polls < 3
+        ? { status: 'failed', exitCode: 1, outcomeKind: 'lease_lost', summary: 'lease lost' }
+        : { status: 'done', exitCode: 0 });
+    }
+  }, undefined, 1000, { PAPERCLIP_REMOTE_RUN_LATE_GRACE_MS: '400' });
+  assert.equal(recovered, 0);
+
+  const started = Date.now();
+  const expired = await runShim((req, res) => {
+    if (req.method === 'POST') queued(res);
+    else status(res, { status: 'failed', exitCode: 1, outcomeKind: 'lease_lost', summary: 'lease lost' });
+  }, undefined, 1000, { PAPERCLIP_REMOTE_RUN_LATE_GRACE_MS: '40' });
+  assert.equal(expired, 1);
+  assert.ok(Date.now() - started >= 40, 'the launcher waits out the reconciliation window');
+});
+
 test('a plain TypeError (no connection code) is not retried', async () => {
   const started = Date.now();
   const code = await runShim(() => {}, undefined, 1000, { PAPERCLIP_REMOTE_RUN_SIDECAR: 'http://[bad', PAPERCLIP_REMOTE_RUN_OUTAGE_MS: '60000' });
   assert.notEqual(code, 0);
   assert.ok(Date.now() - started < 5000, 'must fail fast, not ride out the outage window');
+});
+
+test('only confirmed cancellation is collected once, never a racing completion', async () => {
+  for(const final of ['cancelled','done','failed','refused']){
+    const calls=[];
+    let output='';
+    const exit=await runShim((req,res)=>{
+      calls.push(req.method+' '+req.url);
+      if(req.url.endsWith('/cancel'))return res.writeHead(final==='refused'?403:200).end(JSON.stringify({ok:true,status:final}));
+      if(req.method==='POST')return queued(res);
+      if(calls.length===2)return res.writeHead(403).end('{}');
+      return status(res,{status:'cancelled',exitCode:143,summary:'fixture-private'});
+    },child=>child.stderr.on('data',b=>{output+=b}));
+    assert.equal(exit,4);
+    const expected=['POST /remote-runs','GET /remote-runs/synthetic','POST /remote-runs/synthetic/cancel'];
+    if(final==='cancelled')expected.push('GET /remote-runs/synthetic');
+    assert.deepEqual(calls,expected);
+    assert.doesNotMatch(output,/fixture-private/);
+  }
 });

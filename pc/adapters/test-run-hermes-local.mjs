@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { execChecked } from "./paperclip-run-helper.mjs";
+import { execChecked, recordAdapterFinish } from "./paperclip-run-helper.mjs";
 import { shouldRetryStartFailure } from "./run-hermes-local.mjs";
 
 test("retry requires an OS spawn failure and the same durable run identity", async () => {
@@ -16,4 +16,21 @@ test("retry requires an OS spawn failure and the same durable run identity", asy
   assert.equal(shouldRetryStartFailure({ exitCode: 0, stdout: "OK", stderr: "" }), false);
   assert.equal(shouldRetryStartFailure({ exitCode: 1, timedOut: true, stdout: "", stderr: "" }), false);
   assert.equal(shouldRetryStartFailure(undefined), false);
+});
+
+test("final telemetry records a failed Paperclip report after a successful CLI exit", () => {
+  const stderr = [];
+  const write = process.stderr.write.bind(process.stderr);
+  process.stderr.write = (chunk) => { stderr.push(String(chunk)); return true; };
+  try {
+    assert.equal(recordAdapterFinish({
+      adapter: "run-hermes-local", cliExitCode: 0, reported: false, worker: "hermes-local",
+    }), 1);
+    assert.match(stderr.join(""), /Paperclip report failed after CLI exit 0; exiting 1/);
+    assert.equal(recordAdapterFinish({
+      adapter: "run-hermes-local", cliExitCode: 0, reported: true, worker: "hermes-local",
+    }), 0);
+  } finally {
+    process.stderr.write = write;
+  }
 });

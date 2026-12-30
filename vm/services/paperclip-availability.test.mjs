@@ -1,9 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import fs, { mkdirSync, readFileSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
-import { adapterRefusal, trialAgents, snapshot, refreshAvailability, availabilityBlocked } from './paperclip-availability.mjs';
+import { launchBlocked, adapterRefusal, trialAgents, snapshot, refreshAvailability, availabilityBlocked } from './paperclip-availability.mjs';
 
 const nowMs = Date.parse('2026-12-30T07:00:00Z');
 const iso = offset => new Date(nowMs + offset).toISOString();
@@ -112,4 +112,73 @@ test('adapter-only credit refusal requires the exact agent, issue, run and exit 
   for (const delta of [{authorType:'user'},{deletedAt:iso(0)},{authorAgentId:'other'},{issueId:'other'},
     {createdByRunId:'other'},{body:'quoted '+c.body},{body:c.body.replace('3:', '4:')}])
     assert.equal(adapterRefusal(r,agent,[{...c,...delta}]),null);
+});
+
+test('launcher blocks before dispatch, serializes trials, and recovers only from a matching receipt', async t => {
+  const root=mkdtempSync(join(tmpdir(),'launcher-'));
+  t.after(()=>rmSync(root,{recursive:true,force:true}));
+  const path=join(root,'source');
+  for(const [k,v] of Object.entries({PAPERCLIP_AVAILABILITY:'on',PAPERCLIP_AVAILABILITY_FILE:path})){
+    const old=process.env[k];
+    t.after(()=>{if(old==null)delete process.env[k];else process.env[k]=old});
+    process.env[k]=v;
+  }
+  let assignment = {id:'probe',agentId:'codex',issueId:'job',status:'running',invocationSource:'automation'};
+  const check=(id,time=nowMs,extra={})=>launchBlocked({PAPERCLIP_AGENT_ID:id,PAPERCLIP_TASK_ID:'job',
+    PAPERCLIP_RUN_ID:'probe',...extra},async()=>assignment,time,root);
+  assert.equal(await check('codex'),false);
+  writeFileSync(join(root,'prepare'),'');
+  mkdirSync(join(root,'view'));
+  mkdirSync(join(root,'trials'));
+  writeFileSync(path+'.groups',JSON.stringify(groups));
+  const publish=(runs,at)=>refreshAvailability({agents,runs,nowMs:at,root});
+  publish([failed],nowMs);
+  assert.equal(await check('codex'),false);
+  writeFileSync(join(root,'enabled'),'');
+  const view=join(root,'view','status.json');
+  assert.doesNotMatch(readFileSync(view,'utf8'),/retryNotBefore|provider_quota|remainingCredits/);
+  assert.equal(await check('codex'),true);
+  assert.equal(await check('hermes-local'),true);
+  assert.equal(await check('claude-cli'),false);
+  assert.equal(await check('unknown'),true);
+  assert.equal(await check('claude-cli',nowMs+46*60000),true);
+  const due=nowMs+60000;
+  assert.equal(await check('codex',due,{PAPERCLIP_RUN_ID:''}),true);
+  const original=assignment;
+  for(const delta of [{id:'different'},{issueId:null},{invocationSource:'timer'},{agentId:'other'},{status:'failed'}]) {
+    assignment={...original,...delta};
+    assert.equal(await check('codex',due,{PAPERCLIP_TASK_ID:''}),true);
+  }
+  assignment=original;
+  const claims=join(root,'trials','reservations.json');
+  writeFileSync(claims,JSON.stringify({'shared:account-a':{previous:'invalid'}}));
+  assert.equal(publish([failed],nowMs)[0].availability.blocked,true);
+  assert.equal(await check('codex',due),true);
+  writeFileSync(claims,'{}');
+  assert.equal(await check('codex',due,{PAPERCLIP_TASK_ID:''}),false);
+  assignment={...original,agentId:'hermes-local'};
+  assert.equal(await check('hermes-local',due),true);
+  const result={agentId:'codex',id:'probe',issueId:'job',invocationSource:'assignment',status:'succeeded',
+    startedAt:iso(30000),finishedAt:iso(62000),usageJson:{accountingReceiptReady:true,accountingReceiptId:'receipt'}};
+  publish([{...result,id:'other'}],due+3000);
+  assert.equal(await check('hermes-local',due+3000),true);
+  for (const delta of [{issueId:null},{contextSnapshot:{issueId:'conflict'}},{invocationSource:'timer'},{agentId:'hermes-local'}]) {
+    publish([{...result,...delta}],due+3500);
+    assert.equal(await check('hermes-local',due+3500),true);
+  }
+  publish([{...result,issueId:null,contextSnapshot:{issueId:'job'}}],due+4000);
+  assert.equal(await check('hermes-local',due+4000),false);
+  writeFileSync(view,'{');
+  assert.equal(await check('codex'),true);
+  mkdirSync(view+'.'+process.pid+'.tmp');
+  assert.equal(publish([],due+5000)[0].availability.blocked,false);
+  assert.equal(JSON.parse(readFileSync(path)).checkedAt,due+5000);
+  const stat = fs.statSync;
+  t.mock.method(fs, 'statSync', (file,...args) => {
+    if (file === root+'/prepare' || file === root+'/enabled') throw Object.assign(new Error('denied'),{code:'EACCES'});
+    return stat(file,...args);
+  });
+  refreshAvailability({agents,runs:[],nowMs:due+6000,root});
+  assert.equal(JSON.parse(readFileSync(path)).checkedAt,due+6000);
+  assert.equal(await launchBlocked({},async()=>null,due+6000,root),true);
 });

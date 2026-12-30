@@ -14,6 +14,7 @@ import {
   paperclipFetch,
   parseWrapperArgs,
   reportRunResult,
+  recordAdapterFinish,
   recordBridgeTelemetry,
   resolvePaperclipTaskBrief,
 } from "./paperclip-run-helper.mjs";
@@ -389,18 +390,6 @@ async function main() {
     res.exitCode === 0 && !res.timedOut && !String(res.stdout || "").trim() && Boolean(String(res.stderr || "").trim());
   const effectiveExitCode = silentFailure ? 1 : res.exitCode;
 
-  recordBridgeTelemetry({
-    adapter: "run-hermes-local",
-    model: modelLabel,
-    transport: "local_cli",
-    outcome: res.timedOut ? "timed_out" : effectiveExitCode === 0 ? "ok" : "error",
-    exitCode: effectiveExitCode,
-    durationMs: Date.now() - startedAt,
-    issueIdentifier: brief.issue?.identifier || brief.issue?.id || null,
-    worker: "hermes-local",
-    ...(route.routePresent ? { correlationId: route.correlationId, routeHops: route.hops } : {}),
-  });
-
   let reported = true;
   if (brief.issue?.id) {
     let disposition = effectiveExitCode === 0 && !res.timedOut ? localOutcome(res.stdout, brief.issue.id) : undefined;
@@ -426,7 +415,19 @@ async function main() {
     );
   }
 
-  process.exit(effectiveExitCode || (reported ? 0 : 1));
+  const finalExit = recordAdapterFinish({
+    adapter: "run-hermes-local",
+    model: modelLabel,
+    transport: "local_cli",
+    cliExitCode: effectiveExitCode,
+    reported,
+    timedOut: res.timedOut,
+    durationMs: Date.now() - startedAt,
+    issueIdentifier: brief.issue?.identifier || brief.issue?.id || null,
+    worker: "hermes-local",
+    ...(route.routePresent ? { correlationId: route.correlationId, routeHops: route.hops } : {}),
+  });
+  process.exit(finalExit);
 }
 
 const isDirectRun =

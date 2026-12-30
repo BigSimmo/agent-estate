@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { createLeaseClient } from "./paperclip-lease-client.mjs";
+import { createLeaseClient, DEFAULT_POLL_HEADROOM_MS } from "./paperclip-lease-client.mjs";
 
 const future = () => Date.now() + 60_000;
 
@@ -105,7 +105,7 @@ test("heartbeat with raceAbort resolves immediately on timeout even if fetch han
   assert.ok(Date.now() - started < 500);
 });
 
-test("complete validates receipts, honors 409/410 fencing, and retries only ownership_unconfirmed for matching leaseId", async () => {
+test("complete validates receipts, honors 409/410 fencing, and retries unconfirmed ownership or an explicit no-commit answer", async () => {
   let seq = [
     () => Response.json({ error: "ownership_unconfirmed", leaseId: "L1" }, { status: 503 }),
     () => Response.json({ ok: true, action: "complete", lease: { leaseId: "L1", runId: "R1", issueId: "I1" } }),
@@ -130,6 +130,16 @@ test("complete validates receipts, honors 409/410 fencing, and retries only owne
   assert.equal(mismatchRetry.ok, false);
   assert.equal(mismatchRetry.status, "completion_unresolved");
   assert.equal(mismatchRetry.statusCode, 503);
+
+  seq = [
+    () => Response.json({ error: "remote_run_state_unavailable" }, { status: 503 }),
+    () => Response.json({ ok: true, action: "complete", lease: { leaseId: "L1", runId: "R1", issueId: "I1" } }),
+  ];
+  const ledgerRetry = await client.complete("L1", { exitCode: 0 }, {
+    expectedRunId: "R1", expectedIssueId: "I1", retryMs: 1, retryForMs: 5_000, sleepFn: async () => {},
+  });
+  assert.equal(ledgerRetry.ok, true);
+  assert.equal(ledgerRetry.status, "completed");
 
   seq = [() => Response.json({}, { status: 409 })];
   assert.equal((await client.complete("L1", { exitCode: 0 })).status, "fenced");
@@ -167,4 +177,18 @@ test("release validates optional vs required disposition receipts and 409/410 fe
   assert.equal(fenced.ok, false);
   assert.equal(fenced.fenced, true);
   assert.equal(fenced.statusCode, 410);
+});
+
+test("poll timeout returns poll_error instead of throwing, with headroom past the wait", async () => {
+  assert.equal(DEFAULT_POLL_HEADROOM_MS, 45_000);
+  const client = createLeaseClient({
+    sidecarUrl: "http://sidecar.test",
+    fetchFn: async (_url, init) => {
+      await new Promise((_, reject) => {
+        init.signal.addEventListener("abort", () => reject(init.signal.reason ?? new Error("aborted")));
+      });
+    },
+  });
+  const result = await client.poll({ waitSec: 1, timeoutMs: 30 });
+  assert.deepEqual(result, { status: "poll_error", statusCode: null, reason: "timeout" });
 });

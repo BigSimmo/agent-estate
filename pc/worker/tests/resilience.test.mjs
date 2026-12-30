@@ -249,6 +249,22 @@ test("poll slots back off exponentially on errors and poll_error, and reset on s
   assert.deepEqual(loopSleeps, [2000, 4000, 8000, 100]);
 });
 
+test("poll timeouts back off from 8s rather than 2s", async () => {
+  let i = 0, run = true;
+  const sleeps = [];
+  const worker = { logFn: () => {}, pollOnce: async () => {
+    if (++i >= 3) run = false;
+    return { status: "poll_error", reason: "timeout" };
+  } };
+  const underPressure = Object.assign(() => false, { limited: () => false });
+  await runPollSlots(worker, {
+    slots: 1, cloudSlots: 0, underPressure, running: () => run, jitter: () => 0, pauseMs: 100,
+    sleep: async (ms) => { sleeps.push(ms); await delay(0); }, sampleIntervalMs: 1,
+  });
+  const loopSleeps = sleeps.filter((ms) => ms !== 1);
+  assert.deepEqual(loopSleeps, [8000, 16000]);
+});
+
 test("bounded output keeps head and tail with a truncation marker", async () => {
   const b = createBoundedOutput();
   const chunk = "x".repeat(65536);

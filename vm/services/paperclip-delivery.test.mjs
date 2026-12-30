@@ -253,7 +253,10 @@ test('queue waiting does not eat the execution budget; heartbeat cannot extend p
 });
 test('late results without intervening polling cannot succeed',async t=>{
   const f=await fixture(t); await f.queue(); const l=await f.poll(); f.advance(2001);
-  assert.equal((await f.request(`worker-leases/${l.leaseId}/complete`,{exitCode:0})).code,409);
+  // TTL expiry alone no longer discards a proven success; the hard deadline still does.
+  assert.equal((await f.request(`worker-leases/${l.leaseId}/complete`,{exitCode:0})).code,200);
+  const g=await fixture(t); await g.queue(undefined,500); const late=await g.poll(); g.advance(501);
+  assert.equal((await g.request(`worker-leases/${late.leaseId}/complete`,{exitCode:0})).code,409);
 });
 
 test('reassigned during a running lease: late completion is rejected',async t=>{

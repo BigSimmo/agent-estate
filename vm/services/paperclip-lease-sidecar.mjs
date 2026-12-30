@@ -36,12 +36,17 @@ const envMs = (name, fallback) => {
 };
 const DEFAULT_QUEUE_TTL_MS = envMs('PAPERCLIP_QUEUE_TTL_MS', 5 * 60_000);
 const DEFAULT_REQUEST_TIMEOUT_MS = 5_000;
+// Claim-loop board reads. 5 s matched requestTimeoutMs and aborted under VM load (4–37 s reads on 30 Dec), so
+// queued runs sat in board_not_ready until queue_unclaimed. A 15 s live hotfix still cut off the slowest reads.
+// Ownership already uses 45 s for the same board.
+const DEFAULT_CLAIM_BOARD_TIMEOUT_MS = 45_000;
+const CLAIM_BOARD_BACKOFF_MS = [5_000, 15_000, 30_000, 60_000];
 // The registration token check (GET /api/agents/me). 5 s was too short when the VM was busy: token checks took a
 // 1.8 s median and often over 5 s on 20 Dec, and every timeout refused a run with HTTP 500. Raised to 20 s on
 // 30 Dec 2026 after live timeouts still produced 500s. Keep this plus the roster refresh (2 x 5 s) under the
-// launcher's 30 s cap. Board reads use a separate 15 s limit so a slow Paperclip is not treated as "no".
+// launcher's 30 s cap. Board reads use the same 45 s budget as ownership so a slow Paperclip is not treated as "no".
 const DEFAULT_UPSTREAM_TIMEOUT_MS = 20_000;
-const DEFAULT_BOARD_READ_TIMEOUT_MS = 15_000;
+const DEFAULT_BOARD_READ_TIMEOUT_MS = 45_000;
 const MAX_REQUEST_BODY_BYTES = 256 * 1024;
 const MAX_REMOTE_RUNS = 1024;
 const MAX_REMOTE_RUN_FENCES = 65_536;
@@ -374,6 +379,8 @@ export class LeaseStore {
           SELECT ? WHERE (SELECT count(*) FROM runs) < ? ON CONFLICT(id) DO NOTHING`),
         finish: db.prepare(`UPDATE runs SET tokenHash = ?, status = ?, exitCode = ?, outcomeKind = ?
           WHERE id = ? AND status IS NULL`),
+        rewriteLost: db.prepare(`UPDATE runs SET status = ?, exitCode = ?, outcomeKind = ?
+          WHERE id = ? AND outcomeKind = 'lease_lost'`),
         saveAdopt: db.prepare('INSERT OR REPLACE INTO adoptable_runs VALUES (?, ?, ?, ?, ?, ?)'),
         dropAdopt: db.prepare('DELETE FROM adoptable_runs WHERE id = ?'),
         listAdopt: db.prepare('SELECT * FROM adoptable_runs'),
@@ -409,6 +416,14 @@ export class LeaseStore {
       const done = this.runLedger.finish.run(rec.tokenHash, status, exitCode, outcomeKind, sha(rec.runId)).changes === 1;
       if (done) this.dropAdoptable(sha(rec.runId));
       return done;
+    } catch {
+      return false;
+    }
+  }
+
+  rewriteLostRemoteRun(runId, status, exitCode, outcomeKind) {
+    try {
+      return this.runLedger.rewriteLost.run(status, exitCode, outcomeKind, sha(runId)).changes === 1;
     } catch {
       return false;
     }
@@ -579,6 +594,10 @@ export function createLeaseSidecarServer(userOptions = {}) {
     ttlMs: userOptions.ttlMs ?? DEFAULT_TTL_MS,
     queueTtlMs: Math.min(userOptions.queueTtlMs ?? cfg.PAPERCLIP_QUEUE_TTL_MS ?? DEFAULT_QUEUE_TTL_MS, userOptions.maxQueueMs ?? 5 * 60_000),
     requestTimeoutMs: userOptions.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS,
+    // Tests that pin requestTimeoutMs keep the short claim budget unless they also set claimBoardTimeoutMs.
+    claimBoardTimeoutMs: userOptions.claimBoardTimeoutMs ??
+      (userOptions.requestTimeoutMs != null ? userOptions.requestTimeoutMs
+        : userOptions.boardReadTimeoutMs ?? cfg.PAPERCLIP_SIDECAR_BOARD_READ_TIMEOUT_MS ?? DEFAULT_CLAIM_BOARD_TIMEOUT_MS),
     upstreamTimeoutMs: userOptions.upstreamTimeoutMs ?? userOptions.requestTimeoutMs ??
       cfg.PAPERCLIP_SIDECAR_UPSTREAM_TIMEOUT_MS ?? DEFAULT_UPSTREAM_TIMEOUT_MS,
     boardReadTimeoutMs: userOptions.boardReadTimeoutMs ?? userOptions.requestTimeoutMs ??
@@ -783,6 +802,10 @@ export function createLeaseSidecarServer(userOptions = {}) {
   // Leases revoked because Paperclip cancelled the run (POST /remote-runs/:id/cancel), kept briefly in memory so the
   // worker's own completion for that exact lease can still be acknowledged (see the late-completion branch below).
   const cancelledLeases = new Map();
+  // Leases that expired while a worker was still finishing, kept for the same late-completion grace.
+  const expiredLeases = new Map();
+  const completedLeases = new Map();
+  let lastBoardTimedOut = false;
   // profile ('cloud' | 'pc') -> { at, workerId } of the last poll, so /worker-leases/status shows who is listening.
   const lastPoll = {};
 
@@ -946,6 +969,12 @@ export function createLeaseSidecarServer(userOptions = {}) {
     while (cancelledLeases.size > opts.maxRemoteRuns) cancelledLeases.delete(cancelledLeases.keys().next().value);
   }
 
+  function rememberExpiredLease(lease) {
+    if (!(opts.lateCompletionGraceMs > 0) || lease?.kind !== 'remote_run') return;
+    expiredLeases.set(lease.leaseId, { lease: { ...lease }, expiredAt: opts.nowFn() });
+    while (expiredLeases.size > opts.maxRemoteRuns) expiredLeases.delete(expiredLeases.keys().next().value);
+  }
+
   // Paperclip cancels a run's heartbeat as soon as the run marks its own task done, so a worker whose adapter
   // finished (exit 0) can lose the race to report it: 21 Dec openclaw-cloud, JOSA-1620/1621/1624. Acknowledge that
   // one completion only when it is the same lease, the same worker seat, exit 0, inside the grace window, and the
@@ -953,21 +982,28 @@ export function createLeaseSidecarServer(userOptions = {}) {
   // Nothing is reopened: the run stays cancelled in the ledger, the lease stays revoked, and the entry is consumed.
   // Returns null to refuse, or 'unknown' when Paperclip has not answered yet and the worker may ask again.
   function acceptLateCompletion(leaseId, worker, body, owned) {
-    const entry = cancelledLeases.get(leaseId);
+    const cancelled = cancelledLeases.get(leaseId);
+    const expired = cancelled ? null : expiredLeases.get(leaseId);
+    const entry = cancelled || expired;
     if (!entry) return null;
-    const { lease, cancelledAt } = entry;
-    if (opts.nowFn() - cancelledAt > opts.lateCompletionGraceMs) {
-      cancelledLeases.delete(leaseId);
+    const startedAt = cancelled ? entry.cancelledAt : entry.expiredAt;
+    const storeMap = cancelled ? cancelledLeases : expiredLeases;
+    if (opts.nowFn() - startedAt > opts.lateCompletionGraceMs) {
+      storeMap.delete(leaseId);
       return null;
     }
+    const { lease } = entry;
     if (!workerMayUseLease(worker, lease)) return null;
+    if (Number.isFinite(lease.deadlineAt) && lease.deadlineAt <= opts.nowFn()) return null;
     if (body?.exitCode !== 0 || shutdown.signal.aborted || readEstop(opts.estopFile).active) return null;
     if (owned === null) return 'unknown';
-    if (owned !== 'closed') {
-      cancelledLeases.delete(leaseId); // One answer per lease, whatever the proof says.
+    // Cancel races need the run's own close. An expired lease may still hold the task, or have closed it.
+    const proven = cancelled ? owned === 'closed' : owned === 'closed' || owned === 'held';
+    if (!proven) {
+      storeMap.delete(leaseId); // One answer per lease, whatever the proof says.
       return null;
     }
-    return settleLateCompletion(leaseId);
+    return cancelled ? settleLateCompletion(leaseId) : settleExpiredCompletion(leaseId);
   }
 
   function settleLateCompletion(leaseId) {
@@ -980,6 +1016,28 @@ export function createLeaseSidecarServer(userOptions = {}) {
     return { ok: true, action: 'complete', lease, lateAfterCancel: true };
   }
 
+  function settleExpiredCompletion(leaseId) {
+    const entry = expiredLeases.get(leaseId);
+    if (!entry) throw runStateUnavailable();
+    const { lease } = entry;
+    const rec = remoteRuns.get(lease.runId);
+    if (rec && rec.status === 'leased' && rec.leaseId === leaseId) {
+      if (!archiveRun(rec, 'done', 0, 'worker', rec.summary || '')) throw runStateUnavailable();
+    } else {
+      const saved = getRemoteRun(lease.runId);
+      // A previous attempt may have rewritten the ledger and then failed before the in-memory receipt was stored.
+      if (!(saved?.status === 'done' && saved.exitCode === 0) &&
+          !store.rewriteLostRemoteRun(lease.runId, 'done', 0, 'worker')) {
+        throw runStateUnavailable();
+      }
+    }
+    expiredLeases.delete(leaseId);
+    unservedTerminal.delete(lease.runId);
+    completedLeases.set(leaseId, { lease: { ...lease }, completedAt: opts.nowFn() });
+    opts.log(`[sidecar] lease ${leaseId} late completion accepted after expiry (agent=${lease.agentSlug || 'none'} issue=${lease.issueId || 'none'})`);
+    return { ok: true, action: 'complete', lease, lateAfterExpiry: true };
+  }
+
   function revokeRunLease(leaseId, reason) {
     const lease = store.getLease(leaseId);
     const rec = lease?.kind === 'remote_run' ? remoteRuns.get(lease.runId) : null;
@@ -990,6 +1048,9 @@ export function createLeaseSidecarServer(userOptions = {}) {
       // deadline, or ESTOP): settle the ledger row so drain readiness does not count it forever.
       if (!shutdown.signal.aborted && lease?.kind === 'remote_run' && !rec) settleLostRemoteRun(lease.runId);
       if (!shutdown.signal.aborted && rec?.status === 'leased' && rec.leaseId === leaseId) {
+        if (reason === 'ttl_expired' || reason === 'expired_or_stopped' || reason === 'expired_or_estop') {
+          rememberExpiredLease(lease);
+        }
         stopRun(rec, 'failed', 1, 'lease_lost');
         archiveRun(rec);
       }
@@ -1390,9 +1451,23 @@ export function createLeaseSidecarServer(userOptions = {}) {
     return candidates;
   }
 
-  async function boardRead(path, signal, timeoutMs = opts.boardReadTimeoutMs) {
-    const response = await httpJson(opts.paperclipHost, opts.paperclipPort, 'GET', path, automationHeaders(), null, signal, timeoutMs).catch(() => null);
-    return response?.statusCode === 200 ? response.json : null;
+  async function boardRead(path, signal, timeoutMs = opts.claimBoardTimeoutMs) {
+    lastBoardTimedOut = false;
+    try {
+      const response = await httpJson(opts.paperclipHost, opts.paperclipPort, 'GET', path, automationHeaders(), null,
+        signal, timeoutMs);
+      return response?.statusCode === 200 ? response.json : null;
+    } catch {
+      lastBoardTimedOut = true;
+      return null;
+    }
+  }
+
+  function noteBoardNotReady(rec) {
+    rec.boardFails = (rec.boardFails || 0) + 1;
+    const step = CLAIM_BOARD_BACKOFF_MS[Math.min(rec.boardFails - 1, CLAIM_BOARD_BACKOFF_MS.length - 1)];
+    rec.notReadyUntil = opts.nowFn() + (lastBoardTimedOut ? step : opts.candidateRecheckMs);
+    noteSkip('board_not_ready');
   }
 
   async function readIssue(id, signal) {
@@ -1529,6 +1604,7 @@ export function createLeaseSidecarServer(userOptions = {}) {
         // 'error' is allowed: Paperclip marks an agent 'error' after one failed run but still queues its next
         // run, and refusing it here kept the agent stuck (each unclaimed run failed again). Paused, terminated
         // and pending-approval agents stay skipped.
+        if (!Array.isArray(roster) && lastBoardTimedOut) { noteBoardNotReady(rec); continue; }
         if (!agent || !['running','idle','active','error'].includes(agent.status)) { noteSkip('agent_not_ready'); continue; }
         if (availabilityBlocked(agent, opts.nowFn())) { noteSkip('agent_unavailable'); continue; }
         checkPoll();
@@ -1540,10 +1616,10 @@ export function createLeaseSidecarServer(userOptions = {}) {
         // projectId null is a real project-less task and goes to the NO_PROJECT_BUCKET.
         const noProject = !!issue && typeof issue === 'object' && issue.projectId === null;
         if (!noProject && !issue?.projectId) {
-          rec.notReadyUntil = opts.nowFn() + opts.candidateRecheckMs;
-          noteSkip('board_not_ready');
+          noteBoardNotReady(rec);
           continue;
         }
+        rec.boardFails = 0;
         const projectId = noProject ? NO_PROJECT_BUCKET : issue.projectId;
         // Read the project the way the PC adapter does, so the folder key covers every folder it may pick.
         let project = null;
@@ -1931,7 +2007,7 @@ export function createLeaseSidecarServer(userOptions = {}) {
             }
           }
           requireDurableOutcome(rec);
-          const out = { ok: true, runId: rec.runId, status: rec.status, exitCode: rec.exitCode, summary: rec.summary, reason: rec.reason };
+          const out = { ok: true, runId: rec.runId, status: rec.status, exitCode: rec.exitCode, summary: rec.summary, reason: rec.reason, outcomeKind: rec.outcomeKind };
           if (terminalRunStatuses.has(rec.status)) res.once('finish', () => { unservedTerminal.delete(rec.runId); });
           return sendJson(res, 200, out);
         }
@@ -2146,10 +2222,11 @@ export function createLeaseSidecarServer(userOptions = {}) {
           const waitUntil = performance.now() + opts.ownershipWaitMs;
           for (let read = 0; read < 2; read += 1) {
             wasRevoked = store.isRevoked(leaseId);
-            const target = wasRevoked ? cancelledLeases.get(leaseId)?.lease : store.getLease(leaseId);
+            const target = wasRevoked
+              ? (cancelledLeases.get(leaseId)?.lease || expiredLeases.get(leaseId)?.lease)
+              : store.getLease(leaseId);
             if (target?.kind !== 'remote_run' || !workerMayUseLease(worker, target) || readEstop(opts.estopFile).active ||
-                !Number.isInteger(body?.exitCode) || (wasRevoked && body.exitCode !== 0) ||
-                (!wasRevoked && target.expiresAt <= opts.nowFn())) break;
+                !Number.isInteger(body?.exitCode) || (wasRevoked && body.exitCode !== 0)) break;
             ({ value: owned, answeredAt: ownedAt } = await proveOwnership(leaseId, target, Math.max(0, waitUntil - performance.now())));
             if (owned !== 'held' || wasRevoked || !store.isRevoked(leaseId)) break;
           }
@@ -2159,39 +2236,67 @@ export function createLeaseSidecarServer(userOptions = {}) {
           if (owned !== null && performance.now() - ownedAt > opts.ownershipFreshMs) owned = null;
           if (store.isRevoked(leaseId)) {
             if (action === 'complete') {
-              const late = acceptLateCompletion(leaseId, worker, body, owned === 'held' && !wasRevoked ? null : owned);
+              const lateOwned = owned === 'held' && !wasRevoked ? null : owned;
+              const late = acceptLateCompletion(leaseId, worker, body, lateOwned);
               if (late === 'unknown') return unconfirmed();
               if (late) return sendJson(res, 200, late);
+              const done = completedLeases.get(leaseId);
+              if (done && body?.exitCode === 0 && workerMayUseLease(worker, done.lease)) {
+                return sendJson(res, 200, { ok: true, action: 'complete', lease: done.lease, idempotent: true });
+              }
+              const saved = getRemoteRun(cancelledLeases.get(leaseId)?.lease?.runId || expiredLeases.get(leaseId)?.lease?.runId || done?.lease?.runId);
+              if (saved?.status === 'done' && saved.exitCode === 0) {
+                return sendJson(res, 200, { ok: true, action: 'complete', lease: { leaseId, runId: saved.runId }, idempotent: true });
+              }
             }
             return sendJson(res, 409, { error: 'lease_revoked', leaseId });
           }
           const lease = store.getLease(leaseId);
-          if (!lease) return sendJson(res, 410, { error: 'lease_revoked', leaseId });
+          if (!lease) {
+            const done = completedLeases.get(leaseId);
+            if (action === 'complete' && done && body?.exitCode === 0 && workerMayUseLease(worker, done.lease)) {
+              return sendJson(res, 200, { ok: true, action: 'complete', lease: done.lease, idempotent: true });
+            }
+            return sendJson(res, 410, { error: 'lease_revoked', leaseId });
+          }
           if (!workerMayUseLease(worker, lease)) return sendJson(res, 403, { error: 'lease_worker_mismatch' });
           const stopped = () => shutdown.signal.aborted || readEstop(opts.estopFile).active || lease.expiresAt <= opts.nowFn();
           const rejectStale = () => {
             revokeRunLease(leaseId, 'expired_or_stopped');
             return sendJson(res, 409, { error: 'lease_revoked', leaseId });
           };
-          if (stopped()) return rejectStale();
           if (lease.kind === 'remote_run') {
             const rec = remoteRuns.get(lease.runId);
-            if (rec?.outcomeKind && rec.leaseId === leaseId) return sendJson(res, 409, { error: 'lease_revoked', leaseId });
+            if (rec?.outcomeKind && rec.leaseId === leaseId) {
+              if (action === 'complete' && rec.status === 'done' && rec.exitCode === 0) {
+                return sendJson(res, 200, { ok: true, action: 'complete', lease, idempotent: true });
+              }
+              return sendJson(res, 409, { error: 'lease_revoked', leaseId });
+            }
             if (!rec || rec.status !== 'leased' || rec.leaseId !== leaseId) return rejectStale();
             const code = body?.exitCode;
             const validCode = Number.isInteger(code) && code >= -0x80000000 && code <= 0xffffffff;
             if (action === 'complete' && !validCode) return sendJson(res, 400, { error: 'invalid_exit_code' });
+            if (shutdown.signal.aborted || readEstop(opts.estopFile).active) return rejectStale();
+            if (Number.isFinite(lease.deadlineAt) && lease.deadlineAt <= opts.nowFn()) return rejectStale();
             if (action === 'complete') {
-              // No answer is not a "no": keep the lease and let the worker ask again while it lasts.
+              // Expiry during a slow ownership proof used to discard finished work (30 Dec lease_lost).
+              // A proven success still settles; an unanswered proof stays retryable. The hard deadline still fences.
               if (owned === null) return unconfirmed();
               if (!owned) return rejectStale();
+              if (lease.expiresAt <= opts.nowFn() && code !== 0) return rejectStale();
+            } else if (stopped()) {
+              return rejectStale();
             }
             const done = action === 'complete' && code === 0;
             if (!archiveRun(rec, done ? 'done' : 'failed', done ? 0 : validCode && code !== 0 ? code : 1,
               'worker', String(body?.summary || body?.reason || '').slice(-4000))) throw runStateUnavailable();
             store.releaseLease(leaseId);
-            return sendJson(res, 200, { ok: true, action, lease });
+            completedLeases.set(leaseId, { lease: { ...lease }, completedAt: opts.nowFn() });
+            while (completedLeases.size > opts.maxRemoteRuns) completedLeases.delete(completedLeases.keys().next().value);
+            return sendJson(res, 200, { ok: true, action, lease, ...(stopped() ? { lateAfterExpiry: true } : {}) });
           }
+          if (stopped()) return rejectStale();
           if (action === 'complete' && (typeof body?.status !== 'string' || !body.status.trim())) {
             return sendJson(res, 400, { error: 'status_required' });
           }

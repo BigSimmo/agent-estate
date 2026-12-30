@@ -652,6 +652,34 @@ export function recordBridgeTelemetry({
   }
 }
 
+/** Record the adapter's final status after the Paperclip report, not the CLI exit alone. */
+export function recordAdapterFinish({
+  adapter,
+  model = null,
+  transport = null,
+  cliExitCode = 0,
+  reported = true,
+  timedOut = false,
+  durationMs = null,
+  issueIdentifier = null,
+  worker = null,
+  correlationId = null,
+  routeHops = null,
+  okOutcome = "ok",
+  errorOutcome = "error",
+} = {}) {
+  const reportFailed = reported === false;
+  const exitCode = cliExitCode || (reportFailed ? 1 : 0);
+  const outcome = timedOut ? "timed_out" : reportFailed ? "report_failed" : exitCode === 0 ? okOutcome : errorOutcome;
+  recordBridgeTelemetry({
+    adapter, model, transport, outcome, exitCode, durationMs, issueIdentifier, worker, correlationId, routeHops,
+  });
+  if (reportFailed) {
+    process.stderr.write(`[${adapter}] Paperclip report failed after CLI exit ${cliExitCode}; exiting ${exitCode}.\n`);
+  }
+  return exitCode;
+}
+
 const PCP_PREFIX = "pcp" + "_";
 const BEARER_PREFIX = "Bear" + "er ";
 const HARD_SENSITIVE_PATTERNS = [
@@ -2289,7 +2317,10 @@ export async function reportRunResult(issue, summary, disposition, options = {})
     process.stderr.write(`[paperclip-wrapper] Could not read issue before reporting (HTTP ${current.status}).\n`);
     return false;
   }
-  if (current.body?.id !== issue.id || trackingOnly(issue) || trackingOnly(current.body)) return false;
+  if (current.body?.id !== issue.id || trackingOnly(issue) || trackingOnly(current.body)) {
+    process.stderr.write(`[paperclip-wrapper] Could not report the run result (HTTP ${current.status}): issue mismatch or tracking-only.\n`);
+    return false;
+  }
 
   const cleaned = agentResultText(summary);
   const diagnosticOnly = isAckOnlyIssue(issue) || isAckOnlyIssue(current.body) || isNonFinalResult(cleaned ?? "");
@@ -2526,12 +2557,18 @@ export async function reportRunResult(issue, summary, disposition, options = {})
         if (!latest || trackingOnly(latest) || ownerClosesOnly(latest) || isAckOnlyIssue(latest) || JSON.stringify(blockerIds(latest)) !== JSON.stringify(ids) ||
             latest.executionLockedAt !== current.body.executionLockedAt || latest.startedAt !== current.body.startedAt ||
             assignmentEvidencePlan(latest).digest !== plan.digest || latest.title !== current.body.title ||
-            latest.description !== current.body.description) return false;
+            latest.description !== current.body.description) {
+        process.stderr.write("[paperclip-wrapper] Could not report the run result: the task changed before close.\n");
+        return false;
+      }
       }
     }
     if (hasPublishableProof && !hold) {
       const { companyId, id: issueId, assigneeAgentId: agentId, statusVersion } = current.body;
-      if (!Number.isSafeInteger(statusVersion) || statusVersion < 0) return false;
+      if (!Number.isSafeInteger(statusVersion) || statusVersion < 0) {
+        process.stderr.write("[paperclip-wrapper] Could not report the run result: status version is missing.\n");
+        return false;
+      }
       const runId = current.body.executionRunId ?? current.body.checkoutRunId;
       const expectedAssignment = { companyId, issueId, agentId, runId, statusVersion };
       const markDone = () => patchStatus({ status: "done", comment: doneComment, expectedAssignment });
@@ -2574,5 +2611,6 @@ export async function reportRunResult(issue, summary, disposition, options = {})
     return false;
   }
 
+  process.stderr.write("[paperclip-wrapper] Could not report the run result.\n");
   return false;
 }
