@@ -236,6 +236,45 @@ test("guard: a labelled UMRN No. identifier is not split at the label's period",
   assert.equal(checkSensitive("Do not paste the UMRN number. See ticket 1234567 later."), null);
 });
 
+test("guard: a name and UMRN in a table, CSV, label line or before the label still block", () => {
+  for (const record of [
+    "| Name | UMRN |\n|---|---|\n| Jane Citizen | A1234567 |",
+    "name,umrn,dob\nJane Citizen,A1234567,01/01/1970",
+    "name\tumrn\tdob\nJane Citizen\tA1234567\t01/01/1970",
+    "name,umrn,dob\nJane Citizen,1234567,01/01/1970",
+    "Name\nJane Citizen\nUMRN\nA1234567",
+    "Name\nJane Citizen\nUMRN:\n1234567",
+    "Jane Citizen A1234567 (UMRN)",
+    "Patient: Jane Citizen, UMRN A123-4567",
+    "Patient: Jane Citizen, UMRN A123 4567",
+    "Patient: Jane Citizen, UMRN a123 4567",
+    "UMRN Jane Head a1234567",
+  ]) {
+    assert.equal(checkSensitive(record), "patient_umrn", record);
+  }
+  // Field names and work text with no identifier still pass.
+  for (const prose of [
+    "The UMRN field is required",
+    "The UMRN field. Ticket 1234567 is unrelated",
+    "Fix UMRN detection (commit e6836968) in JOSA-2284",
+    "1. Fix UMRN false alarm\n2. Merge PR 598 at b3a471e\n3. Re-run 1234567 tests",
+  ]) {
+    assert.equal(checkSensitive(prose), null, prose);
+  }
+});
+
+test("flow: a status reply holding a CSV patient row is redacted", async () => {
+  const run_id = "run_" + "c".repeat(32);
+  const h = harness({
+    runSsh: async () => ({ lines: [JSON.stringify({ ok: true, status: "completed", run_id,
+      reply: "name,umrn,dob\nJane Citizen,A1234567,01/01/1970" })], stderr: "", accepted: null, rc: 0 }),
+  });
+  try {
+    const { result } = await dispatch({ status: run_id, json: true }, h.opts);
+    assert.match(result.reply, /^\[redacted by local secret\/PHI guard \(patient_umrn\)\]$/);
+  } finally { h.done(); }
+});
+
 test("flow: a status reply holding a labelled UMRN No. record is redacted", async () => {
   const run_id = "run_" + "f".repeat(32);
   const h = harness({
