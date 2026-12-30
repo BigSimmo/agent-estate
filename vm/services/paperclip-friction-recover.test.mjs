@@ -49,6 +49,7 @@ function harness({ issue = blocked(), comments = [exhausted()], activity = [], e
 
 test('retry strand matches Paperclip exhaustion comments and the sweeper retry-cap marker', () => {
   assert.equal(isRetryStrand(blocked(), [exhausted()]), true);
+  assert.equal(isRetryStrand(blocked({ blockedTransitionAt: ago(2) }), [exhausted(ago(5))]), false);
   assert.equal(isRetryStrand(blocked(), [{ id: 'm', body: '[retry-cap I87] prior_status=in_progress', createdAt: ago(3) }]), true);
   assert.equal(isRetryStrand(blocked(), [{ id: 'x', authorAgentId: 'a1', body: 'Status: blocked\nNeed a key.', createdAt: ago(1) }]), false);
   assert.equal(EXHAUSTED_NOTICE.test('automatic repair attempts exhausted'), true);
@@ -153,6 +154,24 @@ test('retry recover: backoff, recover cap, lock, ESTOP, report mode and a missin
   assert.equal(lostProof.report.retryRecover.held[0].reason, 'recover_cap');
   lostProof.cleanup();
 
+  const freshNoticeIssue = blocked();
+  const firstNotice = [exhausted(ago(3))];
+  const laterNotice = [exhausted(ago(3)), exhausted(ago(0.2))];
+  let noticeReads = 0;
+  const freshNotice = harness({ issue: freshNoticeIssue, comments: firstNotice });
+  await runRetryRecoverPass({ report: freshNotice.report, issues: [freshNoticeIssue], call: async (method, route, body) => {
+    if (method !== 'GET') freshNotice.writes.push([method, route, body]);
+    if (route.endsWith('/comments')) {
+      noticeReads++;
+      return { statusCode: 200, json: noticeReads === 1 ? firstNotice : laterNotice };
+    }
+    if (route.endsWith('/activity')) return { statusCode: 200, json: [] };
+    return { statusCode: 200, json: freshNoticeIssue };
+  }, dryRun: false, writerKey: 'k', estopFile: join(freshNotice.dir, 'estop'), nowMs: NOW, options: { retryCap: 'apply', allowAgentTaskOps: true } });
+  assert.deepEqual(freshNotice.writes, []);
+  assert.equal(freshNotice.report.retryRecover.held[0].reason, 'backoff');
+  freshNotice.cleanup();
+
   const locked = harness({ issue: blocked({ executionRunId: 'run-live' }) });
   await locked.recover();
   assert.equal(locked.report.retryRecover.held[0].reason, 'execution_locked');
@@ -235,6 +254,11 @@ test('retry recover: Josh waits and open-task waits stay held like owner-closes-
     { id: 'ok', createdAt: ago(2.5), authorUserId: 'josh', body: 'Confirmed. Please continue.' },
   ];
   assert.equal(boardUserHold(resolvedInEpisode, resolvedEpisodeComments, 'josh'), null);
+  assert.equal(boardUserHold(resolvedInEpisode, [
+    exhausted(ago(4)),
+    { id: 'w', createdAt: ago(3), body: 'Waiting for Josh to confirm the approach.' },
+    { id: 'ok', createdAt: ago(2.5), authorUserId: 'josh', body: '[wait-release] confirmed' },
+  ], 'josh'), null);
   const resolvedEpisode = harness({ issue: resolvedInEpisode, comments: resolvedEpisodeComments, options: { boardUserId: 'josh' } });
   await resolvedEpisode.recover();
   assert.equal(resolvedEpisode.writes[0][2].status, 'todo');
@@ -274,6 +298,10 @@ test('retry recover: Josh waits and open-task waits stay held like owner-closes-
 
   assert.equal(boardUserHold(ownerIssue, [exhausted(ago(4)), wait,
     { id: 'q', createdAt: ago(2), authorUserId: 'josh', body: 'Can you confirm which approach you mean?' }], 'josh'), 'owner_closes_only');
+  assert.equal(boardUserHold(ownerIssue, [exhausted(ago(4)), wait,
+    { id: 'c', createdAt: ago(2), authorUserId: 'josh', body: 'If the plan is ready, please continue.' }], 'josh'), 'owner_closes_only');
+  assert.equal(boardUserHold(ownerIssue, [exhausted(ago(4)), wait,
+    { id: 'c', createdAt: ago(2), authorUserId: 'josh', body: 'They said "please continue" but I have not decided.' }], 'josh'), 'owner_closes_only');
 
   const noticeAfterWait = blocked({
     blockedTransitionAt: ago(5),

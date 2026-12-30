@@ -76,6 +76,10 @@ test("guard: a UMRN identifier in a structured record still blocks", () => {
     assert.equal(checkSensitive(record), "patient_umrn", record);
   }
   assert.equal(checkSensitive('{"umrn":{"value":"1234567"'), "patient_umrn");
+  assert.equal(checkSensitive('{"umrn": {"note": "none"] , "value": "1234567"}}'), "patient_umrn");
+  assert.equal(checkSensitive('{"umrn":\n"1234567"}'), "patient_umrn");
+  assert.equal(checkSensitive("umrn:\n1234567"), "patient_umrn");
+  assert.equal(checkSensitive('umrn:\n"1234567'), "patient_umrn");
   // mentions with no identifier still pass, even when a number appears in a later sentence or a task id
   assert.equal(checkSensitive("The UMRN field is required"), null);
   assert.equal(checkSensitive("The UMRN field. Ticket 1234567 is unrelated"), null);

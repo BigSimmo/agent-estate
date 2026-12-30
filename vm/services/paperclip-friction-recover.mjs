@@ -2,7 +2,7 @@
 // replies that finished without accepted completion proof. Never closes without assignment-scoped proof,
 // never touches clinical / waiting-on-Josh / tracking-only / locked / ESTOP tasks, and never requeues a
 // task a person marked needs=josh.
-import { allowAgentTaskOps, commentsSinceCheckout, ownerMarks, readEstop } from './paperclip-ops-common.mjs';
+import { allowAgentTaskOps, commentsSinceCheckout, completeProofList, ownerMarks, readEstop } from './paperclip-ops-common.mjs';
 import { assignmentCompletionEvidence } from './paperclip-completion-evidence.mjs';
 import { redactForStoreSend } from './paperclip-phi.mjs';
 
@@ -46,7 +46,9 @@ export function isRetryStrand(issue, comments) {
   if (issue?.status !== 'blocked') return false;
   const rows = liveComments(comments).slice().sort((a, b) => commentMs(a) - commentMs(b));
   const recoveredAt = lastRecoverAt(comments) ?? 0;
-  const episode = rows.filter((c) => commentMs(c) >= recoveredAt && mechanicalNotice(c));
+  const blockedAt = Date.parse(issue?.blockedTransitionAt);
+  const episodeStart = Number.isFinite(blockedAt) && blockedAt > 0 ? Math.max(recoveredAt, blockedAt) : recoveredAt;
+  const episode = rows.filter((c) => commentMs(c) >= episodeStart && mechanicalNotice(c));
   if (!episode.length) return false;
   const episodeAt = commentMs(episode.at(-1));
   const action = String(issue?.unblockDescriptor?.action ?? '');
@@ -126,7 +128,8 @@ function currentEpisodeComments(issue, comments) {
   return liveComments(comments).filter((c) => commentMs(c) >= since);
 }
 
-const WAIT_RELEASE_RE = /^(?:confirmed|approved|unblocked|resolved)\b|\b(?:please continue|go ahead|you (?:can|may) continue)\b/i;
+const WAIT_RELEASE_RE = /^\s*(?:confirmed|approved|unblocked|resolved)(?:\s*[.!])?(?:\s+please continue)?\s*[.!]?\s*$|^\s*(?:please continue|go ahead)\s*[.!]?\s*$/i;
+const WAIT_RELEASE_MARKER_RE = /(?:^|\n)\s*(?:\[wait-release\]|WAIT-RELEASE:)\s*(?:confirmed|approved|continue)\s*$/i;
 const WAIT_ASK_RE = /\?|\b(?:can|could|would|will) you confirm\b|\bplease confirm\b|\bconfirm (?:which|whether|if)\b/i;
 const WAIT_KEPT_RE = /\b(?:keep(?:s|ing)?(?:\s+\w+){0,3}\s+blocked|stay(?:s|ing)?\s+blocked|do not (?:continue|proceed|requeue|confirm)|don't (?:continue|proceed|confirm)|not yet|not confirm)\b/i;
 
@@ -151,7 +154,8 @@ function joshResolvedWait(issue, comments, boardUserId) {
   const later = rows.filter((comment) => commentMs(comment) > lastWaitAt && owners.has(String(comment.authorUserId || '')));
   if (!later.length) return false;
   const last = later.at(-1);
-  return WAIT_RELEASE_RE.test(last.body) && !WAIT_ASK_RE.test(last.body) && !WAIT_KEPT_RE.test(last.body) && !BOARD_WAIT_RE.test(last.body);
+  const released = WAIT_RELEASE_MARKER_RE.test(last.body) || WAIT_RELEASE_RE.test(last.body);
+  return released && !WAIT_ASK_RE.test(last.body) && !WAIT_KEPT_RE.test(last.body) && !BOARD_WAIT_RE.test(last.body);
 }
 
 /** Josh / board-user waits stay blocked, same as owner-closes-only. Mechanical retry-cap text is not a Josh wait. */
@@ -225,10 +229,11 @@ async function readComments(call, issue, cache) {
 }
 
 function commentList(res) {
-  if (res?.statusCode !== 200) return null;
-  if (Array.isArray(res.json)) return res.json;
-  if (Array.isArray(res.json?.comments) && !res.json.hasMore && !res.json.nextCursor) return res.json.comments;
-  return null;
+  return completeProofList(res, 'comments');
+}
+
+function activityList(res) {
+  return completeProofList(res, 'activity');
 }
 
 /**
@@ -264,7 +269,7 @@ export async function runRetryRecoverPass({ report, issues, call, dryRun, writer
       let proved = false;
       if (allowAgentTaskOps(options) && assignmentProved(issue, comments)) {
         const activityRes = await call('GET', `/api/issues/${encodeURIComponent(issue.id)}/activity`).catch(() => null);
-        const activity = commentList(activityRes) ?? (activityRes?.statusCode === 200 && Array.isArray(activityRes.json) ? activityRes.json : null);
+        const activity = activityList(activityRes);
         if (activity) proved = assignmentProved(issue, commentsSinceCheckout(issue, activity, comments));
       }
 
@@ -296,10 +301,10 @@ export async function runRetryRecoverPass({ report, issues, call, dryRun, writer
       if (stillWaiting) { hold(stillWaiting); continue; }
       if (proved) {
         const activityRes = await call('GET', `/api/issues/${encodeURIComponent(current.id)}/activity`).catch(() => null);
-        const activity = commentList(activityRes) ?? (activityRes?.statusCode === 200 && Array.isArray(activityRes.json) ? activityRes.json : null);
+        const activity = activityList(activityRes);
         proved = Boolean(activity && assignmentProved(current, commentsSinceCheckout(current, activity, freshComments)));
       }
-      if (!proved && action === 'close_done') {
+      if (!proved) {
         const freshCount = recoverCount(freshComments);
         const freshSince = strandStartedAt(current, freshComments);
         if (freshCount >= RETRY_RECOVER_MAX) { hold('recover_cap'); continue; }
@@ -317,7 +322,7 @@ export async function runRetryRecoverPass({ report, issues, call, dryRun, writer
         continue;
       }
 
-      const next = count + 1;
+      const next = recoverCount(freshComments) + 1;
       const comment = redactForStoreSend(`${RETRY_RECOVER_MARKER} recovery ${next}/${RETRY_RECOVER_MAX}. ` +
         'Automatic repair retries ran out and the task was left blocked. The sweeper is putting it back to todo so the assigned agent can finish it with proof, or name a real blocker. ' +
         'This needs no manual Retry from Josh.');
@@ -363,7 +368,7 @@ export async function runMissingProofPass({ report, issues, call, dryRun, writer
       let proved = false;
       if (allowAgentTaskOps(options) && assignmentProved(issue, comments)) {
         const activityRes = await call('GET', `/api/issues/${encodeURIComponent(issue.id)}/activity`).catch(() => null);
-        const activity = commentList(activityRes) ?? (activityRes?.statusCode === 200 && Array.isArray(activityRes.json) ? activityRes.json : null);
+        const activity = activityList(activityRes);
         if (activity) proved = assignmentProved(issue, commentsSinceCheckout(issue, activity, comments));
       }
       const asked = hasProofRequest(comments);
@@ -391,7 +396,7 @@ export async function runMissingProofPass({ report, issues, call, dryRun, writer
       if (stillWaiting) { hold(stillWaiting); continue; }
       if (proved) {
         const activityRes = await call('GET', `/api/issues/${encodeURIComponent(current.id)}/activity`).catch(() => null);
-        const activity = commentList(activityRes) ?? (activityRes?.statusCode === 200 && Array.isArray(activityRes.json) ? activityRes.json : null);
+        const activity = activityList(activityRes);
         proved = Boolean(activity && assignmentProved(current, commentsSinceCheckout(current, activity, freshComments)));
       }
 

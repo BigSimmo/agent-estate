@@ -46,6 +46,10 @@ const UMRN_SEP = /[\s"'\u201c\u201d\u2018\u2019|,:;=#><\[\]{})(\-_\/]/;
 const UMRN_KEY = /^[A-Za-z_][A-Za-z0-9_]*/;
 const UMRN_PATTERN = String.raw`\b(?:umrn|mrn|urn)(?![A-Za-z])`;
 
+function structuredFieldStart(text, from) {
+  return /^\s*[:=["'{}\[\]]/.test(String(text).slice(from));
+}
+
 function structuredUmrnValue(text, from) {
   let i = from;
   while (i < text.length && UMRN_SEP.test(text[i]) && text[i] !== "{" && text[i] !== "[") i += 1;
@@ -62,7 +66,8 @@ function structuredUmrnValue(text, from) {
     if (ch === "\"" || ch === "'") { quote = ch; continue; }
     if (ch === "{" || ch === "[") stack.push(ch);
     else if (ch === "}" || ch === "]") {
-      stack.pop();
+      const open = stack.pop();
+      if ((ch === "}" && open !== "{") || (ch === "]" && open !== "[")) return true;
       if (!stack.length) return /[a-z]?\d{5,}/i.test(text.slice(i, j + 1));
     }
   }
@@ -74,16 +79,28 @@ function umrnIdentifierAfter(text, from) {
   const input = String(text);
   const structured = structuredUmrnValue(input, from);
   if (structured !== null) return structured;
+  const allowBreaks = structuredFieldStart(input, from);
   let i = from;
+  let quote = null;
   while (i < input.length) {
+    if (quote) {
+      if (/^[a-z]?\d{5,}\b/i.test(input.slice(i))) return true;
+      if (input[i] === "\\") { i += 2; continue; }
+      if (input[i] === quote) quote = null;
+      i += 1;
+      continue;
+    }
     if (/^[a-z]?\d{5,}\b/i.test(input.slice(i))) return true;
-    if (input[i] === "." || input[i] === "?" || input[i] === "!" || input[i] === "\n") return false;
+    if (input[i] === "\"" || input[i] === "'") { quote = input[i]; i += 1; continue; }
+    if (input[i] === "." || input[i] === "?" || input[i] === "!") return false;
+    if (input[i] === "\n" && !allowBreaks) return false;
     if (UMRN_SEP.test(input[i])) { i += 1; continue; }
     const key = input.slice(i).match(UMRN_KEY);
     if (key) { i += key[0].length; continue; }
-    return false;
+    return allowBreaks;
   }
-  return false;
+  // An unclosed quoted field cannot be classified, so fail closed.
+  return Boolean(quote);
 }
 // Prose still needs a real-looking token. An explicit Authorization header is a credential even when the value is short or has no digit.
 const BEARER_TOKEN = String.raw`${BEARER}\s+(?=[A-Za-z0-9._~+/=-]*\d)[A-Za-z0-9._~+/=-]{20,}`;

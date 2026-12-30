@@ -729,6 +729,25 @@ function umrnMatchNearName(scanText, re) {
   return false;
 }
 
+/** Complete list from a Paperclip page. Partial, truncated, or cursor-bearing envelopes return null. */
+export function completeProofList(response, endpoint) {
+  if (response?.statusCode !== 200) return null;
+  const body = response.json;
+  if (Array.isArray(body)) return body;
+  if (!body || (Object.hasOwn(body, endpoint) && Object.hasOwn(body, "items"))) return null;
+  const rows = body[endpoint] ?? body.items;
+  if (!Array.isArray(rows)) return null;
+  for (const meta of [body, body.meta]) {
+    if (!meta) continue;
+    if (meta.ok === false || meta.complete === false || meta.incomplete || meta.partial || meta.truncated ||
+        meta.pagination || meta.pageInfo || meta.hasMore || meta.hasNextPage || meta.hasPreviousPage || meta.has_more ||
+        meta.next || meta.nextCursor || meta.next_cursor || meta.nextPage || meta.nextPageToken || meta.links?.next || meta.links?.prev ||
+        [meta.cursor, meta.page, meta.offset, meta.limit, meta.totalPages].some((value) => value != null) ||
+        [meta.total, meta.totalCount].some((total) => total != null && total !== rows.length)) return null;
+  }
+  return rows;
+}
+
 export function umrnNearName(text) {
   const input = String(text ?? "").replace(/[\u200B-\u200D\uFEFF\u00AD]/g, "");
   // Labelled UMRN/MRN stays visible even when the value is UUID-shaped. UUID and JOSA

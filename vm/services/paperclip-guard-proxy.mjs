@@ -13,7 +13,7 @@ import {
   verifyOwnerCloseApprovalHeader,
 } from './paperclip-owner-approval-v2.mjs';
 import {
-  readEstop, estopFile, isWeakSecret, requireStrongSecret, textHasValidProof, findStoredAssigneeProof, commentsSinceCheckout, hasStalledClosure,
+  readEstop, estopFile, isWeakSecret, requireStrongSecret, textHasValidProof, findStoredAssigneeProof, commentsSinceCheckout, completeProofList, hasStalledClosure,
   allowAgentTaskOps, storedAssigneeProofRefusal, isCompletionProof, terminalStatusRefusal, latestHumanStatusChange, TERMINAL_ISSUE_STATUSES, ownerClosesOnly, ownerMarks, takenFromOwner,
 } from './paperclip-ops-common.mjs';
 let redactObjectPatientData;
@@ -1148,9 +1148,7 @@ export function createGuardProxyServer(userOptions = {}) {
     }
     const res = await upstreamRequest(opts.upstreamHost, opts.upstreamPort, 'GET',
       `/api/issues/${encodeURIComponent(issueId)}/activity`, fwd).catch(() => null);
-    return res?.statusCode === 200
-      ? (Array.isArray(res.json) ? res.json : Array.isArray(res.json?.items) ? res.json.items : null)
-      : null;
+    return completeProofList(res, 'activity');
   }
 
   // G31 reopens waiting for their after-write check, keyed by the request's headers object.
@@ -1465,10 +1463,11 @@ export function createGuardProxyServer(userOptions = {}) {
           // and the proof must be scoped to the whole assignment (scope=assignment, JOSA-543 format).
           const activity = await upstreamRequest(opts.upstreamHost, opts.upstreamPort, 'GET',
             `/api/issues/${encodeURIComponent(issueId)}/activity`, { authorization: reqHeaders.authorization });
-          if (activity.statusCode !== 200 || !Array.isArray(activity.json)) {
+          const activityRows = completeProofList(activity, 'activity');
+          if (!activityRows) {
             return { status: 422, payload: { error: 'issue_activity_unavailable' } };
           }
-          const currentComments = commentsSinceCheckout(ctx.issue, activity.json, ctx.comments);
+          const currentComments = commentsSinceCheckout(ctx.issue, activityRows, ctx.comments);
           const statusOnly = Object.keys(bodyObj).length === 1;
           const proof = statusOnly && findStoredAssigneeProof(ctx.issue, currentComments);
           if (!proof) {

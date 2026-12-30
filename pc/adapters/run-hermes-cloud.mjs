@@ -17,6 +17,7 @@ import {
   ownsActiveIssue,
   isOwnReviewWake,
   reviewerPreamble,
+  completeProofList,
   paperclipFetch,
   parseWrapperArgs,
   postRunComment,
@@ -570,9 +571,7 @@ export function pendingCloudDispatchFromComments(comments, agentId = currentClou
 export async function readIssueActivity(issueId, request = paperclipFetch) {
   try {
     const res = await request('/issues/' + encodeURIComponent(issueId) + '/activity');
-    if (!res?.ok) return null;
-    const body = res.body;
-    return Array.isArray(body) ? body : Array.isArray(body?.activity) ? body.activity : Array.isArray(body?.items) ? body.items : null;
+    return completeProofList({ statusCode: res?.ok ? 200 : (res?.status || 0), json: res?.body }, 'activity');
   } catch { return null; }
 }
 
@@ -1185,7 +1184,8 @@ export async function runHermesCloud() {
     const event = pendingApproval(receipt);
     if (!event || !matchesCloudDispatch(receipt, acceptedRunId, planId) || !brief.issue?.id || relayed >= MAX_RELAYED_APPROVALS) return false;
     const list = await paperclipFetch(`/issues/${encodeURIComponent(brief.issue.id)}/comments?order=desc&limit=50`);
-    const answer = await relayApproval(receipt, brief.issue, list?.body, cloudEnv);
+    const comments = completeProofList({ statusCode: list?.ok ? 200 : (list?.status || 0), json: list?.body }, 'comments');
+    const answer = await relayApproval(receipt, brief.issue, comments, cloudEnv);
     if (answer.notified) notices.push(answer.notified);
     if (!answer.ok) { relayRefusal = answer.reason; return false; }
     relayRefusal = "";
