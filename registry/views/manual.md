@@ -342,6 +342,8 @@ Credentials and renewals are shown as counts only.
 | purge-teaching-audit-events | - | not checked |
 | worker-auto-toggle-by-backlog | - | not checked |
 | purge-rag-answer-feedback-notes | - | not checked |
+| VM backup drain of the Edge Hub inbox | - | not checked |
+| Monthly Paperclip R2 restore drill | - | not checked |
 | Weekly shared memory check | claude | not checked |
 
 ## connections

@@ -78,6 +78,14 @@ This repository is the reviewable source snapshot. Merging a pull request update
 | `vm/services/paperclip-proof-close.mjs` | `/opt/paperclip/services/paperclip-proof-close.mjs` (used by the sweeper; install it first; does nothing until its switch is set) |
 | `vm/services/paperclip-blocked-sort.mjs` | `/opt/paperclip/services/paperclip-blocked-sort.mjs` (used by the sweeper; install it first; does nothing until its switch is set) |
 | `vm/services/paperclip-seen-before.mjs` | `/opt/paperclip/services/paperclip-seen-before.mjs` (used by the sweeper; install it first; does nothing until its switch is set) |
+| `vm/services/paperclip-hygiene.mjs` | `/opt/paperclip/services/paperclip-hygiene.mjs` (imported by the sweeper; install it first) |
+| `vm/services/paperclip-cost-ledger.mjs` | `/opt/paperclip/services/paperclip-cost-ledger.mjs` (imported by the sweeper; install it first) |
+| `vm/services/paperclip-vm-diagnostics.mjs` | `/opt/paperclip/services/paperclip-vm-diagnostics.mjs` |
+| `vm/services/paperclip-vm-diagnostics.service` | `/etc/systemd/system/` |
+| `vm/services/paperclip-inbox-drain.mjs` | `/opt/paperclip/services/paperclip-inbox-drain.mjs` |
+| `vm/services/paperclip-inbox-drain.service`, `vm/services/paperclip-inbox-drain.timer` | `/etc/systemd/system/` |
+| `vm/scripts/paperclip-r2-restore-drill.mjs` | `/opt/paperclip/scripts/paperclip-r2-restore-drill.mjs` |
+| `vm/scripts/paperclip-r2-restore-drill.service`, `vm/scripts/paperclip-r2-restore-drill.timer` | `/etc/systemd/system/` |
 | `vm/services/paperclip-failed-run-notes.mjs` | `/opt/paperclip/services/paperclip-failed-run-notes.mjs` (imported by the sweeper; install it first) |
 | `vm/services/paperclip-hub-cleared-alerts.mjs` | `/opt/paperclip/services/paperclip-hub-cleared-alerts.mjs` (imported by the sweeper; install it first) |
 | `vm/services/paperclip-spend-meter.mjs` | `/opt/paperclip/services/paperclip-spend-meter.mjs` (imported by the sweeper) |
@@ -95,6 +103,8 @@ This repository is the reviewable source snapshot. Merging a pull request update
 | `vm/services/paperclip-b10-gate.mjs` | `/opt/paperclip/services/paperclip-b10-gate.mjs` (imported by the sweeper) |
 | `vm/services/paperclip-discipline.mjs` | `/opt/paperclip/services/paperclip-discipline.mjs` (imported by the sweeper) |
 | `vm/services/paperclip-freshness.mjs` | `/opt/paperclip/services/paperclip-freshness.mjs` (imported by the sweeper) |
+| `vm/services/paperclip-availability.mjs` | `/opt/paperclip/services/paperclip-availability.mjs` (see [availability rollout](docs/paperclip-agent-availability.md)) |
+| `vm/services/paperclip-availability-alerts.mjs` | `/opt/paperclip/services/paperclip-availability-alerts.mjs` (see [availability rollout](docs/paperclip-agent-availability.md)) |
 | `vm/services/paperclip-agent-credits.mjs` | `/opt/paperclip/services/paperclip-agent-credits.mjs` (imported by the sweeper; install it first) |
 | `vm/services/paperclip-review-handover.mjs` | `/opt/paperclip/services/paperclip-review-handover.mjs` (imported by the sweeper; install it first) |
 | `vm/services/paperclip-completion-evidence.mjs` | `C:\Users\joshs\.paperclip\adapters\paperclip-completion-evidence.mjs` |

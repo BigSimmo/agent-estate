@@ -1,0 +1,9 @@
+[Unit]
+Description=Monthly Paperclip restore drill on day 1 at 10:00 AWST
+
+[Timer]
+OnCalendar=*-*-01 02:00:00 UTC
+Persistent=true
+
+[Install]
+WantedBy=timers.target

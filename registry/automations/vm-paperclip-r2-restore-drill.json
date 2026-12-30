@@ -1,0 +1,17 @@
+{
+  "name": "Monthly Paperclip R2 restore drill",
+  "source": "https://github.com/BigSimmo/agent-estate/blob/review-base/vm/scripts/paperclip-r2-restore-drill.mjs",
+  "checker": {
+    "id": "vm-paperclip-r2-restore-drill",
+    "owner": "paperclip-ops",
+    "host": "paperclip-vm",
+    "schedule": { "cron": "0 2 1 * *", "tz": "UTC" },
+    "purpose": "Fetch, decrypt and verify the latest Paperclip R2 backup, then report pass/fail to Edge Hub",
+    "maxGapMinutes": 44640,
+    "evidence": "Hub backup-gate kind real-paperclip-r2",
+    "status": "paused",
+    "undo": "Disable paperclip-r2-restore-drill.timer and set this record to paused",
+    "source": "vm/scripts/paperclip-r2-restore-drill.timer"
+  },
+  "checkerOrder": 41
+}

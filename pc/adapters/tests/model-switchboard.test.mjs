@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { mkdtempSync, writeFileSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { BUILT_IN_MODELS, loadSwitchboard, switchboardModel, defaultSwitchboardPath } from "../model-switchboard.mjs";
+import { BUILT_IN_MODELS, loadSwitchboard, switchboardModel, switchboardModelForTask, defaultSwitchboardPath } from "../model-switchboard.mjs";
 
 const dir = mkdtempSync(join(tmpdir(), "switchboard-"));
 const write = (name, text) => { const p = join(dir, name); writeFileSync(p, text); return p; };
@@ -36,6 +36,16 @@ test("env override and CLI flag still beat the file (caller precedence)", () => 
     assert.match(src, /process\.env\.PAPERCLIP_\w+_MODEL\?\.trim\(\) \|\| DEFAULT_/, `${f} keeps env > switchboard`);
     assert.match(src, /hasCliFlag\([^)]*"--model"/, `${f} keeps explicit --model flag winning`);
   }
+});
+
+test("triage prefers the light model when the ledger says that tier finishes as well", () => {
+  const summary = [
+    { kind: "triage", tier: "light", runs: 6, doneRate: 0.8 },
+    { kind: "triage", tier: "default", runs: 6, doneRate: 0.8 },
+  ];
+  assert.equal(switchboardModelForTask("claude", { title: "Daily triage", ledgerSummary: summary }), "haiku");
+  assert.equal(switchboardModelForTask("claude", { title: "Build the ledger", ledgerSummary: summary }), "sonnet");
+  assert.equal(switchboardModelForTask("claude", { title: "Daily triage" }), "sonnet");
 });
 
 test("missing file falls back to built-ins with one warning", () => {
