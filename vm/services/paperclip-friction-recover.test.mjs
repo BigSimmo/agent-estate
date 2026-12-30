@@ -208,8 +208,8 @@ test('retry recover: Josh waits and open-task waits stay held like owner-closes-
     { id: 'w', createdAt: ago(3), body: 'Waiting for Josh to confirm the approach.' },
     { id: 'ok', createdAt: ago(2.5), authorUserId: 'josh', body: 'Confirmed. Please continue.' },
   ];
-  assert.equal(boardUserHold(resolvedInEpisode, resolvedEpisodeComments), null);
-  const resolvedEpisode = harness({ issue: resolvedInEpisode, comments: resolvedEpisodeComments });
+  assert.equal(boardUserHold(resolvedInEpisode, resolvedEpisodeComments, 'josh'), null);
+  const resolvedEpisode = harness({ issue: resolvedInEpisode, comments: resolvedEpisodeComments, options: { boardUserId: 'josh' } });
   await resolvedEpisode.recover();
   assert.equal(resolvedEpisode.writes[0][2].status, 'todo');
   resolvedEpisode.cleanup();
@@ -220,12 +220,31 @@ test('retry recover: Josh waits and open-task waits stay held like owner-closes-
     { id: 'w', createdAt: ago(3), body: 'Waiting for Josh to confirm the approach.' },
     { id: 'no', createdAt: ago(2), authorUserId: 'josh', body: 'Keep this blocked. Do not continue yet.' },
   ];
-  assert.equal(boardUserHold(keptBlocked, keptComments), 'owner_closes_only');
-  const kept = harness({ issue: keptBlocked, comments: keptComments });
+  assert.equal(boardUserHold(keptBlocked, keptComments, 'josh'), 'owner_closes_only');
+  const kept = harness({ issue: keptBlocked, comments: keptComments, options: { boardUserId: 'josh' } });
   await kept.recover();
   assert.deepEqual(kept.writes, []);
   assert.equal(kept.report.retryRecover.held[0].reason, 'owner_closes_only');
   kept.cleanup();
+
+  const ownerIssue = blocked({ unblockDescriptor: { action: 'press Retry to let the agent continue' } });
+  const wait = { id: 'w', createdAt: ago(3), body: 'Waiting for Josh to confirm the approach.' };
+  assert.equal(boardUserHold(ownerIssue, [exhausted(ago(4)), wait,
+    { id: 'no', createdAt: ago(2), authorUserId: 'josh', body: 'I do not confirm.' }], 'josh'), 'owner_closes_only');
+  assert.equal(boardUserHold(ownerIssue, [exhausted(ago(4)), wait,
+    { id: 'ok', createdAt: ago(2), authorUserId: 'someone-else', body: 'Confirmed. Please continue.' }], 'josh'), 'owner_closes_only');
+  assert.equal(boardUserHold(ownerIssue, [exhausted(ago(4)), wait,
+    { id: 'ok', createdAt: ago(2.5), authorUserId: 'josh', body: 'Confirmed. Please continue.' },
+    { id: 'no', createdAt: ago(2), authorUserId: 'josh', body: 'Keep this blocked.' }], 'josh'), 'owner_closes_only');
+
+  const editedIssue = blocked({
+    blockedTransitionAt: ago(5),
+    updatedAt: ago(0.2),
+    unblockDescriptor: { action: 'finished without accepted completion proof' },
+  });
+  assert.equal(boardUserHold(editedIssue, [
+    { id: 'w', createdAt: ago(4), body: 'Waiting for Josh to confirm the approach.' },
+  ]), 'owner_closes_only');
 
   const openIssue = blocked({ unblockDescriptor: { action: 'press Retry' } });
   const openWait = harness({
@@ -254,7 +273,7 @@ test('retry recover: Josh waits and open-task waits stay held like owner-closes-
     if (route.endsWith('/comments')) return { statusCode: 200, json: [exhausted(), { id: 'd', createdAt: ago(2), body: 'waiting on JOSA-1167' }] };
     if (route.endsWith('/activity')) return { statusCode: 200, json: [] };
     if (method === 'PATCH') return { statusCode: 200, json: { ...closedIssue, ...body } };
-    return { statusCode: 200, json: closedIssue };
+    return { statusCode: 200, json: closedIssues.find((row) => route.includes(row.id) || route.includes(row.identifier)) || closedIssue };
   }, dryRun: false, writerKey: 'k', estopFile: join(closedWait.dir, 'estop'), nowMs: NOW, options: { retryCap: 'apply', allowAgentTaskOps: true } });
   assert.equal(closedWait.writes[0][2].status, 'todo');
   closedWait.cleanup();

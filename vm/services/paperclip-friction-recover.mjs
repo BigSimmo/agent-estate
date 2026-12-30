@@ -112,38 +112,57 @@ function unblockOwnerIsBoardUser(issue) {
   return Boolean(owner.userId) && !owner.agentId;
 }
 
-/** Comments from the current blocked episode: since the last recovery or strand start. */
+/** Comments from the current blocked episode: since the last recovery, mechanical strand, or blocked transition. */
 function currentEpisodeComments(issue, comments) {
   const recoveredAt = lastRecoverAt(comments) ?? 0;
-  const strandAt = strandStartedAt(issue, comments) || 0;
-  const since = Math.max(recoveredAt, strandAt);
+  const marked = liveComments(comments).filter((c) => commentMs(c) >= recoveredAt && mechanicalNotice(c))
+    .map(commentMs).filter(Number.isFinite);
+  const blockedAt = Date.parse(issue?.blockedTransitionAt) || 0;
+  const since = marked.length ? Math.max(recoveredAt, Math.max(...marked)) : Math.max(recoveredAt, blockedAt);
   return liveComments(comments).filter((c) => commentMs(c) >= since);
 }
 
 const WAIT_RESOLVED_RE = /\b(?:confirm(?:ed|s)?|approv(?:e|ed)|please continue|go ahead|unblocked|resolved)\b/i;
-const WAIT_KEPT_RE = /\b(?:keep(?:s|ing)?(?:\s+\w+){0,3}\s+blocked|stay(?:s|ing)?\s+blocked|do not (?:continue|proceed|requeue)|don't (?:continue|proceed)|not yet)\b/i;
+const WAIT_KEPT_RE = /\b(?:keep(?:s|ing)?(?:\s+\w+){0,3}\s+blocked|stay(?:s|ing)?\s+blocked|do not (?:continue|proceed|requeue|confirm)|don't (?:continue|proceed|confirm)|not yet|not confirm)\b/i;
 
-function joshResolvedWait(comments) {
+function namedOwnerIds(issue, boardUserId) {
+  const ids = new Set();
+  const owner = issue?.unblockDescriptor?.owner;
+  if (owner && typeof owner === 'object' && owner.userId && !owner.agentId) ids.add(String(owner.userId));
+  if (issue?.assigneeUserId && !issue?.assigneeAgentId) ids.add(String(issue.assigneeUserId));
+  if (boardUserId) ids.add(String(boardUserId));
+  return ids;
+}
+
+function joshResolvedWait(issue, comments, boardUserId) {
+  const owners = namedOwnerIds(issue, boardUserId);
+  if (!owners.size) return false;
   const rows = comments.slice().sort((a, b) => commentMs(a) - commentMs(b));
   let lastWaitAt = 0;
   for (const comment of rows) {
     if (BOARD_WAIT_RE.test(comment.body)) lastWaitAt = commentMs(comment);
   }
   if (!lastWaitAt) return false;
-  return rows.some((comment) => commentMs(comment) > lastWaitAt && comment.authorUserId
-    && WAIT_RESOLVED_RE.test(comment.body) && !WAIT_KEPT_RE.test(comment.body) && !BOARD_WAIT_RE.test(comment.body));
+  const later = rows.filter((comment) => commentMs(comment) > lastWaitAt && owners.has(String(comment.authorUserId || '')));
+  if (!later.length) return false;
+  const last = later.at(-1);
+  return WAIT_RESOLVED_RE.test(last.body) && !WAIT_KEPT_RE.test(last.body) && !BOARD_WAIT_RE.test(last.body);
 }
 
 /** Josh / board-user waits stay blocked, same as owner-closes-only. Mechanical retry-cap text is not a Josh wait. */
-export function boardUserHold(issue, comments = []) {
+export function boardUserHold(issue, comments = [], boardUserId = '') {
   if (ownerHoldReason(issue)) return 'owner_closes_only';
   if (unblockOwnerIsBoardUser(issue)) return 'owner_closes_only';
   const currentFields = [issue?.unblockDescriptor?.action, issue?.title, issue?.description].filter(Boolean).join('\n');
   if (BOARD_WAIT_RE.test(currentFields)) return 'owner_closes_only';
   const episode = currentEpisodeComments(issue, comments);
   if (!episode.some((comment) => BOARD_WAIT_RE.test(comment.body))) return null;
-  if (joshResolvedWait(episode)) return null;
+  if (joshResolvedWait(issue, episode, boardUserId)) return null;
   return 'owner_closes_only';
+}
+
+function boardUserIdFrom(options = {}, env = process.env) {
+  return String(options.boardUserId ?? env.PAPERCLIP_BOARD_USER_ID ?? '').trim();
 }
 
 function mentionedOpenTaskIds(issue, comments) {
@@ -170,11 +189,13 @@ export async function waitingOnOpenTask(issue, comments, issues, call) {
   if (!ids.length) return null;
   const known = Array.isArray(issues) ? issues : [];
   for (const id of ids) {
-    let other = known.find((row) => row && (row.identifier === id || row.id === id));
-    if (!other && typeof call === 'function') {
+    let other = null;
+    if (typeof call === 'function') {
       const res = await call('GET', `/api/issues/${encodeURIComponent(id)}`).catch(() => null);
       other = res?.json?.issue ?? res?.json;
       if (res?.statusCode !== 200 || !other) return 'waiting_on_open_task';
+    } else {
+      other = known.find((row) => row && (row.identifier === id || row.id === id));
     }
     if (!other || !CLOSED_STATUSES.has(String(other.status || ''))) return 'waiting_on_open_task';
   }
@@ -214,6 +235,7 @@ export async function runRetryRecoverPass({ report, issues, call, dryRun, writer
   const out = report.retryRecover = { mode, candidates: [], closed: [], requeued: [], held: [], failures: [], commentReads: 0 };
   if (mode === 'off') return;
   const write = mode === 'apply' && !dryRun;
+  const boardUserId = boardUserIdFrom(options);
   try {
     const blocked = issues.filter((i) => i.status === 'blocked' && i.assigneeAgentId && !trackingOnly(i))
       .sort((a, b) => (Date.parse(b.updatedAt) || 0) - (Date.parse(a.updatedAt) || 0))
@@ -229,7 +251,7 @@ export async function runRetryRecoverPass({ report, issues, call, dryRun, writer
       const label = issue.identifier || issue.id;
       const hold = (reason) => out.held.push({ issueId: issue.id, identifier: label, reason });
       if (locked(issue)) { hold('execution_locked'); continue; }
-      const owner = boardUserHold(issue, comments);
+      const owner = boardUserHold(issue, comments, boardUserId);
       if (owner) { hold(owner); continue; }
       const waiting = await waitingOnOpenTask(issue, comments, issues, call);
       if (waiting) { hold(waiting); continue; }
@@ -260,14 +282,18 @@ export async function runRetryRecoverPass({ report, issues, call, dryRun, writer
           revisionChanged(issue, current)) {
         hold('issue_changed'); continue;
       }
-      if (boardUserHold(current, comments)) { hold('owner_closes_only'); continue; }
+      if (boardUserHold(current, comments, boardUserId)) { hold('owner_closes_only'); continue; }
       commentCache.delete(issue.id);
       const freshComments = commentList(await readComments(call, current, commentCache));
       if (!freshComments || !isRetryStrand(current, freshComments)) { hold('issue_changed'); continue; }
-      if (boardUserHold(current, freshComments)) { hold('owner_closes_only'); continue; }
+      if (boardUserHold(current, freshComments, boardUserId)) { hold('owner_closes_only'); continue; }
       const stillWaiting = await waitingOnOpenTask(current, freshComments, issues, call);
       if (stillWaiting) { hold(stillWaiting); continue; }
-      if (proved) proved = assignmentProved(current, freshComments);
+      if (proved) {
+        const activityRes = await call('GET', `/api/issues/${encodeURIComponent(current.id)}/activity`).catch(() => null);
+        const activity = commentList(activityRes) ?? (activityRes?.statusCode === 200 && Array.isArray(activityRes.json) ? activityRes.json : null);
+        proved = Boolean(activity && assignmentProved(current, commentsSinceCheckout(current, activity, freshComments)));
+      }
 
       if (proved) {
         const closed = await call('PATCH', route, { status: 'done',
@@ -305,6 +331,7 @@ export async function runMissingProofPass({ report, issues, call, dryRun, writer
   const out = report.missingProof = { mode, candidates: [], closed: [], requested: [], held: [], failures: [], commentReads: 0 };
   if (mode === 'off') return;
   const write = mode === 'on' && !dryRun;
+  const boardUserId = boardUserIdFrom(options);
   try {
     const blocked = issues.filter((i) => missingProofBlock(i) && i.assigneeAgentId && !trackingOnly(i))
       .sort((a, b) => (Date.parse(b.updatedAt) || 0) - (Date.parse(a.updatedAt) || 0))
@@ -318,7 +345,7 @@ export async function runMissingProofPass({ report, issues, call, dryRun, writer
       const label = issue.identifier || issue.id;
       const hold = (reason) => out.held.push({ issueId: issue.id, identifier: label, reason });
       if (locked(issue)) { hold('execution_locked'); continue; }
-      if (boardUserHold(issue, comments)) { hold('owner_closes_only'); continue; }
+      if (boardUserHold(issue, comments, boardUserId)) { hold('owner_closes_only'); continue; }
       const waiting = await waitingOnOpenTask(issue, comments, issues, call);
       if (waiting) { hold(waiting); continue; }
 
@@ -348,10 +375,14 @@ export async function runMissingProofPass({ report, issues, call, dryRun, writer
       commentCache.delete(issue.id);
       const freshComments = commentList(await readComments(call, current, commentCache));
       if (!freshComments) { hold('issue_changed'); continue; }
-      if (boardUserHold(current, freshComments)) { hold('owner_closes_only'); continue; }
+      if (boardUserHold(current, freshComments, boardUserId)) { hold('owner_closes_only'); continue; }
       const stillWaiting = await waitingOnOpenTask(current, freshComments, issues, call);
       if (stillWaiting) { hold(stillWaiting); continue; }
-      if (proved) proved = assignmentProved(current, freshComments);
+      if (proved) {
+        const activityRes = await call('GET', `/api/issues/${encodeURIComponent(current.id)}/activity`).catch(() => null);
+        const activity = commentList(activityRes) ?? (activityRes?.statusCode === 200 && Array.isArray(activityRes.json) ? activityRes.json : null);
+        proved = Boolean(activity && assignmentProved(current, commentsSinceCheckout(current, activity, freshComments)));
+      }
 
       if (proved) {
         const closed = await call('PATCH', route, { status: 'done',

@@ -41,12 +41,26 @@ const HEX_SECRET_RE = /^(?:[0-9a-fA-F]{2}){16,}$/;
 // _dispatch-cloud-api.py SENSITIVE_PATTERNS, name for name.
 const PCP = "pcp" + "_";
 const BEARER = "Bear" + "er";
-// JSON arrays and objects sit between a field name and its value: {"umrn": ["1234567"]}.
-const UMRN_SEP = String.raw`[\s"'\u201c\u201d\u2018\u2019|,:;=#><\[\]{})(\-_\/]*`;
-const UMRN_PATTERN = String.raw`\b(?:umrn|mrn|urn)(?![A-Za-z])${UMRN_SEP}(?:(?:number|no\.?|id|#)${UMRN_SEP})?(?:[A-Za-z]+\s+){0,3}${UMRN_SEP}[a-z]?\d{5,}\b`;
+// JSON arrays and nested objects sit between a field name and its value: {"umrn":{"value":"1234567"}}.
+const UMRN_SEP = /[\s"'\u201c\u201d\u2018\u2019|,:;=#><\[\]{})(\-_\/]/;
+const UMRN_KEY = /^[A-Za-z_][A-Za-z0-9_]*/;
+const UMRN_PATTERN = String.raw`\b(?:umrn|mrn|urn)(?![A-Za-z])`;
+
+function umrnIdentifierAfter(text, from) {
+  const window = String(text).slice(from, from + 96);
+  let i = 0;
+  while (i < window.length) {
+    if (/^[a-z]?\d{5,}\b/i.test(window.slice(i))) return true;
+    if (UMRN_SEP.test(window[i])) { i += 1; continue; }
+    const key = window.slice(i).match(UMRN_KEY);
+    if (key) { i += key[0].length; continue; }
+    break;
+  }
+  return false;
+}
 // Prose still needs a real-looking token. An explicit Authorization header is a credential even when the value is short or has no digit.
 const BEARER_TOKEN = String.raw`${BEARER}\s+(?=[A-Za-z0-9._~+/=-]*\d)[A-Za-z0-9._~+/=-]{20,}`;
-const AUTH_BEARER = String.raw`\b(?:proxy-)?authorization\s*:\s*${BEARER}\s+[A-Za-z0-9._~+/=-]{6,}`;
+const AUTH_BEARER = String.raw`\b(?:proxy-)?authorization["']?\s*:\s*["']?${BEARER}\s+[A-Za-z0-9._~+/=-]{6,}`;
 export const SENSITIVE_PATTERNS = [
   ["paperclip_token", new RegExp(PCP, "i")],
   // Same shape as pc/adapters/paperclip-run-helper.mjs for prose; explicit headers keep the older credential scan.
@@ -64,7 +78,7 @@ export const SENSITIVE_PATTERNS = [
 // ai-rules cloud_dispatch_labels.py DEFAULT_SPEC (13 Dec 2026): a guarded label may pass only inside an exclusion
 // rule ("never include a UMRN") whose clause carries no data. Every other mention, and every other pattern, blocks.
 export const LABEL_SPEC = {
-  patterns: { patient_umrn: UMRN_PATTERN },
+  patterns: { patient_umrn: String.raw`\b(?:umrn|mrn|urn)(?![A-Za-z])(?:[\s"'\u201c\u201d\u2018\u2019|,:;=#><\[\]{})(\-_\/]|[A-Za-z_][A-Za-z0-9_]*){0,24}[a-z]?\d{5,}\b` },
   patternFlags: "i",
   clauseBoundary: String.raw`[.;:!?\n]`,
   maxClauseChars: 240,
@@ -111,13 +125,19 @@ export function checkSensitive(text, patterns = SENSITIVE_PATTERNS) {
     for (const [name, rx] of patterns) {
       const g = new RegExp(rx.source, rx.flags.includes("g") ? rx.flags : `${rx.flags}g`);
       for (const m of input.matchAll(g)) {
+        if (name === "patient_umrn" && !umrnIdentifierAfter(input, m.index + m[0].length)) continue;
         if (ctx.names.has(name) && isExclusionMention(ctx, input, m.index, m.index + m[0].length)) continue;
         return name;
       }
     }
     return null;
   } catch {
-    for (const [name, rx] of patterns) if (new RegExp(rx.source, rx.flags.replace("g", "")).test(input)) return name;
+    for (const [name, rx] of patterns) {
+      const hit = new RegExp(rx.source, rx.flags.replace("g", "")).exec(input);
+      if (!hit) continue;
+      if (name === "patient_umrn" && !umrnIdentifierAfter(input, hit.index + hit[0].length)) continue;
+      return name;
+    }
     return null;
   }
 }

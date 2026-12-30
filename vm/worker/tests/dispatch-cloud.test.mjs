@@ -43,7 +43,9 @@ test("guard: bearer_literal lets ordinary prose through and still catches a real
   }
   // An explicit authorization header is a credential even when the value is short or has no digit.
   for (const header of [`Authorization: ${word} abcdef`, `Authorization: ${word} abcdefghijklmnop`,
-    `Authorization: ${word} abcdefghijklmnopqrstuvwxyz`, `Proxy-Authorization: ${word} abcdefghijklmno1`]) {
+    `Authorization: ${word} abcdefghijklmnopqrstuvwxyz`, `Proxy-Authorization: ${word} abcdefghijklmno1`,
+    `{"Authorization":"${word} abcdef"}`, `{"headers":{"Authorization":"${word} abcdefghijklmnopqrstuvwxyz"}}`,
+    `"Authorization": "${word} abcdef"`]) {
     assert.equal(checkSensitive(header), "bearer_literal", header);
   }
 });
@@ -68,6 +70,7 @@ test("guard: a UMRN identifier in a structured record still blocks", () => {
     "| UMRN | 1234567 |", "<umrn>1234567</umrn>", "UMRN,1234567", "umrn -> 1234567",
     '["umrn", "1234567"]', "UMRN/1234567", "umrn_1234567", "mrn=1234567", "UMRN \u201c1234567\u201d",
     '{"umrn": ["1234567"]}', '{"UMRN": [1234567]}', "umrn: [1234567]", '{"umrn":[1234567]}', '{"UMRN": ["A1234567"]}',
+    '{"umrn": {"value": "1234567"}}', '{"umrn":{"record":{"value":"1234567"}}}', '{"patient":{"umrn":{"number":1234567}}}',
   ]) {
     assert.equal(checkSensitive(record), "patient_umrn", record);
   }
