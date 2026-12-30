@@ -1,0 +1,19 @@
+[Unit]
+Description=Read-only Paperclip VM diagnostics over Tailscale
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+EnvironmentFile=-/etc/paperclip/paperclip.env
+ExecStart=/usr/bin/node /opt/paperclip/services/paperclip-vm-diagnostics.mjs
+Restart=on-failure
+User=paperclip-auto
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ReadOnlyPaths=/var/lib/paperclip-cost /var/lib/paperclip-data
+
+[Install]
+WantedBy=multi-user.target

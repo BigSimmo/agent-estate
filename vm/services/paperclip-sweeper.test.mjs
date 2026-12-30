@@ -4386,7 +4386,9 @@ test('review router: an accepted reviewer who goes paused is replaced', async (t
 test('review router: no author on record, human-only issue policy: left alone', async (t) => {
   const unknown = await routerSweep(t, { issue: rrIssue({ assigneeAgentId: null }) });
   await unknown.sweep();
-  assert.deepEqual(unknown.routerWrites(), []);
+  // Hygiene may give an unowned in_review task an owner. The review router still posts no request without an author.
+  assert.equal(unknown.comments.length, 0);
+  assert.equal(unknown.routerWrites().some(([, , body]) => body?.kvLabels?.reviewer), false);
   const human = await routerSweep(t, { issue: rrIssue({ reviewPolicy: 'human_only' }) });
   await human.sweep();
   assert.deepEqual(human.routerWrites(), []);

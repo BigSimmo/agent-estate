@@ -1,0 +1,14 @@
+[Unit]
+Description=Drain the Edge Hub inbox from the Paperclip VM when the hub pulse is stale
+After=network-online.target
+
+[Service]
+Type=oneshot
+EnvironmentFile=-/etc/paperclip/paperclip.env
+ExecStart=/usr/bin/node /opt/paperclip/services/paperclip-inbox-drain.mjs --apply
+TimeoutStartSec=1min
+User=paperclip-auto
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
