@@ -7,6 +7,7 @@ Josh, 31 Dec 2026 21:27 AWST: "I approve a full weekly backup of OpenClaw and my
 - **Drive:** `Estate Backups/OpenClaw Local` and `Estate Backups/Hermes`. Nothing in Drive is deleted. Archives never go to GitHub.
 - **Key:** 1Password, vault "Agent API Keys", item "Hermes PC Nightly Backup Key".
 - **Checks each run:** restores the Drive copy to a new folder, compares every file, opens every database, rebuilds the Hermes fixes on the original Hermes, asks Google to confirm the upload, then checks in to the Hub as `backup-openclaw` and `backup-hermes-fixes`.
+- **Mail backup:** `run-nightly-mail-backup-local.ps1` calls this script with `--check-in backup-mail ok|fail` after each nightly run, so the Hub notices a missed one.
 - **Restore:** `python weekly_private_backup.py --restore <archive> --out <empty folder>` (keep the `.sha256` file beside the archive).
 - **Left out:** browser web caches, temp folders, installed programs (`node_modules`, `.venv`, `runtime`) under `Tools\OpenClaw`, the tray program itself and its downloaded voice model. Files a running browser keeps locked are listed under `unreadable` in `MANIFEST.json`.
 - **Limit:** some saved browser sign-ins and Windows-protected keys only open on this PC and Windows account, so on a new PC those need signing in again.
