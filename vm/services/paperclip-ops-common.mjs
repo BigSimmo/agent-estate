@@ -528,8 +528,8 @@ const EVERYDAY_RE = /\b(?:doses? of (?:retries|retry|backoff|logging|refactoring
 const EVERYDAY_WORDS = new Set('a add an and api backoff bad board branch bridge broken build builds bump cap check checks ci clean cleanup code commit commits config cron cut daily dashboard dependencies deploy deployment draw file files fix flaky for from gateway github helper hermes hub in increase into install its job jobs lint limit linter lockfile log logging logs lower make merge move mjs nightly notion npm of on our output paperclip pipeline pnpm pr proxy pull queue raise readme reduce refactor release remove rename repo repos repository request requests retry retries run runner script scripts server service services setup small stale switch sync telegram test tests the tidy tidying timeout to too tune typo up upgrade upload uploads webhook with worker workflow workflows'.split(' '));
 // The Medications repository holds drug content: releasing it is his, and so is editing it unless the title names the plumbing.
 const REPO_RELEASE_RE = /\b(?:deploy|deployment|merge|release)\b/;
-const REPO_EDIT_RE = /\b(?:add|cut|draw|fix|increase|lower|raise|reduce|refactor|remove|tune|typo|upgrade)\b/;
-const REPO_PLUMBING_RE = /\b(?:branch|builds?|ci|commits?|dependencies|github|lint|linter|lockfile|npm|pnpm|readme|runner|workflows?)\b/;
+const REPO_EDIT_RE = /\b(?:add|commit|commits|cut|draw|fix|increase|install|lower|make|move|raise|reduce|refactor|remove|rename|switch|sync|tune|typo|upgrade|upload|uploads)\b/;
+const REPO_PLUMBING_RE = /\b(?:branch|builds?|ci|dependencies|github|lint|linter|lockfile|npm|pnpm|readme|runner|workflows?)\b/;
 const withoutEverydaySayings = (title) => {
   const rest = title.replace(EVERYDAY_RE, ' ').toLowerCase();
   if (rest === title.toLowerCase() || /[^\x20-\x7e]/.test(title)) return title;

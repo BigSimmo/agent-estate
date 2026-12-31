@@ -234,8 +234,8 @@ EVERYDAY_WORDS = frozenset((
 ).split())
 # The Medications repository holds drug content: releasing it is his, and so is editing it unless the title names the plumbing.
 REPO_RELEASE_RE = re.compile(r"\b(?:deploy|deployment|merge|release)\b")
-REPO_EDIT_RE = re.compile(r"\b(?:add|cut|draw|fix|increase|lower|raise|reduce|refactor|remove|tune|typo|upgrade)\b")
-REPO_PLUMBING_RE = re.compile(r"\b(?:branch|builds?|ci|commits?|dependencies|github|lint|linter|lockfile|npm|pnpm|readme|runner|workflows?)\b")
+REPO_EDIT_RE = re.compile(r"\b(?:add|commit|commits|cut|draw|fix|increase|install|lower|make|move|raise|reduce|refactor|remove|rename|switch|sync|tune|typo|upgrade|upload|uploads)\b")
+REPO_PLUMBING_RE = re.compile(r"\b(?:branch|builds?|ci|dependencies|github|lint|linter|lockfile|npm|pnpm|readme|runner|workflows?)\b")
 
 
 def without_everyday_sayings(title: str) -> str:

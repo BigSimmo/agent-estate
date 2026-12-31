@@ -1878,6 +1878,7 @@ test("hasSensitiveContent reads a lower-case id after a git word as a commit, an
   }
   for (const held of [
     "b7654321 Jane Citizen", "B7654321 Jane Citizen", "commit B7654321 Jane Citizen", "commit UMRN b7654321 Jane Citizen",
+    "merge b7654321 Jane Citizen patient summary", "commit b7654321 Jane Citizen, record updated", "the record: merged b7654321 Jane Citizen",
     "Patient: Jane Citizen commit b7654321", "CITIZEN, Jane commit b7654321", "Mrs Citizen merge b7654321",
     "commit b7654321 then b1234567 Jane Citizen", "commit z7654321 Jane Citizen", "commit\nb7654321 Jane Citizen",
     "comm\u0456t b7654321 Jane Citizen", "jane_citizen_b7654321 commit",

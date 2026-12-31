@@ -632,6 +632,9 @@ test('clinical words alone do not hold a message; anything that could be a perso
     'J\u0430ne admitted', 'April Ward was diagnosed with bipolar', 'May was discharged', 'Will was admitted',
     'Claude was admitted', 'Ward was discharged', 'Discharge summary for O\u2019Brien', 'Clozapine review.\nJane\nstable',
     'A1234567 admitted', 'a1234567 clozapine', 'triage note 1234567', 'A 12 345 678 inpatient', 'born 1990, admitted',
+    'please ask jane citizen whether clozapine helps', 'clozapine started yesterday jane citizen 1 feb 1990', 'inpatient jane 2123  45678  1',
+    'clozapine 1.234.567', 'clozapine 123\u2013456\u20137', 'clozapine 123\u00a0456\u00a07', 'jane inpatient 01/02/1990', 'jane inpatient 01.02.1990',
+    'jane inpatient 0400.111.222', 'jane inpatient, 1 February 1990', 'jane inpatient, feb 1st 1990',
     'DOB 01/02/1990 admitted', 'admitted, date of birth 1 Feb 1990', 'WA Health triage note', 'WA Health roster',
   ]) {
     assert.equal(checkStoreSendEgress(held).blocked, true, held);

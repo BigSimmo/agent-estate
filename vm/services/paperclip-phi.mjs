@@ -400,7 +400,7 @@ export function checkSecrets(payload) {
 // Clinical words alone don't hold a message: something in it must also point at a person. The name rules above decide
 // what a likely name is; this is the wider "could be a person" test, used only beside clinical words. It holds on any
 // capitalised word that isn't a listed ordinary, clinical, medicine or place word ("Jane was admitted", "JC admitted"),
-// initials, a hospital-style number, a birth date, or an unlisted word straight before "was admitted" and the like.
+// initials, a hospital-style number, a date, two unlisted words side by side, or one straight before "was admitted".
 const ORDINARY_WORDS = new Set(`
 a about access act action active add added adding after agent agents alert alerts all also an and any app are as ask at audit
 australia australian automation backlog backup be because been before block blocked blocks both build but by call can case
@@ -430,34 +430,30 @@ schizophrenia screening side effects staff state suicidal suicide symptoms toxic
 aripiprazole clozapine diazepam haloperidol lamotrigine lithium lorazepam olanzapine paliperidone quetiapine risperidone
 sertraline valproate ziprasidone
 adhd api awst cbt ci cto dsm ecg ect ed fbc gp icd icu josa mha mse nsw ocr pbs pc pdf pr prs ptsd qa qld rag sa tga ui url
-vm wa
+vm wa follow up
 `.trim().split(/\s+/));
 // Listed words that are also given names or surnames: they still count as a person straight before "was admitted".
 const ALSO_NAMES = new Set(['claude', 'gemini', 'hermes', 'link', 'page', 'perth', 'ward']);
 const LOOSE_WORD_RE = /\p{L}[\p{L}\p{M}'’]*/gu;
 const INITIALS_RE = /(?<!\p{L})\p{Lu}\.[ \t]*\p{Lu}(?!\p{L})/u;
 const BIRTH_WORD_RE = /\b(?:d\.?o\.?b|birth\s*dates?|date\s+of\s+birth|born)\b/i;
-const HOSPITAL_STYLE_NUMBER_RE = /(?<![A-Za-z0-9])(?:[A-Za-z]{1,2}[ -]?)?\d(?:[ -]?\d){5,}(?![A-Za-z0-9])/;
+const HOSPITAL_STYLE_NUMBER_RE = /(?<![A-Za-z0-9])(?:[A-Za-z]{1,2}[\s./\u2010-\u2015-]{0,3})?\d(?:[\s./()\u2010-\u2015-]{0,4}\d){5,}(?![A-Za-z0-9])/;
+const WRITTEN_DATE_RE = /\b\d{1,2}(?:st|nd|rd|th)?[\s./-]{1,3}(?:of\s+)?(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\b|\b(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\.?\s{1,3}\d{1,2}(?:st|nd|rd|th)?\b/i;
 const PERSON_EVENT_RE =
   /(\p{L}[\p{L}\p{M}'’]*)[\s,]+(?:(?:is|was|were|has|had|been|being|got|who|now|re-?|recently|previously|newly)[\s,]+){0,4}(?:admitted|readmitted|diagnosed|discharged|prescribed|involuntary|suicidal|psychotic)\b/giu;
-// Words a name often follows ("for jane citizen"), used with the start of a line or phrase to spot a lower-case pair.
-const NAME_FOLLOWS = new Set(`re regarding about for of with from to and by saw see admit admitted discharged diagnosed
-prescribed reviewed review patient patients pt client`.split(/\s+/));
 export function hasPossiblePatientSignal(text) {
   const ordinary = (word) => ORDINARY_WORDS.has(word.toLowerCase());
   const numbers = stripGitShaIds(stripUuidIds(text)).replace(JOSA_ID_RE, ' ');
   if (hasUmrnSignal(text) || HOSPITAL_STYLE_NUMBER_RE.test(numbers)) return true;
-  if (BIRTH_WORD_RE.test(text) || INITIALS_RE.test(text)) return true;
+  if (BIRTH_WORD_RE.test(text) || WRITTEN_DATE_RE.test(text) || INITIALS_RE.test(text)) return true;
   let prev = null;
-  let opens = false; // the previous word sits where a name usually starts
   for (const m of text.matchAll(LOOSE_WORD_RE)) {
     const word = m[0];
     const unlisted = !ordinary(word);
     if (unlisted && /^\p{Lu}/u.test(word)) return true;
     const gap = prev ? text.slice(prev.end, m.index) : '';
-    if (prev && opens && prev.unlisted && unlisted && /^[ \t_]+$/.test(gap)) return true;
-    opens = !prev || /[^\s_]|\n/.test(gap) || NAME_FOLLOWS.has(prev.lower);
-    prev = { end: m.index + word.length, lower: word.toLowerCase(), unlisted };
+    if (prev && prev.unlisted && unlisted && /^[\s_,-]+$/.test(gap)) return true; // "jane citizen", wherever it sits
+    prev = { end: m.index + word.length, unlisted };
   }
   for (const m of text.matchAll(PERSON_EVENT_RE)) {
     if (!ordinary(m[1]) || ALSO_NAMES.has(m[1].toLowerCase())) return true;
