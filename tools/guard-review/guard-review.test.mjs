@@ -4,7 +4,7 @@ import { execFileSync } from 'node:child_process';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { evaluate, guardPaths, hasOwnerWords, loadConfig, parseApproval, processPr, main, paged, diffSignature, sameDiffHeads, compareHeads, cleanMergeHeads, topPaths, neverReviewed, harmlessPatch, ownerWordsPaths, independentVerdicts, camelTokens, trustedCommenter, REVIEW_APP, stopOrFilterPaths, grantsOverride } from './guard-review.mjs';
+import { evaluate, conditionalGrant, guardPaths, hasOwnerWords, loadConfig, parseApproval, processPr, main, paged, diffSignature, sameDiffHeads, compareHeads, cleanMergeHeads, topPaths, neverReviewed, harmlessPatch, ownerWordsPaths, independentVerdicts, camelTokens, trustedCommenter, REVIEW_APP, stopOrFilterPaths, grantsOverride } from './guard-review.mjs';
 
 const { ownReviewUntil, ...config } = loadConfig(); // the 24-hour rule has its own test
 const HEAD = 'a'.repeat(40);
@@ -1501,4 +1501,76 @@ test('31 Dec: only named tests need an independent review, not his words', () =>
   const rev = (body) => ({ state: 'COMMENTED', commit_id: HEAD, submitted_at: '2026-12-22T01:00:00Z', body, author_association: 'CONTRIBUTOR', user: { login: 'bigsimmo-agents[bot]', type: 'Bot' } });
   assert.equal(judged([t], [], NOON, { reviews: [rev(APPROVE_BY_TWO)] }), 'failure');
   assert.equal(judged([t], [], NOON, { reviews: [rev(`${APPROVE_BY_TWO}\nTESTS-CHECKED: no test is easier to pass`)] }), 'success');
+});
+
+// Josh, 31 Dec 2026 22:04 AWST: "my yes with a condition counts once that condition is met".
+test('a yes with a condition counts only when this run sees it met and the note says so for this head', () => {
+  const self = { ...SELF, ...at(5) };
+  const on = (n) => ({ created_at: `2026-12-22T0${n}:30:00Z` });
+  const met = (condition, sha = HEAD, n = 4, extra = {}) => comment(`CONDITION-MET: ${condition} | all 12 checks passed | ${sha}`, { ...on(n), ...extra });
+  const go = (text, line, more = {}) => run({ comments: [self, said(text, 3), ...(line ? [line] : [])], checksPassed: true, ...more });
+  const yes = 'yes, merge PR 7 when green';
+  assert.equal(go(yes, met('when green')).state, 'success');
+  assert.equal(go('Merge PR 7 once the checks pass', met('once the checks pass')).state, 'success');
+  assert.match(go(yes, null).description, /condition not met yet: "when green"/);
+  for (const [why, r] of [['checks failed', go(yes, met('when green'), { checksPassed: false })], ['checks unknown', go(yes, met('when green'), { checksPassed: undefined })],
+    ['old head', go(yes, met('when green', OLD))], ['other words', go(yes, met('when red'))], ['short sha', go(yes, met('when green', HEAD.slice(0, 12)))],
+    ['before his yes', go(yes, met('when green', HEAD, 2))], ['stranger', go(yes, met('when green', HEAD, 4, { author_association: 'NONE' }))],
+    ['indented', go(yes, comment(` CONDITION-MET: when green | all passed | ${HEAD}`, on(4)))],
+    ['review not done', go('merge PR 7 after review', met('after review'))],
+    ['both, review missing', go('merge PR 7 when green and after review', met('when green and after review'))],
+    ['something else', go('merge PR 7 when PR 9 is merged', met('when PR 9 is merged'))],
+    ['another day', go('merge PR 7 when green and tomorrow', met('when green and tomorrow'))],
+    ['unless', go('merge PR 7 unless green', met('unless green'))], ['another PR', go('merge PR 9 when green', met('when green'))]]) assert.equal(r.state, 'failure', why);
+  const approve = comment(`REVIEW: APPROVE ${HEAD}\nREVIEWER: agent-two`, at(4));
+  assert.equal(run({ comments: [said('merge PR 7 after review', 3), approve] }).state, 'success', 'the review he asked for');
+  assert.deepEqual(conditionalGrant('merge PR 7 when green and after review', 7).needs, ['checks', 'review']);
+  assert.equal(conditionalGrant('no, merge PR 7 when green', 7), null);
+  assert.equal(conditionalGrant('should I merge PR 7 when green?', 7), null);
+});
+test('the checks are read from GitHub, not from the note', async () => {
+  const go = async (conclusion) => {
+    const posts = [];
+    const body = (c) => ({ ...c, created_at: c.created_at || '2026-12-22T00:00:00Z' });
+    const comments = [{ ...SELF, ...at(5) }, said('yes, merge PR 7 when green', 3), comment(`CONDITION-MET: when green | all passed | ${HEAD}`, { created_at: '2026-12-22T04:30:00Z' })].map(body);
+    const api = {
+      paged: async (p) => (p.endsWith('/files') ? [{ filename: GUARD[0], status: 'added' }] : p.includes('/comments') ? comments : []),
+      call: async (method, p, token, b) => {
+        if (method === 'POST') { posts.push(b); return {}; }
+        if (p.includes('/check-runs')) return { total_count: 1, check_runs: [{ id: 1, name: 'tests', status: 'completed', conclusion }] };
+        if (p.includes('/status')) return { statuses: [{ context: 'guard-review', state: 'failure' }] };
+        if (p.includes('/compare/')) return { files: [] };
+        return { ...pr(), base: { sha: OLD, ref: 'review-base' } };
+      },
+    };
+    await processPr({ repo: 'BigSimmo/agent-estate', number: 7, token: 't', config, api });
+    return posts.at(-1).state;
+  };
+  assert.equal(await go('success'), 'success');
+  assert.equal(await go('failure'), 'failure');
+});
+
+test("a condition in Josh's words on a protected file holds until this run has seen it met", () => {
+  const files = ['pc/estop/stop.ps1'];
+  const ok = comment(`REVIEW: APPROVE ${HEAD}\nREVIEWER: agent-two`);
+  const owner = (t) => comment(`OWNER-APPROVAL: ${HEAD}\nJOSH-WORDS: "${t}" (22 Dec 2026 10:00 AWST)`, { author_association: 'OWNER', user: { login: 'BigSimmo', type: 'User' } });
+  const go = (t, more = {}) => run({ files, comments: [ok, owner(t)], checksPassed: true, ...more });
+  const real = "I approve merging and installing ai-rules PR 1002, agent-estate PRs 647, 622 and 538, hermes-agent PR 39 and josh-mcp-gateway PR 91, merging mcp-servers PR 71 without installing it, and updating the saved copies of the five live safety files to match what's running.";
+  for (const t of [real, 'I approve merging and installing PRs 647 and 622, once an independent reviewer approves each one, after a backup',
+    'I approve merging edge-platform PR 293, agent-estate PR 678 and ai-rules PRs 1016 and 1019, and putting them live, once an independent reviewer approves each one.', 'I approve merging PR 7', 'I approve merging the following PRs: 7 and 9', 'merge PR 7 as soon as possible']) {
+    assert.equal(go(t, { checksPassed: false }).state, 'success', t);
+  }
+  for (const t of ['merge PR 7 when green', 'merge PR 7 the moment CI passes', 'merge PR 7 but only when green', 'When green, merge PR 7', 'merge PR 7 when green and reviewed']) {
+    assert.equal(go(t).state, 'success', t);
+    assert.match(go(t, { checksPassed: false }).description, /condition not met yet/, t);
+    assert.equal(go(t, { checksPassed: undefined }).state, 'failure', t);
+  }
+  for (const t of ['merge PR 7 once PR 9 is merged', 'merge PR 7 tomorrow', 'merge PR 7 unless green', 'merge PR 7 at 5pm', 'merge PR 7 when green and PR 9 is merged',
+    'merge PR 7 in an hour', 'merge PR 7 at 17:00', 'merge PR 7, 17:00', 'merge PR 7 where safe', 'merge PR 7 except the filter file', 'merge PR 7 when green and I approve it', 'merge PR 7 after review and merging PR 9',
+    'after review and merging PR 9, merge PR 7', 'merge PR 7 and 8 hours later install it', 'merge PR 7 with care for the filter', 'merge PR 7. This excludes the filter.', 'I approve merging PR 7, and updating the saved copies of the files where safe',
+    'merge PR 7 now or tomorrow', 'merge PR 7 for testing', 'merge most of PR 7', 'I approve guard fixes', 'merge PR 7 after a backup', 'merge PR 7 when green, once PR 9 lands', 'merge PR 7 before review', 'merge PR 7 if I say so', 'merge PR 7 once Sam approves', 'merge PR 7 when I approve']) {
+    assert.equal(go(t).state, 'failure', t);
+    assert.match(go(t).description, /condition not met yet/, t);
+  }
+  assert.equal(hasOwnerWords([owner('merge PR 7 once an independent reviewer approves it')], [], HEAD), false, 'no reviewer seen');
 });

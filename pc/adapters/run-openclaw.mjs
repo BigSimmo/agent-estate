@@ -22,7 +22,7 @@ import {
   setIssueMonitor,
 } from "./paperclip-run-helper.mjs";
 import { PENDING_UNBLOCK_ACTION } from "./openclaw-rewake.mjs";
-import { claimOwnerApprovalOnTask, defaultRunLedgerPath, detectHardLine, detectHeldCommandReason, loadOwnerPublicKeys, neutraliseApprovalClaims, withOwnerApprovalLine } from "./owner-approval.mjs";
+import { claimOwnerApprovalOnTask, defaultRunLedgerPath, detectHardLine, detectHeldCommandReason, loadOwnerPublicKeys, neutraliseApprovalClaims, runQuestion, withOwnerApprovalLine } from "./owner-approval.mjs";
 
 // 13 Dec 2026 (Josh, decision card 03:49Z "Yes, all four"; replaces the blanket refusal from earlier that day):
 // work marked as not Josh's (PC_TASK_ORIGIN / HERMES_TASK_ORIGIN, set by the PC worker or the Hermes bridge) now
@@ -1151,7 +1151,7 @@ let prompt = await (async () => {
     const act = await paperclipFetch('/issues/' + encodeURIComponent(brief.issue.id) + '/activity').catch(() => null);
     const activity = completeProofList({ statusCode: act?.ok ? 200 : (act?.status || 0), json: act?.body }, 'activity');
     const out = withOwnerApprovalLine(boardPrompt, list, {
-      issue: brief.issue, activity, target, publicKeys: keys, heldCommandReason, hard_line,
+      issue: brief.issue, activity, target, publicKeys: keys, heldCommandReason, hard_line, question: runQuestion(brief.issue),
       onRefusal: (code, id) => process.stderr.write(`[run-openclaw] owner approval refused: ${code} (record ${id || "?"})${code === "ledger-unreadable"
         ? `; every approval on this computer is refused until this file is readable, one JSON object per line: ${defaultRunLedgerPath()}` : ""}\n`),
     });

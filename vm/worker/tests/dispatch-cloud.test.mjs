@@ -23,6 +23,7 @@ test("guard: every hard pattern blocks, by name", () => {
     bearer_literal: "Authorization: Bear" + "er abcd1234efgh5678ijkl9012",
     notion_token: "ntn_" + "A".repeat(14),
     sk_token: "sk-ant-" + "a".repeat(24),
+    xai_token: "xai-" + "x1Y2".repeat(5),
     github_pat: "ghp_" + "a".repeat(24),
     pem_private_key: "-----BEGIN RSA PRIVATE KEY-----",
     wa_health_domain: "mail me at someone@health.wa.gov.au",
@@ -30,6 +31,13 @@ test("guard: every hard pattern blocks, by name", () => {
     patient_ihi: "IHI number 8003 6000",
   };
   for (const [name, text] of Object.entries(cases)) assert.equal(checkSensitive(text), name, name);
+  assert.equal(checkSensitive("sk-svcacct-" + "s".repeat(20)), "sk_token");
+  assert.equal(checkSensitive("sk-proj-" + "p".repeat(16)), "sk_token");
+  for (const key of ["sk-" + "a1B2".repeat(4), "sk-x_" + "a1B2".repeat(4), "sk-" + "7f3a".repeat(4)]) assert.equal(checkSensitive(`key ${key}.`), "sk_token", key);
+  for (const key of ["xai-" + "a1B2".repeat(4), "xai-" + "a1B2".repeat(20), "xai-team-" + "7f3a".repeat(4)]) assert.equal(checkSensitive(`key ${key}.`), "xai_token", key);
+  for (const text of ["sk-weekly-review-1", "sk-report-2026-12", "xai-grok-integration-notes", "xai-provider-status-2026-12-31",
+    "xai-grok-4-fast-reasoning-latest", "xai-integrationdocumentation"]) assert.equal(checkSensitive(text), null, text);
+  for (const text of ["Medicare 2026-12-27 policy update", "Medicare item 123456 reference"]) assert.equal(checkSensitive(text), null, text);
   assert.equal(checkSensitive("Refactor the sidecar and run the tests."), null);
 });
 
@@ -113,12 +121,31 @@ test("signing: canonical bytes are ASCII-escaped, sorted, compact", () => {
 
 test("signing: fails closed on a missing, revoked, expired or wrong-sender key", () => {
   const dir = keyDir();
+  const nowMs = Date.parse("2026-12-27T12:00:00Z");
   try {
     assert.throws(() => loadSigningKey("paperclip", { env: {} }), (e) => e.reason === "missing_caller_key");
     assert.throws(() => loadSigningKey("paperclip", { keyFile: join(dir, "nope.json") }), (e) => e.reason === "missing_keyring_file");
     assert.throws(() => loadSigningKey("codex", { keyFile: ring(dir) }), (e) => e instanceof CallerIdentityError && e.reason === "sender_key_not_found");
     assert.throws(() => loadSigningKey("paperclip", { keyFile: ring(dir, { active: false }) }), (e) => e.reason === "sender_key_not_found");
-    assert.throws(() => loadSigningKey("paperclip", { keyFile: ring(dir, { expires_at: 1 }) }), (e) => e.reason === "sender_key_not_found");
+    assert.throws(() => loadSigningKey("paperclip", { keyFile: ring(dir, { expires_at: 1 }), nowMs }), (e) => e.reason === "sender_key_not_found");
+    assert.throws(() => loadSigningKey("paperclip", { keyFile: ring(dir, { expires_at: "2026-12-01T00:00:00Z" }), nowMs }), (e) => e.reason === "sender_key_not_found");
+    assert.throws(() => loadSigningKey("paperclip", { keyFile: ring(dir, { expires_at: "not-a-date" }), nowMs }), (e) => e.reason === "sender_key_not_found");
+    assert.throws(() => loadSigningKey("paperclip", { keyFile: ring(dir, { expires_at: "2026-02-31T00:00:00Z" }), nowMs }), (e) => e.reason === "sender_key_not_found");
+    assert.throws(() => loadSigningKey("paperclip", { keyFile: ring(dir, { expires_at: "Dec 27, 2027" }), nowMs }), (e) => e.reason === "sender_key_not_found");
+    assert.throws(() => loadSigningKey("paperclip", { keyFile: ring(dir, { expires_at: "2027-01-10T25:00:00Z" }), nowMs }), (e) => e.reason === "sender_key_not_found");
+    assert.throws(() => loadSigningKey("paperclip", { keyFile: ring(dir, { expires_at: "2027-01-10T12:00:00+25:00" }), nowMs }), (e) => e.reason === "sender_key_not_found");
+    assert.equal(loadSigningKey("paperclip", { keyFile: ring(dir, { expires_at: "2027-01-10" }), nowMs }).keyId, "paperclip-cloud-test");
+    assert.equal(loadSigningKey("paperclip", { keyFile: ring(dir, { expires_at: "2027-01-10 12:00+08:00" }), nowMs }).keyId, "paperclip-cloud-test");
+    assert.equal(loadSigningKey("paperclip", { keyFile: ring(dir, { expires_at: "2027-01-10T00:00:00Z" }), nowMs }).keyId, "paperclip-cloud-test");
+    assert.equal(loadSigningKey("paperclip", { keyFile: ring(dir, { expires_at: Math.floor(nowMs / 1000) + 60 }), nowMs }).keyId, "paperclip-cloud-test");
+    // No timezone means Perth time: usable until then, refused from that moment (UTC would keep it 8 hours longer).
+    for (const [expires_at, end] of [["2027-01-10 12:00", "2027-01-10T04:00:00Z"], ["2027-01-10T12:00:30", "2027-01-10T04:00:30Z"], ["2027-01-10", "2027-01-09T16:00:00Z"]]) {
+      const keyFile = ring(dir, { expires_at });
+      assert.equal(loadSigningKey("paperclip", { keyFile, nowMs: Date.parse(end) - 1 }).keyId, "paperclip-cloud-test", expires_at);
+      assert.throws(() => loadSigningKey("paperclip", { keyFile, nowMs: Date.parse(end) }), (e) => e.reason === "sender_key_not_found" && !/could not be read/.test(e.message), expires_at);
+    }
+    // A value that cannot be read is still refused, and the error says why.
+    assert.throws(() => loadSigningKey("paperclip", { keyFile: ring(dir, { expires_at: "not-a-date" }), nowMs }), /expires_at could not be read/);
     assert.throws(() => loadSigningKey("paperclip", { keyFile: ring(dir, { secret_hex: "abcd" }) }), (e) => e.reason === "invalid_key_format");
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
@@ -417,4 +444,31 @@ test("ssh: uses only the VM's own key and a pinned known_hosts when configured",
   assert.ok(args.includes("StrictHostKeyChecking=yes"));
   assert.ok(args.includes("-i") && args.includes("/run/paperclip-secrets/hermes-cloud-ssh.key"));
   assert.ok(args.includes("BatchMode=yes"));
+});
+
+test("health url derives from HERMES_CLOUD_SSH_HOST and sshRun caps stderr at 64 KB", async () => {
+  const { DEFAULT_HEALTH_URL, defaultHealthUrl, sshRun } = await import("../adapters/dispatch-cloud.mjs");
+  const { EventEmitter } = await import("node:events");
+  assert.equal(defaultHealthUrl({}), DEFAULT_HEALTH_URL);
+  assert.equal(defaultHealthUrl({ HERMES_CLOUD_SSH_HOST: "hermes-cloud" }), DEFAULT_HEALTH_URL);
+  assert.equal(defaultHealthUrl({ HERMES_CLOUD_SSH_HOST: "alt-hermes.example.ts.net" }), "https://alt-hermes.example.ts.net/health");
+  assert.equal(defaultHealthUrl({ HERMES_CLOUD_SSH_HOST: "svc@alt-hermes.example.ts.net" }), "https://alt-hermes.example.ts.net/health");
+  assert.equal(defaultHealthUrl({ HERMES_CLOUD_SSH_HOST: "https://alt-hermes.example.ts.net/" }), "https://alt-hermes.example.ts.net/health");
+  const spawnFn = () => {
+    const child = new EventEmitter();
+    child.stdout = new EventEmitter();
+    child.stderr = new EventEmitter();
+    child.stdin = Object.assign(new EventEmitter(), { end() {
+      child.stderr.emit("data", Buffer.alloc(40 * 1024, "e"));
+      child.stderr.emit("data", Buffer.alloc(40 * 1024, "f"));
+      child.emit("close", 1);
+    } });
+    child.kill = () => {};
+    return child;
+  };
+  const res = await sshRun({ mode: "health" }, { timeoutSec: 5, spawnFn });
+  assert.equal(res.rc, 1);
+  assert.match(res.stderr, /\[stderr truncated at 64 KB\]$/);
+  const bodyOnly = res.stderr.replace(/\n\[stderr truncated at 64 KB\]$/, "");
+  assert.equal(Buffer.byteLength(bodyOnly, "utf8"), 64 * 1024);
 });

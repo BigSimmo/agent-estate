@@ -1984,11 +1984,14 @@ test('Item 8: active guard proxy REST and MCP routes mask verified allowlisted o
   const okSplit = await send('/mcp', {
     jsonrpc: '2.0', id: 3, method: 'tools/call',
     params: { name: 'paperclip_add_comment', arguments: { title: 'Jane Citizen', body: 'UMRN Z1234567' } },
+    note: 'Patient: Top Level, UMRN Z7654321',
   }, { authorization: 'Bearer own-agent-tok' });
   assert.equal(okSplit.status, 200);
+  assert.equal(okSplit.headers.get('x-paperclip-patient-masked'), '1');
   const split = JSON.parse(forwarded.pop().body);
   assert.equal(split.params.name, 'paperclip_add_comment');
   assert.doesNotMatch(JSON.stringify(split.params.arguments), /jane|citizen|1234567/i);
+  assert.doesNotMatch(String(split.note || ''), /top level|7654321/i);
 
   // 2b. UUID-only /api/agents/me resolved via /api/agents/<id> to canonical slug also masks and forwards.
   const okResolved = await send('/api/issues', patientBody, { authorization: 'Bearer uuid-only-tok' });

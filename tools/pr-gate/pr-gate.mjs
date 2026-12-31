@@ -18,7 +18,8 @@
 import { readFileSync, appendFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
-import { evaluate as evaluateReview, loadConfig as loadReviewConfig, cleanMergeHeads, compareHeads, dropChangedModes, citedShas, paged, TRUSTED_ASSOCIATIONS } from '../guard-review/guard-review.mjs';
+import { evaluate as evaluateReview, loadConfig as loadReviewConfig, cleanMergeHeads, compareHeads, dropChangedModes, citedShas, paged, TRUSTED_ASSOCIATIONS, checksState } from '../guard-review/guard-review.mjs';
+export { checksState };
 
 export const CONTEXT = 'pr-gate';
 const REVIEW_CONTEXT = 'guard-review';
@@ -171,21 +172,6 @@ export function replay({ repo, number, body = '', comments, events, config, now,
   return { owner, agentHolds, joshHolds, claim, liftedByHand: liftedByHand && (agentHolds.size > 0 || joshHolds.size > 0) };
 }
 
-const BAD = new Set(['failure', 'timed_out', 'cancelled', 'action_required', 'startup_failure', 'stale']);
-export function checksState(checkRuns, statuses) {
-  const latest = new Map();
-  for (const r of checkRuns) {
-    if (r.name.split(' / ').includes(CONTEXT)) continue;
-    const key = `${r.app?.slug}/${r.name}`;
-    if (!latest.has(key) || latest.get(key).id < r.id) latest.set(key, r);
-  }
-  const others = statuses.filter((s) => s.context !== CONTEXT && s.context !== REVIEW_CONTEXT);
-  if ([...latest.values()].some((r) => BAD.has(r.conclusion)) || others.some((s) => s.state === 'failure' || s.state === 'error')) return 'failed';
-  if (!latest.size && !others.length) return 'waiting';
-  if ([...latest.values()].some((r) => r.status !== 'completed') || others.some((s) => s.state === 'pending')) return 'waiting';
-  return 'passed';
-}
-
 const clip = (s) => (s.length > 140 ? `${s.slice(0, 137)}...` : s);
 const awst = (ms) => `${new Date(ms + 8 * 3600e3).toISOString().slice(11, 16)} AWST`;
 
@@ -201,7 +187,7 @@ export function decide({ repo, pr, files, comments, events, reviews, checkRuns, 
   const held = agentHolds.size > 0 || joshHolds.size > 0;
 
   const checks = checksState(checkRuns, statuses);
-  const review = evaluateReview({ pr, files, comments, reviews, config: reviewConfig, sameDiff, cleanUpdate, changedSince, patches, prCommits });
+  const review = evaluateReview({ pr, files, comments, reviews, config: reviewConfig, sameDiff, cleanUpdate, changedSince, patches, prCommits, checksPassed: checks === 'passed' });
   const own = statuses.find((s) => s.context === REVIEW_CONTEXT); // the repository's own review check wins if it says no
   const reviewed = review.state === 'success' && (!own || own.state === 'success');
   let state;
