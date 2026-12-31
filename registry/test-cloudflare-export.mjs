@@ -67,7 +67,7 @@ test("export output contains no secrets, binding/env values or token", async () 
   const all = Object.values(snapshot(dir)).join("\n");
   for (const bad of [TOKEN, "secretvalue", "client_secret", "env_vars", "access_key"]) assert.ok(!all.includes(bad), bad);
   assert.ok(all.includes("hub.example.com"));
-  assert.deepEqual(Object.keys(snapshot(dir)), ["access.json", "accounts.json", "dns.json", "pages.json", "r2.json", "workers.json", "zones.json"]);
+  assert.deepEqual(Object.keys(snapshot(dir)), ["access.json", "accounts.json", "dns.json", "pages.json", "protection.json", "r2.json", "workers.json", "zones.json"]);
 });
 
 test("pagination is followed and records are sorted", async () => {
@@ -400,4 +400,58 @@ test("D1_SCHEMA_SQL replays cleanly: tables, then indexes, views, then triggers 
   const dst = new sqlite.DatabaseSync(":memory:");
   for (const r of rows) dst.exec(r.sql);
   assert.equal(dst.prepare("SELECT count(*) AS n FROM sqlite_master WHERE type IN ('table','index','view','trigger')").get().n, 4);
+});
+
+const PROTECTION = {
+  "/zones/z1/rulesets/phases/http_request_firewall_custom/entrypoint": { rules: [{ id: "x", description: "Block", action: "skip", enabled: true, expression: "(ssl)", action_parameters: { ruleset: "current" } }] },
+  "/zones/z1/settings": [{ id: "ssl", value: "strict" }, { id: "unlisted", value: "PRIVATE-SETTING" }],
+  "/accounts/a1/workers/scripts/orphan/settings": { bindings: [{ type: "plain_text", name: "X", text: "PRIVATE-TEXT" }, { type: "secret_text", name: "HUB_KEY" }] },
+  "/accounts/a1/workers/scripts/orphan/schedules": { schedules: [{ cron: "*/5 * * * *", created_on: "2026-01-01" }] },
+  "/accounts/a1/workers/scripts/orphan/subdomain": { enabled: false },
+  "/accounts/a1/workers/domains": [{ hostname: "hub.example.com", service: "with-repo", cert_id: "c" }],
+};
+const withProtection = (status = {}) => async (url, init) => {
+  const p = new URL(url).pathname.replace(/^\/client\/v4/, "");
+  if (status[p]) return new Response(JSON.stringify({ success: false, errors: [{ message: "no" }] }), { status: status[p] });
+  return PROTECTION[p] ? new Response(JSON.stringify(page(PROTECTION[p]))) : makeFetch()(url, init);
+};
+const protectionOf = async (fetch) => {
+  const dir = tmp();
+  await runExport({ fetch, token: TOKEN, outDir: dir });
+  const text = fs.readFileSync(path.join(dir, "protection.json"), "utf8");
+  return { dir, text, get: (label, where) => JSON.parse(text).find((r) => r.label === label && r.where === where) };
+};
+
+test("protection settings are saved by name, without the contents of settings", async () => {
+  const { text, get } = await protectionOf(withProtection());
+  assert.equal(get("firewall rules", "example.com").data[0].expression, "(ssl)");
+  assert.deepEqual(get("firewall rules", "example.com").data[0].details, { ruleset: "current" });
+  assert.deepEqual(get("security settings", "example.com").data, [{ id: "ssl", setting: "strict" }]);
+  assert.deepEqual(get("program settings", "orphan").data,
+    { bindings: ["plain_text: X", "secret_text: HUB_KEY"], publicTestAddress: false, timers: ["*/5 * * * *"] });
+  assert.deepEqual(get("web addresses of programs", "Acct").data, ["hub.example.com -> with-repo"]);
+  assert.ok(!text.includes("PRIVATE"));
+});
+
+test("no rules and unreadable rules are told apart, and neither loses the export", async () => {
+  const limits = "/zones/z1/rulesets/phases/http_ratelimit/entrypoint";
+  const none = (await protectionOf(withProtection())).get("visitor limits", "example.com"); // the fake answers 404
+  assert.deepEqual([none.readable, none.data], [true, []]);
+  for (const code of [403, 500]) {
+    const { dir, get } = await protectionOf(withProtection({ [limits]: code }));
+    assert.deepEqual([get("visitor limits", "example.com").readable, get("visitor limits", "example.com").data], [false, null]);
+    assert.ok(fs.existsSync(path.join(dir, "dns.json")));
+  }
+});
+
+test("a swapped person in a sign-in rule changes its mark without naming them", async () => {
+  const run = async (email) => {
+    const dir = tmp();
+    await runExport({ token: TOKEN, outDir: dir, fetch: async (url, init) => (new URL(url).pathname.endsWith("/app1/policies")
+      ? new Response(JSON.stringify(page([{ name: "Josh", decision: "allow", include: [{ email: { email } }] }]))) : makeFetch()(url, init)) });
+    return fs.readFileSync(path.join(dir, "access.json"), "utf8");
+  };
+  const [a, b] = [await run("one@example.com"), await run("two@example.com")];
+  assert.notEqual(a, b);
+  assert.ok(!(a + b).includes("@example.com"));
 });

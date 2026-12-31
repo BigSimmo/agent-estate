@@ -9,10 +9,12 @@ with worker source and D1 schema, and writes to `%USERPROFILE%\Backups\cloudflar
 - Only dated folders directly inside `cloudflare-export` are pruned, after a good run; the newest 8 stay.
 - Log: `%USERPROFILE%\Backups\cloudflare-export-logs\weekly.log`.
 
-Install: copy `run-weekly.mjs` and `registry/cloudflare-export.mjs` side by side into `%USERPROFILE%\Tools\cloudflare-export-weekly`.
+Install: copy `run-weekly.mjs`, `compare-exports.mjs` and `registry/cloudflare-export.mjs` (always all three) side by side into `%USERPROFILE%\Tools\cloudflare-export-weekly`.
 Undo: `Disable-ScheduledTask -TaskName Estate_Cloudflare_Export_Weekly`.
-Tests: `node --test pc/scripts/cloudflare-export-weekly/test-run-weekly.mjs`.
+Tests: `node --test pc/scripts/cloudflare-export-weekly/test-run-weekly.mjs pc/scripts/cloudflare-export-weekly/test-compare-exports.mjs`.
 
 ## When the PC is busy
 
 Reading the key is tried 4 times, a minute apart, and the export 3 times, 30 seconds apart. Every failed try is in the log. The task runs at normal priority (5), because the Task Scheduler default (7, below normal) is likely to be starved when the CPU is full.
+
+After a good export it compares it with the one before and writes `CHANGES.md` in the new folder: changed addresses, sign-in, firewall and program settings first, new program versions second, and anything the key could not read last. If `CLOUDFLARE_CHANGES_URL` and `CLOUDFLARE_CHANGES_TOKEN` are set, protection changes also become one task for the agents, holding only a count and where to look. Josh is not messaged. A fault in the comparison never fails the backup.
