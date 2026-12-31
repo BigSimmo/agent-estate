@@ -13,6 +13,27 @@ const localEvidence = new URL("./paperclip-completion-evidence.mjs", import.meta
 const { assignmentCompletionEvidence, assignmentEvidencePlan, isNonFinalEvidence, isNonFinalResult, reviewVerdict, PROOF_LINE } = await import(
   existsSync(localEvidence) ? localEvidence.href : new URL("../../vm/services/paperclip-completion-evidence.mjs", import.meta.url).href
 );
+const SWITCHES_CANDIDATES = [
+  new URL("../worker/filter-switches.mjs", import.meta.url),
+  new URL("../pc-worker/filter-switches.mjs", import.meta.url),
+  new URL("./filter-switches.mjs", import.meta.url),
+];
+let paperclipFilterEnabledImpl = (name) => name === "outbound_secret_filter" || name === "mail_wa_health_draft_only";
+for (const candidateUrl of SWITCHES_CANDIDATES) {
+  if (!existsSync(candidateUrl)) continue;
+  try {
+    const mod = await import(candidateUrl.href);
+    if (typeof mod.isFilterEnabled === "function") {
+      paperclipFilterEnabledImpl = mod.isFilterEnabled;
+      break;
+    }
+  } catch {
+    // Fall back to #12 defaults when worker switches module cannot be loaded.
+  }
+}
+export function paperclipFilterEnabled(name) {
+  return Boolean(paperclipFilterEnabledImpl(name));
+}
 export { isNonFinalEvidence, reviewVerdict };
 
 // JOSA-560: the same file also runs on the Linux cloud VM (paperclip-cloud-worker). The Windows defaults below are
@@ -682,7 +703,7 @@ export function recordAdapterFinish({
 
 const PCP_PREFIX = "pcp" + "_";
 const BEARER_PREFIX = "Bear" + "er ";
-const HARD_SENSITIVE_PATTERNS = [
+const HARD_SECRET_PATTERNS = [
   { name: "paperclip_token", regex: new RegExp(PCP_PREFIX, "i") },
   { name: "bearer_literal", regex: new RegExp(`${BEARER_PREFIX}(?=[A-Za-z0-9._~+/=-]*\\d)[A-Za-z0-9._~+/=-]{20,}`, "i") },
   { name: "notion_token", regex: /\bntn_[A-Za-z0-9_-]{12,}\b/ },
@@ -690,9 +711,12 @@ const HARD_SENSITIVE_PATTERNS = [
   { name: "xai_token", regex: /\bxai-[A-Za-z0-9_-]{16,}\b/ },
   { name: "github_pat", regex: /\b(?:ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})\b/ },
   { name: "pem_private_key", regex: /-----BEGIN [A-Z ]*PRIVATE KEY-----/ },
+];
+const HARD_PATIENT_PATTERNS = [
   { name: "patient_identifier_medicare", regex: /\bmedicare\s*(?:card|number|no\.?|id|#|:)?\s*(?:#|:)?\s*(?:\d[\s-]?){6,11}\b/i },
   { name: "patient_identifier_ihi", regex: /\bihi\s*(?:number|id|#|:)/i },
 ];
+const HARD_SENSITIVE_PATTERNS = [...HARD_SECRET_PATTERNS, ...HARD_PATIENT_PATTERNS];
 
 // Josh, 19 Dec 2026: a bare UMRN/MRN may go to agents; only a UMRN/MRN next to a likely patient name is
 // refused (same idea as vm/services/paperclip-phi.mjs, which is not deployed beside this file on the PC).
@@ -791,10 +815,10 @@ export function umrnNearName(text) {
 /**
  * labelCheck is accepted for callers that still pass it (ai-rules cloud-dispatch-labels.mjs); no guarded
  * label remains that needs exclusion-aware matching, so it is unused.
- * Shared by GitHub publishing, evidence and handoff callers. No authenticated
- * route is available here, so Paperclip-only switches must not skip this scan.
+ * Used for GitHub publishing, handoffs, recorded evidence and owner-question scrubbing, where the
+ * Paperclip-only switches must never skip the scan. It reads no switch.
  */
-export function hasSensitiveContent(text, { labelCheck = null } = {}) {
+export function hasExternalSensitiveContent(text, { labelCheck = null } = {}) {
   const input = String(text ?? "");
   for (const pat of HARD_SENSITIVE_PATTERNS) {
     if (pat.regex.test(input)) {
@@ -803,6 +827,41 @@ export function hasSensitiveContent(text, { labelCheck = null } = {}) {
   }
   if (umrnNearName(input)) return { blocked: true, reason: "patient_identifier_umrn" };
   return { blocked: false, reason: null };
+}
+
+/**
+ * Josh #12 (23 Dec 2026): Paperclip adapter prompt and summary paths must not block runs or redact
+ * output while paperclip_secret_filter and paperclip_privacy_filter are off (default).
+ * External callers (codex-github-mcp.mjs, paperclip-handoff.mjs, hermes-cloud-evidence.mjs) call
+ * hasExternalSensitiveContent().
+ */
+export function hasPaperclipSensitiveContent(text, { labelCheck = null } = {}) {
+  const input = String(text ?? "");
+  if (paperclipFilterEnabled("paperclip_secret_filter")) {
+    for (const pat of HARD_SECRET_PATTERNS) {
+      if (pat.regex.test(input)) {
+        return { blocked: true, reason: pat.name };
+      }
+    }
+  }
+  if (paperclipFilterEnabled("paperclip_privacy_filter")) {
+    for (const pat of HARD_PATIENT_PATTERNS) {
+      if (pat.regex.test(input)) {
+        return { blocked: true, reason: pat.name };
+      }
+    }
+    if (umrnNearName(input)) return { blocked: true, reason: "patient_identifier_umrn" };
+  }
+  return { blocked: false, reason: null };
+}
+
+/**
+ * Preserved export for the Paperclip run adapters (run-claude.mjs, run-codex.mjs, run-agy.mjs, run-grok.mjs,
+ * run-hermes-local.mjs, run-hermes-cloud.mjs, run-openclaw.mjs):
+ * delegates to hasPaperclipSensitiveContent so Paperclip runs stay default-OFF per 23 Dec 2026.
+ */
+export function hasSensitiveContent(text, { labelCheck = null } = {}) {
+  return hasPaperclipSensitiveContent(text, { labelCheck });
 }
 
 export function parseWrapperArgs(argv = process.argv.slice(2)) {
@@ -1367,7 +1426,7 @@ const QUESTION_LINE = /^[\s*_`#|-]*question for josh[*_`]*\s*:[\s*_`]*(\S.*)$/im
 function joshQuestion(text) {
   const asked = String(text ?? "").match(QUESTION_LINE)?.[1].replace(/[\s*_`]+$/, "").replace(/\s+/g, " ").slice(0, 240);
   if (!asked || /^(?:<|(?:none|no|nothing|n\/a)\W*$)/i.test(asked)) return null;
-  const unsafe = hasSensitiveContent(asked).blocked || [LABELLED_UMRN_RE, BARE_UMRN_RE].some((re) => asked.search(re) !== -1);
+  const unsafe = hasExternalSensitiveContent(asked).blocked || [LABELLED_UMRN_RE, BARE_UMRN_RE].some((re) => asked.search(re) !== -1);
   return { text: unsafe ? null : asked };
 }
 const sameQuestion = (a, b) => [a, b].map((q) => String(q ?? "").toLowerCase().replace(/[^\p{L}\p{N}]+/gu, " ").trim())
@@ -2081,7 +2140,7 @@ export function isAckOnlyIssue(issue) {
 
 function agentResultText(body) {
   const cleaned = cleanComment(body);
-  if (hasSensitiveContent(body).blocked || hasSensitiveContent(cleaned).blocked) return null;
+  if (hasPaperclipSensitiveContent(body).blocked || hasPaperclipSensitiveContent(cleaned).blocked) return null;
   return cleaned;
 }
 

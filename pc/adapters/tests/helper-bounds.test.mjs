@@ -66,7 +66,7 @@ test("retry backoff doubles with 0-200 ms jitter", () => {
 });
 
 // Friction item 10 (Josh, 21 Dec 2026): only a real-looking Bearer token blocks, not the bare word or a variable name.
-import { hasSensitiveContent as hasSensitiveBearer } from "../paperclip-run-helper.mjs";
+import { hasExternalSensitiveContent as hasSensitiveBearer } from "../paperclip-run-helper.mjs";
 test("bearer_literal blocks a real-looking token, not the bare word or a variable", () => {
   const word = "Bear" + "er";
   assert.equal(hasSensitiveBearer(`Authorization: ${word} abcd1234efgh5678ijkl9012`).blocked, true);

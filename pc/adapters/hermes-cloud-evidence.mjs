@@ -3,7 +3,7 @@ import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
-import { checkFreezeMarker, hasSensitiveContent, ownsActiveIssue, paperclipFetch, postRunComment } from "./paperclip-run-helper.mjs";
+import { checkFreezeMarker, hasExternalSensitiveContent, ownsActiveIssue, paperclipFetch, postRunComment } from "./paperclip-run-helper.mjs";
 
 const exec = promisify(execFile);
 const LIMIT = 2000;
@@ -63,7 +63,7 @@ export function evidenceComment(content) {
   try { text = new TextDecoder("utf-8", { fatal: true }).decode(content).trim(); }
   catch { return null; }
   if (!text || /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F-\u009F\u202A-\u202E\u2066-\u2069]/u.test(text) ||
-      unsafeEvidence(text) || hasSensitiveContent(text).blocked) return null;
+      unsafeEvidence(text) || hasExternalSensitiveContent(text).blocked) return null;
   const digest = createHash("sha256").update(content).digest("hex");
   // Quote each physical line as data. Entity-escape routing and Markdown syntax.
   const quoted = text.split(/\r\n|[\r\n\u2028\u2029]/u).map(line => "> " + line.replace(
@@ -106,7 +106,7 @@ export function approvalNotice(issue, found) {
   // A dot would let Telegram turn a server name into a link.
   const tool = String(found.pair).replaceAll(".", "_");
   const action = tool.startsWith("cmd:") ? "run one command"
-    : /^[a-z0-9_-]+\/[a-z0-9_-]+$/i.test(tool) && !hasSensitiveContent(tool).blocked ? `use ${tool} once` : "use one tool once";
+    : /^[a-z0-9_-]+\/[a-z0-9_-]+$/i.test(tool) && !hasExternalSensitiveContent(tool).blocked ? `use ${tool} once` : "use one tool once";
   const where = ISSUE_IDENTIFIER.test(issue.identifier ?? "") ? issue.identifier : "a Paperclip task";
   return `A yes passed on as yours is being used to ask Hermes Cloud to ${action}, on ${where}. This doesn't show whether it went ahead.\n` +
     `It is recorded as given at ${time} Perth time. The words are on that task.\n` +

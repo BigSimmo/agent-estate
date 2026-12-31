@@ -1,4 +1,5 @@
 // End to end: a long OpenClaw run is parked by one Paperclip run and its answer is collected by the next one.
+import "./tests/fixtures/paperclip-filters.mjs";
 import assert from "node:assert/strict";
 import test from "node:test";
 import http from "node:http";
@@ -100,6 +101,7 @@ async function setup(t) {
     Object.assign(issue, { executionRunId: runId, checkoutRunId: runId });
     const child = spawn(process.execPath, [path.join(adapters, "run-openclaw.mjs"), "--target", "cloud"], {
       env: {
+        JOSH_FILTER_SWITCHES_PATH: process.env.JOSH_FILTER_SWITCHES_PATH,
         PATH: process.env.PATH, HOME: dir, STUB_LOG: log, STUB_GUARDS_SECONDS: String(guardsSeconds), STUB_READY: ready ? "1" : "0", STUB_SCRIPT: JSON.stringify(script),
         PAPERCLIP_API_URL: `http://127.0.0.1:${server.address().port}`, PAPERCLIP_API_KEY: "made-up", PAPERCLIP_COMPANY_ID: "co",
         PAPERCLIP_AGENT_ID: agent, PAPERCLIP_RUN_ID: runId, PAPERCLIP_TASK_ID: "issue-1", PAPERCLIP_WAKE_REASON: "issue_monitor_due",

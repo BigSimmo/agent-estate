@@ -1,7 +1,7 @@
 // MCP server for codex-github-job.mjs. Codex starts it, outside its own sandbox, with the job record as the one argument.
 import { createInterface } from "node:readline";
 import { createGithubJob } from "./codex-github-job.mjs";
-import { checkFreezeMarker, hasSensitiveContent } from "./paperclip-run-helper.mjs";
+import { checkFreezeMarker, hasExternalSensitiveContent } from "./paperclip-run-helper.mjs";
 
 const text = (description) => ({ type: "string", description });
 const repo = text("Repository name, e.g. agent-estate. Optional when the job has one repository.");
@@ -25,7 +25,7 @@ const TOOLS = [
 const INSPECTION = new Set(["fetch", "github_read", "comment"]);
 
 const config = JSON.parse(Buffer.from(process.argv[2] || "", "base64url").toString("utf8"));
-const job = createGithubJob(config, { frozen: () => checkFreezeMarker(), sensitive: (value) => hasSensitiveContent(value ?? "") });
+const job = createGithubJob(config, { frozen: () => checkFreezeMarker(), sensitive: (value) => hasExternalSensitiveContent(value ?? "") });
 const tools = config.mode === "workspace-write" ? TOOLS : TOOLS.filter((t) => INSPECTION.has(t.name));
 
 const send = (message) => process.stdout.write(`${JSON.stringify({ jsonrpc: "2.0", ...message })}\n`);

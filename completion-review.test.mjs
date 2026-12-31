@@ -6,6 +6,7 @@ import https from 'node:https';
 import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import test from 'node:test';
+import './pc/adapters/tests/fixtures/paperclip-filters.mjs';
 
 // Run from the read-only worktree; optional absolute source path as J543_SOURCE.
 // Every request in this harness uses an in-process stub; it opens no sockets.

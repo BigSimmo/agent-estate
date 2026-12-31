@@ -10,7 +10,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { hasSensitiveContent } from '../adapters/paperclip-run-helper.mjs';
+import { hasExternalSensitiveContent } from '../adapters/paperclip-run-helper.mjs';
 
 const DEFAULT_API_URL = 'https://paperclip-mcp.joshsimpson.me';
 const AUTH_SCHEME = ['Bear', 'er'].join('');
@@ -139,7 +139,7 @@ export function expandAgentMentions(text, agents) {
 export function assertSafePayload(fields) {
   for (const [field, value] of Object.entries(fields)) {
     if (typeof value !== 'string' || !value) continue;
-    const check = hasSensitiveContent(value);
+    const check = hasExternalSensitiveContent(value);
     if (check.blocked) {
       throw new Error(`Refused outbound Paperclip write (${field}): blocked by safety guard (${check.reason})`);
     }

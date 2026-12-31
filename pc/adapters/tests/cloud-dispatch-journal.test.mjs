@@ -1,3 +1,4 @@
+import "./fixtures/paperclip-filters.mjs";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
@@ -100,6 +101,7 @@ export const estopStatus = ({ estopPath }) => ({ blocked: existsSync(estopPath) 
   });
   state.start = (reason = "issue_assigned") => {
     const child = spawn(process.execPath, [...(state.windows ? ["--import", windowsAdapter] : []), wrapper], { cwd, env: {
+      JOSH_FILTER_SWITCHES_PATH: process.env.JOSH_FILTER_SWITCHES_PATH,
       PATH: `${cwd}${delimiter}/usr/bin${delimiter}/bin`, HOME: cwd, LOCALAPPDATA: cwd, TMPDIR: cwd,
       PAPERCLIP_API_URL: `http://127.0.0.1:${server.address().port}`, PAPERCLIP_API_KEY: "synthetic-key",
       // Linux route (JOSA-560): node runs the dispatch script directly, so point it at the same fixture runner.
