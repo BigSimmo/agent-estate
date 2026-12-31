@@ -140,7 +140,7 @@ export const isNonFinalEvidence = text => isNonFinalResult(text) || saysUnfinish
 const REVIEW_TITLE = /\b(?:re-?)?review\b/i;
 const OTHER_WORK = /\b(?:fix(?:es)?|merge|deploy|install|implement|build|write|update|resolve|release|reconcile|apply|add|remove|migrate|clinical|dos(?:e|es|ing))\b/i;
 const REVIEW_ONLY = /^\W*(?:this is )?(?:a )?(?:review[- ]only|read[- ]only (?:\w+ )?review)\b/im;
-const REVIEW_CUT_SHORT = /\b(?:cannot|can not|can't|could not|couldn't|did not|didn't|have not|haven't|unable to|not yet)\b[^.\n]{0,40}\breview(?:ed)?\b|\breview\b[^.\n]{0,30}\b(?:incomplete|unfinished|partial|in progress|not (?:finished|complete))\b|\b(?:partial|unfinished|incomplete|interim|provisional) (?:review|verdict)\b|\bcannot-review\b/i;
+const REVIEW_CUT_SHORT = /\b(?:cannot|can not|can't|could not|couldn't|did not|didn't|have not|haven't|unable to|not yet)\b[^.\n]{0,40}\breview(?:ed)?\b|\breview (?:(?:is|was|remains|still|only|now) )*(?:incomplete|unfinished|partial|in progress|not (?:yet )?(?:finished|complete))\b|\b(?:partial|unfinished|incomplete|interim|provisional) (?:review|verdict)\b|\bcannot-review\b/i;
 // Work the reviewer says they did not do: "I could not run", "the tests were never run". The subject matters, because
 // "the adapter does not check the hash" is a finding about the change, not a gap in the review.
 const REVIEW_WORK = "(?:re-?)?(?:run|execute|test|check|verify|inspect|review|assess|examine|look|read|confirm|complete|finish|do|start|attempt|cover)";
@@ -149,6 +149,11 @@ const REVIEWER_UNDONE = new RegExp([
   `\\b(?:I|we)(?: (?:also|still|have|had|could|can|did|do|was|were|am|are|will))* (?:not|never|unable to|failed to|(?:need|have|want) to)(?: (?:yet|been|able to|fully|get to))* ${REVIEW_WORK}\\b(?! (?:any |the |a )?live\\b)`,
   `(?:^|[.;:!?]\\s+|\\n\\W*)(?:(?:could|can|did|have|has|was|were) )?(?:not|never|unable to|yet to|still (?:need|have) to)(?: (?:yet|been|able to))* (?:${REVIEW_WORK}|ran|tested|checked|reviewed|verified)\\b(?! (?:any |the |a )?live\\b)`,
   `\\b${TESTS}\\b(?: \\w+){0,3} (?:(?:has|have|was|were|did|could)(?: (?:not|never))(?: be(?:en)?)? (?:run|start|finish|complete|execute|do)\\w*|(?:was|were|got) skipped|(?:(?:is|are|was|were|remains?|still) )+(?:pending|outstanding|blocked|unavailable|incomplete|unfinished|running|to be)|timed out|to follow)\\b`,
+  "(?:\\b(?:I|we|(?:the|this|my) (?:review|reviewer|session|run)) |^\\W*|[.;:!?]\\s+)(?:(?:have|has|had|was|were|got) )?(?:ran out of|run out of|out of (?:time|budget|tokens|context|turns)|hit (?:the|my|a) (?:\\w+ )?(?:limit|budget|cap)|reached (?:the|my|a) (?:\\w+ )?(?:limit|budget|cap)|stopped (?:early|before|after|at|there|here)|cut (?:short|off)|interrupted|timed out)\\b",
+  "(?:^\\W*|[.;:!?]\\s+|\\b)(?:time|token|context|turn|review) (?:limit|budget|window) (?:was |is )?(?:reached|exhausted|exceeded|spent|used up|ran out)\\b",
+  "\\bonly (?:(?:the|a|an) )?(?:first|one|two|three|\\d+|part|parts|half|some|most|few)\\b[^.;\\n]{0,50}\\b(?:reviewed|checked|read|tested|inspected|examined|covered)\\b",
+  "\\b(?:reviewed|checked|read|inspected|examined|covered|looked at) (?:only|just) (?:(?:the|a|an) )?(?:first|one|two|three|\\d+|part|parts|half|some|few)\\b",
+  "\\bpartial(?:ly)? (?:reviewed|coverage|checked)\\b|\\b(?:the )?(?:rest|remainder|remaining files?|other files?|others)\\b[^.;\\n]{0,20}\\b(?:unreviewed|unread|not (?:been )?(?:reviewed|checked|read|inspected))\\b",
   "\\bskipped (?:the |one |two |some |\\d+ )?(?:\\w+ )?tests?\\b", "\\bmore to come\\b",
 ].join("|"), "im");
 

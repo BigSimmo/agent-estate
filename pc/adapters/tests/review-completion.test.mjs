@@ -71,7 +71,9 @@ test("only a review-only assignment about one change gets this", () => {
 
 test("a review with checks still to do stays open", () => {
   for (const body of ["A required test has not run.", "I couldn't run the second test.", "The Windows tests were never run.", "One test was skipped.",
-    "Could not run the sweeper tests.", "I still need to check the installer.", "Tests are pending.", "Test run timed out."]) {
+    "Could not run the sweeper tests.", "I still need to check the installer.", "Tests are pending.", "Test run timed out.",
+    "I ran out of time; only the first file was reviewed.", "Only two of the five files were checked.", "I reviewed only the first file.",
+    "The review was interrupted.", "Token budget exhausted.", "I hit the turn limit.", "The remaining files were not reviewed."]) {
     assert.equal(closes(reply("CHANGES", `${FAULTS} ${body}`)), false, body);
     assert.equal(reviewVerdict(reply("CHANGES", body), ONE_CHECK), undefined, body);
   }
@@ -81,9 +83,11 @@ test("a review with checks still to do stays open", () => {
 test("a fault in the change is not mistaken for work the reviewer left undone", () => {
   for (const body of [
     "The adapter does not check the checksum before it installs the file.", "It installs the file without verifying its checksum.",
-    "The checksum is never verified.", "The hash check is skipped when the file is missing.", "The new path is untested; please add a test.",
+    "The checksum is never verified.", "The adapter timed out after an hour and lost the reply.", "The helper stops after the first file.",
+    "Only one retry is allowed, so a second failure is lost.", "The hash check is skipped when the file is missing.", "The new path is untested; please add a test.",
     "Requests remain pending when the check fails.", "I confirmed the adapter never checks the hash.", "The tests do not cover an expired key.",
     "Incomplete reviews can close. A synthetic reply that said a required test had not run was classified as done and its receipt was accepted.",
+    "Keep review findings distinct from unfinished reviewer work.",
     "It counts a wrapper timeout as a missed check, and pending is reported when the history read fails. No live adapter, merge, install or deployment was run.",
   ]) assert.equal(closes(reply("CHANGES", `${body} 9 passed, 0 skipped.`)), true, body);
 });
