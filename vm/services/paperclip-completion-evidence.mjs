@@ -136,36 +136,31 @@ export const isNonFinalEvidence = text => isNonFinalResult(text) || saysUnfinish
 
 // A finished review that lists faults ("two tests failed") reads like unfinished work. The reviewer settles that with one
 // exact line, "COVERAGE: complete": everything asked for was read and every check asked for was run. Without the line the
-// ordinary rules apply. This covers only a review-only assignment that names the exact commit, and never waives [PROOF].
+// ordinary rules apply. This covers only a review-only assignment that declares it (VERDICT_ONLY), and never waives [PROOF].
 const REVIEW_TITLE = /\b(?:re-?)?review\b/i;
 const OTHER_WORK = /\b(?:fix(?:es)?|merge|deploy|install|implement|build|write|update|resolve|release|reconcile|apply|add|remove|migrate)\b/i;
 const REVIEW_ONLY = /^\W*(?:this is )?(?:a )?(?:review[- ]only|read[- ]only (?:\w+ )?review)\b/im;
-// Clinical work, a step kept for the owner, or a job that follows the review: the ordinary rules decide those.
-const NOT_FOR_A_VERDICT = new RegExp([
-  "\\b(?:clinical|dos(?:e|es|age|ing)|medicines?|medications?|prescrib\\w*|guidelines?|sign(?:s|ed)?[- ]?off)\\b", "\\d ?(?:mg|mcg|microg|mmol)\\b",
-  "\\b(?:josh|the owner) (?:must|needs?|has to|should|will|to)\\b",
-  "\\b(?:after|afterwards|then|once|when|next)\\b[^.;\\n]{0,60}(?<![-\\w])(?:fix|push|merge|deploy|install|commit|correct|repair)\\b",
-].join("|"), "i");
-const PULL_REQUESTS = /(?:\bPRs?|\bpull requests?|\/pull\/|#)[\s:#-]*(\d+(?:\s*(?:,\s*and|,|and|&|\+|or|to|-)\s*#?\d+)*)/gi;
-const HEAD_COMMIT = /\bhead\b\W{0,3}(?:commit\W{0,3})?([0-9a-f]{40})\b/gi;
+const CLINICAL = /\b(?:clinical|dos(?:e|es|age|ing)|medicines?|medications?|prescrib\w*|guidelines?|suicid\w*|lithium|clozapine)\b|\d ?(?:mg|mcg|microg|mmol)\b/i;
+// Prose can't show reliably what a task covers, so its author says so in one exact line: this verdict, on this pull
+// request at this commit, is the whole job. Without that line, or with two, the ordinary rules apply.
+const VERDICT_ONLY = /^\W*VERDICT-ONLY\b.*$/gim;
+const VERDICT_ONLY_LINE = /^VERDICT-ONLY: https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/pull\/\d+ ([0-9a-f]{40})$/;
 
 /** "APPROVE" or "CHANGES" when this reply is the finished verdict on this review-only assignment. */
 export function reviewVerdict(text, issue) {
   const title = String(issue?.title ?? '');
   const task = `${title}\n${String(issue?.description ?? '')}`;
-  if (!REVIEW_TITLE.test(title) || OTHER_WORK.test(title.replace(/\([^()]*\)/g, '')) || !REVIEW_ONLY.test(String(issue?.description ?? ''))) return;
-  if (NOT_FOR_A_VERDICT.test(task)) return;
+  const declared = [...task.matchAll(VERDICT_ONLY)].map((match) => match[0].trim());
+  const commit = declared.length === 1 && declared[0].match(VERDICT_ONLY_LINE)?.[1];
+  if (!commit || !REVIEW_TITLE.test(title) || OTHER_WORK.test(title.replace(/\([^()]*\)/g, '')) || !REVIEW_ONLY.test(String(issue?.description ?? ''))) return;
+  if (CLINICAL.test(task)) return;
   const lines = String(text).split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
   // The four lines open the reply, below only an adapter's own "[name] ..." lines, so a quoted template never counts.
   const [status, review, reviewer, coverage] = lines.slice(lines.findIndex((line) => !/^\[[\w -]+\]/.test(line)));
   const verdict = review?.match(/^REVIEW: (APPROVE|CHANGES) ([0-9a-f]{40})$/);
-  if (!verdict || !/^status: done$/i.test(status) || !/^REVIEWER: [\w-]+$/.test(reviewer) || coverage !== 'COVERAGE: complete') return;
-  // One of each, and no other status or outcome further down.
-  if (lines.filter((line) => /^\W*(?:\w+\W+)?(?:status|outcome|review|reviewer|coverage)\W*:/i.test(line)).length !== 4) return;
-  // The task names one head commit and one pull request, so one verdict covers all of it.
-  const heads = new Set([...task.matchAll(HEAD_COMMIT)].map((match) => match[1].toLowerCase()));
-  if (heads.size !== 1 || !heads.has(verdict[2])) return;
-  if (new Set([...task.matchAll(PULL_REQUESTS)].flatMap((match) => match[1].match(/\d+/g))).size !== 1) return;
+  if (!verdict || verdict[2] !== commit || !/^status: done$/i.test(status) || !/^REVIEWER: [\w-]+$/.test(reviewer) || coverage !== 'COVERAGE: complete') return;
+  // One of each, and nothing further down that takes it back.
+  if (lines.filter((line) => /^\W*(?:\w+\W+)?(?:status|outcome|review|reviewer|coverage|blocked)\W*(?::|=| [-\u2013\u2014] )/i.test(line)).length !== 4) return;
   if (isNonFinalResult(text)) return;
   return verdict[1];
 }

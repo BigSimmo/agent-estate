@@ -9,7 +9,7 @@ const PROOF = "[PROOF] command=\"node --test fixture.mjs\" exit_code=0 scope=ass
 const ISSUE = {
   id: "i1", checkoutRunId: "r1", startedAt: "2026-12-31T11:00:00Z",
   title: "Independent review of agent-estate PR 633 at 50e69b1 (operator tools emergency-stop check)",
-  description: `Review only. Do not merge, install, deploy or change anything.\n\nPR: https://github.com/BigSimmo/agent-estate/pull/633\nHead: ${SHA}\n\nPlease check:\n1. Whether any state is lost.\n2. Whether expiry rules are unchanged.\n3. Run the test file on both.\n4. Whether CI runs this test file at all.`,
+  description: `Review only. Do not merge, install, deploy or change anything.\n\nPR: https://github.com/BigSimmo/agent-estate/pull/633\nHead: ${SHA}\nVERDICT-ONLY: https://github.com/BigSimmo/agent-estate/pull/633 ${SHA}\n\nPlease check:\n1. Whether any state is lost.\n2. Whether expiry rules are unchanged.\n3. Run the test file on both.\n4. Whether CI runs this test file at all.`,
 };
 const reply = (verdict, body, extra = "") => `Status: done\nREVIEW: ${verdict} ${SHA}\nREVIEWER: hermes-cloud\nCOVERAGE: complete\n${extra}\n${body}`;
 const FAULTS = "The PR fixes dangling links, but still reports no stop when a parent is a dangling link. A minimal export initially failed one test on each revision. Josh’s exact typed approval is still required before merge.";
@@ -28,7 +28,7 @@ test("the adapter's own header lines do not hide the verdict", () => {
 });
 
 test("a real review task with a longer answer format still counts", () => {
-  const issue = { title: "Independent review of agent-estate PR 653 at its new head (coverage line)", description: `Review only. AUTHOR-AGENT: claude.\n\nPR: https://github.com/BigSimmo/agent-estate/pull/653\nHead: ${SHA}\n\nDoes the whole PR weaken any approval, patient-detail, secret or emergency-stop check?\n\nRead only: don't edit, push, merge, install, delegate or post on GitHub. Answer once, here, with these lines at the left margin:\nStatus: done\nREVIEW: APPROVE ${SHA} (or REVIEW: CHANGES with the same head, then the must-fix points)\nREVIEWER: claude-cli\nCOVERAGE: complete (this line only if you read everything asked for)` };
+  const issue = { title: "Independent review of agent-estate PR 653 at its new head (coverage line)", description: `Review only. AUTHOR-AGENT: claude.\n\nPR: https://github.com/BigSimmo/agent-estate/pull/653\nVERDICT-ONLY: https://github.com/BigSimmo/agent-estate/pull/653 ${SHA}\n\nDoes the whole PR weaken any approval, patient-detail, secret or emergency-stop check?\n\nRead only: don't edit, push, merge, install, delegate or post on GitHub. Answer once, here, with these lines at the left margin:\nStatus: done\nREVIEW: APPROVE ${SHA} (or REVIEW: CHANGES with the same head, then the must-fix points)\nREVIEWER: claude-cli\nCOVERAGE: complete (this line only if you read everything asked for)` };
   assert.equal(reviewVerdict(reply("CHANGES", FAULTS), issue), "CHANGES");
   assert.equal(statedOutcome(reply("CHANGES", FAULTS), issue), "done");
 });
@@ -59,6 +59,8 @@ test("missing, doubled or contradicting lines stay open", () => {
     finalStatus: `${good}\nFinal status: blocked`,
     outcome: `${good}\nOutcome: blocked`,
     template: `I am still reading the diff. When finished I will post:\n\`\`\`\n${good}\n\`\`\``,
+    blockedLine: `${good}\nBlocked: no access`,
+    dashCoverage: `${good}\nCOVERAGE - partial`,
     linesAtTheEnd: `${FAULTS}\n${good}`,
   })) assert.equal(closes(text), false, name);
 });
@@ -69,19 +71,14 @@ test("only a review-only assignment about one change gets this", () => {
     alsoFix: { title: "Review and fix agent-estate PR 633" },
     notReview: { title: "Check agent-estate PR 633" },
     noReviewOnly: { description: ONE_CHECK.description.replace("Review only.", "Review it, then merge.") },
-    twoPrs: { description: `${ONE_CHECK.description}\nAlso PR 634.` },
     clinical: { title: "Review of clinical dose table PR 633" },
     clinicalInBrackets: { title: "Independent review of agent-estate PR 633 (clinical content)" },
     clinicalInText: { description: `${ONE_CHECK.description}\nIt changes the lithium 400 mg table.` },
-    prList: { description: `${ONE_CHECK.description}\nAlso check PR 633 and 634.` },
-    prsPlural: { description: `${ONE_CHECK.description}\nAlso PRs 634 and 635.` },
-    prColon: { description: `${ONE_CHECK.description}\nPR: 634` },
-    prDash: { description: `${ONE_CHECK.description}\nAlso PR-634.` },
-    pullRequest: { description: `${ONE_CHECK.description}\nAlso pull request 634.` },
-    baseCommit: { description: ONE_CHECK.description.replace("Head: ", `Head: ${"b".repeat(40)}\nBase: `) },
-    twoHeads: { description: `${ONE_CHECK.description}\nHead: ${"b".repeat(40)}` },
-    ownerStep: { description: `${ONE_CHECK.description}\nJosh must close this himself.` },
-    laterJob: { description: `${ONE_CHECK.description}\nAfter the review, fix the faults and push.` },
+    undeclared: { description: ONE_CHECK.description.replace(/VERDICT-ONLY.*/, "") },
+    declaredTwice: { description: `${ONE_CHECK.description}\nVERDICT-ONLY: https://github.com/BigSimmo/agent-estate/pull/634 ${SHA}` },
+    declaredForAnotherCommit: { description: ONE_CHECK.description.replace(/(VERDICT-ONLY.* ).*/, `$1${"b".repeat(40)}`) },
+    declaredLoosely: { description: ONE_CHECK.description.replace(/(VERDICT-ONLY.*)/, "$1 and then merge it") },
+    declaredInProse: { description: ONE_CHECK.description.replace("VERDICT-ONLY", "Treat as VERDICT-ONLY") },
   })) {
     assert.equal(reviewVerdict(good, { ...ONE_CHECK, ...change }), undefined, name);
     assert.equal(closes(good, { ...ONE_CHECK, ...change }), false, name);
