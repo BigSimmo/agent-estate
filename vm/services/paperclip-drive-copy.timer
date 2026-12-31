@@ -1,0 +1,9 @@
+[Unit]
+Description=Daily Google Drive copy of the Paperclip backup at 03:45 Perth
+
+[Timer]
+OnCalendar=*-*-* 03:45:00 Australia/Perth
+Persistent=true
+
+[Install]
+WantedBy=timers.target

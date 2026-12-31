@@ -1,0 +1,30 @@
+[Unit]
+Description=Copy the newest encrypted Paperclip backup from R2 to Google Drive
+# The cloud worker's start fetches the Hub key this uses.
+After=network-online.target tailscaled.service paperclip-cloud-worker.service
+Wants=network-online.target tailscaled.service
+OnFailure=paperclip-alert@%n.service
+
+[Service]
+Type=oneshot
+# Root, like the backup job itself, so the storage keys are never lent to the user that runs agents.
+EnvironmentFile=/etc/paperclip/cloud-worker.env
+Environment=RCLONE_CONFIG=/root/.config/rclone/rclone.conf
+StateDirectory=paperclip-drive-copy
+StateDirectoryMode=0700
+ExecStart=/usr/bin/node /opt/paperclip/services/paperclip-drive-copy.mjs
+TimeoutStartSec=45min
+CapabilityBoundingSet=CAP_DAC_READ_SEARCH
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=read-only
+PrivateTmp=true
+PrivateDevices=true
+ReadOnlyPaths=-/run/paperclip-secrets
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true
+LimitCORE=0
