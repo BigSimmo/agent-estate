@@ -568,10 +568,10 @@ test('a clinical or owner mark added after enrolment stops the move', async (t) 
 
 test('"no patient details" is not a mention of private material; anything unclear or real still is', () => {
   const cases = JSON.parse(fs.readFileSync(new URL('./fixtures/no-patient-phrases.json', import.meta.url), 'utf8'));
-  const limit = (text) => moveLimit(job({}, { description: `${text}\n${HEAD}` }));
+  const limit = (text) => moveLimit(job({}, { description: `${text}\n\n${HEAD}` }));
   for (const text of cases.none) assert.equal(limit(text), null, text);
   for (const text of ['No patient details yet', 'No patient details. Uses patient data.', 'Has patient names, no patient details.',
-    'No patient details, only initials.', 'Check there are no patient details.', 'No patient details. Real patient notes attached.']) {
+    'No patient details, only initials.', 'No patient details,\nexcept initials.', 'No patient details,\n\nonly initials.', 'Check there are no patient details.', 'No patient details. Real patient notes attached.']) {
     assert.equal(limit(text), 'private_material', text);
   }
   for (const text of cases.mention) assert.match(withoutNoPatientPhrases(text), /patient/i, text);

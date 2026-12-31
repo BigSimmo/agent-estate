@@ -17,7 +17,7 @@ Create one Paperclip task per review. The older router and the 24-hour cadence l
 
 A review task made in the last 48 hours gets the labels by itself, and can then move, when its title says it is a review, its text names exactly one full commit and one `AUTHOR-AGENT: <agent>`, and nothing marks it as clinical, private, Josh's or meant for one agent ("sole assigned", "do not reassign", `[codex-only]`, `only=`). This is strict on purpose: any mention of private, clinical or patient material, more than one author, or a project whose name can't be read leaves the task alone. Add the labels by hand if such a review may still move. The sweep lists these as `enrolled`.
 
-Any other review task without these labels is only ever closed, never moved: when its assigned agent posts a verdict at the start of a line for the exact commit named in the task. A clinical task, or one waiting on Josh, is always left for Josh. A plain statement that there are no patient details does not count as private material; a doubtful or qualified one still does.
+Any other review task without these labels is only ever closed, never moved: when its assigned agent posts a verdict at the start of a line for the exact commit named in the task. A clinical task, or one waiting on Josh, is always left for Josh. A plain statement that there are no patient details does not count as private material; a doubtful or qualified one still does, also when the exception is on the next line.
 
 ## What it does
 

@@ -222,12 +222,14 @@ def says_unfinished(text: str) -> bool:
 # "No patient details" says there are none, so it is not a mention of a patient (josh, 31 Dec 2026, 9:41 pm). Only a
 # plain statement counts: a sentence with a doubt, a condition or an exception is read in full, and any other mention in
 # the text still counts. Mirror of vm/services/paperclip-review-handover.mjs. The patient filter itself is separate.
-NONE_HEDGED = re.compile(r"\b(?:not|never|isn|aren|wasn|weren|don|doesn|didn|can|cannot|if|whether|unless|until|yet|except|excluding|but|just|apart|other than|besides|beyond|although|though|however|should|must|may|might|could|will|would|check|checks|checked|confirm|ensure|verify|make sure|sure|assume|assuming|hopefully|probably|think|longer|more|later|some|claims?|says?|said|claimed)\b|['’]t\b|\?|patient\b[^.!?\n]*\bonly\b", re.I | re.A)
+NONE_HEDGED = re.compile(r"\b(?:not|never|isn|aren|wasn|weren|don|doesn|didn|can|cannot|if|whether|unless|until|yet|except|excluding|but|just|apart|other\s+than|besides|beyond|although|though|however|should|must|may|might|could|will|would|check|checks|checked|confirm|ensure|verify|make\s+sure|sure|assume|assuming|hopefully|probably|think|longer|more|later|some|claims?|says?|said|claimed)\b|['’]t\b|\?|patient\b[^.!?]*\bonly\b", re.I | re.A)
 NONE_PHRASE = re.compile(r"\b(?:no|without(?: any)?|zero)\s+(?:(?:secrets?|keys?|passwords?|tokens?|credentials?)(?:\s*,\s*|\s+or\s+|\s+and\s+)){0,3}(?:(?:real|identifiable|real or identifiable)\s+)?patient\s+(?:data|details?|information|records?|names?)(?=\s*(?:[.,;:)\]!]|$|(?:or|and)\s+(?:secrets?|keys?|passwords?|tokens?|credentials?)\b|(?:is|are|was|were)\s+(?:involved|used|included|present|touched|needed|read|shown)\b|(?:involved|used|included|present|touched|needed|here)\b))", re.I | re.A)
+# A wrapped line stays in its sentence, so "no patient details,\nexcept initials" keeps its exception. A blank line or list mark ends it, unless a comma or colon runs on.
+NONE_SENTENCE = re.compile(r"(?:[,;:][ \t\r]*\n+|[^.!?\n]|\n(?![ \t\r]*\n|[ \t]*(?:[-*#>\u2022]|\d+[.)])))+[.!?]?", re.A)
 
 
 def without_no_patient_phrases(text: str) -> str:
-    return re.sub(r"[^.!?\n]+[.!?]?", lambda m: m[0] if NONE_HEDGED.search(m[0]) else NONE_PHRASE.sub(" ", m[0]), text or "")
+    return NONE_SENTENCE.sub(lambda m: m[0] if NONE_HEDGED.search(m[0]) else NONE_PHRASE.sub(" ", m[0]), text or "")
 
 
 def vital_reasons(text: str) -> list[str]:
@@ -277,7 +279,7 @@ def decide(issue: dict[str, Any], comments: list[dict[str, Any]], truncated: boo
         reasons.append(f"more than {COMMENT_PAGE} comments, so earlier review blocks cannot all be checked")
     if has_unresolved_review_changes(content):
         reasons.append("unresolved review changes requested")
-    vital = vital_reasons(scan)
+    vital = vital_reasons("\n\n".join(task + content))
     if CLINICAL_WORD in words("\n".join(task)) and "clinical sign-off" not in vital:
         reasons.append("the task itself says clinical")
     reasons.extend(vital)

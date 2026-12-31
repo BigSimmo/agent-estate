@@ -9,7 +9,10 @@
   "Without any patient information.",
   "Tidy the page (no patient details)",
   "This change has no patient details.",
-  "It contains no patient data."
+  "It contains no patient data.",
+  "Tidy one page.\nNo patient details.\nRun the tests.",
+  "Rename a page\n\nNo patient details.",
+  "- No patient details\n- Tests should pass"
  ],
  "mention": [
   "No patient details yet",
@@ -28,6 +31,14 @@
   "No patients were harmed",
   "The patient says no",
   "No patient details, only initials.",
-  "Has patient names, no patient details."
+  "Has patient names, no patient details.",
+  "No patient details,\nexcept initials.",
+  "No patient details,\r\nexcept initials.",
+  "No patient details\nother than initials.",
+  "No patient details, other\nthan initials.",
+  "No patient details,\nonly initials.",
+  "No patient details,\n\nexcept initials.",
+  "No patient details,\n- except initials.",
+  "Check there are\nno patient details."
  ]
 }
