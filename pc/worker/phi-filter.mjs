@@ -627,8 +627,7 @@ function item8MaskWrite(payload, masked, originals) {
 
 /**
  * Item 8 route outcome using existing shared filter patterns unchanged:
- * - Bank/card, TFN, Medicare and passport numbers on their own are noticed by the shared filter and pass (30 Dec 2026).
- *   A Medicare number next to a name is patient data and follows the patient rules below. Secrets stay blocked for every caller except a
+ * - Bank/card, TFN, Medicare and passport numbers stay blocked for EVERY caller (31 Dec 2026). Secrets stay blocked for every caller except a
  *   verified own agent while paperclip_secret_filter is off (Josh #12, 23 Dec 2026; the default).
  * - With paperclip_privacy_filter on, verified allowlisted own-agent routes mask name+UMRN and return the rest (fail
  *   closed if unmaskable).
