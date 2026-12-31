@@ -101,12 +101,22 @@ export function redactDbText(text) {
     .slice(0, 500);
 }
 
+// A concurrent build or drop waits for transactions already open on the table, and Paperclip has reads of
+// 14 s or more. It holds only a lock that lets normal reads and writes carry on, so it may wait longer.
+// The process limit outlasts the statement limit, so Postgres always ends the statement itself.
+export function limitsFor(sql) {
+  return /^(CREATE|DROP) INDEX CONCURRENTLY /.test(sql)
+    ? { lock: 120, statement: 300, processMs: 330_000 }
+    : { lock: 3, statement: 90, processMs: 120_000 };
+}
+
 function psql(args, env = process.env) {
+  const limits = limitsFor(args.at(-1));
   const bin = env.PAPERCLIP_PSQL || 'psql';
   if (!env.PGDATABASE || !/^[a-zA-Z0-9_-]+$/.test(env.PGDATABASE)) throw new Error('explicit_PGDATABASE_required');
   const result = spawnSync(bin, ['-X', '-w', '-d', env.PGDATABASE, '-v', 'ON_ERROR_STOP=1', '-At', ...args], {
-    encoding: 'utf8', timeout: 120_000,
-    env: { ...env, PGOPTIONS: '-c search_path=pg_catalog -c lock_timeout=3s -c statement_timeout=90s' },
+    encoding: 'utf8', timeout: limits.processMs,
+    env: { ...env, PGOPTIONS: `-c search_path=pg_catalog -c lock_timeout=${limits.lock}s -c statement_timeout=${limits.statement}s` },
   });
   if (result.status !== 0) throw new Error(redactDbText(result.stderr || result.stdout || 'psql_failed'));
   return result.stdout;
