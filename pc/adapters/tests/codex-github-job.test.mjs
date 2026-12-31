@@ -412,9 +412,9 @@ test("Paperclip switches never disable the GitHub publishing guard", { skip }, a
     if (previous === undefined) delete process.env.JOSH_FILTER_SWITCHES_PATH;
     else process.env.JOSH_FILTER_SWITCHES_PATH = previous;
   });
-  const { hasSensitiveContent } = await import("../paperclip-run-helper.mjs");
+  const { hasExternalSensitiveContent } = await import("../paperclip-run-helper.mjs");
   const made = w.make(), dir = made.cwd;
-  const job = createGithubJob(configOf(made), { ...clear, sensitive: hasSensitiveContent });
+  const job = createGithubJob(configOf(made), { ...clear, sensitive: hasExternalSensitiveContent });
   const commit = (message) => job.commit({ repo: "alpha", message, files: ["a.txt"] });
   const original = sh(dir, "rev-parse", "HEAD");
   for (const body of ["ghp_" + "A1b2".repeat(9), "Avery Example A1234567"]) {

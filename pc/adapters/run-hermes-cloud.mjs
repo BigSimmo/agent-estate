@@ -10,6 +10,7 @@ import {
   completionProof,
   ensureRunComment,
   execChecked,
+  hasExternalSensitiveContent,
   hasSensitiveContent,
   isAckOnlyIssue,
   isMentionWakeReason,
@@ -690,7 +691,7 @@ export function pendingApproval(receipt) {
 // Hermes already masks credentials. Apply the shared guard again and suppress any residual credential assignments.
 function displayCommand(command) {
   const safe = command.replace(/((?:password|passwd|secret|token|api[_-]?key)\b["']?\s*(?:[:=]\s*|\s+))(?:"[^"]*"|'[^']*'|\S+)/gi, "$1[redacted]");
-  if (unsafeEvidence(safe) || hasSensitiveContent(command).blocked || hasSensitiveContent(safe).blocked ||
+  if (unsafeEvidence(safe) || hasExternalSensitiveContent(command).blocked || hasExternalSensitiveContent(safe).blocked ||
       /:\/\/[^/\s]+:[^/\s]+@|\b(?:authorization|cookie)\s*[:=]|\bcurl\b.*\s(?:-u|--user)\b/i.test(safe))
     return "[command redacted by the secret/PHI guard]";
   return safe;
@@ -842,7 +843,8 @@ export async function runHermesCloud() {
     process.exit(2);
   };
 
-  const guard = hasSensitiveContent(prompt);
+  // This prompt leaves for a cloud agent, so its check reads no switch.
+  const guard = hasExternalSensitiveContent(prompt);
   if (guard.blocked) {
     process.stderr.write(`[run-hermes-cloud] Blocked dispatch due to sensitive marker: ${guard.reason}\n`);
     recordBridgeTelemetry({

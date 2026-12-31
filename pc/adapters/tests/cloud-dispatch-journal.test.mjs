@@ -1,3 +1,4 @@
+import { FILTER_SAMPLES, setPaperclipFilters } from "./fixtures/paperclip-filters.mjs";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
@@ -100,6 +101,7 @@ export const estopStatus = ({ estopPath }) => ({ blocked: existsSync(estopPath) 
   });
   state.start = (reason = "issue_assigned") => {
     const child = spawn(process.execPath, [...(state.windows ? ["--import", windowsAdapter] : []), wrapper], { cwd, env: {
+      JOSH_FILTER_SWITCHES_PATH: process.env.JOSH_FILTER_SWITCHES_PATH,
       PATH: `${cwd}${delimiter}/usr/bin${delimiter}/bin`, HOME: cwd, LOCALAPPDATA: cwd, TMPDIR: cwd,
       PAPERCLIP_API_URL: `http://127.0.0.1:${server.address().port}`, PAPERCLIP_API_KEY: "synthetic-key",
       // Linux route (JOSA-560): node runs the dispatch script directly, so point it at the same fixture runner.
@@ -502,3 +504,16 @@ for (const [name, comments, expected] of [
     assert.deepEqual(f.cloud, []);
   });
 }
+
+test("with the Paperclip switches off, nothing private goes to Hermes Cloud", { skip: process.platform === "win32" }, async t => {
+  t.after(() => setPaperclipFilters({ secret: true, privacy: true }));
+  setPaperclipFilters({ secret: false, privacy: false });
+  const { waitingNote } = await import("../run-hermes-cloud.mjs");
+  for (const [, sample] of FILTER_SAMPLES) assert.match(waitingNote({ command: `echo ${sample}` }, "TEST-1"), /command redacted by the secret/);
+  await Promise.all(FILTER_SAMPLES.map(async ([, sample]) => {
+    const f = await fixture(t);
+    f.issue.description = sample;
+    assert.match((await f.start().result).stderr, /Blocked dispatch due to sensitive marker/);
+    assert.equal(f.cloud.filter(({ kind }) => kind !== "health" && kind !== "status").length, 0);
+  }));
+});

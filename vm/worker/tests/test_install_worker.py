@@ -1,7 +1,9 @@
 """Exercise install-worker.sh with stubbed system commands into a temporary root. No root or network."""
 
+import json
 import os
 from pathlib import Path
+import shutil
 import stat
 import subprocess
 import sys
@@ -92,6 +94,25 @@ class InstallWorkerTests(unittest.TestCase):
         second = self.run_install()
         self.assertEqual(second.returncode, 0, second.stderr)
         self.assertEqual(second.stderr, "")
+
+    @unittest.skipUnless(shutil.which("node"), "requires node")
+    def test_installed_run_helper_follows_the_server_filter_switches(self):
+        self.assertEqual(self.run_install().returncode, 0)
+        switches = self.root / "switches.json"
+        helper = (self.worker_dir / "adapters" / "paperclip-run-helper.mjs").as_uri()
+        script = (
+            f"const m = await import({json.dumps(helper)});"
+            "console.log(JSON.stringify(['paperclip_secret_filter', 'paperclip_privacy_filter'].map(m.paperclipFilterEnabled)));"
+        )
+        for secret, privacy in [(True, True), (True, False), (False, True), (False, False)]:
+            switches.write_text(json.dumps({"paperclip_secret_filter": secret, "paperclip_privacy_filter": privacy}))
+            res = subprocess.run(
+                ["node", "--input-type=module", "-e", script],
+                env={"PATH": os.environ["PATH"], "HOME": str(self.root), "JOSH_FILTER_SWITCHES_PATH": str(switches)},
+                capture_output=True, text=True, timeout=30,
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertEqual(json.loads(res.stdout), [secret, privacy])
 
     def test_divergent_phi_safeguards_and_vendored_filter_files_are_never_overwritten(self):
         first = self.run_install()

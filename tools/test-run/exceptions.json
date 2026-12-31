@@ -13,6 +13,7 @@
     { "file": "tools/test-run/run-tests.mjs", "reason": "The runner itself, not a test." },
     { "file": "registry/signin_tests.py", "reason": "Program code (sign-in checks), not a test; its test is registry/test_signin_tests.py." },
     { "file": "pc/adapters/tests/fixtures/gen-owner-approval-v2.py", "reason": "Fixture generator, not a test." },
+    { "file": "pc/adapters/tests/fixtures/paperclip-filters.mjs", "reason": "Test setup imported by the adapter tests, not a test." },
     { "file": "pc/adapters/tests/openclaw-pc-fixture/pc_workflow.py", "reason": "Code under test, not a test; its test is test_pc_workflow.py beside it." },
     { "file": "j543-release-rehearsal.test.mjs", "reason": "All 6 tests fail: they read old commits that are not in this repository. Repair or retire." },
     { "file": "pc/bridges/test_paperclip_notion_sync.py", "reason": "Loads paperclip-notion-sync.py, which is deliberately not in this repository (README exclusions)." },

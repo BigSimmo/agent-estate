@@ -1,9 +1,11 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
+import { readFileSync } from "node:fs";
 import http from "node:http";
+import { FILTER_SAMPLES, setPaperclipFilters } from "./tests/fixtures/paperclip-filters.mjs";
 import { taskDeadlineNote } from "./run-budget.mjs";
-import { computeRemainingRunTimeoutMs, deadlineNote, ensureRunComment, execChecked, hasSensitiveContent, PEER_TASK_RULE, postRunComment, reportRunResult, resolvePaperclipMcpBypass, resolvePaperclipTaskBrief } from "./paperclip-run-helper.mjs";
+import { computeRemainingRunTimeoutMs, deadlineNote, ensureRunComment, execChecked, hasExternalSensitiveContent, hasPaperclipSensitiveContent, hasSensitiveContent, paperclipFilterEnabled, PEER_TASK_RULE, postRunComment, reportRunResult, resolvePaperclipMcpBypass, resolvePaperclipTaskBrief } from "./paperclip-run-helper.mjs";
 import * as cloud from "./run-hermes-cloud.mjs";
 
 const COMPANY_ID = "9ce3e1b6-321c-44a2-9d62-f9a2956dbf01";
@@ -688,22 +690,22 @@ test("run report does not mark done over a human cancel", async () => {
   });
 });
 
-test("hasSensitiveContent allows WA Health text, mail-domain mentions and bare UMRNs while blocking UMRN near a name, other patient IDs, and secrets", () => {
+test("hasExternalSensitiveContent allows WA Health text, mail-domain mentions and bare UMRNs while blocking UMRN near a name, other patient IDs, and secrets", () => {
   assert.deepEqual(
-    hasSensitiveContent("JOSA-41: Keep WA Health PERMISSIONS.md Draft-Only rules with zero new restrictions."),
+    hasExternalSensitiveContent("JOSA-41: Keep WA Health PERMISSIONS.md Draft-Only rules with zero new restrictions."),
     { blocked: false, reason: null },
   );
   assert.deepEqual(
-    hasSensitiveContent("Policy rule: never log a patient UMRN or Medicare number in Paperclip comments."),
+    hasExternalSensitiveContent("Policy rule: never log a patient UMRN or Medicare number in Paperclip comments."),
     { blocked: false, reason: null },
   );
   // Josh, 19 Dec 2026: health.wa.gov.au mentions and a bare UMRN no longer block dispatch.
-  assert.equal(hasSensitiveContent("From: clinic@health.wa.gov.au\nSubject: Outpatient referral").blocked, false);
-  assert.equal(hasSensitiveContent("WA Health roster from rostering@health.wa.gov.au").blocked, false);
-  assert.equal(hasSensitiveContent("Patient UMRN 1234567 needs follow-up").blocked, false);
-  assert.equal(hasSensitiveContent("check UMRN A1234567 in the Ward Flow fixture").blocked, false);
-  assert.equal(hasSensitiveContent("Joshua Simpson JOSA-1332 2026-12-20T11:09:00+08:00 port 3101").blocked, false);
-  assert.equal(hasSensitiveContent("Joshua Simpson a1234567-3612-4f2f-8694-3938c1e048e8").blocked, false);
+  assert.equal(hasExternalSensitiveContent("From: clinic@health.wa.gov.au\nSubject: Outpatient referral").blocked, false);
+  assert.equal(hasExternalSensitiveContent("WA Health roster from rostering@health.wa.gov.au").blocked, false);
+  assert.equal(hasExternalSensitiveContent("Patient UMRN 1234567 needs follow-up").blocked, false);
+  assert.equal(hasExternalSensitiveContent("check UMRN A1234567 in the Ward Flow fixture").blocked, false);
+  assert.equal(hasExternalSensitiveContent("Joshua Simpson JOSA-1332 2026-12-20T11:09:00+08:00 port 3101").blocked, false);
+  assert.equal(hasExternalSensitiveContent("Joshua Simpson a1234567-3612-4f2f-8694-3938c1e048e8").blocked, false);
   // A UMRN/MRN next to a likely patient name stays refused.
   for (const phi of ["UMRN A1234567 for Jane Citizen", "Mrs Jane Smith MRN 1234567", "CITIZEN, Jane UMRN: 7654321",
     "Jane Citizen UMRN A1234567-0000-0000-0000-000000000000",
@@ -717,12 +719,44 @@ test("hasSensitiveContent allows WA Health text, mail-domain mentions and bare U
     "Patient John Smith UMRN 1234567", "Needs John Smith, MRN: 7654321", "Smith, John UMRN 1234567",
     "JOHN SMITH UMRN 1234567", "J. Smith UMRN 1234567", "Mary-Jane Smith MRN 12345678", "Anna Smith-Jones UMRN 1234567",
     "Smith-Jones, Anna UMRN 1234567"]) {
-    assert.deepEqual(hasSensitiveContent(phi), { blocked: true, reason: "patient_identifier_umrn" }, phi);
+    assert.deepEqual(hasExternalSensitiveContent(phi), { blocked: true, reason: "patient_identifier_umrn" }, phi);
   }
-  assert.equal(hasSensitiveContent("Medicare 2123 45678 1 expiry 09/28").blocked, true);
-  assert.equal(hasSensitiveContent("General WA Health email body about clinic").blocked, false);
-  assert.equal(hasSensitiveContent("WA Health clinic memo mentioned in paperclip").blocked, false);
-  assert.equal(hasSensitiveContent("Token " + "pcp" + "_example_secret_123456").blocked, true);
+  assert.equal(hasExternalSensitiveContent("Medicare 2123 45678 1 expiry 09/28").blocked, true);
+  assert.equal(hasExternalSensitiveContent("General WA Health email body about clinic").blocked, false);
+  assert.equal(hasExternalSensitiveContent("WA Health clinic memo mentioned in paperclip").blocked, false);
+  assert.equal(hasExternalSensitiveContent("Token " + "pcp" + "_example_secret_123456").blocked, true);
+});
+
+test("the Paperclip switches decide the run-adapter scan, each for its own kind, and never the external scan", (t) => {
+  t.after(() => setPaperclipFilters({ secret: true, privacy: true }));
+  for (const on of [{ secret: false, privacy: false }, { secret: true, privacy: false }, { secret: false, privacy: true }, { secret: true, privacy: true }]) {
+    setPaperclipFilters(on);
+    assert.equal(paperclipFilterEnabled("paperclip_secret_filter"), on.secret);
+    assert.equal(paperclipFilterEnabled("paperclip_privacy_filter"), on.privacy);
+    for (const [kind, sample] of FILTER_SAMPLES) {
+      assert.equal(hasPaperclipSensitiveContent(sample).blocked, on[kind], `${kind} ${JSON.stringify(on)}`);
+      assert.deepEqual(hasSensitiveContent(sample), hasPaperclipSensitiveContent(sample));
+      assert.equal(hasExternalSensitiveContent(sample).blocked, true, `external ${kind} ${JSON.stringify(on)}`);
+    }
+  }
+});
+
+test("external callers still block with the Paperclip switches off", async (t) => {
+  t.after(() => setPaperclipFilters({ secret: true, privacy: true }));
+  setPaperclipFilters({ secret: false, privacy: false });
+  const { assertSafePayload } = await import("../scripts/paperclip-handoff.mjs");
+  const { evidenceComment } = await import("./hermes-cloud-evidence.mjs");
+  assert.ok(evidenceComment(Buffer.from("Read-only check passed.")));
+  for (const [, sample] of FILTER_SAMPLES) {
+    assert.throws(() => assertSafePayload({ comment: sample }), /safety guard/);
+    assert.equal(evidenceComment(Buffer.from(sample)), null);
+  }
+  // Every file that sends outside the run adapters names the external scan, never the switchable one.
+  for (const file of ["./codex-github-mcp.mjs", "./hermes-cloud-evidence.mjs", "../scripts/paperclip-handoff.mjs"]) {
+    const source = readFileSync(new URL(file, import.meta.url), "utf8");
+    assert.match(source, /\bhasExternalSensitiveContent\(/, file);
+    assert.doesNotMatch(source, /\bhas(?:Paperclip)?SensitiveContent\b/, file);
+  }
 });
 
 test("@mention wakeReason posts concise comment without changing issue status or ownership", async () => {
@@ -1608,6 +1642,7 @@ test("work that is merged but not live goes to review; finished wording still cl
   for (const [text, status] of [
     ["PR 12 is merged but not live yet.", "in_review"], ["Merged, not installed.", "in_review"], ["Built; awaiting deployment.", "in_review"],
     ["The fix was approved and has not been deployed.", "in_review"],
+    ["Merged; deployment is pending.", "in_review"], ["Installation pending.", "in_review"], ["Approved, awaiting release.\nStatus: done", "in_review"],
     ["Merged and live, checked on the server.", "done"], ["Read-only check; nothing was deployed.", "done"], ["The merged list has 12 rows.", "done"],
   ]) {
     await withMockPaperclip(completionHandler(issue), async (requests) => {
@@ -1638,12 +1673,16 @@ test("a long reply is kept whole as a document, and the comment says so", async 
   }
 });
 
-test("a long reply the secret guard refuses is never attached", async () => {
+test("a long reply the secret guard refuses is never attached while the Paperclip secret switch is on", async (t) => {
+  t.after(() => setPaperclipFilters({ secret: true, privacy: true }));
   const issue = makeBaseIssue();
-  await withMockPaperclip(completionHandler(issue), async (requests) => {
-    await reportRunResult(issue, `${"x ".repeat(3000)} ghp_${"A1b2".repeat(9)}`, "done");
-    assert.equal(requests.some(({ method }) => method === "PUT"), false);
-  });
+  for (const secret of [true, false]) {
+    setPaperclipFilters({ secret, privacy: false });
+    await withMockPaperclip(completionHandler(issue), async (requests) => {
+      await reportRunResult(issue, `${"x ".repeat(3000)} ghp_${"A1b2".repeat(9)}`, "done");
+      assert.equal(requests.some(({ method }) => method === "PUT"), !secret);
+    });
+  }
 });
 
 test("the brief names each author and quotes comments and documents as information", async () => {

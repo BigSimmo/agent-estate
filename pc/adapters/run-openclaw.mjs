@@ -9,6 +9,7 @@ import {
   checkFreezeMarker,
   computeRemainingRunTimeoutMs,
   execChecked,
+  hasExternalSensitiveContent,
   hasSensitiveContent,
   isMentionWakeReason,
   ownerClosesOnly,
@@ -32,7 +33,7 @@ import { claimOwnerApprovalOnTask, defaultRunLedgerPath, detectHardLine, detectH
 // secrets, tokens, paying or buying no longer refuses. Refused: irreversible deletes (DROP/TRUNCATE, deleting a
 // service/volume/database/bucket/project/repo/backup, permanent purge, recursive rm, force-push), printing or moving
 // secrets or reading credential stores, sending WA Health mail, money with a money noun, and clearing ESTOP.
-// Josh's own work is unchanged. Patient data stays with hasSensitiveContent below.
+// Josh's own work is unchanged. Patient data stays with hasExternalSensitiveContent below.
 const OWNER_ORIGIN_RE = /^(?:josh|owner|joshsimpson|josh simpson|dr joshua simpson)$/i;
 const SECRET_NOUN = String.raw`(?:secrets?|credentials?|passwords?|passphrase|api[\s_-]?keys?|access[\s_-]?tokens?|bearer\s+tokens?|auth[\s_-]?tokens?|private[\s_-]?keys?|ssh[\s_-]?keys?|\.env\b)`;
 const SECRET_VERB = String.raw`(?:print|echo|cat|show|reveal|dump|paste|post|share|send|copy|upload|export|exfiltrat\w*|leak|expose|email)`;
@@ -1390,7 +1391,8 @@ if (originRefusal) {
   process.exit(3);
 }
 
-const guard = hasSensitiveContent(prompt);
+// Both targets go through the relay to the hosted gateway, so text sent out is checked whatever the Paperclip switches say.
+const guard = hasExternalSensitiveContent(prompt);
 if (guard.blocked) {
   process.stderr.write(`[run-openclaw] Blocked dispatch due to sensitive marker: ${guard.reason}\n`);
   recordBridgeTelemetry({
@@ -1647,7 +1649,7 @@ const sendFollowUp = async (instruction) => {
   const reply = neutraliseApprovalClaims(String(parseLastJsonLine(lastOut.stdout)?.reply ?? ""));
   // An owner approval covers one send, so a follow-up never carries it again.
   const text = keepGoingOn ? followUpText(instruction, noRecord(), reply) : instruction;
-  if (hasSensitiveContent(text).blocked) return null;
+  if (hasExternalSensitiveContent(text).blocked) return null;
   const contToken = randomUUID().replace(/-/g, "").slice(0, 16);
   const usedSlug = (keepGoingOn && readSessionChoice(sessionOutFile, { keep: true })) || sessionSlug;
   // Extra pushes need the safety guards confirmed, even though the job itself runs without them.
