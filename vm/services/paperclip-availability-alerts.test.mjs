@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { availabilityAlerts, deliverAllowanceNotices, publishAllowanceStatus, cardHeader, cardTitle } from './paperclip-availability-alerts.mjs';
+import { availabilityAlerts, deliverAllowanceNotices, markUsageTitles, publishAllowanceStatus, usageTitle, cardHeader, cardTitle } from './paperclip-availability-alerts.mjs';
 
 const nowMs = Date.parse('2026-12-30T10:00:00Z');
 const until = Date.parse('2026-12-31T01:30:00Z');
@@ -99,4 +99,37 @@ test('publish only a changed status comment without overwriting concurrent human
   card.assigneeAgentId='person';
   assert.equal(await publish(),'held');
   assert.equal(comments.length,2);
+});
+
+test('an agent without usage says so in its title, and only that mark comes off again', () => {
+  const out = { reason: 'no_credit', blocked: true, until: null };
+  const back = { reason: 'available', blocked: false };
+  assert.equal(usageTitle('Grok worker', out), 'OUT OF USAGE · Grok worker');
+  assert.equal(usageTitle('OUT OF USAGE · Grok worker', out), null);
+  const dated = usageTitle('OUT OF USAGE · Grok · worker', { reason: 'plan_limit', blocked: true, until });
+  assert.equal(dated, 'OUT OF USAGE until 31 Dec, 09:30 · Grok · worker');
+  assert.equal(usageTitle(dated, back), 'Grok · worker');
+  assert.equal(usageTitle(null, out), 'OUT OF USAGE · ');
+  assert.equal(usageTitle('OUT OF USAGE · ', back), '');
+  for (const [title, state] of [['x', back], ['OUT OF USAGE · x', { reason: 'unknown', blocked: false }], ['x', { reason: 'unknown', blocked: true }],
+    ['x', { reason: 'rate_limited', blocked: true }], [undefined, out], ['x', undefined]]) assert.equal(usageTitle(title, state), null);
+});
+
+test('marking changes the title and nothing else, reads it again first, and stops for an emergency stop', async () => {
+  const calls = [];
+  const live = { g: { id: 'g', title: 'New title' }, ok: { id: 'ok', title: 'Fine' }, no: { id: 'no', title: 'Refused' } };
+  const call = async (method, path, body) => {
+    calls.push([method, path, body]);
+    const id = path.split('/').pop();
+    return method === 'GET' ? { statusCode: 200, json: live[id] } : { statusCode: id === 'no' ? 403 : 200, json: {} };
+  };
+  const out = { reason: 'no_credit', blocked: true, until: null };
+  const agents = [{ id: 'g', name: 'grokbot', title: 'Old title', availability: out },
+    { id: 'ok', name: 'codex', title: 'Fine', availability: { reason: 'available', blocked: false } }, { id: 'no', name: 'x', title: 'Refused', availability: out }];
+  assert.deepEqual(await markUsageTitles(call, agents, () => false), [{ agent: 'grokbot', result: 'saved' }, { agent: 'x', result: 'HTTP 403' }]);
+  assert.deepEqual(calls.filter(([m]) => m === 'PATCH').map(([, , body]) => body), [{ title: 'OUT OF USAGE · New title' }, { title: 'OUT OF USAGE · Refused' }]);
+  assert.equal(calls.some(([, path]) => path.endsWith('/ok')), false);
+  calls.length = 0;
+  assert.deepEqual(await markUsageTitles(call, agents, () => true), []);
+  assert.deepEqual(calls, []);
 });

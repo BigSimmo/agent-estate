@@ -26,7 +26,7 @@ import { isPaidTask, paidAgentNames, autoHandoffNote, checkHandoff, evaluateRepa
 import { FRESHNESS_LIMITS, applyFreshness, backlogExempt, freshnessEnabled, notePcOff, pcIsOff, pcOffMsBetween, pcRouteState, planFreshness, pruneFreshnessState, readHubPcOff, readPcHealth } from './paperclip-freshness.mjs';
 import { humanReviewOnly, runReviewHandoverPass, usesReviewHandover } from './paperclip-review-handover.mjs';
 import { adapterRefusal, availabilityMode, availabilityBlocked, trialAgents, refreshAvailability, refusal, limited, low, usageParked } from './paperclip-availability.mjs';
-import { availabilityAlerts, deliverAllowanceNotices, publishAllowanceStatus } from './paperclip-availability-alerts.mjs';
+import { availabilityAlerts, deliverAllowanceNotices, markUsageTitles, publishAllowanceStatus } from './paperclip-availability-alerts.mjs';
 import { requiredSkills } from './paperclip-discipline.mjs';
 import { agentsOutOfCredits } from './paperclip-agent-credits.mjs';
 import { runHubClearedAlertsPass } from './paperclip-hub-cleared-alerts.mjs';
@@ -4013,6 +4013,7 @@ export async function sweepOnce(options = {}) {
     report.allowanceCard = await publishAllowanceStatus(call, process.env.PAPERCLIP_AVAILABILITY_ISSUE, report.availability,
       async route => completeProofList(await call('GET', route), 'comments'), () => readEstop(options.estopFile).active)
       .catch(() => 'unconfirmed');
+    report.usageTitles = await markUsageTitles(call, [...agentsById.values()], () => readEstop(options.estopFile).active);
   }
   if (!dryRun && availability === 'on') {
     await deliverAllowanceNotices(state, notify, formatEscalationAlert, () => saveSweeperState(stateFile, state),

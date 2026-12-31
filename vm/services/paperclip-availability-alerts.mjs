@@ -87,3 +87,36 @@ export async function publishAllowanceStatus(call, id, rows, getComments, stoppe
   if (!(saved?.statusCode >= 200 && saved.statusCode < 300) || !commentId) return 'unconfirmed';
   return (await getComments(route))?.some(c => c.id === commentId && c.body === body) ? 'updated' : 'unconfirmed';
 }
+
+const USAGE_TITLE = /^OUT OF USAGE[^·]* · /;
+
+/** The agent's title with the out-of-usage mark added or taken off, or null when it should stay as it is. */
+export function usageTitle(title, { reason, blocked, until } = {}) {
+  if (title !== null && typeof title !== 'string') return null; // not read, so never overwritten
+  const plain = (title ?? '').replace(USAGE_TITLE, '');
+  let next;
+  if (blocked === true && ['no_credit', 'plan_limit'].includes(reason)) {
+    next = 'OUT OF USAGE' + (Number.isFinite(until) ? ' until ' + perthTime.format(until) : '') + ' · ' + plain;
+  } else if (blocked === false && ['available', 'low'].includes(reason)) next = plain;
+  else return null;
+  return next === (title ?? '') ? null : next;
+}
+
+// Paperclip shows an agent without usage as "error", as if it were broken. Say the real reason in its title, which every
+// agent list shows, and take it off again once usage is confirmed back. Nothing else about the agent changes.
+export async function markUsageTitles(call, agents, stopped) {
+  const done = [];
+  for (const { id, name, title, availability } of agents) {
+    if (!id || usageTitle(title, availability) === null) continue;
+    if (stopped()) return done;
+    const path = '/api/agents/' + encodeURIComponent(id);
+    const read = await call('GET', path).catch(() => null);
+    const fresh = read?.json?.agent ?? read?.json;
+    const next = read?.statusCode === 200 && fresh?.id === id ? usageTitle(fresh.title, availability) : null;
+    if (next === null) continue;
+    if (stopped()) return done;
+    const saved = await call('PATCH', path, { title: next || null }).catch(() => null);
+    done.push({ agent: name, result: saved?.statusCode >= 200 && saved.statusCode < 300 ? 'saved' : `HTTP ${saved?.statusCode ?? 'none'}` });
+  }
+  return done;
+}
