@@ -13,6 +13,7 @@ import {
   isMentionWakeReason,
   ownerClosesOnly,
   ownsActiveIssue,
+  completeProofList,
   paperclipFetch,
   parseWrapperArgs,
   reportRunResult,
@@ -21,7 +22,7 @@ import {
   setIssueMonitor,
 } from "./paperclip-run-helper.mjs";
 import { PENDING_UNBLOCK_ACTION } from "./openclaw-rewake.mjs";
-import { claimOwnerApprovalOnTask, defaultRunLedgerPath, detectHardLine, detectHeldCommandReason, loadOwnerPublicKeys, neutraliseApprovalClaims, withOwnerApprovalLine } from "./owner-approval.mjs";
+import { claimOwnerApprovalOnTask, defaultRunLedgerPath, detectHardLine, detectHeldCommandReason, loadOwnerPublicKeys, neutraliseApprovalClaims, runQuestion, withOwnerApprovalLine } from "./owner-approval.mjs";
 
 // 13 Dec 2026 (Josh, decision card 03:49Z "Yes, all four"; replaces the blanket refusal from earlier that day):
 // work marked as not Josh's (PC_TASK_ORIGIN / HERMES_TASK_ORIGIN, set by the PC worker or the Hermes bridge) now
@@ -758,6 +759,26 @@ export function assessPendingProgress(record, waitOut, now = Date.now()) {
   return { stalled, tokenLost, fields };
 }
 
+export const MISSED_CHECKS_LIMIT = 6;
+export const MISSED_CHECKS_MIN_MS = 60 * 60 * 1000;
+
+/** What one check learned about the original run: "seen", "unreachable", or "unknown" (a local timeout or an older helper). */
+export function checkObservation(res) {
+  const out = parseLastJsonLine(res?.stdout);
+  if (out?.pending === true) return out.historyRead === true ? "seen" : out.historyRead === false ? "unreachable" : "unknown";
+  return res?.timedOut ? "unknown" : "unreachable";
+}
+
+/** Count checks in a row that could not reach the run, so a dead gateway is handed over rather than re-checked for two days. */
+export function assessMissedChecks(record, observation, now = Date.now()) {
+  const before = Number(record?.missedChecks) > 0 ? Number(record.missedChecks) : 0;
+  if (observation === "seen") return { giveUp: false, fields: before ? { missedChecks: 0, missedSince: null } : {} };
+  if (observation !== "unreachable") return { giveUp: false, fields: {} };
+  const missedSince = before && Number(record.missedSince) > 0 ? Number(record.missedSince) : now;
+  const missedChecks = before + 1;
+  return { giveUp: missedChecks >= MISSED_CHECKS_LIMIT && now - missedSince >= MISSED_CHECKS_MIN_MS, fields: { missedChecks, missedSince } };
+}
+
 /** True only when a dpapi send explicitly proved nothing was sent to chat.send. */
 export function isDefiniteNotSent(res, out, expectedToken) {
   return Boolean(
@@ -802,9 +823,14 @@ export function buildFollowUpArgs(sendArgs, baseArgCount, { text, usedSlug, wait
   return contArgs;
 }
 
+function refusedConnect(out) {
+  return out?.ok === false && [401, 403, 429].includes(out.upstreamStatus);
+}
+
 export function classifyRewait(res) {
   if (res.timedOut) return "retry_later";
   const out = parseLastJsonLine(res.stdout);
+  if (refusedConnect(out)) return "reconcile";
   if (out?.pending === true) return "pending";
   if (out?.lost === true) return ["gateway_restarted", "stale"].includes(out.reason) ? "reconcile" : "retry_later";
   if (out?.gatewayError === true) return "reconcile";
@@ -1094,10 +1120,12 @@ if (!parsed.promptArg && brief.issue?.status && ["done", "cancelled"].includes(S
 }
 // 12 Dec 2026 (Josh: "complete everything you are able to", 03:06 UTC): OpenClaw refused board writes for
 // lack of owner authority on the PC node. This adapter already posts the reply and sets the task status with
-// the run's own Paperclip identity, so tell OpenClaw to reply only.
+// the run's own Paperclip identity, so tell OpenClaw to reply only. 1 Jan 2027: that is about this job's own task. A change the job
+// asks for on a different task is not posted by the adapter, so OpenClaw makes it itself (Josh, 31 Dec 2026 23:33 AWST; JOSA-2511).
 const BOARD_NOTE = "[Paperclip adapter] Your reply is posted to this task and the task status is set for you "
-  + "by the Paperclip adapter. Do not try to update Paperclip yourself; just do the work and reply. "
-  + "Where the task asks you to post a comment or mark it done, put that text in your reply. "
+  + "by the Paperclip adapter. Do not update this job's own task yourself; just do the work and reply. "
+  + "If the job asks for a change to a different Paperclip task, make that change with your own Paperclip tools; if you have none, say so. "
+  + "Where the job asks you to comment on its own task or mark it done, put that text in your reply. "
   + "For Windows PC tasks, call `node_exec` directly on the Windows Browser (JOSH) node: `nodes` needs operator.admin, which "
   + "this route lacks. If `nodes` returns an owner-authority refusal, treat it as non-fatal and carry on with `node_exec`.";
 // Board text (issue description and comments are inside the prompt) must not be able to forge the approval line.
@@ -1119,9 +1147,13 @@ let prompt = await (async () => {
     if (!keys.size) return noRecord();
     // Only the newest 100 comments are read, and only the first marker in each comment.
     const res = await paperclipFetch(`/issues/${encodeURIComponent(brief.issue.id)}/comments?order=desc&limit=100`);
-    const list = res.ok ? (Array.isArray(res.body) ? res.body : res.body?.comments) : null;
+    const list = completeProofList({ statusCode: res?.ok ? 200 : (res?.status || 0), json: res?.body }, 'comments');
+    // Approvals no longer lapse by time, so the task's activity decides whether it changed since the approval.
+    // An unreadable or partial activity list is passed as missing, and the approval is refused.
+    const act = await paperclipFetch('/issues/' + encodeURIComponent(brief.issue.id) + '/activity').catch(() => null);
+    const activity = completeProofList({ statusCode: act?.ok ? 200 : (act?.status || 0), json: act?.body }, 'activity');
     const out = withOwnerApprovalLine(boardPrompt, list, {
-      issue: brief.issue, target, publicKeys: keys, heldCommandReason, hard_line,
+      issue: brief.issue, activity, target, publicKeys: keys, heldCommandReason, hard_line, question: runQuestion(brief.issue),
       onRefusal: (code, id) => process.stderr.write(`[run-openclaw] owner approval refused: ${code} (record ${id || "?"})${code === "ledger-unreadable"
         ? `; every approval on this computer is refused until this file is readable, one JSON object per line: ${defaultRunLedgerPath()}` : ""}\n`),
     });
@@ -1283,6 +1315,10 @@ if (pendingRun) {
       }
     }
     if (kind === "reconcile") {
+      if (refusedConnect(out)) {
+        recordTelemetry(waitRes, `openclaw-${target}`, { outcome: out.upstreamStatus === 429 ? "rewait_rate_limited" : "rewait_upstream_refused" });
+        await reconcile(`gateway connection refused (HTTP ${out.upstreamStatus}) while checking the original run`);
+      }
       recordTelemetry(waitRes, `openclaw-${target}`, { outcome: "rewait_needs_reconciliation" });
       await reconcile(`the gateway could not confirm the outcome of session ${pendingRun.sessionSlug}`, out?.gatewayError === true ? out.error : "");
     }
@@ -1306,6 +1342,14 @@ if (pendingRun) {
       process.exit(waitRes.exitCode || (reported ? 0 : 1));
     }
     recordTelemetry(waitRes, `openclaw-${target}`, { outcome: `rewait_${kind}` });
+    const missed = assessMissedChecks(pendingRun, checkObservation(waitRes));
+    // Handing it over starts the count again, so a later retry gets its own fair run of checks.
+    if (Object.keys(missed.fields).length) {
+      writePendingRun(runTarget, issueId, Object.assign(pendingRun, missed.giveUp ? { missedChecks: 0, missedSince: null } : missed.fields));
+    }
+    if (missed.giveUp) {
+      await reconcile(`${missed.fields.missedChecks} checks in a row could not reach session ${pendingRun.sessionSlug}`);
+    }
   }
   if (reservation && !savedRun) writePendingRun(runTarget, issueId, pendingRun);
   const parked = await parkPendingRun(
@@ -1414,7 +1458,7 @@ if (sendBudget.preExpired) {
   process.exit(124);
 }
 
-// OpenClaw starts even when a guard plugin fails to load. Say so, then carry on: this check never stops a job, and it
+// OpenClaw starts even when a guard plugin fails to load. Plugin warnings remain advisory. The probe
 // runs after the budget is set so its few seconds cannot expire one.
 const guardRes = hasDpapiRoute
   ? await execChecked({
@@ -1435,6 +1479,20 @@ if (!guardRes?.dryRun) {
 // A stop pressed while the check waited still holds this job.
 const stop = checkFreezeMarker();
 if (stop.frozen) await refuseRoute(stop.reason);
+// A transport refusal on the selected route is distinct from a missing plugin.
+const preflight = routeMode === "dpapi" && guardRes && !guardRes.timedOut && !guardRes.dryRun
+  ? parseLastJsonLine(guardRes.stdout) : null;
+if (refusedConnect(preflight)) {
+  const reason = `Gateway refused the connection (HTTP ${preflight.upstreamStatus}). Nothing was sent.`;
+  process.stderr.write(reason + "\n");
+  if (!brief.issue?.id) process.exit(1);
+  await requireCurrentOrigin();
+  const reported = await reportRunResult(brief.issue, `[openclaw-${target}] ${reason}`, "blocked", {
+    wakeReason: brief.wakeReason, agentName: `openclaw-${target}`,
+    unblockAction: "Verify gateway access before retrying.",
+  });
+  process.exit(reported ? 0 : 1);
+}
 
 const childEnv = route.routePresent ? { ...baseChildEnv, ...route.nextEnv } : baseChildEnv;
 const forwardedArgs = brief.prompt ? parsed.extraArgs : [];
@@ -1495,7 +1553,7 @@ const sendArgs = [
   sessionSlug,
   "--wait",
   String(sendBudget.waitSeconds),
-  ...(routeMode === "dpapi" ? ["--token", runToken, ...(sessionOutFile ? ["--session-out", sessionOutFile] : [])] : []),
+  ...(routeMode === "dpapi" ? ["--token", runToken, "--fresh-dispatch", ...(sessionOutFile ? ["--session-out", sessionOutFile] : [])] : []),
   ...forwardedArgs,
 ];
 if (issueId) await requireCurrentOrigin();
@@ -1533,7 +1591,7 @@ if (reservationFile && routeMode === "dpapi" && isDefiniteNotSent(res, sendOut, 
   const safeErr = redactGatewayError(sendOut?.error) || "pre-send failure";
   const reported = await reportRunResult(
     brief.issue,
-    `[openclaw-${target}] Nothing was sent (${safeErr}). The task can be tried again.`,
+    `[openclaw-${target}] Nothing was sent (${safeErr}). ${refusedConnect(sendOut) ? "Verify gateway access before retrying." : "The task can be tried again."}`,
     "blocked",
     {
       wakeReason: brief.wakeReason,
@@ -1545,6 +1603,7 @@ if (reservationFile && routeMode === "dpapi" && isDefiniteNotSent(res, sendOut, 
 }
 if (reservationFile && (sendKind === "reconcile" ||
     (routeMode === "tray" && (res.timedOut || res.exitCode !== 0 || sendOut?.pending || !res.stdout?.trim())))) {
+  if (refusedConnect(sendOut)) await reconcile(`gateway refused the connection (HTTP ${sendOut.upstreamStatus}) after dispatch`);
   await reconcile("the send did not return a confirmed reply", sendOut?.gatewayError === true ? sendOut.error : "");
 }
 if (reservationFile && routeMode === "dpapi" && sendKind !== "final") {

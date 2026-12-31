@@ -21,6 +21,25 @@ const PLACEHOLDER_SECRETS = new Set([
   'default',
 ]);
 
+/** Complete list from a Paperclip page. Partial, truncated, or cursor-bearing envelopes return null. */
+export function completeProofList(response, endpoint) {
+  if (response?.statusCode !== 200) return null;
+  const body = response.json;
+  if (Array.isArray(body)) return body;
+  if (!body || (Object.hasOwn(body, endpoint) && Object.hasOwn(body, 'items'))) return null;
+  const rows = body[endpoint] ?? body.items;
+  if (!Array.isArray(rows)) return null;
+  for (const meta of [body, body.meta]) {
+    if (!meta) continue;
+    if (meta.ok === false || meta.complete === false || meta.incomplete || meta.partial || meta.truncated ||
+        meta.pagination || meta.pageInfo || meta.hasMore || meta.hasNextPage || meta.hasPreviousPage || meta.has_more ||
+        meta.next || meta.nextCursor || meta.next_cursor || meta.nextPage || meta.nextPageToken || meta.links?.next || meta.links?.prev ||
+        [meta.cursor, meta.page, meta.offset, meta.limit, meta.totalPages].some(value => value != null) ||
+        [meta.total, meta.totalCount].some(total => total != null && total !== rows.length)) return null;
+  }
+  return rows;
+}
+
 export function estopFile() {
   return process.env.PAPERCLIP_ESTOP_FILE || DEFAULT_ESTOP_FILE;
 }
@@ -502,6 +521,23 @@ const OWNER_KV_RE = /(^|-)clinical(-|$)|^owner-only-|^hold-|^(needs|waiting|awai
 const DRUGS = String.raw`quetiapine|amisulpride|zuclopenthixol|flupenti?xol|droperidol|(?:chlor)?promazine|promethazine|bupropion|zopiclone|zolpidem|pregabalin|gabapentin|naltrexone|acamprosate|buprenorphine|naloxone|methylphenidate|(?:lis)?dexamfetamine|propranolol|lithium|clozapine|valproate|lamotrigine|ketamine|methadone|sertraline|(?:es)?citalopram|haloperidol|\w{2,}(?:azepam|azolam|zapine|idone|piprazole|oxetine|triptyline|azodone|faxine)`;
 const DRUG_RE = new RegExp(String.raw`\b(?:${DRUGS})\b|\b\d+(?:\.\d+)?\s?(?:mg|mcg|microg(?:ram)?s?)\b`, 'i');
 const CLINICAL_TITLE_RE = /\boverdos|\belectroconvulsive\b|\brisk\s+(assessment|formulation)|\bseclusion\b|\brestraints?\b|\binvoluntary\b|\bmental\s+health\s+act\b|\bligature\b|\b(clinical|treatment)\s+(content|wording|text|sign[\s-]?off|approval|review|decision|guideline)|\bsign[\s-]?off\b.*\bclinical|\bprescri|\bdos(es?|ed|ing|ages?)\b|\bmedicat|\bmedicines?\b|\btitrat|\bcontraindicat|\bpsychotropic|\bantidepress|\bantipsychotic|\bbenzodiazepine|\bflowcharts?\b(?!\s+of\s+(the\s+)?(agents?|bots?|code|scripts?|services?|servers?|pipelines?|builds?|workflows?|system)\b)|\bpatients?\b|\bsuicid|\bself[\s-]?harm|\bcrisis\s+(line|wording|plan|contact)/i;
+// Everyday sayings that borrow a clinical word (josh, 31 Dec 2026). Only these exact sayings count, and only when every
+// other word of the title is on the short list of plain computing words. Any other word, number or non-ASCII letter keeps the
+// title as written, so it stays his. Mirror of pc/bridges/paperclip-review-autoclose.py: keep both the same.
+const EVERYDAY_RE = /\b(?:doses? of (?:retries|retry|backoff|logging|refactoring)|flowcharts? (?:for|of) (?:the |our )?(?:release|deploy|deployment|build|merge) (?:process|pipeline|steps)|patient transport of (?:files|logs|backups|packets)|restraint on (?:log noise|log volume|logging|retries)|medications (?:repo|repository))\b/gi;
+const EVERYDAY_WORDS = new Set('a add an and api backoff bad board branch bridge broken build builds bump cap check checks ci clean cleanup code commit commits config cron cut daily dashboard dependencies deploy deployment draw file files fix flaky for from gateway github helper hermes hub in increase into install its job jobs lint limit linter lockfile log logging logs lower make merge move mjs nightly notion npm of on our output paperclip pipeline pnpm pr proxy pull queue raise readme reduce refactor release remove rename repo repos repository request requests retry retries run runner script scripts server service services setup small stale switch sync telegram test tests the tidy tidying timeout to too tune typo up upgrade upload uploads webhook with worker workflow workflows'.split(' '));
+// The Medications repository holds drug content: releasing it is his, and so is editing it unless the title names the plumbing.
+const REPO_RELEASE_RE = /\b(?:deploy|deployment|merge|release)\b/;
+const REPO_EDIT_RE = /\b(?:add|commit|commits|cut|draw|fix|increase|install|lower|make|move|raise|reduce|refactor|remove|rename|switch|sync|tune|typo|upgrade|upload|uploads)\b/;
+const REPO_PLUMBING_RE = /\b(?:branch|builds?|ci|dependencies|github|lint|linter|lockfile|npm|pnpm|readme|runner|workflows?)\b/;
+// A closing "and a flowchart of the release steps in the gateway" is about that system, not the repo, so the release check skips it.
+const OTHER_RELEASE_RE = /\band (?:(?:add|draw|make) )?(?:a |the )?flowcharts? (?:for|of) (?:the |our )?(?:release|deploy|deployment|build|merge) (?:process|pipeline|steps) (?:for|in|of) (?:the |our )?(?:bridge|dashboard|gateway|helper|hermes|hub|notion|paperclip|proxy|telegram)$/;
+const withoutEverydaySayings = (title) => {
+  const rest = title.replace(EVERYDAY_RE, ' ').toLowerCase();
+  if (rest === title.toLowerCase() || /[^\x20-\x7e]/.test(title)) return title;
+  if (/\bmedications repo/i.test(title) && (REPO_RELEASE_RE.test(title.toLowerCase().replace(OTHER_RELEASE_RE, ' ')) || (REPO_EDIT_RE.test(rest) && !REPO_PLUMBING_RE.test(rest)))) return title;
+  return (rest.match(/[a-z0-9]+/g) ?? []).every((word) => EVERYDAY_WORDS.has(word)) ? rest : title;
+};
 // Lower case, every run of spaces or punctuation one dash. "non-clinical" is not "clinical".
 const markWords = (value) => String(value ?? '').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '').replace(/\bnon-?clinical\b/g, '');
 
@@ -511,16 +547,108 @@ export function ownerMarks(issue) {
   const marks = (Array.isArray(issue?.labels) ? issue.labels : []).map((label) => markWords(label?.name ?? label))
     .filter((label) => OWNER_LABEL_RE.test(label)).map((label) => `label:${label}`);
   for (const [key, value] of Object.entries({ lane: issue?.metadata?.lane, ...kv })) {
-    if (['', 'false', '0', 'no', 'none', 'null'].includes(String(value ?? '').trim().toLowerCase())) continue;
+    if (NOT_SET.includes(String(value ?? '').trim().toLowerCase())) continue;
     if (OWNER_KV_RE.test(markWords(`${key}-${value}`))) marks.push(`kv:${key}`);
   }
   if (issue?.needsJosh === true) marks.push('needsJosh');
   const project = markWords(issue?.project?.name);
   if (/(^|-)(clinical|private)(-|$)/.test(project) || project.replaceAll('-', '').startsWith('myprivate') || issue?.project?.personalOwnerUserId) marks.push('project');
   const text = (value) => String(value ?? '').replaceAll('_', ' ');
-  const title = text(issue?.title).replace(/\bpatient[\s-]+((details?|data)[\s-]+)?filter\w*/gi, ' ');
+  const title = withoutEverydaySayings(text(issue?.title)).replace(/\bpatient[\s-]+((details?|data)[\s-]+)?filter\w*/gi, ' ');
   if (CLINICAL_TITLE_RE.test(title) || /\bECT\b/.test(title) || DRUG_RE.test(title) || DRUG_RE.test(text(issue?.description))) marks.push('text');
   return marks;
+}
+
+const CLINICAL_RE = /(^|-)clinical(-|$)/;
+const PRIVATE_RE = /(^|-)(?<!(^|-)non-)private(-|$)/;
+const PRIVATE_KEYS = ['private', 'visibility', 'privacy', 'lane'];
+// Any sign-off wording, joined up or not ("clinicalsignoff", "signoff_status"), but not "sign offer" or "design office".
+const SIGNOFF_RE = /(?<!de)sign(s|ed|ing)?-?off(?!er|ice|line|set|ic|load)/;
+// Whole labels that name code, not a sign-off or a private matter. Anything else with the word locks.
+const TOOL_LABEL_RE = /^(sign-?off-(tools?|tooling|gates?|scripts?|code)|private-(api|repo|package|registry))$/;
+const JOSH_RE = /(^|-)(josh|owner)(-|$)/;
+// markWords, with camelCase split: clinicalSignoff reads as clinical-signoff.
+const camelWords = (value) => markWords(String(value ?? '').normalize('NFKC').replace(/([a-z0-9])([A-Z])/g, '$1-$2'));
+const NOT_SET = ['', 'false', '0', 'no', 'none', 'null'];
+/**
+ * The marks no agent may close past or remove, whatever PAPERCLIP_GUARD_ALLOW_AGENT_TASK_OPS says: clinical (including
+ * any sign-off label, key or value) and private. In wording, "clinical sign-off" in a title counts alone; any other sign-off in
+ * the title or description counts only on a task that also needs Josh, so other work on the sign-off tools stays open. The
+ * other owner marks (owner_only, needs josh, holds) are admin and follow the flag.
+ */
+export function clinicalOrPrivateMarks(issue) {
+  // ownerMarks lets kvLabels.lane hide metadata.lane, so the lane in metadata is read on its own.
+  const lane = CLINICAL_RE.test(markWords(issue?.metadata?.lane));
+  const kv = issue?.kvLabels && typeof issue.kvLabels === 'object' ? issue.kvLabels : {};
+  const marks = ownerMarks(issue).filter((mark) => mark === 'project' || mark === 'text' ||
+    (mark.startsWith('label:') && CLINICAL_RE.test(mark.slice(6))) ||
+    (mark.startsWith('kv:') && CLINICAL_RE.test(markWords(`${mark.slice(3)}-${kv[mark.slice(3)] ?? ''}`))));
+  if (lane && !marks.includes('kv:lane')) marks.push('kv:lane');
+  const labels = (Array.isArray(issue?.labels) ? issue.labels : []).map((label) => camelWords(label?.name ?? label)).filter((label) => !TOOL_LABEL_RE.test(label));
+  const metadata = issue?.metadata && typeof issue.metadata === 'object' ? issue.metadata : {};
+  const pairs = [...Object.entries(kv), ...Object.entries(metadata).filter(([key]) => PRIVATE_KEYS.includes(camelWords(key)) || SIGNOFF_RE.test(camelWords(key)))]
+    .filter(([, value]) => !NOT_SET.includes(String(value ?? '').trim().toLowerCase())).map(([key, value]) => [camelWords(key), camelWords(value), key]);
+  if (issue?.visibility === 'private') marks.push('private');
+  if (labels.some((label) => PRIVATE_RE.test(label)) ||
+    pairs.some(([key, value]) => key === 'private' || (value === 'private' && PRIVATE_KEYS.includes(key)))) marks.push('private-label');
+  for (const label of labels) if (CLINICAL_RE.test(label) && !marks.some((mark) => mark.startsWith('label:'))) marks.push(`label:${label}`);
+  for (const [key, , raw] of pairs) if (CLINICAL_RE.test(key) && !marks.includes(`kv:${raw}`)) marks.push(`kv:${raw}`);
+  if (labels.some((label) => SIGNOFF_RE.test(label)) || pairs.some(([key, value]) => SIGNOFF_RE.test(key) || SIGNOFF_RE.test(value))) marks.push('signoff');
+  if (!marks.includes('text') && /(^|-)clinical-sign-?offs?(-|$)/.test(markWords(issue?.title))) marks.push('text');
+  const waitsOnJosh = issue?.needsJosh === true || labels.some((label) => JOSH_RE.test(label)) ||
+    pairs.some(([key, value]) => OWNER_KV_RE.test(`${key}-${value}`) && JOSH_RE.test(`${key}-${value}`));
+  if (waitsOnJosh && [issue?.title, issue?.description].some((text) => SIGNOFF_RE.test(camelWords(text)))) marks.push('signoff-text');
+  return marks;
+}
+
+// Words that could mean a patient, clinical work, a sign-off, an approval, a hold or Josh. Read as stems on purpose, so
+// plurals and joined-up spellings count. They matter only on a task with a private label.
+const DOUBT_RE = /patient|clinic|medic|doctor|referral|diagnos|prescri|josh|owner|approv|signature|consent|sign(s|ed|ing)?-?off|(^|-)sign(s|ed|ing)?-([a-z0-9]+-){1,5}off(-|$)|(^|-)(on)?(holds?|holding|held)(-|$)/g;
+const WAIT_KEY_RE = /(^|-)(needs?|waiting|awaiting|pending|blocked|reviewer)(-|$)/;
+const doubtWords = (value) => String(value ?? '').normalize('NFKC').replace(/\p{Cf}/gu, '')
+  .replace(/([a-z0-9])([A-Z])/g, '$1-$2').toLowerCase().replace(/[^a-z0-9]+/g, '-');
+
+/**
+ * Everything beside the private label that could mean the task is Josh's, clinical or about a patient, one entry each.
+ * An entry holds the whole label or key and value, so changing one counts as removing it.
+ */
+export function doubtMarks(issue) {
+  const marks = [...ownerMarks(issue), ...clinicalOrPrivateMarks(issue)].filter((mark) => mark !== 'private-label');
+  const labels = Array.isArray(issue?.labels) ? issue.labels : issue?.labels ? [issue.labels] : [];
+  for (const label of labels) {
+    const words = doubtWords(typeof label === 'string' ? label : label?.name);
+    if (words.search(DOUBT_RE) >= 0 || /^-?$/.test(words)) marks.push(`label=${words}`);
+  }
+  for (const field of ['kvLabels', 'metadata']) {
+    const set = issue?.[field];
+    if (set && (typeof set !== 'object' || Array.isArray(set))) { marks.push(`${field}=${JSON.stringify(set)}`); continue; }
+    for (const [key, value] of Object.entries(set ?? {})) {
+      const text = value && typeof value === 'object' ? JSON.stringify(value) : String(value ?? '');
+      if (NOT_SET.includes(text.trim().toLowerCase())) continue;
+      const words = doubtWords(`${key}: ${text}`);
+      if (words.search(DOUBT_RE) >= 0 || WAIT_KEY_RE.test(doubtWords(key))) marks.push(`${field}=${words}`);
+    }
+  }
+  for (const field of ['title', 'description']) {
+    for (const [word] of doubtWords(issue?.[field]).matchAll(DOUBT_RE)) marks.push(`${field}=${word}`);
+  }
+  if (!NOT_SET.includes(String(issue?.needsJosh ?? '').trim().toLowerCase())) marks.push('needsJosh');
+  if (issue?.assigneeUserId) marks.push(`assigneeUserId=${issue.assigneeUserId}`);
+  if (String(issue?.status ?? '').toLowerCase() === 'in_review') marks.push('in_review');
+  if (issue?.unblockDescriptor?.owner && !issue.unblockDescriptor.owner.agentId) marks.push('unblockDescriptor');
+  return [...new Set(marks)];
+}
+
+export const hasPrivateLabel = (issue) => clinicalOrPrivateMarks(issue).includes('private-label');
+
+/**
+ * True when a private label or key is the only thing that locks the task and it is open work with nothing else in
+ * doubt. josh, 31 Dec 2026: "a "private" label alone doesn't stop an agent closing a finished task, but my sign-off
+ * tasks stay locked".
+ */
+export function onlyPrivateLabel(issue) {
+  return hasPrivateLabel(issue) && ['backlog', 'todo', 'in_progress'].includes(String(issue?.status ?? '').toLowerCase()) &&
+    doubtMarks(issue).length === 0;
 }
 
 /**
@@ -554,7 +682,8 @@ export function ownerClosesOnly(issue) {
 
 // Default-on flag (PAPERCLIP_GUARD_ALLOW_AGENT_TASK_OPS) allowing any authenticated agent,
 // MCP connector, automation caller, or board caller to edit, update, reassign, checkout,
-// reopen, resolve, and close Paperclip tasks without owner/proof/terminal/assignee holds.
+// reopen, resolve, and close Paperclip tasks without owner/proof/terminal/assignee holds, except clinical and
+// private tasks (clinicalOrPrivateMarks), which stay Josh's to close.
 // Set PAPERCLIP_GUARD_ALLOW_AGENT_TASK_OPS=0 (or false/off/no) to restore legacy strict holds.
 export function allowAgentTaskOps(options = {}, env = process.env) {
   if (typeof options === 'boolean') return options;

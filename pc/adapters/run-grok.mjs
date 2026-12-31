@@ -8,11 +8,13 @@ import {
   isMentionWakeReason,
   ownsActiveIssue,
   parseWrapperArgs,
+  recordAdapterFinish,
   recordBridgeTelemetry,
   reportRunResult,
   resolvePaperclipTaskBrief,
 } from "./paperclip-run-helper.mjs";
 import { taskDeadlineNote } from "./run-budget.mjs";
+import { grokOutOfUsage } from "./grok-usage.mjs";
 
 const GROK_EXE = "C:\\Users\\joshs\\.grok\\bin\\grok.exe";
 const DEFAULT_GROK_MODEL = switchboardModel("grok", "default");
@@ -159,18 +161,8 @@ if (!isPaperclipMode) {
     res.exitCode === 0 && !res.timedOut && !String(res.stdout || "").trim() && Boolean(String(res.stderr || "").trim());
   const effectiveExitCode = silentFailure ? 1 : res.exitCode;
 
-  recordBridgeTelemetry({
-    adapter: "run-grok",
-    model: modelLabel,
-    transport: "local_cli",
-    outcome: res.timedOut ? "timed_out" : effectiveExitCode === 0 ? "ok" : "error",
-    exitCode: effectiveExitCode,
-    durationMs: Date.now() - startedAt,
-    issueIdentifier: brief.issue?.identifier || brief.issue?.id || null,
-    worker: "grokbot",
-    ...(route.routePresent ? { correlationId: route.correlationId, routeHops: route.hops } : {}),
-  });
-
+  // Out of usage: park the task as blocked, or Paperclip starts the same job again and again (six times on 31 Dec 2026).
+  const outOfUsage = grokOutOfUsage(res);
   let reported = true;
   if (brief.issue?.id) {
     let summary = effectiveExitCode === 0
@@ -185,10 +177,22 @@ if (!isPaperclipMode) {
     reported = await reportRunResult(
       brief.issue,
       summary,
-      effectiveExitCode === 0 && !res.timedOut ? "done" : undefined,
-      { wakeReason: brief.wakeReason, needsStatedDone: true },
+      outOfUsage ? "blocked" : effectiveExitCode === 0 && !res.timedOut ? "done" : undefined,
+      { wakeReason: brief.wakeReason, needsStatedDone: true,
+        ...(outOfUsage ? { unblockAction: "Grok has run out of usage. Move the task back to todo when its usage returns, or give it to another agent." } : {}) },
     );
   }
 
-  process.exit(effectiveExitCode || (reported ? 0 : 1));
+  process.exit(recordAdapterFinish({
+    adapter: "run-grok",
+    model: modelLabel,
+    transport: "local_cli",
+    cliExitCode: effectiveExitCode,
+    reported,
+    timedOut: res.timedOut,
+    durationMs: Date.now() - startedAt,
+    issueIdentifier: brief.issue?.identifier || brief.issue?.id || null,
+    worker: "grokbot",
+    ...(route.routePresent ? { correlationId: route.correlationId, routeHops: route.hops } : {}),
+  }));
 }

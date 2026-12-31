@@ -17,6 +17,7 @@ import {
   parseWrapperArgs,
   registerActiveRun,
   reportRunResult,
+  recordAdapterFinish,
   recordBridgeTelemetry,
   resolvePaperclipTaskBrief,
   reviewerPreamble,
@@ -302,18 +303,6 @@ if (!isPaperclipMode) {
         ? "ok"
         : "error";
 
-  recordBridgeTelemetry({
-    adapter: "run-agy",
-    model: modelLabel,
-    transport: "local_cli",
-    outcome,
-    exitCode: effectiveExitCode,
-    durationMs: Date.now() - startedAt,
-    issueIdentifier: brief.issue?.identifier || brief.issue?.id || null,
-    worker: "antigravity",
-    ...(route.routePresent ? { correlationId: route.correlationId, routeHops: route.hops } : {}),
-  });
-
   let reported = true;
   if (brief.issue?.id) {
     let disposition = adapterTaskDisposition({ ...res, exitCode: effectiveExitCode }, brief.issue);
@@ -338,5 +327,18 @@ if (!isPaperclipMode) {
     );
   }
 
-  process.exit(effectiveExitCode || (reported ? 0 : 1));
+  process.exit(recordAdapterFinish({
+    adapter: "run-agy",
+    model: modelLabel,
+    transport: "local_cli",
+    cliExitCode: effectiveExitCode,
+    reported,
+    timedOut: res.timedOut,
+    durationMs: Date.now() - startedAt,
+    issueIdentifier: brief.issue?.identifier || brief.issue?.id || null,
+    worker: "antigravity",
+    okOutcome: outcome === "ok" ? "ok" : outcome,
+    errorOutcome: outcome === "ok" ? "error" : outcome,
+    ...(route.routePresent ? { correlationId: route.correlationId, routeHops: route.hops } : {}),
+  }));
 }

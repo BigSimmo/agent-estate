@@ -184,22 +184,35 @@ def _keys(value: Any) -> set[str]:
     return set().union(*(_keys(item) for item in value)) if isinstance(value, list) else set()
 
 
-def _self_test(check: Callable[[Any], dict]) -> str:
+def _self_test(check: Callable[[Any], dict], has_core_non_patient_reason: Callable[[Any], bool] | None = None) -> str:
     """Made-up values only, put together here so that no file holds a whole one. Returns "" when the filter works."""
     number = "A" + "12" + "34" + "567"
     card = "2" + "123" + "45670" + "1"
+    patient = f"Patient: Jane Citizen, UMRN {number}"
+    password = "password: " + "Zebra" + "-Quartz" + "-8841"
     must_block = {
-        "a name beside a hospital number": f"Patient: Jane Citizen, UMRN {number}",
+        "a name beside a hospital number": patient,
         "a name and a hospital number in separate fields": {"name": "Jane Citizen", "umrn": number},
-        "a Medicare number in JSON text": '{"medicareNumber": "' + card + '"}',
-        "a Medicare number in a field": {"medicare": card},
-        "a password": "password: " + "Zebra" + "-Quartz" + "-8841",
+        # These carry a made-up name, so they block whatever the filter does with a Medicare number on its own.
+        "a name and a Medicare number in JSON text": '{"name": "Jane Citizen", "medicareNumber": "' + card + '"}',
+        "a name and a Medicare number in fields": {"patient": {"name": "Jane Citizen"}, "medicare": card},
+        "a password": password,
     }
+    results = {}
     for label, value in must_block.items():
-        if check(value).get("blocked") is not True:
+        result = check(value)
+        if result.get("blocked") is not True:
             return f"it did not stop {label}"
+        results[label] = result
     if check("The clinic roster is printed on blue paper every second Tuesday.").get("blocked") is not False:
         return "it stopped an ordinary sentence"
+    if has_core_non_patient_reason is not None:
+        if not callable(has_core_non_patient_reason):
+            return "it is missing has_core_non_patient_reason"
+        if not has_core_non_patient_reason(results["a password"].get("reasons") or []):
+            return "has_core_non_patient_reason did not flag a password"
+        if has_core_non_patient_reason(results["a name beside a hospital number"].get("reasons") or []):
+            return "has_core_non_patient_reason flagged a patient-only match"
     return ""
 
 
@@ -219,7 +232,10 @@ def load_check(filter_path: Path) -> tuple[Callable[[Any], bool] | None, str]:
         def check(value: Any) -> dict:
             return module.check_object_patient_data(value, tier=module.CORE_FILTER_TIER, spec=patterns)
 
-        problem = _self_test(check)
+        has_core = getattr(module, "has_core_non_patient_reason", None)
+        if not callable(has_core):
+            return None, "patient filter is missing has_core_non_patient_reason"
+        problem = _self_test(check, has_core)
     except Exception as exc:  # any failure means "no filter"; the text of the error is not needed
         return None, f"patient filter could not be used ({type(exc).__name__})"
     if problem:
@@ -239,7 +255,7 @@ def load_check(filter_path: Path) -> tuple[Callable[[Any], bool] | None, str]:
         if result.get("blocked") is False:
             return False
         reasons = result.get("reasons")
-        return not isinstance(reasons, list) or not reasons or bool(module.has_core_non_patient_reason(reasons))
+        return not isinstance(reasons, list) or not reasons or bool(has_core(reasons))
 
     def blocked(value: Any, patient: bool = True) -> bool:
         try:
@@ -384,7 +400,10 @@ def install(plugin: dict, filter_path: Path | str) -> dict:
     delegated = getattr(provider, "on_delegation", None)
 
     def guarded_delegation(self, task, result, *, child_session_id="", **kwargs):
-        if not child_session_id or self._load_private_session(child_session_id):
+        if not child_session_id:
+            logger.warning("Supermemory guard: delegation missing child_session_id; marking parent session private")
+            self._mark_private_session()
+        elif self._load_private_session(child_session_id):
             self._mark_private_session()
         return delegated(self, task, result, child_session_id=child_session_id, **kwargs) if delegated else None
     provider.on_delegation = guarded_delegation

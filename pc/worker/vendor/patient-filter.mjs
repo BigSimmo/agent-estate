@@ -435,6 +435,12 @@ export const CORE_REASONS = Object.freeze({
   passport: 'passport_number',
 });
 const CORE_NON_PATIENT_REASONS = new Set(Object.values(CORE_REASONS));
+// Josh, 31 Dec 2026 ("Keep them held"): a card, bank, tax file, passport or Medicare number is held on its own again, as it
+// was before 30 Dec. It is also listed in `notices`, so a route that masks and passes (maskNotices) can hide it and carry
+// on. A Medicare number next to a likely person name carries its own reason as well (medicare_and_name).
+export const NOTICE_REASONS = Object.freeze(new Set([
+  CORE_REASONS.card, CORE_REASONS.bank, CORE_REASONS.tfn, CORE_REASONS.passport, CORE_REASONS.medicare,
+]));
 
 export function coreFilterStrict(env = (typeof process !== 'undefined' ? process.env : {})) {
   return String(env?.HARDSTOPS_STRICT ?? '').trim() === '1';
@@ -510,17 +516,32 @@ const CORE_BSB_RE = /\bBSB\s*(?:(?:no\.?|number|#)\s*)?(?:[:#-]\s*)?\d{3}[- ]?\d
 const CORE_ACCOUNT_RE = /\b(?:bank\s+)?(?:account|acct|a\/c)\s*(?:no\.?|num(?:ber)?|#)\s*(?:[:#-]\s*)?\d(?:[ -]?\d){5,11}\b/gi;
 const CORE_IBAN_RE = /\bIBAN\s*(?:[:#-]\s*)?[A-Z]{2}\d{2}(?:\s?[A-Z0-9]{4}){2,7}(?:\s?[A-Z0-9]{1,4})?\b/gi;
 const CORE_TFN_RE = /\b(?:TFN|tax\s+file\s+(?:no\.?|num(?:ber)?|#))\s*(?:is\s+)?(?:[:#-]\s*)?\d{3}[ -]?\d{3}[ -]?\d{2,3}\b/gi;
-const CORE_MEDICARE_RE = /\bmedicare(?:\s*(?:card|no\.?|num(?:ber)?|#|id))*\s*(?:is\s+)?(?:[:#-]\s*)?[2-6]\d{3}[ -]?\d{5}[ -]?\d(?:[ /-]?\d)?\b/gi;
+const ID_WS = '[ \\t\\r\\n\\u00a0\\u2000-\\u200a\\u202f\\u3000]';
+const ID_GAP = '[ \\t\\u00a0\\u2000-\\u200a\\u202f\\u2010-\\u2015\\u2212-]';
+const ID_SPACE = '[ \\t\\u00a0\\u2000-\\u200a\\u202f]';
+const ID_JOIN = `${ID_GAP}{1,3}`;
+const ID_UNIT =
+  '(?:mg|mcg|micrograms?|milligrams?|grams?|\\u00b5g|\\u03bcg|\\u039cg|ug|kg|ml|mls|mmol|umol|units?|iu|tabs?|tablets?|caps?|capsules?|puffs?|drops?|doses?|ampoules?|' +
+  'hrs?|hours?|hourly|mins?|minutes?|days?|weeks?|wks?|months?|mths?|years?|yrs?|yo|times|nocte|mane|nightly|daily|weekly|bd|tds|qid|prn)(?![A-Za-z])';
+const ID_DOSE =
+  `(?:\\d{1,5}(?:[.,]\\d{1,3})?(?:${ID_WS}{0,2}(?:[\\u2010-\\u2015\\u2212-]|to)${ID_WS}{0,2}\\d{1,5}(?:\\.\\d{1,3})?)?${ID_WS}{0,2}(?:${ID_UNIT}|%)` +
+  `|\\d{1,2}(?:[:.]\\d{1,2})?${ID_WS}{0,2}(?:g|l|am|pm)(?![A-Za-z]))`;
+// Where a Medicare number stops: its last digit (the person's place on the card) may follow a space, but a figure that starts
+// a dose ("1 2.5 mg", "1 5 or 10 mg", "1 1/2 tablets") is the dose, and is never taken as part of the number.
+const MEDICARE_NEXT_DOSE = `(?:${ID_DOSE}|\\d+[.,]\\d|(?:\\d{1,2}[ ])?\\d[/\\u2044]\\d|\\d+[ ]?[\\u00bc-\\u00be\\u2150-\\u215e]|\\d+[ ]?(?:or|and|to)[ ]?${ID_DOSE})`;
+const MEDICARE_LAST = `(?:\\d|[ /-](?!${MEDICARE_NEXT_DOSE})\\d)?`;
+const withMedicareLast = (re) => new RegExp(re.source.replace('LAST', MEDICARE_LAST), re.flags);
+const CORE_MEDICARE_RE = withMedicareLast(/\bmedicare(?:\s*(?:card|no\.?|num(?:ber)?|#|id))*\s*(?:is\s+)?(?:[:#-]\s*)?[2-6]\d{3}[ .-]?\d{5}[ .-]?\dLAST\b/gi);
 // The same two numbers as a JSON key and value (`"tfn":"..."`, `"medicareNumber": 2...`), plain or escaped. Whole keys
 // only, so ids, counts and item codes under other names (`medicare_item`, `tfn_valid`) pass. The key's two quotes must
 // be the same kind, and both plain or both escaped: in `"note \"tfn":` the first belongs to another key's text. A list is taken whole
 // when any item is such a number, so masking it leaves nothing behind.
 const CORE_TFN_JSON_RE = /(?:(?<=")(?<!\\")(?:tfn|tax[ _-]?file[ _-]?(?:number|num|no))"|(?<=')(?<!\\')(?:tfn|tax[ _-]?file[ _-]?(?:number|num|no))'|(?<=\\")(?:tfn|tax[ _-]?file[ _-]?(?:number|num|no))\\"|(?<=\\')(?:tfn|tax[ _-]?file[ _-]?(?:number|num|no))\\')\s*:\s*(?:\\?["'][\s\u00a0]*)?\d{3}[ -]?\d{3}[ -]?\d{2,3}(?![\dA-Za-z.-])/gi;
-const CORE_MEDICARE_JSON_RE = /(?:(?<=")(?<!\\")medicare(?:[ _-]?card)?(?:[ _-]?(?:number|num|no|id))?"|(?<=')(?<!\\')medicare(?:[ _-]?card)?(?:[ _-]?(?:number|num|no|id))?'|(?<=\\")medicare(?:[ _-]?card)?(?:[ _-]?(?:number|num|no|id))?\\"|(?<=\\')medicare(?:[ _-]?card)?(?:[ _-]?(?:number|num|no|id))?\\')\s*:\s*(?:\\?["'][\s\u00a0]*)?[2-6]\d{3}[ -]?\d{5}[ -]?\d(?:[ /-]?\d)?(?![\dA-Za-z.-])/gi;
+const CORE_MEDICARE_JSON_RE = withMedicareLast(/(?:(?<=")(?<!\\")medicare(?:[ _-]?card)?(?:[ _-]?(?:number|num|no|id))?"|(?<=')(?<!\\')medicare(?:[ _-]?card)?(?:[ _-]?(?:number|num|no|id))?'|(?<=\\")medicare(?:[ _-]?card)?(?:[ _-]?(?:number|num|no|id))?\\"|(?<=\\')medicare(?:[ _-]?card)?(?:[ _-]?(?:number|num|no|id))?\\')\s*:\s*(?:\\?["'][\s\u00a0]*)?[2-6]\d{3}[ .-]?\d{5}[ .-]?\dLAST(?![\dA-Za-z.-])/gi);
 const CORE_TFN_JSON_LIST_RE = /(?:(?<=")(?<!\\")(?:tfn|tax[ _-]?file[ _-]?(?:number|num|no))"|(?<=')(?<!\\')(?:tfn|tax[ _-]?file[ _-]?(?:number|num|no))'|(?<=\\")(?:tfn|tax[ _-]?file[ _-]?(?:number|num|no))\\"|(?<=\\')(?:tfn|tax[ _-]?file[ _-]?(?:number|num|no))\\')\s*:\s*\[/gi;
 const CORE_MEDICARE_JSON_LIST_RE = /(?:(?<=")(?<!\\")medicare(?:[ _-]?card)?(?:[ _-]?(?:number|num|no|id))?"|(?<=')(?<!\\')medicare(?:[ _-]?card)?(?:[ _-]?(?:number|num|no|id))?'|(?<=\\")medicare(?:[ _-]?card)?(?:[ _-]?(?:number|num|no|id))?\\"|(?<=\\')medicare(?:[ _-]?card)?(?:[ _-]?(?:number|num|no|id))?\\')\s*:\s*\[/gi;
 const CORE_TFN_ITEM_RE = /[\[,]\s*(?:\\?["'][\s\u00a0]*)?\d{3}[ -]?\d{3}[ -]?\d{2,3}(?![\dA-Za-z.-])/i;
-const CORE_MEDICARE_ITEM_RE = /[\[,]\s*(?:\\?["'][\s\u00a0]*)?[2-6]\d{3}[ -]?\d{5}[ -]?\d(?:[ /-]?\d)?(?![\dA-Za-z.-])/i;
+const CORE_MEDICARE_ITEM_RE = withMedicareLast(/[\[,]\s*(?:\\?["'][\s\u00a0]*)?[2-6]\d{3}[ .-]?\d{5}[ .-]?\dLAST(?![\dA-Za-z.-])/i);
 const CORE_PASSPORT_RE = /\bpassport(?:\s*(?:no\.?|num(?:ber)?|#|id))*\s*(?:is\s+)?(?:[:#-]\s*)?[A-Z]{1,2}\d{6,8}\b/gi;
 
 function unquote(raw) {
@@ -810,6 +831,7 @@ const SECRET_KEY_RE = /^(?:[A-Za-z0-9]+[_-])*(?:password|pass[_-]?phrase|passcod
 export function describeFilterReasons(reasons = []) {
   const words = {
     secret: 'a secret (password, key or token)',
+    medicare_and_name: 'a Medicare number next to a name',
     card_number: 'a card number',
     bank_account: 'a bank account number',
     tax_file_number: 'a tax file number',
@@ -837,6 +859,8 @@ export function hasCoreNonPatientReason(reasons = []) {
 // guards writes). Mirrors _PAPERCLIP_* in ./patient_filter.py.
 export const PAPERCLIP_WRITE_TIER = 'paperclip_write';
 const PAPERCLIP_REASON = 'paperclip_umrn_and_name';
+// A Medicare number next to a likely person name (30 Dec 2026). Every route, Colab included, holds it.
+export const MEDICARE_NAME_REASON = 'medicare_and_name';
 const PAPERCLIP_PROXIMITY_CHARS = 200;
 
 // Case-insensitive literal as character classes, so the capitalised word after it stays case-sensitive.
@@ -938,6 +962,8 @@ const PAPERCLIP_NAME_STOPLIST = new Set(
     'Last First New Old All Our Your My We You And But Or For With From Not No Yes If When Then Is Are ' +
     // tech and task-ledger words
     'Paperclip Supabase Railway Cloudflare GitHub Notion Hermes Claude Codex Task Tasks Issue Issues ' +
+    // Josh's own tools, agents and product words: never a person's name (Josh, 30 Dec 2026: specific, not sensitive)
+    'Code Colab Pro Worker Hub Daily Switchboard Telegram Cloud Local Bot Copilot PsychSift Docling Zotero Gateway Desktop CLI Edge Estate Proxy Sidecar Runner Pipeline Library Server Portal Broker Notary Sweeper Watchdog Vault Drive Gmail Docs Sheets Wrangler Workers Fly Nous Ollama MiniMax Perplexity Firecrawl Composio Todoist Wispr Plaud Obsidian ' +
     'Project Projects Gemini Grok OpenClaw Supermemory Crosswalk Antigravity Cursor Anthropic OpenAI ' +
     'Google Microsoft Outlook Windows Linux Python Node JavaScript TypeScript JSON API MCP Hook Guard ' +
     'Filter Agent Agents Ledger Todo Backlog Progress Done Blocked Open Closed High Medium Low Critical ' +
@@ -1048,16 +1074,6 @@ function mapViewSpans(spans, { text, map, ends, decoded = false }, originalLengt
 // The rule is unchanged: a UMRN/MRN beside a likely name is hidden, either one alone passes. The two patterns in
 // sensitive-patterns.json miss some spellings of the number. This block adds those, and stops them before a dose typed
 // straight after. It only ever adds: what the two patterns take in is left exactly as it was. Mirrored in patient_filter.py.
-const ID_WS = '[ \\t\\r\\n\\u00a0\\u2000-\\u200a\\u202f\\u3000]';
-const ID_GAP = '[ \\t\\u00a0\\u2000-\\u200a\\u202f\\u2010-\\u2015\\u2212-]';
-const ID_SPACE = '[ \\t\\u00a0\\u2000-\\u200a\\u202f]';
-const ID_JOIN = `${ID_GAP}{1,3}`;
-const ID_UNIT =
-  '(?:mg|mcg|micrograms?|milligrams?|grams?|\\u00b5g|\\u03bcg|\\u039cg|ug|kg|ml|mls|mmol|umol|units?|iu|tabs?|tablets?|caps?|capsules?|puffs?|drops?|doses?|ampoules?|' +
-  'hrs?|hours?|hourly|mins?|minutes?|days?|weeks?|wks?|months?|mths?|years?|yrs?|yo|times|nocte|mane|nightly|daily|weekly|bd|tds|qid|prn)(?![A-Za-z])';
-const ID_DOSE =
-  `(?:\\d{1,5}(?:[.,]\\d{1,3})?(?:${ID_WS}{0,2}(?:[\\u2010-\\u2015\\u2212-]|to)${ID_WS}{0,2}\\d{1,5}(?:\\.\\d{1,3})?)?${ID_WS}{0,2}(?:${ID_UNIT}|%)` +
-  `|\\d{1,2}(?:[:.]\\d{1,2})?${ID_WS}{0,2}(?:g|l|am|pm)(?![A-Za-z]))`;
 const ID_DOSE_AT_RE = new RegExp(ID_DOSE, 'iy');
 const ID_RANGE_AT_RE = new RegExp(`(\\d+)(?:[.,]\\d{1,3})?${ID_WS}{0,2}(?:[\\u2010-\\u2015\\u2212-]|to)${ID_WS}{0,2}(\\d+)`, 'iy');
 // "5-10 mg" is a dose; "4567 - 5 mg" is the end of the number and then a dose.
@@ -1264,6 +1280,9 @@ function paperclipLowerLabelSpans(text) {
   return spans;
 }
 
+// Josh's product words (30 Dec 2026). A field labelled as a name ("Surname: Code") still counts them as a name.
+const PRODUCT_NAME_WORDS = new Set('Code Colab Pro Worker Hub Daily Switchboard Telegram Cloud Local Bot Copilot PsychSift Docling Zotero Gateway Desktop CLI Edge Estate Proxy Sidecar Runner Pipeline Library Server Portal Broker Notary Sweeper Watchdog Vault Drive Gmail Docs Sheets Wrangler Workers Fly Nous Ollama MiniMax Perplexity Firecrawl Composio Todoist Wispr Plaud Obsidian'.toLowerCase().split(' '));
+const LABELLED_NAME_START_RE = /^[\s"'(]*(?:patient(?:[ _-]?name)?|surname|family[ _-]?name|last[ _-]?name|given[ _-]?names?|first[ _-]?name|full[ _-]?name|name)[ \t]*[:=]/i;
 function isPaperclipStopword(word) {
   const w = word.toLowerCase().replace(/['’]s?$/, '');
   // Plurals of stoplisted words ("Drafts", "Reviews") are stoplisted too.
@@ -1467,8 +1486,10 @@ const READ_LABEL_WORDS = new Set(
 function readWideNameSpans(text, { broad, lower }) {
   const out = [];
   for (const [start, end] of [...broad, ...lower]) {
-    const words = (text.slice(start, end).match(/[A-Za-z][A-Za-z'’-]*/g) || []).filter((w) => !READ_LABEL_WORDS.has(w.toLowerCase()));
-    if (words.some((w) => !isPaperclipStopword(w) && !/^(?:u?mrn|urn|dob)$/i.test(w))) out.push([start, end]);
+    const span = text.slice(start, end);
+    const labelled = LABELLED_NAME_START_RE.test(span);
+    const words = (span.match(/[A-Za-z][A-Za-z'’-]*/g) || []).filter((w) => !READ_LABEL_WORDS.has(w.toLowerCase()));
+    if (words.some((w) => (!isPaperclipStopword(w) || (labelled && PRODUCT_NAME_WORDS.has(w.toLowerCase()))) && !/^(?:u?mrn|urn|dob)$/i.test(w))) out.push([start, end]);
   }
   return out;
 }
@@ -1595,8 +1616,26 @@ function evaluateText(text, tier, spec, { switchName, switchState } = {}) {
     }
   }
 
+  const notices = [];
+  const noticeSpans = [];
   if (coreTier) {
     for (const [reason, found] of Object.entries(findCoreSpans(text, c.knownOnly))) {
+      if (NOTICE_REASONS.has(reason)) {
+        notices.push(reason);
+        pushAll(noticeSpans, found);
+        // A Medicare number beside a likely person name identifies a patient, so it blocks like a UMRN beside a name.
+        if (reason === CORE_REASONS.medicare && patientCheckEnabled) {
+          const { broad, lower } = namesFor(text);
+          const names = [...findSpans(c.patientNameRe, text), ...readWideNameSpans(text, { broad, lower })];
+          const near = findProximitySpans(found, names, PAPERCLIP_PROXIMITY_CHARS);
+          if (near.length) {
+            reasons.push(MEDICARE_NAME_REASON);
+            pushAll(spans, near);
+          }
+        }
+        reasons.push(reason);
+        continue;
+      }
       reasons.push(reason);
       pushAll(spans, found);
     }
@@ -1628,7 +1667,11 @@ function evaluateText(text, tier, spec, { switchName, switchState } = {}) {
     blocked: uniqueReasons.length > 0,
     tier: normalizedTier,
     reasons: uniqueReasons,
-    spans: withoutDoses(text, spans, c.cutDoses),
+    notices: [...new Set(notices)],
+    noticeSpans,
+    // maskNotices masks these two apart, so a dose after a lone number still shows; everywhere else they are one list.
+    patientSpans: noticeSpans.length ? withoutDoses(text, spans, c.cutDoses) : undefined,
+    spans: withoutDoses(text, [...spans, ...noticeSpans], c.cutDoses),
     s1aCalibrated: c.s1aCalibrated,
     degraded: Boolean(resolvedSpec.degraded),
   };
@@ -1643,6 +1686,7 @@ export function checkPatientData(text, { tier = 'store_send', spec, sourcePath, 
     blocked: res.blocked,
     tier: res.tier,
     reasons: res.reasons,
+    notices: res.notices || [],
     s1aCalibrated: res.s1aCalibrated,
     degraded: res.degraded,
   };
@@ -1666,16 +1710,19 @@ function mergeSpans(spans) {
 
 export function redactPatientData(
   text,
-  { tier = 'store_send', spec, replacement = '[PATIENT_REDACTED]', switchName, switchState } = {},
+  { tier = 'store_send', spec, replacement = '[PATIENT_REDACTED]', switchName, switchState, maskNotices = false } = {},
 ) {
   if (typeof text !== 'string' || !text) {
     return { text: typeof text === 'string' ? text : '', redacted: false, reasons: [] };
   }
   const res = evaluateText(text, tier, spec, { switchName, switchState });
-  if (!res.blocked || !res.spans.length) {
+  // maskNotices (30 Dec 2026): a route that masks and passes (cloud mail) still hides a card, bank, tax file, passport
+  // or Medicare number on its own.
+  const spans = maskNotices && res.patientSpans ? [...res.patientSpans, ...res.noticeSpans] : res.spans;
+  if (!spans.length) {
     return { text, redacted: false, reasons: [] };
   }
-  const merged = mergeSpans(res.spans);
+  const merged = mergeSpans(spans);
   let out = '';
   let cursor = 0;
   for (const [start, end] of merged) {
@@ -1693,8 +1740,43 @@ function asLeafText(value) {
   return null;
 }
 
-function collectStrings(value, leaves, siblingGroups, seen, depth = 0, keyPath = []) {
-  if (depth > 64 || value === null || value === undefined) return;
+// Everything under a too-deep value as plain text, walked with an explicit stack (no recursion). Every leaf is read.
+function deepLeafText(value, info = {}) {
+  const parts = [];
+  let size = 0;
+  const stack = [value];
+  const seenObjects = new Set();
+  info.complete = true;
+  while (stack.length) {
+    const v = stack.pop();
+    if (v === null || v === undefined) continue;
+    const leaf = asLeafText(v);
+    if (typeof v === 'string' || leaf !== null) {
+      const t = typeof v === 'string' ? v : leaf;
+      if (t) { parts.push(t); size += t.length; }
+      continue;
+    }
+    if (typeof v !== 'object' || seenObjects.has(v)) continue;
+    seenObjects.add(v);
+    const entries = Array.isArray(v) ? v.map((x) => ['', x]) : Object.entries(v);
+    for (let i = entries.length - 1; i >= 0; i -= 1) {
+      const [k, x] = entries[i];
+      if (k && (typeof x === 'string' || asLeafText(x) !== null)) stack.push(`${k}: ${typeof x === 'string' ? x : asLeafText(x)}`);
+      else stack.push(x);
+    }
+  }
+  return parts.join('\n');
+}
+
+function collectStrings(value, leaves, siblingGroups, seen, depth = 0, keyPath = [], meta = null) {
+  if (value === null || value === undefined) return;
+  if (depth > 64) {
+    // Read what lies deeper as one text leaf instead of stopping (no stack overflow, nothing skipped).
+    const deepText = deepLeafText(value);
+    if (deepText) leaves.push(deepText);
+    if (meta) meta.depthExceeded = true;
+    return;
+  }
   if (asLeafText(value) !== null) value = asLeafText(value);
   if (typeof value === 'string') {
     if (value) {
@@ -1717,7 +1799,7 @@ function collectStrings(value, leaves, siblingGroups, seen, depth = 0, keyPath =
         leaves.push(formatted);
         directStrings.push(formatted);
       } else {
-        collectStrings(item, leaves, siblingGroups, seen, depth + 1, keyPath);
+        collectStrings(item, leaves, siblingGroups, seen, depth + 1, keyPath, meta);
       }
     }
     if (directStrings.length > 1) siblingGroups.push(directStrings);
@@ -1733,7 +1815,7 @@ function collectStrings(value, leaves, siblingGroups, seen, depth = 0, keyPath =
       leaves.push(formatted);
       directStrings.push(formatted);
     } else {
-      collectStrings(v, leaves, siblingGroups, seen, depth + 1, nextPath);
+      collectStrings(v, leaves, siblingGroups, seen, depth + 1, nextPath, meta);
     }
   }
   if (directStrings.length > 1) siblingGroups.push(directStrings);
@@ -1771,7 +1853,11 @@ export function checkObjectPatientData(value, { tier = 'store_send', spec, sourc
 
   const leaves = [];
   const siblingGroups = [];
-  collectStrings(value, leaves, siblingGroups, new Set(), 0);
+  const notices = new Set();
+  const meta = { depthExceeded: false };
+  collectStrings(value, leaves, siblingGroups, new Set(), 0, [], meta);
+  // Josh, 30 Dec 2026: deep nesting alone never blocks. collectStrings hands anything past depth 64 over as text, so it
+  // is still read in full and only real patient details or secrets in it block.
 
   // Reasons are a set for this call. Repeated, identically formatted
   // leaves add no new reasons. Keep every occurrence in both projections.
@@ -1781,17 +1867,20 @@ export function checkObjectPatientData(value, { tier = 'store_send', spec, sourc
     if (seenLeaves.size < 1024) seenLeaves.add(leaf);
     const res = evaluateText(leaf, normalizedTier, resolvedSpec, { switchState: state });
     for (const r of res.reasons) reasons.add(r);
+    for (const r of res.notices) notices.add(r);
   }
   for (const group of siblingGroups) {
     for (const chunk of chunkProjection(group)) {
       const res = evaluateText(chunk, normalizedTier, resolvedSpec, { switchState: state });
       for (const r of res.reasons) reasons.add(r);
+      for (const r of res.notices) notices.add(r);
     }
   }
   if (leaves.length > 1) {
     for (const chunk of chunkProjection(leaves)) {
       const res = evaluateText(chunk, normalizedTier, resolvedSpec, { switchState: state });
       for (const r of res.reasons) reasons.add(r);
+      for (const r of res.notices) notices.add(r);
     }
   }
 
@@ -1800,6 +1889,7 @@ export function checkObjectPatientData(value, { tier = 'store_send', spec, sourc
     blocked: list.length > 0,
     tier: normalizedTier,
     reasons: list,
+    notices: [...notices],
     s1aCalibrated: c.s1aCalibrated,
     degraded: Boolean(resolvedSpec.degraded),
   };
@@ -1825,13 +1915,35 @@ const IDENTIFIER_KEY_RE = /^(?:u?mrn|urn|umrn_?(?:no|number)|mrn_?(?:no|number))
 // Five or more digits in such a field, with the separators a person types; the second is the spelling known before.
 const KEYED_NUMBER_RE = /\d(?:[ \t\u00a0\u2000-\u200a\u202f\u2010-\u2015\u2212./-]{0,3}\d){4,}/;
 const KEYED_NUMBER_KNOWN_RE = /\d(?:[ \t\u00a0\u2000-\u200a\u202f\u2010-\u2013-]?\d){4,}/;
+// Medicare fields and labelled Medicare numbers in text. When a record is masked across fields because a name and a
+// Medicare number sit apart, the Medicare number is masked too, not only the name (30 Dec 2026 review).
+const MEDICARE_FIELD_KEY_RE = /^medicare(?:[ _-]?(?:card|number|num|no|id))*$/i;
+const MEDICARE_FIELD_NUMBER_RE = /\d(?:[ \t\u00a0\u2000-\u200a\u202f.\u2010-\u2015\u2212/-]{0,2}\d){8,10}/;
+const MEDICARE_TEXT_NUMBER_RE = withMedicareLast(/(\bmedicare\b[^\d\n]{0,24})(\d(?:[ \t\u00a0\u2000-\u200a\u202f.\u2010-\u2015\u2212/-]{0,2}\d){9}LAST|\d(?:[ \t\u00a0\u2000-\u200a\u202f.\u2010-\u2015\u2212/-]{0,2}\d){8})(?!\d)/gi);
+const maskMedicareInText = (s, replacement) => s.replace(MEDICARE_TEXT_NUMBER_RE, () => replacement);
 // Fields that hold a person's name outright (`patient_name`, `name`, `full_name`, `patient`).
 const NAME_KEY_RE = /^(?:(?:patient|person|client|full|given|first|last|family|sur)[-_ ]?name|name|patient|surname)$/i;
 
 function mapStrings(value, fn, key = '', depth = 0) {
-  if (depth > 64) return value;
+  if (value === null || value === undefined) return value;
   if (typeof value === 'string') return fn(value, key);
-  if (asLeafText(value) !== null && IDENTIFIER_KEY_RE.test(key)) return fn(asLeafText(value), key);
+  if (asLeafText(value) !== null && (IDENTIFIER_KEY_RE.test(key) || MEDICARE_FIELD_KEY_RE.test(key))) {
+    // A number that comes back unchanged keeps its own type.
+    const text = asLeafText(value);
+    const out = fn(text, key);
+    return out === text ? value : out;
+  }
+  if (depth > 64) {
+    // Too deep to rewrite field by field. Unchanged when its text holds nothing to mask; otherwise the deep part is
+    // replaced by its masked text, so the write still goes through. Depth alone never refuses.
+    if (typeof value !== 'object') return value;
+    const info = {};
+    const deepText = deepLeafText(value, info);
+    const masked = deepText ? fn(deepText, key) : deepText;
+    if (masked === deepText) return value;
+    // The scan stopped before the last leaf: never hand back a cut-short copy as if it were the whole part.
+    return info.complete ? masked : PATIENT_MASK;
+  }
   if (Array.isArray(value)) return value.map((item) => mapStrings(item, fn, key, depth + 1));
   if (value && typeof value === 'object') {
     const out = {};
@@ -1839,6 +1951,36 @@ function mapStrings(value, fn, key = '', depth = 0) {
     return out;
   }
   return value;
+}
+
+// maskNotices on a structured write: a lone number masks in place; a field whose value is a number only by its label
+// ({ medicareNumber: 2123456781 }, { tfn: "123 456 782" }) is masked whole, string or number, so the label is kept in view.
+function maskNoticeLeaves(value, maskOne, labelledHasNotice, replacement, key = '', keyPath = [], depth = 0) {
+  if (value === null || value === undefined) return value;
+  if (typeof value === 'string' || typeof value === 'number' || typeof value === 'bigint') {
+    const text = String(value);
+    if (typeof value === 'string') {
+      const masked = maskOne(text);
+      if (masked !== text) return masked;
+    }
+    if (key && labelledHasNotice(formatClinicalLeaf([...keyPath, key], key, text))) return replacement;
+    return value;
+  }
+  if (depth > 64) return mapStrings(value, (s) => maskOne(s), key, depth);
+  if (Array.isArray(value)) return value.map((item) => maskNoticeLeaves(item, maskOne, labelledHasNotice, replacement, key, keyPath, depth + 1));
+  if (typeof value === 'object') {
+    const out = {};
+    const path = key ? [...keyPath, key] : keyPath;
+    for (const [k, v] of Object.entries(value)) out[k] = maskNoticeLeaves(v, maskOne, labelledHasNotice, replacement, k, path, depth + 1);
+    return out;
+  }
+  return value;
+}
+
+// True when a name and a Medicare number still sit together once every field that holds both by itself is set aside.
+function medicareAndNameApart(value, opts) {
+  const rest = mapStrings(value, (s) => (checkPatientData(s, opts).reasons.includes(MEDICARE_NAME_REASON) ? '' : s));
+  return checkObjectPatientData(rest, opts).reasons.includes(MEDICARE_NAME_REASON);
 }
 
 // What redactPatientData would mask.
@@ -1870,18 +2012,30 @@ function maskIdentifiers(text, c, replacement, found = []) {
  * - changed=true, blocked=false: `value` is the input with the name and number masked; send that instead.
  * - blocked=true: masking could not clear it; refuse the call.
  */
-export function redactObjectPatientData(value, { tier = PATIENT_WRITE_TIER, spec, replacement = PATIENT_MASK, maskCore = false, switchName, switchState } = {}) {
+export function redactObjectPatientData(value, { tier = PATIENT_WRITE_TIER, spec, replacement = PATIENT_MASK, maskCore = false, maskNotices = false, switchName, switchState } = {}) {
   const state = switchState ?? resolveSwitchState(switchName);
   const first = checkObjectPatientData(value, { tier, spec, switchState: state });
   if (!first.blocked) return { value, changed: false, blocked: false, reasons: [] };
+  // maskNotices (only the cloud mail route asks for it) hides a lone card, bank, tax file, passport or Medicare number
+  // first and passes the rest; a patient still found is masked below in what is left. A secret is refused as before.
+  let work = value;
+  // A name in one field and a Medicare number in another: hiding the number must not make the name look harmless.
+  const apart = first.reasons.includes(MEDICARE_NAME_REASON) && medicareAndNameApart(value, { tier, spec, switchState: state });
+  if (maskNotices && first.notices.length && (maskCore || !first.reasons.includes(CORE_REASONS.secret))) {
+    const maskOne = (s) => redactPatientData(s, { tier, spec, replacement, switchState: state, maskNotices: true }).text;
+    work = maskNoticeLeaves(value, maskOne, (labelled) => checkPatientData(labelled, { tier, spec, switchState: state }).notices.length > 0, replacement);
+    if (!apart && !checkObjectPatientData(work, { tier, spec, switchState: state }).blocked) return { value: work, changed: true, blocked: false, reasons: first.reasons };
+  }
   // Only a UMRN/MRN next to a name is masked; a secret, card, bank or ID number is refused (19 Dec 2026 core filter).
   // maskCore (internal routes, Josh 19 Dec 2026 20:10 AWST: mask and pass) masks those too; the default still refuses.
-  if (!maskCore && hasCoreNonPatientReason(first.reasons)) return { value, changed: false, blocked: true, reasons: first.reasons };
+  // A Medicare number that sits beside a name is a patient detail, so it is masked with the name rather than refused.
+  const refusable = first.reasons.filter((r) => !(r === CORE_REASONS.medicare && first.reasons.includes(MEDICARE_NAME_REASON)) && !(maskNotices && NOTICE_REASONS.has(r)));
+  if (!maskCore && hasCoreNonPatientReason(refusable)) return { value, changed: false, blocked: true, reasons: first.reasons };
   const resolvedSpec = isValidPatientSpec(spec) ? spec : loadPatientSpec();
-  const known = maskObjectFields(value, tier, knownSpellingsSpec(resolvedSpec), replacement, state);
+  const known = maskObjectFields(work, tier, knownSpellingsSpec(resolvedSpec), replacement, state, apart, maskNotices);
   // Refused before the newer spellings were read: still refused.
   if (known.blocked) return { value, changed: false, blocked: true, reasons: first.reasons };
-  const { out, blocked } = maskObjectFields(value, tier, resolvedSpec, replacement, state, known.acrossFields);
+  const { out, blocked } = maskObjectFields(work, tier, resolvedSpec, replacement, state, known.acrossFields, maskNotices);
   return { value: blocked ? value : keepHidden(out, known.out, replacement), changed: !blocked, blocked, reasons: first.reasons };
 }
 
@@ -1907,12 +2061,13 @@ function keepHidden(now, earlier, replacement, depth = 0) {
 }
 
 // { out, blocked, acrossFields }. `acrossFields` (in and out): the numbers and name fields were masked in every field.
-function maskObjectFields(value, tier, spec, replacement, switchState, acrossFields = false) {
+function maskObjectFields(value, tier, spec, replacement, switchState, acrossFields = false, maskNotices = false) {
   const c = compileSpec(spec);
   // Pass 1: mask the matched name and number inside each text field.
-  let out = mapStrings(value, (s) => redactPatientData(s, { tier, spec, replacement, switchState }).text);
+  let out = mapStrings(value, (s) => redactPatientData(s, { tier, spec, replacement, switchState, maskNotices }).text);
   let { blocked } = checkObjectPatientData(out, { tier, spec, switchState });
   const across = blocked || acrossFields;
+  const maskBoth = (s) => maskIdentifiers(maskIdentifiers(s, c, replacement, patientSpans(s, tier, spec)), c, replacement);
   if (across) {
     // Pass 2: the name and number sit in different fields (title and body, or `name` and `umrn` keys): mask the
     // numbers, and any field that holds the name outright. A name left in free text with no number beside it is
@@ -1920,11 +2075,12 @@ function maskObjectFields(value, tier, spec, replacement, switchState, acrossFie
     // A field masked whole is judged on what it first held, not on what pass 1 left of it. The known-only run keeps the
     // older judgement, so that it refuses exactly what was refused before.
     out = mapStrings(c.knownOnly ? out : value, (s, key) => (IDENTIFIER_KEY_RE.test(key) && (c.knownOnly ? KEYED_NUMBER_KNOWN_RE : KEYED_NUMBER_RE).test(s)) || (NAME_KEY_RE.test(key) && s.trim())
+      || (MEDICARE_FIELD_KEY_RE.test(key) && MEDICARE_FIELD_NUMBER_RE.test(s))
       ? replacement
       : c.knownOnly
-        ? maskIdentifiers(s, c, replacement)
+        ? maskIdentifiers(maskMedicareInText(s, replacement), c, replacement)
         // Numbers are looked for in the original text too: masking a name first can take the number's own letter with it.
-        : maskIdentifiers(maskIdentifiers(s, c, replacement, patientSpans(s, tier, spec)), c, replacement));
+        : maskBoth(maskMedicareInText(s, replacement)));
     ({ blocked } = checkObjectPatientData(out, { tier, spec, switchState }));
   }
   return { out, blocked, acrossFields: across };
@@ -2001,6 +2157,37 @@ function colabIsExampleNumber(num) {
 // name words). A staff or author name (a title or role just before it, such as "Dr", "Author:" or "Reviewed by") is left out.
 function colabNames(line) {
   const found = [];
+  // Memoize staff-role peel end positions along the line so repeated "By By By..." stays strictly O(N).
+  const staffPeelCache = new Map();
+  const patientAtLabelEndCache = new Map();
+  const resolveStaffPrefixEnd = (startPos) => {
+    const visited = [];
+    let labelEnd = startPos;
+    while (labelEnd > 0) {
+      if (staffPeelCache.has(labelEnd)) {
+        labelEnd = staffPeelCache.get(labelEnd);
+        break;
+      }
+      visited.push(labelEnd);
+      let trimmed = labelEnd;
+      while (trimmed > 0 && !/\w/.test(line[trimmed - 1])) trimmed -= 1;
+      const pStart = Math.max(0, trimmed - 80);
+      const rawPrefix = line.slice(pStart, trimmed);
+      const prefix = pStart > 0 && /\w/.test(line[pStart - 1]) ? rawPrefix.replace(/^\w+/, '') : rawPrefix;
+      const pTrim = rawPrefix.length - prefix.length;
+      const prevStaff = COLAB_STAFF_BEFORE_RE.exec(prefix);
+      if (!prevStaff) {
+        break;
+      }
+      const nextEnd = pStart + pTrim + prevStaff.index;
+      if (nextEnd >= trimmed) {
+        break;
+      }
+      labelEnd = nextEnd;
+    }
+    for (const v of visited) staffPeelCache.set(v, labelEnd);
+    return labelEnd;
+  };
   for (const m of line.matchAll(COLAB_NAME_RE)) {
     const toks = [...m[0].matchAll(COLAB_NAME_TOKEN_RE)].map((t) => [t[0], m.index + t.index, m.index + t.index + t[0].length]);
     let run = [];
@@ -2012,8 +2199,48 @@ function colabNames(line) {
       if (run.length >= 2) {
         const s = run[0][1];
         const e = run.at(-1)[2];
-        const before = line.slice(0, s);
-        if (!(COLAB_STAFF_BEFORE_RE.test(before) && !COLAB_PATIENT_LINE_TEST_RE.test(before.slice(-40)))) found.push([s, e]);
+        let roleEnd = s;
+        while (roleEnd > 0 && (line[roleEnd - 1] === ' ' || line[roleEnd - 1] === '\t')) roleEnd -= 1;
+        const hadSpace = roleEnd < s;
+        const beforeStart = Math.max(0, roleEnd - 80);
+        const rawBefore = line.slice(beforeStart, roleEnd);
+        let before = beforeStart > 0 && /\w/.test(line[beforeStart - 1])
+          ? rawBefore.replace(/^\w+/, '')
+          : rawBefore;
+        const trimOffset = rawBefore.length - before.length;
+        if (hadSpace) before += ' ';
+        const staffMatch = COLAB_STAFF_BEFORE_RE.exec(before);
+        let patientPrecedes = false;
+        if (staffMatch) {
+          const labelEnd = resolveStaffPrefixEnd(beforeStart + trimOffset + staffMatch.index);
+          const cachedPatient = patientAtLabelEndCache.get(labelEnd);
+          if (cachedPatient !== undefined) {
+            patientPrecedes = cachedPatient;
+          } else {
+            // Allow horizontal padding, intervening non-word punctuation (e.g. "(", "-", "["), and repeated/spaced ":" / "=" delimiters.
+            let kwEnd = labelEnd;
+            let delim = '';
+            while (kwEnd > 0 && !/\w/.test(line[kwEnd - 1])) {
+              if (!delim && (line[kwEnd - 1] === ':' || line[kwEnd - 1] === '=')) delim = line[kwEnd - 1];
+              kwEnd -= 1;
+            }
+            if (delim) {
+              const kwStart = Math.max(0, kwEnd - 40);
+              const kwSlice = kwStart > 0 && /\w/.test(line[kwStart - 1])
+                ? line.slice(kwStart, kwEnd).replace(/^\w+/, '')
+                : line.slice(kwStart, kwEnd);
+              patientPrecedes = COLAB_PATIENT_LINE_TEST_RE.test(`${kwSlice}${delim} `);
+            } else {
+              const labelStart = Math.max(0, labelEnd - 40);
+              const labelLookback = labelStart > 0 && /\w/.test(line[labelStart - 1])
+                ? line.slice(labelStart, labelEnd).replace(/^\w+/, '')
+                : line.slice(labelStart, labelEnd);
+              patientPrecedes = COLAB_PATIENT_LINE_TEST_RE.test(labelLookback);
+            }
+            patientAtLabelEndCache.set(labelEnd, patientPrecedes);
+          }
+        }
+        if (!(staffMatch && !patientPrecedes)) found.push([s, e]);
       }
       run = [];
     }
@@ -2045,23 +2272,30 @@ function colabPatientLineNames(line, anyCase = false) {
 export function colabPatientNamed(value) {
   const lines = [];
   colabLines(value, lines);
+  const anyNamesCache = new Map();
+  const anyNames = (idx) => {
+    if (idx < 0 || idx >= lines.length) return [];
+    let found = anyNamesCache.get(idx);
+    if (found === undefined) {
+      found = [...colabNames(lines[idx]), ...colabPatientLineNames(lines[idx], true)];
+      anyNamesCache.set(idx, found);
+    }
+    return found;
+  };
   for (let i = 0; i < lines.length; i += 1) {
     const line = lines[i];
     const window = lines.slice(Math.max(0, i - 1), i + 2);
     const isTemplate = window.some((w) => COLAB_TEMPLATE_RE.test(w));
     // 1. A labelled UMRN/MRN/URN with a person's name on the same line or the line either side.
-    let lineNames;
-    let adjHasName;
+    let adjFound;
     for (const m of line.matchAll(COLAB_LABELLED_ID_RE)) {
       if (isTemplate && colabIsExampleNumber(m[1])) continue;
-      if (!lineNames) lineNames = [...colabNames(line), ...colabPatientLineNames(line, true)];
-      if (lineNames.some((n) => !(n[0] <= m.index && m.index < n[1]))) return `a labelled patient number next to a name (line ${i + 1})`;
-      if (adjHasName === undefined) {
-        adjHasName = (i > 0 && (colabNames(window[0]).length > 0 || colabPatientLineNames(window[0], true).length > 0))
-          || (i + 1 < lines.length && (colabNames(window.at(-1)).length > 0 || colabPatientLineNames(window.at(-1), true).length > 0));
-      }
-      if (adjHasName) return `a labelled patient number next to a name (line ${i + 1})`;
+      const same = anyNames(i).filter((n) => !(n[0] <= m.index && m.index < n[1]));
+      if (same.length) return `a labelled patient number next to a name (line ${i + 1})`;
+      adjFound ??= anyNames(i - 1).length > 0 || anyNames(i + 1).length > 0;
+      if (adjFound) return `a labelled patient number next to a name (line ${i + 1})`;
     }
+    anyNamesCache.delete(i - 1);
     // 2. An unlabelled UMRN-style number on a patient line that also carries the name.
     const pNames = colabPatientLineNames(line);
     if (pNames.length) {

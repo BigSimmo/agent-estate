@@ -81,6 +81,7 @@ async function run(wrapper, { child = success, brief = {}, patch = "verified", r
       import path from "node:path";
       export * from ${JSON.stringify(new URL("./paperclip-run-helper.mjs", import.meta.url).href)};
       export const recordBridgeTelemetry = () => {};
+      export const recordAdapterFinish = ({ cliExitCode = 0, reported = true } = {}) => cliExitCode || (reported ? 0 : 1);
       export const cleanupStaleActiveRuns = () => {};
       export const checkAndAdvanceRoute = () => ({ allowed: true, routePresent: false });
       export const ${scenario?.realResolver ? "unusedBrief" : "resolvePaperclipTaskBrief"} = async () => {

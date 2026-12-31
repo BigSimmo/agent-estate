@@ -11,7 +11,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
-MAX_RETRY_ATTEMPTS = 5
+MAX_RETRY_ATTEMPTS = 3
 TERMINAL_STAGES = frozenset({"done", "wake_verified", "quarantined", "skipped_legacy"})
 
 _SCHEMA_SQL = """

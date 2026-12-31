@@ -68,6 +68,12 @@ export const HANDOFF_FALLBACK = {
 
 const NEEDS_REVIEWER = /needs a reviewer|review path/i;
 const PC_WAIT = /\bPC (?:is )?online\b|\bPC route\b|requires=pc|Josh's PC|PC worker/i;
+// The whole block is "the PC is off" and nothing else. Any other wording may be held for another reason, so it is only reported.
+const PC_WAS_OFF = new RegExp('^\\s*(?:' + [
+  "(?:waiting|wait|blocked) (?:on|for|until) (?:josh's |the )?pc (?:to (?:be|come) |is )?(?:back )?online(?: for (?:hermes|codex|claude|openclaw|antigravity|grokbot|cursor)(?:[- ](?:local|cloud))? to (?:finish|continue|resume))?",
+  'resume when the pc is (?:back )?online',
+  "(?:josh's |the )?pc (?:is )?(?:off|offline|asleep|unavailable|unreachable)",
+].join('|') + ')\\.?\\s*$', 'i');
 const CLOSED = new Set(['done', 'cancelled']);
 const OPEN = new Set(['todo', 'in_progress', 'in_review', 'blocked']);
 
@@ -92,7 +98,7 @@ function isHeld(issue) {
 
 /** An agent can take work: not paused/error and its last heartbeat is recent. */
 export function agentRunnable(agent, nowMs, limits = FRESHNESS_LIMITS) {
-  if (!agent || ['paused', 'error', 'terminated', 'pending_approval'].includes(agent.status)) return false;
+  if (!agent || agent.availability?.blocked || ['paused', 'error', 'terminated', 'pending_approval'].includes(agent.status)) return false;
   const beat = ms(agent.lastHeartbeatAt);
   return Number.isFinite(beat) && nowMs - beat <= limits.agentSilentMs;
 }
@@ -107,6 +113,35 @@ export function readPcHealth(file = process.env.PAPERCLIP_PC_HEALTH_FILE || DEFA
   }
 }
 
+const HUB_HEALTH_URL = 'https://edge.joshsimpson.me/api/health';
+/**
+ * The hub's own checks say nothing on the PC answers: an independent "off" sign when no health record is written here.
+ * Only ever says off. Any doubt (no key, an error, an old or odd answer, or the PC answering) gives null, as if unknown.
+ */
+export async function readHubPcOff({ tokenFile = process.env.EDGE_HUB_TOKEN_FILE, fetchImpl = globalThis.fetch, now = Date.now } = {}) {
+  if (!tokenFile) return null;
+  try {
+    const token = fs.readFileSync(tokenFile, 'utf8').trim();
+    if (!token) return null;
+    // Fixed address and no redirects: the hub's key goes nowhere else.
+    const res = await fetchImpl(HUB_HEALTH_URL, { method: 'GET', redirect: 'manual', credentials: 'omit',
+      headers: { accept: 'application/json', authorization: `Bearer ${token}` }, signal: AbortSignal.timeout(10_000) });
+    if (res.status !== 200) return null;
+    const report = await res.json();
+    const age = now() - ms(report?.generatedAt);
+    // pc.status is "down" only on a recent check; pcOff alone could be an old one if the hub's checks have stopped.
+    return report?.pcOff === true && report.pc?.status === 'down' && Math.abs(age) <= 5 * 60_000 ? { ok: false, checkedAt: report.generatedAt } : null;
+  } catch {
+    return null;
+  }
+}
+
+/** A check dated in the future proves nothing; a minute covers clocks that differ slightly. */
+const checkedLately = (pcHealth, nowMs, limits) => {
+  const age = nowMs - ms(pcHealth?.checkedAt);
+  return age >= -60_000 && age <= limits.pcHealthFreshMs;
+};
+
 /**
  * PC route state: 'healthy' only with BOTH a fresh ok health check and a fresh hermes-local heartbeat;
  * 'unknown' when no health check exists (resumes are then report-only); otherwise 'down'.
@@ -117,10 +152,31 @@ export function pcRouteState(agents, pcHealth, nowMs, limits = FRESHNESS_LIMITS)
   const localOk = Boolean(local) && !['error', 'paused'].includes(local.status) && Number.isFinite(beat) &&
     nowMs - beat <= limits.pcHeartbeatFreshMs;
   if (!pcHealth) return 'unknown';
-  const checked = ms(pcHealth.checkedAt);
-  const healthOk = pcHealth.ok === true && Number.isFinite(checked) && nowMs - checked <= limits.pcHealthFreshMs;
+  const healthOk = pcHealth.ok === true && checkedLately(pcHealth, nowMs, limits);
   return healthOk && localOk ? 'healthy' : 'down';
 }
+
+/** The PC itself is off: a recent health check failed, and both its local agent and its worker are silent. Any one sign alone is not enough. */
+export function pcIsOff(agents, pcHealth, nowMs, workerSeenAt, limits = FRESHNESS_LIMITS) {
+  if (pcHealth?.ok !== false || !checkedLately(pcHealth, nowMs, limits)) return false;
+  const beat = ms(agents.find((a) => String(a?.name || '').toLowerCase() === 'hermes-local')?.lastHeartbeatAt);
+  return ![beat, workerSeenAt].some((at) => Number.isFinite(at) && nowMs - at <= limits.pcHeartbeatFreshMs);
+}
+
+const PC_OFF_KEEP_MS = 14 * 24 * HOUR_MS;
+/** Remember when the PC was off, as [from, to] pairs. Sweeps up to 45 minutes apart belong to one spell, so the 30-minute full sweep is enough on its own. */
+export function notePcOff(state, off, nowMs) {
+  const spells = (Array.isArray(state.pcOffSpells) ? state.pcOffSpells : []).filter(([, to]) => nowMs - to < PC_OFF_KEEP_MS);
+  const last = spells.at(-1);
+  if (off && last && !state.pcOn && nowMs - last[1] <= 45 * 60_000) last[1] = nowMs;
+  else if (off) spells.push([nowMs, nowMs]);
+  state.pcOn = !off;
+  state.pcOffSpells = spells;
+}
+
+/** How long the PC was off between two times. */
+export const pcOffMsBetween = (spells, from, to) =>
+  (spells ?? []).reduce((sum, [a, b]) => sum + Math.max(0, Math.min(b, to) - Math.max(a, from)), 0);
 
 /** Pick the reviewer for work done by `authorName`; never the author, and skip agents that cannot run. */
 export function pickReviewer(authorName, agentsByName, nowMs, limits = FRESHNESS_LIMITS) {
@@ -133,7 +189,7 @@ export function pickReviewer(authorName, agentsByName, nowMs, limits = FRESHNESS
   // Deterministic fallback: any other runnable non-author agent, A–Z by name.
   const fallback = [...agentsByName.values()]
     .filter((agent) => agent && String(agent.name || '').toLowerCase() !== author && agentRunnable(agent, nowMs, limits) &&
-      !['switchboard', 'summarizer'].includes(String(agent.name || '').toLowerCase()))
+      !['switchboard', 'summarizer', 'claude-desktop', 'claude-duet', 'dot'].includes(String(agent.name || '').toLowerCase()))
     .sort((a, b) => String(a.name || '').localeCompare(String(b.name || ''), 'en'));
   return fallback[0] ?? null;
 }
@@ -261,14 +317,20 @@ export function planFreshness({ issues, agents, nowMs, state = {}, pcHealth = nu
   const lastAt = (id, kind) => memory[id]?.[kind] || 0;
   const recently = (id, kind, windowMs) => nowMs - lastAt(id, kind) < windowMs;
   const pcState = pcRouteState(agents, pcHealth, nowMs, limits);
+  const pcOff = pcIsOff(agents, pcHealth, nowMs, state.pcLife?.lastSeenAt, limits);
+  // With no health record here, the PC's own worker asking for work within the last few minutes shows the PC is back.
+  // It lifts only a block that says the PC was off.
+  const workerAge = nowMs - ms(state.pcLife?.lastPollAt);
+  const workerBack = !pcHealth && workerAge >= -60_000 && workerAge <= limits.pcHeartbeatFreshMs;
   const actions = [];
-  let pcResumes = 0;
+  let pcResumes = 0, pcReports = 0;
 
   for (const issue of issues) {
     if (!OPEN.has(issue.status) || isHeld(issue) || parkedUntilLater(issue, nowMs) || isLocked(issue)) continue;
     if (nowMs - (memory[issue.id]?.uncertainAt || 0) < limits.uncertainHoldMs) continue; // reconcile first
     const kv = labels(issue);
     const owner = issue.assigneeAgentId ? agentsById.get(issue.assigneeAgentId) : null;
+    if (owner?.availability?.blocked) continue;
     const ownerName = String(owner?.name || '').toLowerCase();
     const idle = nowMs - ms(issue.updatedAt || issue.createdAt);
     const text = descriptorText(issue);
@@ -349,24 +411,31 @@ export function planFreshness({ issues, agents, nowMs, state = {}, pcHealth = nu
       if (pcWait && owner && !ownerIsUser(issue)) {
         const resumedAt = lastAt(id, 'pc_resume');
         if (resumedAt && nowMs - resumedAt < limits.resumeEveryMs) {
+          // The PC went off again: that is a pause, not a fault. The task waits and resumes when it is back.
+          if (pcOff) continue;
           // Blocked again soon after a resume: raise it once instead of looping.
           if (!recently(id, 'pc_repeat', 24 * HOUR_MS)) {
             push('pc_repeat', { kvLabels: { ...kv, needs: 'josh' } }, { escalate: 'pc_resume_did_not_hold' });
           }
           continue;
         }
-        if (pcState !== 'down' && pcResumes < limits.maxPcResumesPerSweep && agentRunnable(owner, nowMs, limits)) {
-          pcResumes += 1;
+        const byWorker = pcState === 'unknown' && workerBack && !estopActive && PC_WAS_OFF.test(text);
+        const resumes = pcState === 'healthy' || byWorker;
+        // Tasks that are only reported have a count of their own, so they can't use up the places of tasks that can resume.
+        if (pcState !== 'down' && (resumes ? pcResumes : pcReports) < limits.maxPcResumesPerSweep && agentRunnable(owner, nowMs, limits)) {
+          if (resumes) pcResumes += 1; else pcReports += 1;
           push('pc_resume', { status: 'todo', unblockDescriptor: null,
-            comment: `Sweeper: PC health check ok and hermes-local heartbeating at ${new Date(nowMs).toISOString()}; resumed.` },
-          { verify: { depsClosed: deps }, ...(pcState === 'healthy' ? {} : { reportOnly: 'no_pc_health_check' }) });
+            comment: `Sweeper: ${byWorker ? 'the PC worker is asking for work again' : 'PC health check ok and hermes-local heartbeating'} at ${new Date(nowMs).toISOString()}; resumed.` },
+          { verify: { depsClosed: deps }, ...(byWorker ? { byWorker } : {}), ...(resumes ? {} : { reportOnly: 'no_pc_health_check' }) });
           continue;
         }
         if (ownerIsBoard(issue) && !recently(id, 'pc_owner', 24 * HOUR_MS)) {
           const local = agentsByName.get('hermes-local');
           if (local) {
             push('pc_owner', { kvLabels: { ...kv, requires: 'pc' },
-              unblockDescriptor: { owner: { agentId: local.id }, action: 'Resume when the PC route is healthy.' } });
+              unblockDescriptor: { owner: { agentId: local.id }, action: PC_WAS_OFF.test(text) ? 'Resume when the PC is online.'
+                // The first reason is kept: without it the task would look as if it waited only for the PC.
+                : `Resume when the PC route is healthy. First reason: ${text.trim().slice(0, 300) || 'none given'}` } });
             continue;
           }
         }
@@ -501,8 +570,9 @@ export async function applyFreshness({ actions, call, nowMs, state, dryRun, repl
         const acked = commentsOf(c).some((m) => m?.authorAgentId === todo.verify.noAckFrom && /\bACK\b/.test(String(m.body || '')));
         if (acked) { report.skipped.push(`${action.identifier}:${action.kind}:acked`); continue; }
       }
-      // ESTOP can be set while the issue was being re-read: check it again right before a review write.
-      if (REVIEW_KINDS.has(todo.kind) && typeof estopNow === 'function' && estopNow()) {
+      // ESTOP can be set while the issue was being re-read: check it again right before a review write
+      // or a resume that rests only on the PC worker's poll.
+      if ((REVIEW_KINDS.has(todo.kind) || todo.byWorker) && typeof estopNow === 'function' && estopNow()) {
         report.skipped.push(`${action.identifier}:${action.kind}:estop_active`); continue;
       }
       let result;

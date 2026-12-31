@@ -33,5 +33,5 @@ export function ask(prompt, env = process.env, launch = spawn) {
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
-  process.exitCode = await text(process.stdin).then(ask).catch(() => 1);
+  process.exitCode = await text(process.stdin).then(prompt => ask(prompt)).catch(() => 1);
 }

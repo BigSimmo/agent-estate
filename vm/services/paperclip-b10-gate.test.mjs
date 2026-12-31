@@ -191,3 +191,16 @@ test('failed-result check keeps missing-proof reporting, its exemptions and ids-
   const { r } = failedIds([[at(2, `${BAD}\nFixture private words`)]]);
   assert.equal((formatGate(r) + JSON.stringify(r)).includes('private words'), false);
 });
+
+test('parked backlog work needs no owner, and a missing test task is reported as not run', () => {
+  const parked = task({ status: 'backlog', assigneeAgentId: null });
+  const r = evaluateGate({ issues: [task(), parked], projects, nowMs: NOW });
+  assert.equal(r.checks.noOwner.pass, true);
+  assert.equal(r.checks.stuckCanary.pass, null);
+  assert.equal(r.pass, true);
+  assert.match(formatGate(r), /^NOT RUN stuckCanary: missing$/m);
+  // Parked work still needs a project, and a test task that nobody rescued still fails.
+  const bad = evaluateGate({ issues: [task({ status: 'backlog', projectId: null }), canary()], projects, nowMs: NOW });
+  assert.equal(bad.checks.noProject.count, 1);
+  assert.equal(bad.checks.stuckCanary.pass, false);
+});

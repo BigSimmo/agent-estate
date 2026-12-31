@@ -4,11 +4,25 @@ name: Docs freshness
 # Also runs daily: the full freshness report, with a counts-only hub check-in when HUB_CHECKIN_KEY_DOCS_REGISTER is set (check-in-only key).
 on:
   pull_request:
+    paths:
+      - '**/*.md'
+      - 'docs/**'
+      - 'registry/**'
+      - 'vm/**'
+      - 'pc/**'
+      - 'tools/**'
+      - 'hermes/**'
+      - 'servers/**'
+      - 'openclaw/**'
+      - '.github/workflows/docs-freshness.yml'
   schedule:
     - cron: '30 23 * * *' # 07:30 AWST
   workflow_dispatch:
 permissions:
   contents: read
+concurrency:
+  group: docs-freshness-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
 jobs:
   docs:
     if: github.event_name == 'pull_request'

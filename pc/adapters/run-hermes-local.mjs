@@ -14,6 +14,7 @@ import {
   paperclipFetch,
   parseWrapperArgs,
   reportRunResult,
+  recordAdapterFinish,
   recordBridgeTelemetry,
   resolvePaperclipTaskBrief,
 } from "./paperclip-run-helper.mjs";
@@ -27,6 +28,18 @@ export function shouldRetryStartFailure(res, runId) {
   // The CLI prints session_id at exit. Only an OS spawn failure proves
   // there was no child to perform work under this Paperclip run ID.
   return UUID_RE.test(runId) && res?.spawnFailed === true && res.exitCode !== 0 && !res.timedOut;
+}
+
+/** Runs Hermes, and once more after a wait if it never started, unless a stop was set during that wait. */
+export async function runWithOneRetry(run, runId, { delayMs = HERMES_START_RETRY_DELAY_MS, stopped = checkFreezeMarker } = {}) {
+  const first = await run();
+  if (!shouldRetryStartFailure(first, runId)) return first;
+  process.stderr.write("[run-hermes-local] Failed to launch Hermes. Retrying once.\n");
+  await new Promise((resolve) => setTimeout(resolve, delayMs));
+  const stop = stopped();
+  if (!stop.frozen) return run();
+  process.stderr.write(`[run-hermes-local] Not retried: ${stop.reason}\n`);
+  return first;
 }
 
 // Process success is not the outcome of the assignment. The shared helper
@@ -361,12 +374,7 @@ async function main() {
       cwd: brief.projectCwd,
       ...limits,
     });
-    res = await runHermes();
-    if (shouldRetryStartFailure(res, childEnv.PAPERCLIP_RUN_ID)) {
-      process.stderr.write("[run-hermes-local] Failed to launch Hermes. Retrying once.\n");
-      await new Promise((resolve) => setTimeout(resolve, HERMES_START_RETRY_DELAY_MS));
-      res = await runHermes();
-    }
+    res = await runWithOneRetry(runHermes, childEnv.PAPERCLIP_RUN_ID);
     ({ res, note: keepGoingNote } = await keepHermesGoing({ res, brief, task, startedAt, send: (text, timeoutMs) => {
       writeFileSync(queryFile, text + taskDeadlineNote(brief, HERMES_TIMEOUT_MS), "utf8");
       return runHermes({ defaultTimeoutMs: timeoutMs, allowEnvTimeoutOverride: false });
@@ -388,18 +396,6 @@ async function main() {
   const silentFailure =
     res.exitCode === 0 && !res.timedOut && !String(res.stdout || "").trim() && Boolean(String(res.stderr || "").trim());
   const effectiveExitCode = silentFailure ? 1 : res.exitCode;
-
-  recordBridgeTelemetry({
-    adapter: "run-hermes-local",
-    model: modelLabel,
-    transport: "local_cli",
-    outcome: res.timedOut ? "timed_out" : effectiveExitCode === 0 ? "ok" : "error",
-    exitCode: effectiveExitCode,
-    durationMs: Date.now() - startedAt,
-    issueIdentifier: brief.issue?.identifier || brief.issue?.id || null,
-    worker: "hermes-local",
-    ...(route.routePresent ? { correlationId: route.correlationId, routeHops: route.hops } : {}),
-  });
 
   let reported = true;
   if (brief.issue?.id) {
@@ -426,7 +422,19 @@ async function main() {
     );
   }
 
-  process.exit(effectiveExitCode || (reported ? 0 : 1));
+  const finalExit = recordAdapterFinish({
+    adapter: "run-hermes-local",
+    model: modelLabel,
+    transport: "local_cli",
+    cliExitCode: effectiveExitCode,
+    reported,
+    timedOut: res.timedOut,
+    durationMs: Date.now() - startedAt,
+    issueIdentifier: brief.issue?.identifier || brief.issue?.id || null,
+    worker: "hermes-local",
+    ...(route.routePresent ? { correlationId: route.correlationId, routeHops: route.hops } : {}),
+  });
+  process.exit(finalExit);
 }
 
 const isDirectRun =

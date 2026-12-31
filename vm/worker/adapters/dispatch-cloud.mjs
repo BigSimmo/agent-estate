@@ -30,33 +30,174 @@ const sharedHelper = existsSync(new URL("./paperclip-run-helper.mjs", import.met
 const { checkAndAdvanceRoute, checkFreezeMarker, normalizeAgentId } = await import(sharedHelper);
 
 export const DEFAULT_HEALTH_URL = "https://hermes-cloud-pc-persistent.tail24aece.ts.net/health";
+export function defaultHealthUrl(env = process.env) {
+  let host = String(env.HERMES_CLOUD_SSH_HOST || "").trim().replace(/\/+$/, "");
+  if (!host || host === "hermes-cloud") return DEFAULT_HEALTH_URL;
+  if (/^https?:\/\//i.test(host)) return host.endsWith("/health") ? host : `${host}/health`;
+  const at = host.lastIndexOf("@");
+  if (at >= 0) host = host.slice(at + 1).trim();
+  if (!host || host === "hermes-cloud") return DEFAULT_HEALTH_URL;
+  return `https://${host}/health`;
+}
 export const REMOTE_COMMAND = "/opt/data/bin/api-run";
 const PROTOCOL_VERSION = "hermes-id-v1";
 const DOMAIN_SEPARATOR = "HERMES-CALLER-IDENTITY-V1\n";
 const NONCE_RE = /^[A-Za-z0-9_-]{16,128}$/;
 const HEX_SECRET_RE = /^(?:[0-9a-fA-F]{2}){16,}$/;
+const MAX_STDERR_BYTES = 64 * 1024;
 
 // ---------------------------------------------------------------- dispatch guard (same words/patterns as the PC)
 
-// _dispatch-cloud-api.py SENSITIVE_PATTERNS, name for name.
+// _dispatch-cloud-api.py SENSITIVE_PATTERNS plus missing paperclip-run-helper.mjs hard detectors (ADV-HERMES-02).
+// Keep wa_health_domain until the owner answers C1-04. This list has no Medicare rule, and nothing else in
+// this file checks for a Medicare number or runs the shared patient filter.
 const PCP = "pcp" + "_";
 const BEARER = "Bear" + "er";
+// JSON arrays and nested objects sit between a field name and its value: {"umrn":{"value":"1234567"}}.
+const UMRN_SEP = /[\s"'\u201c\u201d\u2018\u2019|,:;=#><\[\]{})(\-_\/]/;
+const UMRN_KEY = /^[A-Za-z_][A-Za-z0-9_]*/;
+// Label abbreviations whose own period must not be read as a sentence boundary ("UMRN No.", "MRN Nr.").
+const UMRN_LABEL_ABBREV = /^(?:no|nos|nr|num|nbr)$/i;
+// Lowercase only, so a surname such as "Head" never counts as a git word.
+const GIT_WORD = /^(?:commit|commits|merge|merged|sha|head|hash|rev|revision)$/;
+const GIT_SHORT_SHA = /^[a-f]\d{7}(?![A-Za-z0-9])/;
+const UMRN_PATTERN = String.raw`\b(?:umrn|mrn|urn)(?![A-Za-z])`;
+
+function structuredFieldStart(text, from) {
+  return /^\s*[:=["'{}\[\]]/.test(String(text).slice(from));
+}
+
+function structuredUmrnValue(text, from) {
+  let i = from;
+  while (i < text.length && UMRN_SEP.test(text[i]) && text[i] !== "{" && text[i] !== "[") i += 1;
+  if (text[i] !== "{" && text[i] !== "[") return null;
+  const stack = [];
+  let quote = null;
+  for (let j = i; j < text.length; j += 1) {
+    const ch = text[j];
+    if (quote) {
+      if (ch === "\\") { j += 1; continue; }
+      if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === "\"" || ch === "'") { quote = ch; continue; }
+    if (ch === "{" || ch === "[") stack.push(ch);
+    else if (ch === "}" || ch === "]") {
+      const open = stack.pop();
+      if ((ch === "}" && open !== "{") || (ch === "]" && open !== "[")) return true;
+      if (!stack.length) return /[a-z]?\d{5,}/i.test(text.slice(i, j + 1));
+    }
+  }
+  // An unterminated structured value cannot be classified, so fail closed.
+  return true;
+}
+
+function umrnIdentifierAfter(text, from) {
+  const input = String(text);
+  const structured = structuredUmrnValue(input, from);
+  if (structured !== null) return structured;
+  const allowBreaks = structuredFieldStart(input, from);
+  let i = from;
+  let quote = null;
+  let lastKey = "";
+  while (i < input.length) {
+    // A short lowercase commit id straight after a git word ("commit e6836968") is not an identifier.
+    if (!quote && GIT_WORD.test(lastKey) && GIT_SHORT_SHA.test(input.slice(i))) {
+      i += 8;
+      lastKey = "";
+      continue;
+    }
+    if (quote) {
+      if (/^[a-z]?\d{5,}\b/i.test(input.slice(i))) return true;
+      if (input[i] === "\\") { i += 2; continue; }
+      if (input[i] === quote) quote = null;
+      i += 1;
+      continue;
+    }
+    if (/^[a-z]?\d{5,}\b/i.test(input.slice(i)) || UMRN_SPLIT_ID.test(input.slice(i))) return true;
+    if (input[i] === "\"" || input[i] === "'") { quote = input[i]; i += 1; continue; }
+    if (input[i] === "." || input[i] === "?" || input[i] === "!") return false;
+    if (input[i] === "\n" && !allowBreaks) return false;
+    if (UMRN_SEP.test(input[i])) { i += 1; continue; }
+    const key = input.slice(i).match(UMRN_KEY);
+    if (key) {
+      lastKey = key[0];
+      i += key[0].length;
+      // "UMRN No. A1234567": the period closes a label abbreviation, not the sentence.
+      if (UMRN_LABEL_ABBREV.test(key[0]) && input[i] === ".") i += 1;
+      continue;
+    }
+    return allowBreaks;
+  }
+  // An unclosed quoted field cannot be classified, so fail closed.
+  return Boolean(quote);
+}
+// Records that put the identifier somewhere other than straight after the label (tables, CSV/TSV rows, a label line
+// above its value, the value before the label, "A123-4567") still identify a patient. Prose that only names the
+// field still passes: a bare digit run near the label needs a record shape (header row or label line) to count.
+const UMRN_SPLIT_ID = /^[a-z]?\d{3}[- ]\d{4}(?![A-Za-z0-9])/i;
+const UMRN_UPPER_ID = /(?<![A-Za-z0-9])[A-Z]\d{3}[- ]?\d{4}(?![A-Za-z0-9])/;
+const UMRN_CELL_ID = /^["'\u201c\u201d]?[A-Za-z]?\d{3}[- ]?\d{4,5}["'\u201c\u201d]?$/;
+const UMRN_LABEL_LINE = /^\s*(?:\*\*)?(?:umrn|mrn|urn)(?:\*\*)?(?:\s*(?:no|nos|nr|num|nbr|number)\.?)?\s*[:#=\-]?\s*$/i;
+const UMRN_NEAR_CHARS = 160;
+const UMRN_ROW_LOOKAHEAD = 3;
+
+function splitRow(line, delim) {
+  return line.split(delim).map((c) => c.trim());
+}
+
+function umrnIdentifierNear(text, start, end) {
+  const input = String(text);
+  const before = input.slice(Math.max(0, start - UMRN_NEAR_CHARS), start);
+  const after = input.slice(end, end + UMRN_NEAR_CHARS);
+  if (UMRN_UPPER_ID.test(before) || UMRN_UPPER_ID.test(after)) return true;
+  // A lowercase value before the label ("jane citizen a1234567 (umrn)") counts too, unless a git word names it a commit.
+  for (const m of before.matchAll(/(?<![A-Za-z0-9])([a-z])(\d{3}[- ]?\d{4})(?![A-Za-z0-9])/g)) {
+    const word = before.slice(0, m.index).match(/([A-Za-z]+)[\s:#=@(]*$/)?.[1] || "";
+    if (!GIT_WORD.test(word)) return true;
+  }
+  const lineStart = input.lastIndexOf("\n", start - 1) + 1;
+  let lineEnd = input.indexOf("\n", end);
+  if (lineEnd < 0) lineEnd = input.length;
+  const line = input.slice(lineStart, lineEnd);
+  const next = input.slice(lineEnd + 1).split(/\r?\n/).filter((l) => l.trim() && !/^[\s|:\-+=]+$/.test(l)).slice(0, UMRN_ROW_LOOKAHEAD);
+  // A label on its own line, with the value on the next line.
+  if (UMRN_LABEL_LINE.test(line) && next.length && UMRN_CELL_ID.test(next[0].trim())) return true;
+  // A header row: the value sits in the same column of a following row.
+  for (const delim of ["|", "\t", ",", ";"]) {
+    if (!line.includes(delim)) continue;
+    const header = splitRow(line, delim);
+    const col = header.findIndex((c) => /^(?:\*\*)?(?:umrn|mrn|urn)(?:\*\*)?(?:\s*(?:no|nos|nr|num|nbr|number)\.?)?$/i.test(c));
+    if (col < 0) continue;
+    if (next.some((row) => row.includes(delim) && UMRN_CELL_ID.test(splitRow(row, delim)[col] || ""))) return true;
+  }
+  return false;
+}
+
+// Prose still needs a real-looking token. An explicit Authorization header is a credential even when the value is short or has no digit.
+const BEARER_TOKEN = String.raw`${BEARER}\s+(?=[A-Za-z0-9._~+/=-]*\d)[A-Za-z0-9._~+/=-]{20,}`;
+const AUTH_BEARER = String.raw`\b(?:proxy-)?authorization["']?\s*:\s*["']?${BEARER}\s+[A-Za-z0-9._~+/=-]{6,}`;
+const KEY_RUN = String.raw`(?=[A-Za-z0-9_-]{0,200}?(?<![A-Za-z0-9])(?=[A-Za-z]{0,200}\d)(?=\d{0,200}[A-Za-z])[A-Za-z0-9]{12})`;
 export const SENSITIVE_PATTERNS = [
   ["paperclip_token", new RegExp(PCP, "i")],
-  ["bearer_literal", new RegExp(`${BEARER}\\s+[A-Za-z0-9._~+/=-]{6,}`, "i")],
+  // Same shape as pc/adapters/paperclip-run-helper.mjs for prose; explicit headers keep the older credential scan.
+  ["bearer_literal", new RegExp(`(?:${AUTH_BEARER})|(?:${BEARER_TOKEN})`, "i")],
   ["notion_token", /\bntn_[A-Za-z0-9_-]{12,}\b/],
-  ["sk_token", /\bsk-(?:proj-|ant-|live-)?[A-Za-z0-9_-]{20,}\b/],
+  // 20 characters or more always counts. A shorter sk- string, or any xai- one, needs a run of 12 with letters and digits.
+  ["sk_token", new RegExp(String.raw`\bsk-(?:(?:proj-|ant-|live-)?[A-Za-z0-9_-]{20,}|${KEY_RUN}[A-Za-z0-9_-]{16,})\b`)],
+  ["xai_token", new RegExp(String.raw`\bxai-${KEY_RUN}[A-Za-z0-9_-]{16,}\b`)],
   ["github_pat", /\b(?:ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})\b/],
   ["pem_private_key", /-----BEGIN [A-Z ]*PRIVATE KEY-----/],
   ["wa_health_domain", /\bhealth\.wa\.gov\.au\b/i],
-  ["patient_umrn", /\bumrn\b/i],
+  // Only an identifier (UMRN followed by a number), not policy text that merely names the field.
+  ["patient_umrn", new RegExp(UMRN_PATTERN, "i")],
   ["patient_ihi", /\bihi\s*(?:number|id|#|:)/i],
 ];
 
 // ai-rules cloud_dispatch_labels.py DEFAULT_SPEC (13 Dec 2026): a guarded label may pass only inside an exclusion
 // rule ("never include a UMRN") whose clause carries no data. Every other mention, and every other pattern, blocks.
 export const LABEL_SPEC = {
-  patterns: { patient_umrn: String.raw`\bumrns?\b` },
+  patterns: { patient_umrn: String.raw`\b(?:umrn|mrn|urn)(?![A-Za-z])(?:[\s"'\u201c\u201d\u2018\u2019|,:;=#><\[\]{})(\-_\/]|[A-Za-z_][A-Za-z0-9_]*){0,24}[a-z]?\d{5,}\b` },
   patternFlags: "i",
   clauseBoundary: String.raw`[.;:!?\n]`,
   maxClauseChars: 240,
@@ -88,7 +229,8 @@ function isExclusionMention(ctx, text, start, end) {
   if (!clause.trim() || clause.length > ctx.maxClause) return false;
   let stripped = clause;
   for (const rx of ctx.patterns) stripped = stripped.replace(rx, " ");
-  if (ctx.dataVeto.test(stripped) || ctx.nameVeto.test(stripped)) return false;
+  // Identifier digits stay visible: stripping the match must not hide data that keeps the clause blocked.
+  if (ctx.dataVeto.test(clause) || ctx.dataVeto.test(stripped) || ctx.nameVeto.test(stripped)) return false;
   const words = clause.slice(0, start - left).match(/[\p{L}\p{N}_'’-]+/gu) || [];
   if (!words.length) return false;
   return ctx.cue.test(words.slice(-ctx.window).join(" "));
@@ -102,13 +244,21 @@ export function checkSensitive(text, patterns = SENSITIVE_PATTERNS) {
     for (const [name, rx] of patterns) {
       const g = new RegExp(rx.source, rx.flags.includes("g") ? rx.flags : `${rx.flags}g`);
       for (const m of input.matchAll(g)) {
+        if (name === "patient_umrn" && !umrnIdentifierAfter(input, m.index + m[0].length)
+          && !umrnIdentifierNear(input, m.index, m.index + m[0].length)) continue;
         if (ctx.names.has(name) && isExclusionMention(ctx, input, m.index, m.index + m[0].length)) continue;
         return name;
       }
     }
     return null;
   } catch {
-    for (const [name, rx] of patterns) if (new RegExp(rx.source, rx.flags.replace("g", "")).test(input)) return name;
+    for (const [name, rx] of patterns) {
+      const hit = new RegExp(rx.source, rx.flags.replace("g", "")).exec(input);
+      if (!hit) continue;
+      if (name === "patient_umrn" && !umrnIdentifierAfter(input, hit.index + hit[0].length)
+        && !umrnIdentifierNear(input, hit.index, hit.index + hit[0].length)) continue;
+      return name;
+    }
     return null;
   }
 }
@@ -133,6 +283,30 @@ export function canonicalSigningBytes(fields) {
   return Buffer.from(DOMAIN_SEPARATOR + asciiJson(sorted), "utf8");
 }
 
+// A date, or a date and time, with no timezone is read as Perth time (+08:00). That is 8 hours earlier than UTC, so
+// whichever of the two was meant, the key never outlives it. Anything else that cannot be read gives NaN (expired).
+function parseExpiryEpochSec(value) {
+  if (typeof value === "number") return Number.isFinite(value) ? value : NaN;
+  if (typeof value !== "string") return NaN;
+  const s = value.trim();
+  if (!s) return NaN;
+  if (/^\d+(?:\.\d+)?$/.test(s)) return Number(s);
+  const iso = /^(\d{4})-(\d{2})-(\d{2})(?:[T ](\d{2}):(\d{2})(?::(\d{2})(?:\.\d+)?)?(Z|([+-])(\d{2}):?(\d{2}))?)?$/.exec(s);
+  if (!iso) return NaN;
+  const [, y, mo, d, h, mi, sec = "00", tz, , tzh, tzm] = iso;
+  const year = Number(y), month = Number(mo), day = Number(d);
+  const hour = Number(h ?? "00"), minute = Number(mi ?? "00"), second = Number(sec);
+  if (month < 1 || month > 12 || day < 1 || day > 31 || hour > 23 || minute > 59 || second > 59) return NaN;
+  if (tz !== undefined && tz !== "Z" && (Number(tzh) > 23 || Number(tzm) > 59)) return NaN;
+  const probe = new Date(Date.UTC(year, month - 1, day, hour, minute, second));
+  if (probe.getUTCFullYear() !== year || probe.getUTCMonth() !== month - 1 || probe.getUTCDate() !== day) return NaN;
+  const normalized = tz !== undefined
+    ? s.replace(" ", "T").replace(/([+-]\d{2})(\d{2})$/, "$1:$2")
+    : `${h === undefined ? `${s}T00:00` : s.replace(" ", "T")}+08:00`;
+  const ms = Date.parse(normalized);
+  return Number.isFinite(ms) ? ms / 1000 : NaN;
+}
+
 export function loadSigningKey(sender, { keyFile, env = process.env, nowMs = Date.now() } = {}) {
   const norm = normalizeAgentId(sender);
   if (!norm) throw new CallerIdentityError(403, "missing_sender", "Sender label is required");
@@ -145,12 +319,17 @@ export function loadSigningKey(sender, { keyFile, env = process.env, nowMs = Dat
     throw new CallerIdentityError(401, existsSync(file) ? "malformed_keyring" : "missing_keyring_file", "Caller keyring unreadable");
   }
   const ring = data && typeof data === "object" ? (data.keys && typeof data.keys === "object" ? data.keys : data) : {};
+  let unreadableExpiry = false;
   for (const [kid, entry] of Object.entries(ring)) {
     if (!entry || typeof entry !== "object") continue;
     if (entry.active === false) continue;
-    if (entry.expires_at != null && Math.floor(nowMs / 1000) >= Number(entry.expires_at)) continue;
     const senders = Array.isArray(entry.allowed_senders) ? entry.allowed_senders : entry.sender ? [entry.sender] : [];
     if (!senders.map(normalizeAgentId).includes(norm)) continue;
+    if (entry.expires_at != null) {
+      const expSec = parseExpiryEpochSec(entry.expires_at);
+      if (!Number.isFinite(expSec)) { unreadableExpiry = true; continue; }
+      if (nowMs >= expSec * 1000) continue;
+    }
     let secret;
     if (typeof entry.secret_hex === "string") {
       if (!HEX_SECRET_RE.test(entry.secret_hex.trim())) throw new CallerIdentityError(401, "invalid_key_format", "Malformed hex key");
@@ -161,7 +340,8 @@ export function loadSigningKey(sender, { keyFile, env = process.env, nowMs = Dat
     if (secret.length < 16) throw new CallerIdentityError(401, "weak_or_empty_key", "Caller HMAC key must be at least 16 bytes");
     return { keyId: String(kid).trim(), secret };
   }
-  throw new CallerIdentityError(403, "sender_key_not_found", `No active signing key bound to sender ${JSON.stringify(norm)}`);
+  throw new CallerIdentityError(403, "sender_key_not_found", `No active signing key bound to sender ${JSON.stringify(norm)}${
+    unreadableExpiry ? "; a key for it was refused because its expires_at could not be read" : ""}`);
 }
 
 export function signDispatchPayload({ sender, promptText, correlationId = "", idempotencyKey = "", target = "hermes-cloud",
@@ -243,7 +423,7 @@ export function sshArgs(env = process.env) {
 }
 
 async function probeDirectHealth(env, timeoutMs = 5000) {
-  let url = String(env.HERMES_CLOUD_HEALTH_URL || env.HERMES_CLOUD_LOOPBACK_URL || DEFAULT_HEALTH_URL).trim().replace(/\/+$/, "");
+  let url = String(env.HERMES_CLOUD_HEALTH_URL || env.HERMES_CLOUD_LOOPBACK_URL || defaultHealthUrl(env)).trim().replace(/\/+$/, "");
   if (!url) return null;
   if (!url.endsWith("/health")) url += "/health";
   try {
@@ -262,7 +442,9 @@ async function probeDirectHealth(env, timeoutMs = 5000) {
 export function sshRun(payload, { timeoutSec, env = process.env, spawnFn = spawn, onAccepted = () => {} }) {
   return new Promise((resolve) => {
     const lines = [];
-    let stderr = "";
+    const stderrChunks = [];
+    let stderrBytes = 0;
+    let stderrTruncated = false;
     let accepted = null;
     let settled = false;
     let timedOut = false;
@@ -271,7 +453,8 @@ export function sshRun(payload, { timeoutSec, env = process.env, spawnFn = spawn
       if (settled) return;
       settled = true;
       clearTimeout(timer);
-      resolve({ lines, stderr: stderr.trim(), accepted, timedOut, ...extra });
+      const stderr = (Buffer.concat(stderrChunks).toString("utf8") + (stderrTruncated ? "\n[stderr truncated at 64 KB]" : "")).trim();
+      resolve({ lines, stderr, accepted, timedOut, ...extra });
     };
     const timer = setTimeout(() => {
       timedOut = true;
@@ -294,8 +477,17 @@ export function sshRun(payload, { timeoutSec, env = process.env, spawnFn = spawn
         } else if (s) lines.push(s);
       }
     });
-    child.stderr.on("data", (c) => { stderr += c.toString("utf8"); });
-    child.on("error", (err) => finish({ rc: null, error: err }));
+    child.stderr.on("data", (c) => {
+      if (stderrBytes >= MAX_STDERR_BYTES) { stderrTruncated = true; return; }
+      const chunk = Buffer.isBuffer(c) ? c : Buffer.from(String(c), "utf8");
+      const keep = chunk.subarray(0, MAX_STDERR_BYTES - stderrBytes);
+      stderrChunks.push(keep);
+      stderrBytes += keep.length;
+      if (keep.length < chunk.length) stderrTruncated = true;
+    });
+    child.on("error", (err) => finish({ rc: null, error: err,
+      spawnFailed: child.pid == null && ["ENOENT", "EACCES", "EPERM"].includes(err.code),
+    }));
     child.on("close", (code) => {
       const tail = buf.trim();
       if (tail && !tail.startsWith("RUN_ACCEPTED:")) lines.push(tail);
@@ -416,6 +608,11 @@ export async function dispatch(args, {
   });
   const accepted = run.accepted;
   const remote = lastJson(run.lines);
+  if (payload.mode === "run" && run.spawnFailed && !accepted && !remote && !run.timedOut) {
+    // Only this local launcher writes the pre-send marker. Remote JSON is never copied into this file.
+    atomicWrite(args.receiptfile, { local_failure: "ssh_spawn_failed", plan_id: args.planid });
+    return finish({ ok: false, transport: "ssh-api-8642", error: "Local SSH process could not start" }, 1);
+  }
   const transportErr = run.timedOut ? `TimeoutExpired: ssh timed out after ${sshTimeout}s` : run.error ? `${run.error.name}: ${run.error.message}` : null;
 
   if (transportErr && accepted) {

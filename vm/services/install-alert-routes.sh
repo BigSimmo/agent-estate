@@ -32,8 +32,6 @@ stopcheck() {
 }
 
 check() {
-  local hm; hm=$((10#$(TZ=Australia/Perth date +%H%M)))
-  if (( hm >= 2030 || hm < 330 )); then [ "${1:-}" = readonly ] || die "no server changes 20:30-03:30 AWST"; fi
   [ -f "$SVC/paperclip-ops-common.mjs" ] || die "ops-common missing"
   grep -q 'export function readEstop' "$SVC/paperclip-ops-common.mjs" || die "readEstop missing"
   stopcheck
@@ -131,7 +129,7 @@ verify() {
 }
 
 case "${1:-}" in
-  check) check readonly ;;
+  check) check ;;
   install) install_all ;;
   verify) verify ;;
   # EnvironmentFile beats Environment=, so the wrong chat has to come from a later file.

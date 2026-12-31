@@ -70,7 +70,7 @@ async function withFixture(ssh, fn) {
 }
 
 // A fake Paperclip API for one issue owned by this run. `onPatch` answers the status change.
-async function withPaperclip(comments, onPatch, fn) {
+async function withPaperclip(comments, onPatch, fn, { blockDuringPreflight = false } = {}) {
   const requests = [];
   const issue = {
     id: ISSUE_ID, identifier: "JOSA-999", companyId: COMPANY_ID, assigneeAgentId: AGENT_ID, status: "in_progress",
@@ -90,7 +90,13 @@ async function withPaperclip(comments, onPatch, fn) {
       requests.push({ method: req.method, url: req.url, body });
       const path = req.url.split("?")[0];
       let reply = { status: 404, body: { error: "unexpected" } };
-      if (path === "/api/agents/me") reply = { body: { status: "running" } };
+      if (path === "/api/agents/me") {
+        if (blockDuringPreflight && snapshot === issue &&
+            requests.some((request) => request.method === "GET" && request.url === `/api/issues/${ISSUE_ID}`)) {
+          snapshot = { ...issue, status: "blocked", statusVersion: issue.statusVersion + 1 };
+        }
+        reply = { body: { status: "running" } };
+      }
       else if (req.method === "GET" && path === `/api/issues/${ISSUE_ID}`) reply = { body: snapshot };
       else if (req.method === "GET" && path === `/api/issues/${ISSUE_ID}/comments`) reply = { body: comments };
       // children: this branch checks child issues before a done (no children here).
@@ -139,6 +145,17 @@ const run = (env, args) => new Promise((resolve, reject) => {
 const completedJson = `'{"ok":true,"status":"completed","run_id":"${RUN_ID}","reply":"E2E reply"}'`;
 const sends = (dir) => (existsSync(join(dir, "ssh.all")) ? readFileSync(join(dir, "ssh.all"), "utf8") : "")
   .split("\n").filter(Boolean).map((line) => JSON.parse(line).mode);
+
+test("a wake blocked during preflight does not launch Hermes", linuxOnly, async () => {
+  await withFixture({ run: `echo ${completedJson}` }, async ({ env, dir }) => {
+    await withPaperclip([], () => ({ status: 500, body: { error: "unexpected write" } }), async ({ env: pc, requests }) => {
+      const res = await run({ ...env, ...pc }, []);
+      assert.match(res.stderr, /no longer owns the current issue state/);
+      assert.equal(sends(dir).includes("run"), false);
+      assert.equal(requests.some((request) => request.method === "PATCH"), false);
+    }, { blockDuringPreflight: true });
+  });
+});
 
 test("a verified receipt counts even when the launcher exits non-zero and status reads fail", linuxOnly, async () => {
   // Hermes completed the run, then ssh closed with an error; the later status reads cannot reach the VM.

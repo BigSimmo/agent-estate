@@ -12,6 +12,9 @@ on:
   workflow_dispatch:
 permissions:
   contents: read
+concurrency:
+  group: library-daily-test
+  cancel-in-progress: true
 jobs:
   library-daily-test:
     runs-on: ubuntu-latest

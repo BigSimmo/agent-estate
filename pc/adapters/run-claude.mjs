@@ -24,6 +24,7 @@ import {
   parseWrapperArgs,
   registerActiveRun,
   reportRunResult,
+  recordAdapterFinish,
   recordBridgeTelemetry,
   resolvePaperclipMcpBypass,
   resolvePaperclipTaskBrief,
@@ -359,18 +360,6 @@ if (!isPaperclipMode) {
   const pausedUntil = effectiveExitCode === 0 && !res.timedOut ? allowance.pausedUntil(res.stdout) : null;
   allowance.stop();
 
-  recordBridgeTelemetry({
-    adapter: "run-claude",
-    model: modelLabel,
-    transport: "local_cli",
-    outcome: res.timedOut ? "timed_out" : effectiveExitCode === 0 ? "ok" : "error",
-    exitCode: effectiveExitCode,
-    durationMs: Date.now() - startedAt,
-    issueIdentifier: brief.issue?.identifier || brief.issue?.id || null,
-    worker: "claude-cli",
-    ...(route.routePresent ? { correlationId: route.correlationId, routeHops: route.hops } : {}),
-  });
-
   if (backgroundJob && !reviewWake && !isMentionWakeReason(brief.wakeReason) &&
       await monitorWeeklyRefusal(brief.issue, quotaReset).catch(() => false)) {
     process.stdout.write(JSON.stringify({ wrapper: "run-claude", waitingForWeeklyReset: quotaReset }) + "\n");
@@ -406,5 +395,18 @@ if (!isPaperclipMode) {
     process.stdout.write(`\n[claude-cli cooldown] ${quotaReset || "unknown"}\n`);
   }
   if (pausedUntil) process.stdout.write(`\n${cooldownLine(pausedUntil)}\n`);
-  process.exitCode = pausedUntil || quotaReset !== null ? CLAUDE_QUOTA_EXIT : (effectiveExitCode || (reported ? 0 : 1));
+  const adapterExit = pausedUntil || quotaReset !== null ? CLAUDE_QUOTA_EXIT : effectiveExitCode;
+  const finalExit = recordAdapterFinish({
+    adapter: "run-claude",
+    model: modelLabel,
+    transport: "local_cli",
+    cliExitCode: adapterExit,
+    reported,
+    timedOut: res.timedOut,
+    durationMs: Date.now() - startedAt,
+    issueIdentifier: brief.issue?.identifier || brief.issue?.id || null,
+    worker: "claude-cli",
+    ...(route.routePresent ? { correlationId: route.correlationId, routeHops: route.hops } : {}),
+  });
+  process.exitCode = finalExit;
 }

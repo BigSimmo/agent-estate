@@ -527,8 +527,8 @@
       "purpose": "Saved alerts (task SearchEverywhere_SavedAlerts)",
       "maxGapMinutes": 1560,
       "evidence": "unknown",
-      "status": "active",
-      "undo": "Unregister-ScheduledTask SearchEverywhere_SavedAlerts",
+      "status": "paused",
+      "undo": "Enable-ScheduledTask SearchEverywhere_SavedAlerts and set status active",
       "source": "ai-rules mcp/search-everywhere/install-saved-alerts.ps1; installed state unverified"
     },
     {
@@ -653,7 +653,7 @@
       "maxGapMinutes": 1800,
       "firstEvidenceDueAt": "2026-12-24T12:00:00+08:00",
       "evidence": "Read time inside the JOSA-770 schedule-census document, accepted only when its digest matches",
-      "status": "active",
+      "status": "retired",
       "undo": "Set this record to paused and switch off the Claude scheduled task",
       "source": "registry/census.py"
     },
@@ -711,6 +711,81 @@
       "status": "retired",
       "undo": "Delete the Claude scheduled task, then set this record to retired",
       "source": "ai-rules scripts/memory_recall_test.py"
+    },
+    {
+      "id": "vm-paperclip-r2-restore-drill",
+      "owner": "paperclip-ops",
+      "host": "paperclip-vm",
+      "schedule": {
+        "cron": "0 2 1 * *",
+        "tz": "UTC"
+      },
+      "purpose": "Fetch, decrypt and verify the latest Paperclip R2 backup, then report pass/fail to Edge Hub",
+      "maxGapMinutes": 44640,
+      "evidence": "Hub backup-gate kind real-paperclip-r2",
+      "status": "paused",
+      "undo": "Disable paperclip-r2-restore-drill.timer and set this record to paused",
+      "source": "vm/scripts/paperclip-r2-restore-drill.timer"
+    },
+    {
+      "id": "vm-paperclip-inbox-drain",
+      "owner": "paperclip-ops",
+      "host": "paperclip-vm",
+      "schedule": {
+        "cron": "*/10 * * * *",
+        "tz": "UTC"
+      },
+      "purpose": "If the hub inbox drain pulse is stale, flush the Edge Hub inbox from the VM without the PC",
+      "maxGapMinutes": 30,
+      "evidence": "Worker /health inboxDrainCompletedAt after a VM flush",
+      "status": "paused",
+      "undo": "Disable paperclip-inbox-drain.timer and set this record to paused",
+      "source": "vm/services/paperclip-inbox-drain.timer"
+    },
+    {
+      "id": "vm-paperclip-credit-balance",
+      "owner": "paperclip-ops",
+      "host": "paperclip-vm",
+      "schedule": {
+        "cron": "4-59/10 * * * *",
+        "tz": "UTC"
+      },
+      "purpose": "Read the latest ChatGPT credit balance so jobs skip agents that are out of credits; pauses nobody",
+      "maxGapMinutes": "unknown",
+      "evidence": "Journal of paperclip-credit-balance.service on the server",
+      "status": "active",
+      "undo": "Disable paperclip-credit-balance.timer and set this record to paused",
+      "source": "vm/services/paperclip-credit-balance.timer"
+    },
+    {
+      "id": "vm-paperclip-drive-copy",
+      "owner": "paperclip-ops",
+      "host": "paperclip-vm",
+      "schedule": {
+        "cron": "15 5 * * *",
+        "tz": "Australia/Perth"
+      },
+      "purpose": "Fallback for the gateway's 04:45 copy: finds the newest backup already in Drive, or copies it",
+      "maxGapMinutes": "unknown",
+      "evidence": "Journal of paperclip-drive-copy.service on the server",
+      "status": "active",
+      "undo": "Disable paperclip-drive-copy.timer and set this record to paused",
+      "source": "vm/services/paperclip-drive-copy.timer"
+    },
+    {
+      "id": "cloudflare-paperclip-drive-copy",
+      "owner": "paperclip-ops",
+      "host": "cloudflare",
+      "schedule": {
+        "cron": "45 4 * * *",
+        "tz": "Australia/Perth"
+      },
+      "purpose": "Copy the newest encrypted Paperclip backup from R2 to the owner's private Drive, with no PC or Hermes Cloud",
+      "maxGapMinutes": "unknown",
+      "evidence": "Gateway KV key paperclip_drive_copy:last (time, file name, result)",
+      "status": "active",
+      "undo": "Remove the gateway's 45 20 * * * schedule and set this record to paused",
+      "source": "josh-mcp-gateway src/paperclipDriveCopy.ts"
     }
   ],
   "known": {
@@ -769,6 +844,38 @@
           "server-timer-paperclip-schedule-list.timer"
         ],
         "name": "hourly list of server timers and cron jobs (not installed yet)",
+        "expected": false,
+        "checked": true
+      },
+      {
+        "labels": [
+          "vm-paperclip-credit-balance"
+        ],
+        "name": "chatgpt credit balance reader",
+        "expected": true,
+        "checked": true
+      },
+      {
+        "labels": [
+          "vm-paperclip-drive-copy"
+        ],
+        "name": "daily drive copy of the paperclip backup (server fallback)",
+        "expected": true,
+        "checked": true
+      },
+      {
+        "labels": [
+          "vm-paperclip-inbox-drain"
+        ],
+        "name": "vm backup drain of the edge hub inbox",
+        "expected": false,
+        "checked": true
+      },
+      {
+        "labels": [
+          "vm-paperclip-r2-restore-drill"
+        ],
+        "name": "monthly paperclip r2 restore drill",
         "expected": false,
         "checked": true
       }
@@ -2121,7 +2228,7 @@
           "SearchEverywhere_SavedAlerts"
         ],
         "name": "saved alerts (task searcheverywhere_savedalerts)",
-        "expected": true,
+        "expected": false,
         "checked": true
       },
       {

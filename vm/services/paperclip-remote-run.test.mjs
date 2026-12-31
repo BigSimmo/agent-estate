@@ -82,20 +82,24 @@ test('registration conflict recovers only the authenticated matching run', async
   }
 });
 
-test('unclaimed queue reaches the sweeper without treating worker exit 75 as proof', async () => {
+test('only worker queue expiry is reported to the sweeper as unclaimed', async () => {
   const { classifyStaleIssue } = await import('./paperclip-sweeper.mjs');
-  for (const reason of ['queue_unclaimed', 'queue_wait_exceeded', undefined]) {
+  for (const [reason, code, expected] of [
+    ['queue_unclaimed', 75, 'queue_unclaimed'], ['queue_wait_exceeded', 75, 'queue_unclaimed'],
+    ['availability_hold', 69, undefined], [undefined, 75, undefined],
+  ]) {
     let stderrExcerpt = '';
     const exitCode = await runShim((req, res) => {
       if (req.method === 'POST') setTimeout(() => queued(res), 125);
-      else status(res, { status: 'failed', exitCode: 75, reason, summary: 'queue_unclaimed' });
+      else status(res, { status: 'failed', exitCode: code, reason, summary: 'queue_unclaimed' });
     }, child => child.stderr.on('data', chunk => { stderrExcerpt += chunk; }));
-    assert.equal(exitCode, 75);
+    assert.equal(exitCode, code);
+    if (reason === 'availability_hold') assert.match(stderrExcerpt, /^\[remote-run\] availability_hold$/m);
     const now = Date.now();
     const issue = { id: 'task', status: 'todo', updatedAt: new Date(now).toISOString() };
     const snapshot = { status: 'failed', exitCode, stderrExcerpt };
     const result = classifyStaleIssue(issue, new Map(), now, {}, new Map([[issue.id, snapshot]]));
-    assert.equal(result.reason, reason ? 'queue_unclaimed' : undefined);
+    assert.equal(result.reason, expected);
     assert.notEqual(result.action, 'rewake');
   }
 });
@@ -167,9 +171,124 @@ test('an outage longer than the window still fails and cancels', async () => {
   assert.ok(cancels >= 1);
 });
 
+test('registration HTTP 503 is retried and a later 202 proceeds', async () => {
+  let posts = 0;
+  const code = await runShim((req, res) => {
+    if (req.method === 'POST' && !req.url.endsWith('/cancel')) {
+      if (++posts < 3) return res.writeHead(503).end(JSON.stringify({ error: 'upstream_timeout' }));
+      return queued(res);
+    }
+    status(res, { status: 'done', exitCode: 0 });
+  }, undefined, 1000, { PAPERCLIP_REMOTE_RUN_BACKOFF_MS: '5', PAPERCLIP_REMOTE_RUN_OUTAGE_MS: '3000' });
+  assert.equal(code, 0);
+  assert.equal(posts, 3);
+});
+
+test('persistent registration HTTP 500 still exits 4 and logs the status', async () => {
+  let stderr = '';
+  const code = await runShim((req, res) => {
+    if (req.method === 'POST' && !req.url.endsWith('/cancel')) return res.writeHead(500).end(JSON.stringify({ error: 'sidecar_error' }));
+    res.writeHead(200).end('{}');
+  }, (child) => child.stderr.on('data', (chunk) => { stderr += chunk; }), 1000, {
+    PAPERCLIP_REMOTE_RUN_BACKOFF_MS: '5', PAPERCLIP_REMOTE_RUN_OUTAGE_MS: '1000',
+  });
+  assert.equal(code, 4);
+  assert.match(stderr, /registration not confirmed \(HTTP 500/);
+});
+
+test('a lease_lost status stays open until a later proven success or the grace window ends', async () => {
+  let polls = 0;
+  const recovered = await runShim((req, res) => {
+    if (req.method === 'POST') queued(res);
+    else {
+      polls += 1;
+      status(res, polls < 3
+        ? { status: 'failed', exitCode: 1, outcomeKind: 'lease_lost', summary: 'lease lost' }
+        : { status: 'done', exitCode: 0 });
+    }
+  }, undefined, 1000, { PAPERCLIP_REMOTE_RUN_LATE_GRACE_MS: '400' });
+  assert.equal(recovered, 0);
+
+  const started = Date.now();
+  const expired = await runShim((req, res) => {
+    if (req.method === 'POST') queued(res);
+    else status(res, { status: 'failed', exitCode: 1, outcomeKind: 'lease_lost', summary: 'lease lost' });
+  }, undefined, 1000, { PAPERCLIP_REMOTE_RUN_LATE_GRACE_MS: '40' });
+  assert.equal(expired, 1);
+  assert.ok(Date.now() - started >= 40, 'the launcher waits out the reconciliation window');
+});
+
 test('a plain TypeError (no connection code) is not retried', async () => {
   const started = Date.now();
   const code = await runShim(() => {}, undefined, 1000, { PAPERCLIP_REMOTE_RUN_SIDECAR: 'http://[bad', PAPERCLIP_REMOTE_RUN_OUTAGE_MS: '60000' });
   assert.notEqual(code, 0);
   assert.ok(Date.now() - started < 5000, 'must fail fast, not ride out the outage window');
+});
+
+test('only confirmed cancellation is collected once, never a racing completion', async () => {
+  for(const final of ['cancelled','done','failed','refused']){
+    const calls=[];
+    let output='';
+    const exit=await runShim((req,res)=>{
+      calls.push(req.method+' '+req.url);
+      if(req.url.endsWith('/cancel'))return res.writeHead(final==='refused'?403:200).end(JSON.stringify({ok:true,status:final}));
+      if(req.method==='POST')return queued(res);
+      if(calls.length===2)return res.writeHead(403).end('{}');
+      return status(res,{status:'cancelled',exitCode:143,summary:'fixture-private'});
+    },child=>child.stderr.on('data',b=>{output+=b}));
+    assert.equal(exit,4);
+    const expected=['POST /remote-runs','GET /remote-runs/synthetic','POST /remote-runs/synthetic/cancel'];
+    if(final==='cancelled')expected.push('GET /remote-runs/synthetic');
+    assert.deepEqual(calls,expected);
+    assert.doesNotMatch(output,/fixture-private/);
+  }
+});
+
+test('a job refused for lack of usage parks its task instead of being restarted', async () => {
+  const board = async ({ summary, reason, exitCode = 1, issue = {}, lifts = 0, run, refuse, env = { PAPERCLIP_TASK_ID: 'job' } }) => {
+    const task = { id: 'job', status: 'in_progress', assigneeAgentId: 'seat', ...issue };
+    const writes = [];
+    let output = '';
+    const server = createServer(async (req, res) => {
+      let body = '';
+      for await (const chunk of req) body += chunk;
+      if (req.url === '/api/heartbeat-runs/synthetic') return res.end(JSON.stringify(run ?? {}));
+      if (refuse && req.method === 'PATCH') return res.writeHead(refuse).end('{}');
+      if (req.method === 'PATCH') {
+        writes.push(JSON.parse(body));
+        if (lifts-- <= 0) task.status = 'blocked';
+      }
+      res.end(JSON.stringify(task));
+    });
+    server.listen(0, '127.0.0.1');
+    await once(server, 'listening');
+    const code = await runShim((req, res) => {
+      if (req.method === 'POST') queued(res);
+      else status(res, { status: 'failed', exitCode, reason, summary });
+    }, (child) => child.stderr.on('data', (chunk) => { output += chunk; }), 1000,
+    { PAPERCLIP_REMOTE_RUN_BOARD: `http://127.0.0.1:${server.address().port}`, PAPERCLIP_AGENT_ID: 'seat', ...env });
+    server.closeAllConnections();
+    await new Promise((resolve) => server.close(resolve));
+    return { code, writes, output };
+  };
+  const refused = await board({ summary: 'error: Your AI credits balance is too low to continue.' });
+  assert.equal(refused.code, 1);
+  assert.equal(refused.writes.length, 1);
+  assert.equal(refused.writes[0].status, 'blocked');
+  assert.match(refused.writes[0].unblockDescriptor.action, /^This agent has run out of usage\./);
+  // A hold without a current reading that names this agent proves nothing about its usage.
+  assert.equal((await board({ summary: 'availability_hold', reason: 'availability_hold', exitCode: 69 })).writes.length, 0);
+  assert.equal((await board({ summary: 'Insufficient credits', lifts: 5 })).writes.length, 2);
+  for (const untouched of [{ summary: 'Tests failed.' }, { summary: 'Insufficient credits', issue: { assigneeAgentId: 'other' } },
+    { summary: 'Insufficient credits', issue: { status: 'done' } }]) assert.equal((await board(untouched)).writes.length, 0);
+  // JOSA-2501: Paperclip started the run without naming the task, so the launcher reads it from its own run.
+  const unnamed = { summary: 'Insufficient credits', env: {} };
+  const own = { id: 'synthetic', agentId: 'seat', contextSnapshot: { issueId: 'job' } };
+  assert.equal((await board({ ...unnamed, run: own })).writes.length, 1);
+  for (const run of [undefined, { ...own, agentId: 'other' }, { ...own, id: 'another-run' }]) {
+    const left = await board({ ...unnamed, run });
+    assert.equal(left.writes.length, 0);
+    assert.match(left.output, /task not parked: no task named/);
+  }
+  assert.match((await board({ summary: 'Insufficient credits', refuse: 422 })).output, /task could not be parked: HTTP 422/);
 });

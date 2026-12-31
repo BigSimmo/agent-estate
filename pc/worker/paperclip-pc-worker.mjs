@@ -46,6 +46,7 @@ const HEARTBEAT_RETRY_MAX_MS = 8_000;
 const HEARTBEAT_EXPIRY_MARGIN_MS = 5_000;
 const STANDBY_CACHE_TTL_MS = 60_000;
 const POLL_BACKOFF_BASE_MS = 2_000;
+const POLL_TIMEOUT_BACKOFF_BASE_MS = 8_000;
 const POLL_BACKOFF_MAX_MS = 60_000;
 const OUTPUT_HEAD_BYTES = 16 * 1024;
 const OUTPUT_TAIL_BYTES = 512 * 1024;
@@ -1080,8 +1081,14 @@ export class PaperclipPcWorker {
     const polled = await this._leaseClient().poll({ waitSec: this.pollWaitSec, lane });
     if (polled.status === "poll_error") {
       const pollLane = lane === "cloud" || lane === "pc" ? lane : "default";
-      this.logFn(`[pc-worker] Poll returned HTTP ${polled.statusCode} (lane ${pollLane})`);
-      return { status: "poll_error", statusCode: polled.statusCode };
+      if (polled.reason === "timeout") {
+        this.logFn(`[pc-worker] Poll timed out (lane ${pollLane})`);
+      } else {
+        this.logFn(`[pc-worker] Poll returned HTTP ${polled.statusCode} (lane ${pollLane})`);
+      }
+      return polled.reason
+        ? { status: "poll_error", statusCode: polled.statusCode, reason: polled.reason }
+        : { status: "poll_error", statusCode: polled.statusCode };
     }
     if (polled.status !== "leased") {
       return { status: "idle" };
@@ -1319,13 +1326,16 @@ export class PaperclipPcWorker {
         });
       }
     } finally {
-      clearTimeout(hbTimer);
-      clearTimeout(expiryTimer);
       clearInterval(freezeWatcher);
       freezeWatch?.close?.();
-      renewController.abort();
     }
 
+    const stopRenewal = () => {
+      clearTimeout(hbTimer);
+      clearTimeout(expiryTimer);
+      renewController.abort();
+    };
+    try {
     if (leaseLoss) {
       // A freeze is a local stop, not a lost lease: hand the work back for reconciliation and
       // never send a completion for work that a stop marker interrupted.
@@ -1401,6 +1411,23 @@ export class PaperclipPcWorker {
 
     let frozenDuringComplete = null;
     const retryUntil = Date.now() + this.completionRetryForMs;
+    const frozenBeforeComplete = checkFreezeMarker({ freezeDir: this.freezeDir });
+    if (frozenBeforeComplete.frozen) {
+      return { ...preserve("frozen", frozenBeforeComplete.reason), ...await this.frozenResult(frozenBeforeComplete) };
+    }
+    // Keep the lease alive while Paperclip proves ownership; stopping heartbeats here is what
+    // let a slow complete race expiresAt and discard finished work.
+    if (!bodyTooLarge) {
+      const preComplete = await this.sendHeartbeat(leaseId, {
+        deadline: Math.min(Date.now() + HEARTBEAT_TIMEOUT_MS, Math.max(expiresAt, Date.now() + HEARTBEAT_TIMEOUT_MS)),
+        stopSignal: renewController.signal,
+      });
+      if (preComplete.expiresAt > Date.now()) {
+        expiresAt = preComplete.expiresAt;
+        renewal = preComplete;
+        armExpiryTimer();
+      }
+    }
     const completed = bodyTooLarge ? null : await this._leaseClient().complete(leaseId, body, {
       expectedRunId: lease.runId,
       expectedIssueId: lease.issueId,
@@ -1448,6 +1475,9 @@ export class PaperclipPcWorker {
       pushed: false,
       closed: true,
     };
+    } finally {
+      stopRenewal();
+    }
   }
 }
 
@@ -1598,16 +1628,20 @@ export async function runPollSlots(worker, {
     let failures = 0;
     while (running()) {
       let failed = false;
+      let timedOut = false;
       try {
         const result = await poll();
         failed = result?.status === "poll_error";
+        timedOut = result?.reason === "timeout";
       } catch (err) {
         failed = true;
+        timedOut = /aborted due to timeout/i.test(String(err?.message || err));
         worker.logFn(`[pc-worker] Poll loop error (${label}): ${err.message}`);
       }
       if (!running()) break;
       if (failed) {
-        const delay = Math.min(POLL_BACKOFF_MAX_MS, POLL_BACKOFF_BASE_MS * 2 ** failures) + jitter();
+        const base = timedOut ? POLL_TIMEOUT_BACKOFF_BASE_MS : POLL_BACKOFF_BASE_MS;
+        const delay = Math.min(POLL_BACKOFF_MAX_MS, base * 2 ** failures) + jitter();
         failures = Math.min(failures + 1, 16);
         await sleep(Math.max(pauseMs, delay));
       } else {

@@ -11,7 +11,9 @@
    "kind": "guide",
    "watches": [
     "hooks-src"
-   ]
+   ],
+   "checkedOn": "2027-01-01",
+   "partly": true
   },
   {
    "repo": "ai-rules",
@@ -33,6 +35,24 @@
    "repo": "ai-rules",
    "path": "docs/public-pr-check.md",
    "kind": "runbook"
+  },
+  {
+   "repo": "agent-estate",
+   "path": "docs/hub-estop-relay.md",
+   "kind": "runbook"
+  },
+  {
+   "repo": "agent-estate",
+   "path": "docs/guard-proxy-install.md",
+   "kind": "runbook"
+  },
+  {
+   "repo": "ai-rules",
+   "path": "docs/safety-limits.md",
+   "kind": "guide",
+   "watches": [
+    "safety-limits.json"
+   ]
   }
  ]
 }

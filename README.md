@@ -1,5 +1,7 @@
 # Paperclip deployment source
 
+_Last updated: 2026-12-31 by Claude. Last checked: 2027-01-01 by Claude (partly: installed copies)._
+
 This repository is the reviewable source snapshot. Merging a pull request updates this repository only; deploying to the PC or the VM is a separate step. Under the 19 Dec 2026 rule an agent may deploy without asking Josh (except a guard, which needs his exact words for that change, 24 Dec 2026), after taking a backup and noting a one-step undo, then verifying it works and recording the deploy in the ledger. The hard lines in `AGENTS.md` still apply. The table lists only the main deploy paths; most non-test files under `pc/` and `vm/` are not listed (about 270 of 369 on 27 Dec 2026, for example `pc/worker/`, most of `pc/scripts/`, `vm/switchboard/` and `vm/verification/`), so check a file's deployed path before installing it.
 
 | Repository path | Deployed path |
@@ -78,6 +80,18 @@ This repository is the reviewable source snapshot. Merging a pull request update
 | `vm/services/paperclip-proof-close.mjs` | `/opt/paperclip/services/paperclip-proof-close.mjs` (used by the sweeper; install it first; does nothing until its switch is set) |
 | `vm/services/paperclip-blocked-sort.mjs` | `/opt/paperclip/services/paperclip-blocked-sort.mjs` (used by the sweeper; install it first; does nothing until its switch is set) |
 | `vm/services/paperclip-seen-before.mjs` | `/opt/paperclip/services/paperclip-seen-before.mjs` (used by the sweeper; install it first; does nothing until its switch is set) |
+| `vm/services/paperclip-hygiene.mjs` | `/opt/paperclip/services/paperclip-hygiene.mjs` (imported by the sweeper; install it first) |
+| `vm/services/paperclip-agent-error-recover.mjs` | `/opt/paperclip/services/paperclip-agent-error-recover.mjs` (imported by the sweeper; install it first) |
+| `vm/services/paperclip-cost-ledger.mjs` | `/opt/paperclip/services/paperclip-cost-ledger.mjs` (imported by the sweeper; install it first) |
+| `vm/services/paperclip-vm-diagnostics.mjs` | `/opt/paperclip/services/paperclip-vm-diagnostics.mjs` |
+| `vm/services/paperclip-vm-diagnostics.service` | `/etc/systemd/system/` |
+| `vm/services/paperclip-inbox-drain.mjs` | `/opt/paperclip/services/paperclip-inbox-drain.mjs` |
+| `vm/services/paperclip-inbox-drain.service`, `vm/services/paperclip-inbox-drain.timer` | `/etc/systemd/system/` |
+| `vm/scripts/paperclip-r2-restore-drill.mjs` | `/opt/paperclip/scripts/paperclip-r2-restore-drill.mjs` |
+| `vm/scripts/paperclip-db-hot-indexes.mjs` | `/opt/paperclip/scripts/paperclip-db-hot-indexes.mjs` (dry-run unless `--apply`; see `docs/paperclip-db-load.md`) |
+| `vm/scripts/paperclip-heartbeat-snapshot-retention.mjs` | `/opt/paperclip/scripts/paperclip-heartbeat-snapshot-retention.mjs` (dry-run unless `--apply`) |
+| `vm/scripts/paperclip-pg-stat-statements.mjs` | `/opt/paperclip/scripts/paperclip-pg-stat-statements.mjs` (never restarts Postgres) |
+| `vm/scripts/paperclip-r2-restore-drill.service`, `vm/scripts/paperclip-r2-restore-drill.timer` | `/etc/systemd/system/` |
 | `vm/services/paperclip-failed-run-notes.mjs` | `/opt/paperclip/services/paperclip-failed-run-notes.mjs` (imported by the sweeper; install it first) |
 | `vm/services/paperclip-hub-cleared-alerts.mjs` | `/opt/paperclip/services/paperclip-hub-cleared-alerts.mjs` (imported by the sweeper; install it first) |
 | `vm/services/paperclip-spend-meter.mjs` | `/opt/paperclip/services/paperclip-spend-meter.mjs` (imported by the sweeper) |
@@ -95,6 +109,8 @@ This repository is the reviewable source snapshot. Merging a pull request update
 | `vm/services/paperclip-b10-gate.mjs` | `/opt/paperclip/services/paperclip-b10-gate.mjs` (imported by the sweeper) |
 | `vm/services/paperclip-discipline.mjs` | `/opt/paperclip/services/paperclip-discipline.mjs` (imported by the sweeper) |
 | `vm/services/paperclip-freshness.mjs` | `/opt/paperclip/services/paperclip-freshness.mjs` (imported by the sweeper) |
+| `vm/services/paperclip-availability.mjs` | `/opt/paperclip/services/paperclip-availability.mjs` (see [availability rollout](docs/paperclip-agent-availability.md)) |
+| `vm/services/paperclip-availability-alerts.mjs` | `/opt/paperclip/services/paperclip-availability-alerts.mjs` (see [availability rollout](docs/paperclip-agent-availability.md)) |
 | `vm/services/paperclip-agent-credits.mjs` | `/opt/paperclip/services/paperclip-agent-credits.mjs` (imported by the sweeper; install it first) |
 | `vm/services/paperclip-review-handover.mjs` | `/opt/paperclip/services/paperclip-review-handover.mjs` (imported by the sweeper; install it first) |
 | `vm/services/paperclip-completion-evidence.mjs` | `C:\Users\joshs\.paperclip\adapters\paperclip-completion-evidence.mjs` |
@@ -195,7 +211,7 @@ Closes the "OpenClaw PC node" gap in the ai-rules ESTOP table (`HOOKS.md`) for t
 | `pc/openclaw/browsernode-estop-guard.cjs` | `C:\Users\joshs\Tools\OpenClaw\BrowserNode\estop-guard.cjs` |
 | `pc/patches/openclaw-browsernode-supervisor-estop.patch` | applied to `C:\Users\joshs\Tools\OpenClaw\BrowserNode\supervisor.py` (local repo `C:\Users\joshs\Tools\OpenClaw`, `git apply`) |
 
-- **What it does:** the supervisor starts the node with `--require estop-guard.cjs` (forwarded by the OpenClaw launcher to the worker). The guard wraps the `ws` WebSocket the gateway client uses. Each `node.invoke.request` frame (every exec, file, dir, browser, screen and canvas action the gateway routes to this node) first runs `node C:\Users\joshs\ai-rules\scripts\estop.mjs check --json` (the shared parser; `HERMES_ESTOP_CHECK_SCRIPT` overrides the path, `HERMES_ESTOP_PATH` the ESTOP file). Exit 0 passes the frame unchanged (no stop, released or lapsed). Exit 10 (active) or 3 (corrupt), or any other result (missing script, crash, 15 s timeout), refuses it: the gateway gets `node.invoke.result` `ok:false`, code `ESTOP_ACTIVE`, and the node host sees a renamed, ignored frame with the same `seq`. If the guard cannot attach it exits (code 78). If `estop-guard.cjs` is missing, the patched supervisor does not start the worker (`node_estop_guard_missing`). Both paths fail closed.
+- **What it does:** the supervisor starts the node with `--require estop-guard.cjs` (forwarded by the OpenClaw launcher to the worker). The guard wraps the `ws` WebSocket the gateway client uses. Each `node.invoke.request` frame (every exec, file, dir, browser, screen and canvas action the gateway routes to this node) first runs `node C:\Users\joshs\ai-rules\scripts\estop.mjs check --json` (the shared parser; `HERMES_ESTOP_CHECK_SCRIPT` overrides the path, `HERMES_ESTOP_PATH` the ESTOP file). Exit 0 passes the frame unchanged (no stop, released or lapsed). Exit 10 (active) or 3 (corrupt), or a missing script, refuses it. A crash, timeout or unclear result is asked once more (10 s for the first try, 30 s for both) and then refused. When refused: the gateway gets `node.invoke.result` `ok:false`, code `ESTOP_ACTIVE`, and the node host sees a renamed, ignored frame with the same `seq`. If the guard cannot attach it exits (code 78). If `estop-guard.cjs` is missing, the patched supervisor does not start the worker (`node_estop_guard_missing`). Both paths fail closed.
 - **Install (an agent does this once Josh has approved that guard change in his exact words, 24 Dec 2026 rule: back up the supervisor and any existing guard first, note the one-step undo, verify, and record it in the ledger; pick a quiet moment, outside 21:00-07:00 AWST per [daily-rhythm.md](docs/daily-rhythm.md)):** copy the guard to the deployed path, `git apply` the patch in `C:\Users\joshs\Tools\OpenClaw`, then restart the **OpenClaw Windows Browser** task the way `BrowserNode/README.md` describes. Check for a fresh `node_heartbeat_attached` in `supervisor.log`, and that a harmless shell command still runs. Undo: restore the backed-up `supervisor.py`, remove `estop-guard.cjs`, and restart the task. After that, change the ai-rules `HOOKS.md` OpenClaw row to cover the Windows Browser node.
 - **Not covered:** the WinUI Tray / Store companion node (**Windows Node (JOSH)**, `OpenClawTray`, MCP `:8765`) is a separate compiled app and has no equivalent hook here. The hosted gateway (`openclaw_hosted`) and its own tools are also not covered. Node actions already running when a stop is set keep running; only new invokes are refused.
 - **Tests:** `node --test pc/openclaw/test-browsernode-estop-guard.mjs`. ESTOP files are temp files only. The real-parser cases need ai-rules `scripts/estop.mjs` and are skipped without it.

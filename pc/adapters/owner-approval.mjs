@@ -10,6 +10,8 @@
 //   words: "<Josh's exact words>"
 //   said_in: <app or agent, project, thread>
 //   said_at: 2026-12-13T10:23:21+08:00
+//   relayed_by: <agent>            <- only when an agent passes it on; it then also needs:
+//   message: <the id of, or link to, Josh's own message>
 //
 // (This file also holds the v2 signed owner approval record, below: one Ed25519-signed record, verified with the
 // public key only, relayed as a one-line comment. v2 is what run-openclaw uses. A v2 *card* record can never pass in
@@ -23,9 +25,10 @@ import path from "node:path";
 
 export const MARKER = "[JOSH-APPROVAL v1]";
 export const JOSH_USER_ID = "Bz13YzVIwy32v5jwK1R7dI8jqDj3b06q";
-export const TTL_MS = 2 * 60 * 60 * 1000;
 const SKEW_MS = 5 * 60 * 1000;
-const FIELD_RE = /^(plan|allow|scope|words|said_in|said_at)\s*:\s*(.*)$/i;
+const FIELD_RE = /^(plan|allow|scope|words|said_in|said_at|relayed_by|message)\s*:\s*(.*)$/i;
+// A relayed yes names his original message: a Claude or Telegram message id, or a link to it.
+const MESSAGE_REF_RE = /^(?:cmsg_\w{10,200}|telegram:[1-9]\d{0,18}|https:\/\/(?:claude\.ai|chatgpt\.com)\/[\w\/.#?=&-]{10,300})$/;
 const ESTOP_RE = /\b(release|clear|lift)\b.{0,20}\bestop\b|\bestop\b.{0,20}\b(release|clear|lift)\b/i;
 const PAIR_RE = /^[a-z0-9_.-]{1,64}\/[a-z0-9_.-]{1,96}$/i;
 const COMMAND_RE = /^cmd:[a-f0-9]{64}$/i;
@@ -58,11 +61,22 @@ export function parseBlock(body) {
   return { fields: { ...fields, allow } };
 }
 
+const STRICT_ISO_RE = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::(\d{2})(\.\d+)?)?(Z|([+-])(\d{2}):?(\d{2}))$/;
+// Read across the whole comment, scope included: "scope: approved on the decision card" says the yes was a tap.
+const V1_CARD_BAN_RE = /\b(?:card|cards|tap|tapped|button|clicked|callback|poll|self approved)\b/;
+
 // Strict ISO-8601 parser: requires full date+time+timezone (YYYY-MM-DDTHH:MM[:SS[.fff]](Z|±HH:MM)).
-// Returns the epoch-ms value, or NaN if the string is missing, lacks a timezone, or is not valid ISO-8601.
+// Returns the epoch-ms value, or NaN if the string is missing, lacks a timezone, rolls over the calendar, or is invalid.
 export function parseStrictIsoTimestampMs(value) {
   const v = String(value ?? "").trim().replace(" ", "T");
-  if (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2}(\.\d+)?)?(Z|[+-]\d{2}:?\d{2})$/.test(v)) return NaN;
+  const m = STRICT_ISO_RE.exec(v);
+  if (!m) return NaN;
+  const [, y, mo, d, h, mi, sec = "00", , tz, , tzh, tzm] = m;
+  const year = Number(y), month = Number(mo), day = Number(d), hour = Number(h), minute = Number(mi), second = Number(sec);
+  if (month < 1 || month > 12 || day < 1 || day > 31 || hour > 23 || minute > 59 || second > 59) return NaN;
+  if (tz !== "Z" && (Number(tzh) > 23 || Number(tzm) > 59)) return NaN;
+  const probe = new Date(Date.UTC(year, month - 1, day, hour, minute, second));
+  if (probe.getUTCFullYear() !== year || probe.getUTCMonth() !== month - 1 || probe.getUTCDate() !== day) return NaN;
   const t = Date.parse(v.replace(/([+-]\d{2})(\d{2})$/, "$1:$2"));
   return Number.isFinite(t) ? t : NaN;
 }
@@ -98,8 +112,52 @@ export function recordUsed(ledgerPath, entry) {
   }
 }
 
+/** Digest of the task text an approval covers. A title, description or head SHA change lapses it. */
+export function taskMaterialDigest(issue) {
+  if (!issue || typeof issue !== "object") return null;
+  return createHash("sha256").update(JSON.stringify([
+    String(issue.title ?? ""),
+    String(issue.description ?? ""),
+    String(issue.headSha ?? issue.head?.sha ?? ""),
+  ])).digest("hex");
+}
+
+function changeFields(event) {
+  const details = event?.details && typeof event.details === "object" ? event.details : {};
+  const changes = details.changes && typeof details.changes === "object" ? details.changes : details;
+  const previous = details._previous && typeof details._previous === "object" ? details._previous : {};
+  return { changes, previous };
+}
+
+/**
+ * True when title, description or head SHA moved after the approval comment. An approval no longer lapses by time,
+ * so missing activity cannot show the task is unchanged: it counts as changed (fail closed).
+ */
+export function taskChangedSinceApproval(comment, { activity } = {}) {
+  if (!Array.isArray(activity)) return true;
+  const approvedAt = Date.parse(comment?.createdAt);
+  if (!Number.isFinite(approvedAt)) return true;
+  for (const event of activity) {
+    const at = Date.parse(event?.createdAt);
+    const { changes, previous } = changeFields(event);
+    // An undated edit to the task text cannot be placed before the approval, so it counts as a change.
+    if (!Number.isFinite(at)) {
+      if (changes.title != null || changes.description != null || changes.headSha != null ||
+          previous.title != null || previous.description != null || previous.headSha != null) return true;
+      continue;
+    }
+    if (at <= approvedAt) continue;
+    if (changes.title != null || changes.description != null || changes.headSha != null ||
+        previous.title != null || previous.description != null || previous.headSha != null) {
+      return true;
+    }
+  }
+  return false;
+}
+
 // Check one comment. Returns { ok: true, approval } or { ok: false, reason }.
-export function checkComment(comment, { issueId, issueIdentifier, now = Date.now() }) {
+// An approval stays valid until it is used or the task changes materially, not because time passed.
+export function checkComment(comment, { issueId, issueIdentifier, now = Date.now(), issue, activity, approvedDigest, conditionMet: met } = {}) {
   if (!comment || typeof comment !== "object") return { ok: false, reason: "no comment" };
   if (!String(comment.body || "").includes(MARKER)) return { ok: false, reason: "no approval block" };
   if (comment.authorAgentId) return { ok: false, reason: "written by an agent key" };
@@ -114,17 +172,26 @@ export function checkComment(comment, { issueId, issueIdentifier, now = Date.now
   if (ESTOP_RE.test(`${f.scope} ${f.words}`)) return { ok: false, reason: "an ESTOP release is Josh-only" };
   const created = parseTime(comment.createdAt);
   if (ownerOnlyV2([f.scope, f.words], f.allow)) return { ok: false, reason: "owner-only action" };
-  const words = v2Norm(f.words);
+  if ((f.relayed_by || f.message) && !(f.relayed_by && MESSAGE_REF_RE.test(f.message ?? ""))) {
+    return { ok: false, reason: "a relayed yes needs who relayed it and the id of or link to Josh's own message" };
+  }
+  const condition = typedCondition(f.words);
   const source = v2Norm(f.said_in);
   if (!/[a-z]/.test(source) || /^(?:agent|app|chat|unknown|none|n a|self|me)$/.test(source) ||
-      /[<>]/.test(f.said_in) || /\b(?:card|cards|tap|tapped|button|clicked|callback|poll|self approved)\b/.test(v2Norm(comment.body)) ||
-      !typedOwnerYes(f.words)) {
+      /[<>]/.test(f.said_in) || V1_CARD_BAN_RE.test(v2Norm(comment.body)) ||
+      !(typedOwnerYes(f.words) || condition) || f.words.includes("\uff1f")) {
     return { ok: false, reason: "need Josh's typed yes and the originating app or agent, never a decision card" };
   }
   const said = parseTime(f.said_at);
   if (!Number.isFinite(created) || !Number.isFinite(said)) return { ok: false, reason: "time without a timezone" };
   if (said > created + SKEW_MS || created > now + SKEW_MS) return { ok: false, reason: "times are in the future" };
-  if (now - said > TTL_MS || now - created > TTL_MS) return { ok: false, reason: "approval is older than 2 hours" };
+  if (approvedDigest && issue && taskMaterialDigest(issue) !== approvedDigest) {
+    return { ok: false, reason: "task changed after approval" };
+  }
+  if (taskChangedSinceApproval(comment, { activity })) {
+    return { ok: false, reason: "task changed after approval" };
+  }
+  if (condition && !conditionMet(condition, met, said, now)) return { ok: false, reason: `condition not met yet: ${condition}` };
   return { ok: true, approval: { commentId: String(comment.id), ...f } };
 }
 
@@ -160,7 +227,7 @@ export function approvalTarget(event) {
 }
 
 // Pick the newest valid approval covering the pending prompt, skipping pairs already used for that comment.
-export function findCoveringApproval(comments, { issueId, issueIdentifier, event, used = new Set(), now = Date.now() }) {
+export function findCoveringApproval(comments, { issueId, issueIdentifier, event, used = new Set(), now = Date.now(), issue, activity, approvedDigest, conditionMet: met } = {}) {
   const pair = approvalTarget(event);
   if (!pair) return { ok: false, reason: "prompt is not relayable" };
   const list = (Array.isArray(comments) ? comments : [])
@@ -168,7 +235,7 @@ export function findCoveringApproval(comments, { issueId, issueIdentifier, event
     .sort((a, b) => Date.parse(b?.createdAt || 0) - Date.parse(a?.createdAt || 0));
   let last = "no approval from Josh on this issue";
   for (const c of list) {
-    const r = checkComment(c, { issueId, issueIdentifier, now });
+    const r = checkComment(c, { issueId, issueIdentifier, now, issue, activity, approvedDigest, conditionMet: met });
     if (!r.ok) { if (String(c?.body || "").includes(MARKER)) last = r.reason; continue; }
     if (!r.approval.allow.map(p => p.toLowerCase()).includes(pair)) { last = `approval does not cover ${pair}`; continue; }
     if (used.has(`${r.approval.commentId}|${pair}`)) { last = `approval already used for ${pair}`; continue; }
@@ -194,29 +261,118 @@ const V2_MAX_TTL_MS = 24 * 60 * 60 * 1000;
 const V2_SKEW_MS = 5 * 60 * 1000;
 // Same patterns as approval_record.py (re.I). The owner-only switches are never relayable.
 const V2_ESTOP_RE = /\b(release|clear|lift)\b.{0,20}\bestop\b|\bestop\b.{0,20}\b(release|clear|lift)\b/i;
-// Owner-only switches: matched on normalised text (v2Norm: NFKC then NFKD, casefold, format/zero-width chars and combining marks (Mn, Me) dropped, every
-// non-alphanumeric run collapsed to one space). Any "resume"/"unpause" is refused for relay. Identifiers (targets,
-// steps) are also checked with separators removed (OWNER_ONLY_FUSED), so estop_release / EStopRelease cannot hide.
-const V2_OWNER_ONLY_RE =
-  /\be ?stops?\b|\bemergency ?stops?\b|\bkill ?switch|\bstop all agents\b|\bagents? ?paus|\bun ?paus|\bresum(e|es|ed|ing)\b|\bre ?enabl|\bunfreez|\breactivat|\bturn \w+(?: \w+)? back on\b|\bpaused? agents?\b|\b(clear|lift|end|remove|release|cancel|drop)\b(?: \w+){0,4} paus/;
-const OWNER_ONLY_FUSED = ["estop", "emergencystop", "killswitch", "stopallagents", "agentpause", "agentspause", "unpause", "resume",
-  "reenabl", "unfreez", "reactivat", "pausedagent"];
-const CARD_YES_RE = /^(yes|yep|yeah|y|ok|okay|approve|approved|go|go ahead|do it|proceed|confirm|confirmed|sure|please do)\b/;
-const CARD_NO_RE = /\b(no|not|dont|don t|never|stop|wait|hold|cancel|decline|reject|later|maybe|undo)\b/;
-// Typed permission from Josh's own chat. The wording need not be exactly "yes" or "approve"; the block still
-// names the task and the allowed step. The words must be an affirmative grant, not a mention of permission.
-// Questions, refusals, conditions, cards and relayed/agent-written text fail.
-const TYPED_FULL_RE = /^(?:(?:yes|yep|yeah|ok|okay)(?: (?:please )?(?:post(?: it)?|do it|go ahead|proceed|run [a-z0-9]+(?: [a-z0-9]+)?))?|please (?:do|proceed|post(?: it)?)|(?:i )?(?:give|grant) (?:you )?(?:(?:explicit|full) )?permission(?: to (?:post|proceed|run [a-z0-9]+(?: [a-z0-9]+)?))?|you have my(?: (?:explicit|full))? permission(?: to (?:post|proceed|run [a-z0-9]+(?: [a-z0-9]+)?))?|permission granted(?: to (?:post|proceed))?|(?:i )?approve(?: posting| post)?|(?:i )?approved|go ahead(?: and post)?|i confirm|confirm(?:ed)?|proceed|do it|merge)$/;
+// >>> owner yes rules: identical in ai-rules scripts/admin-broker/owner-record.mjs and agent-estate pc/adapters/owner-approval.mjs,
+// >>> and a port of approval_record.py. Change all three together; owner_yes_cases.json is the shared test table.
+// Josh, 31 Dec 2026 22:04 AWST: "my tap on an approval button counts whatever its length, including "Approve once"; my yes with a
+// condition counts once that condition is met; and my yes passed on by an agent counts once it's traced to my original
+// message. Hard lines still need my typed words."
+// What a tap means comes from the card first: its signed `approves` says whether the button is an approving one. The words can only
+// take that away (a refusal, a condition). A card without the mark is read by its words alone, much more narrowly.
+const CARD_YES_RE = /^(?:(?:i )?approve[ds]?|i confirm|yes|yep|yeah|y|ok|okay|go(?=$| (?:ahead|for it|now|with (?:it|this|that)|please)\b)|do it|proceed|confirm|confirmed|sure|please do|please (?:merge|approve|go ahead|proceed))\b/;
+const CARD_SAFE_IDIOM_RE = /\bno need to ask(?: me)? again\b|\bdon t need to ask(?: me)? again\b/g;
+const MARKED_IDIOM_RE = /\bno longer (?:needed|used|required)\b|\bwithout asking(?: me)?(?: again)?\b/g;
+const CARD_NO_RE = /\b(no|nope|nah|not|dont|don t|wont|cant|\w+n t|do not|never|stop|wait|hold|cancel|decline|reject|later|maybe|unsure|undo)\b/;
+const COND_RE = /\b(?:if|when|whenever|unless|assuming|provided|providing|pending|after|until|before|as soon as|as long as|so long as|subject to|on condition|conditional|contingent|depending|depends|in case|given(?! to\b)(?= \w)|tomorrow|tonight|this (?:evening|afternoon|weekend)|next (?:week|month|year|time|(?:mon|tues|wednes|thurs|fri|satur|sun)day)|(?:on |by )?(?:mon|tues|wednes|thurs|fri|satur|sun)day|in (?:the (?:morning|afternoon|evening)$|(?:an?|one|two|three|\d+) (?:minute|hour|day|week)s?)|on (?:green|pass|passing|success|approval)|the (?:moment|minute|second|instant) (?=\w)|at (?:\d{1,2}(?: \d\d)? ?(?:am|pm)|\d{1,2} \d\d|noon|midnight)|following (?:\w+ ){0,3}(?:reviews?|checks?|tests?|approval|ci|merge)|once(?! (?:only|now|please)$)(?= \w)|except|excluding|minus|apart from|other than|instead|but only|only (?:if|when|then|with|after|once(?= \w))|(?:ask|check|confirm|review|test)\b.* first)\b/;
+const ONCE_RE = /^(?:yes )?(?:(?:i )?approve (?:it |this )?)?(?:(?:just|only) )?(?:this )?once(?: only)?$/;
+const REFUSE_RE = /\b(?:abort|nothing|none|neither|nor|cannot|refuse|avoid|skip|forget|ignore|disregard|scrap|without|postpone|defer|delay|park|shelve|drop it|go back|(?:other|another|different|alternative) (?:option|one|choice|plan|way))\b/g;
+const KEEP_RE = /\b(?:keep|leave|retain|preserve)\b((?: \w+)*)/g;
+const KEEP_SAFE_RE = /\b(?:keep|retain) (?:the |a |my |our |all )?(?:old )?(?:backup|snapshot|log)s?$/;
+const KEEP_AS_IS_RE = /^(?: (?:the|a|all|of|my|our))*(?:$| (?:it|this|that|them|these|those|things?|everything)\b|(?: (?:old|current|existing|same))+(?! (?:backup|snapshot|log|copy|copies)))| (?:as|off|out|alone|paused|stopped|disabled|unchanged|closed|same)\b/;
+const RELAY_RE = /\b(?:relayed|forwarded|fwd|on behalf|for josh|(?:josh|he|owner) (?:said|says|wrote|approved|tapped))\b/;
+const TAP_WORDS_RE = /\b(?:tapped|clicked|pressed)\b/;
+const TAP_NEVER_RE = /\bguard|\bhard ?stop|\b(?:stop(?:s|ped|ping)?|estop|emergency|patients?|u?mrn|phi|medicare|clinical(?:ly)?|wa ?health|sign(?:s|ed|ing)? ?off|dos(?:e|es|age|ages)|prescri(?:be|bes|ption|ptions)|medications?|secrets?|passwords?|credentials?|tokens?|(?:api ?)?keys?|billing|bill|buy(?:s|ing)?|spend(?:s|ing)?|pay(?:s|ing|ments?)?|purchas(?:e|es|ing)|credits?|subscri(?:be|ption|ptions)|top ?up|purg(?:e|es|ing)|truncat(?:e|es|ing)|format(?:s|ting)?|reset(?:s|ting)?|wip(?:e|es|ing)|eras(?:e|es|ing)|remov(?:e|es|ing|al)|delet(?:e|es|ing|ion)|drop(?:s|ping)?|destroy(?:s|ing)?)\b/;
+// { reading: "yes" | "conditional" | "no", condition }. The condition is given even beside a "no". `step` may also name the target.
+// `approves`: the card marks this button as an approving one, so it need not open with a yes.
+export function readYes(text, step = "", approves = false) {
+  let raw = String(text ?? "");
+  for (const name of String(step ?? "").split(/\s+/)) { // a joined-up name such as restart-after-update is not a condition
+    if (/\w[-_/:.#]\w/.test(name)) raw = raw.replace(new RegExp(`(?<![\\w-])${name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?![\\w-])`, "gi"), " it ");
+  }
+  let label = v2Norm(raw).replace(CARD_SAFE_IDIOM_RE, " ");
+  if (approves) label = label.replace(MARKED_IDIOM_RE, " ");
+  label = label.split(/\s+/).filter(Boolean).join(" ");
+  const steps = v2Norm(step).split(" ").filter(Boolean);
+  const found = COND_RE.exec(label);
+  const condition = found ? label.slice(found.index) : "";
+  const no = { reading: "no", condition };
+  if (raw.includes("?") || !/[a-z]/.test(label) || CARD_NO_RE.test(label) || !(approves || CARD_YES_RE.test(label))) return no;
+  if ((label.match(REFUSE_RE) || []).some(w => !w.split(" ").every(x => steps.includes(x)))) return no;
+  if (!approves && !condition && label.split(" ").includes("once") && !ONCE_RE.test(label)) return no;
+  const kept = [...label.matchAll(KEEP_RE)].map(m => m[1]);
+  if (kept.length && !approves && !(kept.length === 1 && KEEP_SAFE_RE.test(label))) return no;
+  for (const rest of kept) { // "keep it off" is a no; "keep the backup" is a yes unless the step is about the backup
+    if (KEEP_AS_IS_RE.test(rest) || rest.split(" ").some(w => w.length > 3 && steps.some(x => x.includes(w.replace(/s+$/, ""))))) return no;
+  }
+  return { reading: condition ? "conditional" : "yes", condition };
+}
+// How a condition was seen to be met. A fixed list: free text such as "CI failed" is never read as proof. Details go in `ref`.
+const CONDITION_HOW = ["checks-passed", "review-approved", "time-reached", "step-done", "owner-confirmed"];
+// met = {condition, met: true, how, at, ref?}: all of his condition word for word, that it is met, how and when, after his yes.
+export function conditionMet(condition, met, saidMs, nowMs) {
+  if (!met || typeof met !== "object" || met.met !== true || typeof met.condition !== "string" || v2Norm(met.condition) !== condition
+    || !CONDITION_HOW.includes(met.how)) return false;
+  let at;
+  try { at = v2Time(met.at, "condition_met.at"); } catch { return false; }
+  return saidMs < at && at <= nowMs + V2_SKEW_MS;
+}
+// False when the record is not a relay, true when it is traced; throws when it can't be traced. `relay` (inside the signature) =
+// {message_id, place, account, words, kind: "typed" | "tap"}. The record's own words must be his exact words, so every other
+// check reads what he said and not what an agent wrote about it.
+function checkRelay(rec, ownerAccounts) {
+  const said = rec.kind === "typed" ? rec.words : rec.card?.option;
+  if (!hasOwn(rec, "relay") && !RELAY_RE.test(v2Norm(said))) return false;
+  const r = rec.relay;
+  if (!r || typeof r !== "object" || !["message_id", "place", "account", "words"].every(k => typeof r[k] === "string" && r[k].trim())
+    || r.kind !== (rec.kind === "typed" ? "typed" : "tap") || ![...(ownerAccounts ?? [])].includes(r.account)
+    || r.words !== said || RELAY_RE.test(v2Norm(said)) || r.message_id.trim().length < 4) {
+    throw new V2Refused("relay-not-traced", "needs his message id, its place, his verified account and his exact words as the record's own words");
+  }
+  return true;
+}
+// Steps of verify() that read his words. tapGuard runs with the hard-line checks, wordsGuard after the scope check.
+function tapGuard(rec, request, hard) {
+  const card = rec.kind === "card" ? rec.card : {};
+  const tapped = rec.kind === "card" || (rec.relay && typeof rec.relay === "object" && rec.relay.kind !== "typed");
+  const never = [card.option, card.question, rec.words, rec.question, request.question, request.target, request.step].some(t => t && TAP_NEVER_RE.test(v2Norm(t)));
+  if ((tapped && (hard || rec.risk === "hard_line" || never))
+    || (hard && TAP_WORDS_RE.test(v2Norm(rec.words)))) throw new V2Refused("hard-line-needs-typed-words");
+}
+function wordsGuard(rec, request, { said, now, ownerAccounts }) {
+  const relayed = checkRelay(rec, ownerAccounts), isCard = rec.kind === "card", mark = isCard && hasOwn(rec.card, "approves") ? rec.card.approves === true : null;
+  const { reading, condition } = readYes(isCard ? rec.card.option : rec.words, `${request.step} ${request.target}`, mark === true);
+  if (![null, true].includes(mark) || (reading === "no" && (isCard || relayed))) throw new V2Refused(isCard ? "card-not-affirmative" : "relay-not-affirmative");
+  if (isCard && request.question !== rec.card.question) throw new V2Refused("card-question-mismatch");
+  if (condition && !conditionMet(condition, request.condition_met, said, now)) throw new V2Refused("condition-not-met-yet", condition);
+  return condition ? { condition_met: { ...request.condition_met } } : {};
+}
+// <<< owner yes rules
+// Mirror of approval_record.card_says_yes.
+export const cardSaysYes = (option, step = "", approves = null) => [null, true].includes(approves)
+  && readYes(option, step, approves === true).reading === "yes" && !RELAY_RE.test(v2Norm(option));
+// Typed permission from Josh's own chat. The wording need not be
+// exactly "yes" or "approve"; the block still names the task and the allowed step. The words must be an affirmative
+// grant, not a mention of permission. Questions, refusals, conditions, cards and relayed/agent-written text fail.
+const TYPED_FULL_RE = /^(?:(?:yes|yep|yeah|ok|okay)(?: (?:please )?(?:post(?: it)?|merge(?: it)?|do it|go ahead|proceed|run [a-z0-9]+(?: [a-z0-9]+)?))?|please (?:do|proceed|post(?: it)?)|(?:i )?(?:give|grant) (?:you )?(?:(?:explicit|full) )?permission(?: to (?:post|proceed|run [a-z0-9]+(?: [a-z0-9]+)?))?|you have my(?: (?:explicit|full))? permission(?: to (?:post|proceed|run [a-z0-9]+(?: [a-z0-9]+)?))?|permission granted(?: to (?:post|proceed))?|(?:i )?approve(?: posting| post)?|(?:i )?approved|go ahead(?: and post)?|i confirm|confirm(?:ed)?|proceed|do it|merge)$/;
+// Whole-sentence matching above already refuses "tomorrow", "pending review" and the like. A script may be called "revert"
+// or "pause", so those words alone are no refusal, and the wider card list above is not used here.
+const TYPED_NO_RE = /\b(no|not|dont|don t|never|stop|wait|hold|cancel|decline|reject|later|maybe|undo)\b/;
 const TYPED_RELAY_RE = /\b(?:forwarded|fwd|relayed|quoted|i decided for josh|decided for josh|as an agent|(?:josh|he|she|they) (?:said|wrote|approved))\b/;
 const TYPED_LIMIT_RE = /\b(?:only|except|if|when|after|unless|until|skip|ignore|leave|close|refuse|refused|disagree|revoke|withdraw|abort|but|first|instead|without)\b/;
-const TYPED_QUOTE_RE = /^\s*[>"'\u201c\u2018]|["“”]/;
+const TYPED_QUOTE_RE = /^\s*[>"'\u201c\u2018]|["\u201c\u201d]/;
 export function typedOwnerYes(rawWords) {
   const raw = String(rawWords ?? "");
   if (raw.includes("?") || TYPED_QUOTE_RE.test(raw)) return false;
   const words = v2Norm(raw);
-  if (!words || CARD_NO_RE.test(words) || TYPED_RELAY_RE.test(words) || TYPED_LIMIT_RE.test(words)) return false;
+  if (!words || TYPED_NO_RE.test(words) || TYPED_RELAY_RE.test(words) || TYPED_LIMIT_RE.test(words)) return false;
   if (TYPED_RELAY_RE.test(raw.toLowerCase())) return false;
   return TYPED_FULL_RE.test(words);
+}
+// "yes merge it when green": the yes before the condition must stand by itself. Returns the condition, or "" when this is not one.
+export function typedCondition(rawWords) {
+  const raw = String(rawWords ?? "");
+  const words = v2Norm(raw), found = COND_RE.exec(words);
+  if (!found || raw.includes("?") || TYPED_QUOTE_RE.test(raw) || TYPED_NO_RE.test(words) || TYPED_RELAY_RE.test(words)) return "";
+  return typedOwnerYes(words.slice(0, found.index).replace(/ (?:but|and|only)\s*$/, "").trim()) ? words.slice(found.index) : "";
 }
 const V2_HARD_LINES = new Set(["clinical-signoff", "wa-health-send", "patient-data", "secrets", "new-spend", "unrecoverable-delete"]);
 const V2_CARD_ID_RE = /^[\w.:-]{3,128}$/;
@@ -236,10 +392,71 @@ export function v2Norm(text) {
   t = t.replace(/[\p{Cf}\p{Mn}\p{Me}]/gu, "");  // Python: categories Cf, Mn, Me (not Mc), after NFKC, NFKD, casefold
   return t.replace(/[^0-9a-z]+/g, " ").trim().split(" ").filter(Boolean).join(" ");
 }
-// Mirror of approval_record.owner_only(*texts, idents=()).
+// Mirror of approval_record.py (ai-rules): V2_OWNER_ONLY_RE always refuses. RESUME_RE ("resume", "re-enable", "lift the pause")
+// refuses too, unless every use names an ordinary thing such as a download and nothing nearby could mean an agent or a
+// stop (josh, 31 Dec 2026, 9:41 pm). An unknown name ("resume alpha") may be an agent, so it stays refused.
+const V2_OWNER_ONLY_RE =
+  /\be ?stops?\b|\bemergency ?stops?\b|\bkill ?switch|\bstop all agents\b|\bagents? ?paus|\bun ?paus|\bpaused? agents?\b/;
+const RESUME_RE = new RegExp(
+  String.raw`\bresum(e|es|ed|ing)\b|\bre ?enabl|\bunfreez|\breactivat|\bturn (?:(?:\w+ ){1,12}back on\b|back on \w)|\b(clear` +
+  String.raw`|lift|end|remove|release|cancel|drop)\b(?: \w+){0,4} paus`);
+const OWNER_ONLY_FUSED = ["estop", "emergencystop", "killswitch", "stopallagents", "agentpause", "agentspause", "unpause", "pausedagent"];
+const RESUME_FUSED = ["resume", "reenabl", "unfreez", "reactivat"];
+const ORDINARY_WORD =
+  String.raw`(?:the|my|this|that|a|our|your|paused|failed|unfinished|dark|light|mode|night|library|file|photo|video|audio` +
+  String.raw`|music|data|drive|cloud|web|search|daily|nightly|weekly|large|last|colour|color|keyboard|page)`;
+const ORDINARY_NOUN =
+  String.raw`(?:downloads?|downloading|uploads?|uploading|syncs?|syncing|backups?|copy|copying|imports?|importing|exports?` +
+  String.raw`|exporting|index|indexing|build|playback|toggle|button|theme|animations?|reports?|transcription|autosave` +
+  String.raw`|spellcheck|autocomplete|(?:dark|light|night) mode)`;
+const ORDINARY_THING = `(?:(?:${ORDINARY_WORD}|${ORDINARY_NOUN}) ){0,5}${ORDINARY_NOUN}(?: (?:job|toggle|button|setting|option))?`;
+const ORDINARY_THING_RE = new RegExp(`^${ORDINARY_THING}$`);
+const ORDINARY_RESUME = String.raw`(?:(?:resum(?:e|es|ed|ing)|re ?enabl(?:e|es|ed|ing)|unfreez(?:e|es|ing)|reactivat(?:e|es|ed|ing)) ${ORDINARY_THING}` +
+  `|turn ${ORDINARY_THING} back on|(?:clear|lift|end|remove|release|cancel|drop) (?:the |that |this )?pause (?:on|for|of) ${ORDINARY_THING})`;
+// Only these small words may stand around it. Anything else ("tonight; alpha next", "back on for alpha") could name an agent.
+const LEAD_WORD =
+  String.raw`(?:yes|yep|yeah|ok|okay|sure|please|just|you|can|could|may|i|we|approve|approved|confirm|confirmed|go|ahead|to` +
+  String.raw`|let|us|now|question|merge|install|deploy|rebuild|publish|the|this|that|which|my|change|fix|pull|request)`;
+const TAIL_WORD = "(?:now|please|again|tonight|today|tomorrow)";
+const SMALL_WORDS_RE = new RegExp(`^(?:(?:${LEAD_WORD}|${TAIL_WORD})(?: |$))*$`);
+const ORDINARY_TEXT_RE = new RegExp(
+  `^(?:${LEAD_WORD} )*${ORDINARY_RESUME}(?: ${TAIL_WORD})*(?: option (?:yes|yep|ok|okay|approve|approved|confirm|confirmed))?$`);
+// As typed, each text is one plain sentence, after at most a leading yes: a mark or line break inside it could start a
+// second target, and so could the colon in "cloud:sync".
+const PLAIN_RAW_RE = /^[ \t\r\n]*(?:(?:yes|yep|yeah|ok|okay|sure|please)[,.!]? )?(?:[A-Za-z0-9]| (?! )|(?<=[A-Za-z0-9])-(?=[A-Za-z0-9]))*[.!?]?[ \t\r\n]*$/i;
+const CARD_RAW_RE = /^\{"question": ?"([^"]*)", ?"option": ?"([^"]*)"\}$/;
+const PLAIN_IDENT_RE = /^(?:[A-Za-z0-9 ]|(?<=[A-Za-z0-9])[-_](?=[A-Za-z0-9]))*$/;
+const NOT_ORDINARY_RE = new RegExp(
+  String.raw`\b(?:and|plus|also|too|then|with|along|or|well|but|agents?|bots?|fleet|workers?|runners?|every\w*|all|them|both` +
+  String.raw`|others?|teams?|systems?|estate|services?|guards?|filters?|hooks?|approvals?|permissions?|access|stop\w*` +
+  String.raw`|halt\w*|freeze|frozen|heartbeats?|schedul\w*|queues?|dispatch\w*|automations?|autonomy|local|paperclip` +
+  String.raw`|switchboard|hermes|openclaw|codex|claude|dot|grok\w*|antigravity|gemini|duet|chatgpt)\b`);
+const PLAIN_STEPS = ["merge", "install", "deploy", "rebuild", "publish"];
+const PR_REF_RE = /^[A-Za-z0-9._-]+[/][A-Za-z0-9._-]+#[0-9]+$/;
+const AGENT_FUSED_RE = /agent|fleet|worker|paperclip|switchboard|hermes|openclaw|codex|claude|grok|antigravity|gemini|duet/;
+
+function ordinaryResume(texts, idents, rawTexts, raw) {
+  if ([...texts, ...idents].some((t) => NOT_ORDINARY_RE.test(t)) || idents.some((i) => AGENT_FUSED_RE.test(i.replace(/ /g, "")))) return false;
+  const parts = rawTexts.flatMap((t) => CARD_RAW_RE.exec(t)?.slice(1) ?? [t]);
+  if (!parts.every((p) => PLAIN_RAW_RE.test(p)) || !raw.every((r) => PLAIN_IDENT_RE.test(r) || PR_REF_RE.test(r))) return false;
+  // Every text must be such a sentence from end to end, or a plain yes in small words.
+  if (!texts.every((t) => ORDINARY_TEXT_RE.test(t) || SMALL_WORDS_RE.test(t))) return false;
+  // Whatever the words say, every identifier must itself be ordinary: the target is what would really be resumed. A merge,
+  // install or build of a named pull request that only mentions such a thing is no resume either, as long as no
+  // identifier has resume wording itself.
+  const resumes = idents.some((i) => RESUME_RE.test(i) || RESUME_FUSED.some((f) => i.replace(/ /g, "").includes(f)));
+  const whole = new RegExp(`^(?:${ORDINARY_RESUME})$`);
+  const skip = /^(?:resume|re ?enable|unfreeze|reactivate)$/;
+  return (idents.some((i) => i && !skip.test(i)) || !idents.some(Boolean)) && idents.every((i, n) => !i || skip.test(i) ||
+    ORDINARY_THING_RE.test(i) || whole.test(i) || (!resumes && (PLAIN_STEPS.includes(i) || PR_REF_RE.test(raw[n]))));
+}
+
 export function ownerOnlyV2(texts = [], idents = []) {
-  if ([...texts, ...idents].some(t => V2_OWNER_ONLY_RE.test(v2Norm(t)))) return true;
-  return idents.some(i => { const n = v2Norm(i).replace(/ /g, ""); return OWNER_ONLY_FUSED.some(f => n.includes(f)); });
+  const ts = texts.map((t) => v2Norm(t || "")), ids = idents.map((i) => v2Norm(i || ""));
+  const fused = ids.map((i) => i.replace(/ /g, ""));
+  if ([...ts, ...ids].some((t) => V2_OWNER_ONLY_RE.test(t)) || fused.some((i) => OWNER_ONLY_FUSED.some((f) => i.includes(f)))) return true;
+  if ([...ts, ...ids].some((t) => RESUME_RE.test(t)) || fused.some((i) => RESUME_FUSED.some((f) => i.includes(f)))) return !ordinaryResume(ts, ids, texts.map((t) => String(t || "")), idents.map((i) => String(i || "")));
+  return false;
 }
 // json.dumps(x, ensure_ascii=False) (default separators ", " and ": ").
 function pyDumps(v) {
@@ -292,11 +509,10 @@ export function loadOwnerPublicKeys({ path: keyPath, env = process.env } = {}) {
 
 function v2Time(value, what) {
   const s = String(value ?? "").trim().replace(" ", "T");
-  if (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2}(\.\d+)?)?(Z|[+-]\d{2}:?\d{2})$/.test(s)) {
+  const t = parseStrictIsoTimestampMs(s);
+  if (!Number.isFinite(t)) {
     throw new V2Refused("bad-time", /(Z|[+-]\d{2}:?\d{2})$/.test(s) ? what : `${what} has no timezone`);
   }
-  const t = Date.parse(s.replace(/([+-]\d{2})(\d{2})$/, "$1:$2"));
-  if (!Number.isFinite(t)) throw new V2Refused("bad-time", what);
   return t;
 }
 
@@ -321,10 +537,10 @@ function v2Shape(rec) {
   if (rec.risk !== "low" && rec.risk !== "hard_line") throw new V2Refused("bad-risk");
 }
 
-// Mirror of approval_record.verify(). request = {target, step, hard_line?, question?}; the agent's own classifier
+// Mirror of approval_record.verify(). request = {target, step, hard_line?, question?, condition_met?}; the agent's own classifier
 // supplies hard_line. opts: publicKeys (Map from loadOwnerPublicKeys), agent, now (ms), acted (Set of "id|target|step").
 // Returns { ok: true, record, reason: null, code: null } or { ok: false, reason, record: null }.
-export function verifyOwnerApprovalV2(rec, request = {}, { publicKeys, agent, now = Date.now(), acted = null } = {}) {
+export function verifyOwnerApprovalV2(rec, request = {}, { publicKeys, agent, now = Date.now(), acted = null, ownerAccounts = [JOSH_USER_ID] } = {}) {
   try {
     if (!V2_AGENTS.has(agent)) throw new V2Refused("unknown-agent", String(agent));
     v2Shape(rec);
@@ -339,22 +555,28 @@ export function verifyOwnerApprovalV2(rec, request = {}, { publicKeys, agent, no
     } catch { sigOk = false; }
     if (!sigOk) throw new V2Refused("bad-signature");
     const said = v2Time(rec.said_at, "said_at"), exp = v2Time(rec.expires_at, "expires_at");
-    if (exp <= now) throw new V2Refused("expired");
     if (said > now + V2_SKEW_MS) throw new V2Refused("bad-time", "said_at in the future");
     if (exp - said > V2_MAX_TTL_MS) throw new V2Refused("ttl-too-long");
+    if (request.issue && request.approvedDigest && taskMaterialDigest(request.issue) !== request.approvedDigest) {
+      throw new V2Refused("task-changed");
+    }
+    // verified-change binds the signed step to the full issue snapshot (title, description, version), so it passes
+    // snapshotBound instead of activity.
+    if (request.snapshotBound !== true && taskChangedSinceApproval({ createdAt: rec.said_at }, { activity: request.activity })) {
+      throw new V2Refused("task-changed");
+    }
     const text = truthy(rec.words) ? String(rec.words) : pyDumps(rec.card ?? null);
     if (V2_ESTOP_RE.test(text) || request.step === "estop-release"
       || ownerOnlyV2([text, request.question, rec.question], [...rec.scope.steps, ...rec.scope.targets, request.target, request.step])) throw new V2Refused("estop-josh-only");
     const hard = request.hard_line ?? null;
     if (hard !== null && !V2_HARD_LINES.has(hard)) throw new V2Refused("unknown-hard-line", String(hard));
-    if ((hard || rec.risk === "hard_line") && rec.kind !== "typed") throw new V2Refused("hard-line-needs-typed-words");
+    tapGuard(rec, request, hard);
     // A record signed as low risk never covers a request the agent classes as a hard line (mirror of approval_record).
     if (hard && rec.risk !== "hard_line") throw new V2Refused("hard-line-needs-hard-line-record");
     if (!rec.scope.targets.includes(request.target) || !rec.scope.steps.includes(request.step)) throw new V2Refused("scope-mismatch");
-    if (rec.kind === "card" && (!CARD_YES_RE.test(v2Norm(rec.card.option)) || CARD_NO_RE.test(v2Norm(rec.card.option)))) throw new V2Refused("card-not-affirmative");
-    if (rec.kind === "card" && request.question !== rec.card.question) throw new V2Refused("card-question-mismatch");
+    const met = wordsGuard(rec, request, { said, now, ownerAccounts });
     if (acted && acted.has(`${rec.id}|${request.target}|${request.step}`)) throw new V2Refused("already-used");
-    return { ok: true, reason: null, record: rec };
+    return { ok: true, reason: null, record: rec, ...met };
   } catch (e) {
     if (e instanceof V2Refused) return { ok: false, reason: e.code, detail: e.message, record: null };
     throw e;
@@ -379,6 +601,8 @@ export function parseRecordComment(body) {
 
 // Fixed step of the OpenClaw run path. No environment or caller override: a record must name this exact step.
 export const RUN_STEP = "openclaw-run";
+// The question an approval card for a run must carry, word for word, so a tap on it can count for that run.
+export const runQuestion = issue => `Run ${issue?.identifier} on OpenClaw?`;
 
 // Single-use ledger for the run path. One JSON line per used record: {"key":"id|target|step"}. A missing file is an empty
 // ledger; a file that cannot be read or has any unparseable line is an error, and the caller refuses (fail closed).
@@ -544,13 +768,13 @@ export const detectHeldCommandReason = text => holdReason(text);
 export const detectHardLine = text => (irreversibleReason(text) ? IRREVERSIBLE_HARD_LINE : null);
 
 // Refusals in verifyOwnerApprovalV2 that run AFTER the hard-line-needs-typed-words check.
-const POST_TYPED_REFUSALS = new Set(["scope-mismatch", "card-not-affirmative", "card-question-mismatch", "already-used"]);
+const POST_TYPED_REFUSALS = new Set(["scope-mismatch", "card-not-affirmative", "card-question-mismatch", "condition-not-met-yet", "relay-not-traced", "relay-not-affirmative", "already-used"]);
 
 // Held commands rule (Option B, Josh 22 Dec 2026): mirrors ai-rules/scripts/admin-broker/admin-core.mjs:271-276.
 // V2_HARD_LINES stays a closed 6-item allowlist matching approval_record.py; held commands (exact 7 AUTO_HOLD rules)
 // are checked separately so card taps are refused with hard-line-needs-typed-words while typed approvals still pass.
-export function findOwnerApprovalForRun(comments, { issue, target = "cloud", publicKeys, now = Date.now(), hard_line = null, heldCommandReason = null, question, onRefusal, ledgerPath = defaultRunLedgerPath() } = {}) {
-  const request = { target: issue?.identifier, step: RUN_STEP };
+export function findOwnerApprovalForRun(comments, { issue, target = "cloud", publicKeys, now = Date.now(), hard_line = null, heldCommandReason = null, question, onRefusal, ledgerPath = defaultRunLedgerPath(), activity, approvedDigest, conditionMet: met } = {}) {
+  const request = { target: issue?.identifier, step: RUN_STEP, issue, activity, approvedDigest, ...(met ? { condition_met: met } : {}) };
   if (hard_line) request.hard_line = hard_line;
   if (question) request.question = question;
   const heldReason = heldCommandReason ? String(heldCommandReason) : null;

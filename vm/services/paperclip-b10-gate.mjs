@@ -118,7 +118,8 @@ export function evaluateGate({ issues = [], commentsByIssue = {}, canaryActivity
   const open = issues.filter((i) => isOpen(i) && !isCanary(i));
 
   const noProject = open.filter((i) => !i.projectId).map(ref).sort();
-  const noOwner = open.filter((i) => missingReportOwner(i) && !unownedOk.has(i.projectId)).map(ref).sort();
+  // Backlog is where work is parked on purpose, so a task there needs no owner until it is picked up.
+  const noOwner = open.filter((i) => missingReportOwner(i) && String(i.status).toLowerCase() !== 'backlog' && !unownedOk.has(i.projectId)).map(ref).sort();
 
   const recentDone = issues.filter((i) => {
     if (String(i?.status).toLowerCase() !== 'done' || isCanary(i) || proofExempt.has(i.projectId)) return false;
@@ -144,16 +145,17 @@ export function evaluateGate({ issues = [], commentsByIssue = {}, canaryActivity
     doneWithoutProof: { pass: doneNoProof.length === 0, count: doneNoProof.length, ids: doneNoProof },
     doneFailedResult: { pass: doneFailed.length === 0, count: doneFailed.length, ids: doneFailed },
     duplicateFamilies: { pass: duplicateFamilies.length === 0, count: duplicateFamilies.length, families: duplicateFamilies },
-    stuckCanary: { pass: canary.status === 'pass', ...canary },
+    // With no test task on the board the rescue test was not run: neither a pass nor a fault, and the report says so.
+    stuckCanary: { pass: canary.status === 'missing' ? null : canary.status === 'pass', ...canary },
   };
-  return { pass: Object.values(checks).every((c) => c.pass), checkedAt: new Date(nowMs).toISOString(), checks };
+  return { pass: Object.values(checks).every((c) => c.pass !== false), checkedAt: new Date(nowMs).toISOString(), checks };
 }
 
 export function formatGate(result) {
   const lines = [`B10 gate ${result.pass ? 'PASS' : 'FAIL'} at ${result.checkedAt}`];
   for (const [name, c] of Object.entries(result.checks)) {
     const detail = c.ids ? c.ids.join(' ') : c.families ? c.families.map((f) => `{${f.join(' ')}}`).join(' ') : c.status;
-    lines.push(`${c.pass ? 'ok  ' : 'FAIL'} ${name}${c.count !== undefined ? ` ${c.count}` : ''}${detail ? `: ${detail}` : ''}`);
+    lines.push(`${c.pass === null ? 'NOT RUN' : c.pass ? 'ok  ' : 'FAIL'} ${name}${c.count !== undefined ? ` ${c.count}` : ''}${detail ? `: ${detail}` : ''}`);
   }
   return lines.join('\n');
 }

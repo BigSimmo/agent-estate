@@ -1,5 +1,6 @@
-// The always-on server's answering line. It answers for the cloud agents and for the Paperclip board only, so they reply with the
-// PC busy, asleep or off.
+// The always-on server's answering line. It answers for the cloud agents, for Codex, Hermes Local,
+// Claude, Antigravity and Grok Bot, and for the Paperclip board,
+// so they reply with the PC busy, asleep or off.
 // host.mjs applies the same patient filter, limits and answer rules here as on the PC, which stays the backup.
 import { spawn } from 'node:child_process';
 import { statSync } from 'node:fs';
@@ -8,33 +9,47 @@ import { dirname } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { readEstop } from '../services/paperclip-ops-common.mjs';
 import { wakeRecipe } from './agents.mjs';
-import { readSecret } from './cloud-openclaw.mjs';
+import { hasLogin } from './cloud-chatgpt.mjs';
+import { PAGE_REFUSED, readSecret } from './cloud-openclaw.mjs';
 import { runLine } from './host.mjs';
 import { createDial, createPressure } from './pc-line.mjs';
+import { clearPlanRuns, signedIn } from './cloud-plans.mjs';
 
-export const CLOUD_AGENTS = Object.freeze(['hermes-cloud', 'openclaw-cloud', 'openclaw-local', 'paperclip']);
+export const CLOUD_AGENTS = Object.freeze(['antigravity', 'claude-cli', 'codex', 'grok-bot', 'hermes-cloud', 'hermes-local', 'openclaw-cloud', 'openclaw-local', 'paperclip']);
 const EXCHANGE = 'https://switchboard-test.joshsimpson.workers.dev';
-const PROGRAMS = { 'hermes-cloud': 'cloud-hermes.mjs', openclaw: 'cloud-openclaw.mjs', paperclip: 'cloud-paperclip.mjs' };
+const PROGRAMS = { antigravity: 'cloud-plans.mjs', claude: 'cloud-plans.mjs', grok: 'cloud-chatgpt.mjs', hermes: 'cloud-chatgpt.mjs', 'hermes-cloud': 'cloud-hermes.mjs', openclaw: 'cloud-openclaw.mjs', paperclip: 'cloud-paperclip.mjs' };
+// These programs answer for more than one agent, so they are told which.
+const NAMED = ['antigravity', 'claude-cli', 'codex', 'grok-bot', 'hermes-local'];
 // The board isn't an agent, so the PC's list of agents doesn't have it.
 const kindOf = agent => agent === 'paperclip' ? agent : wakeRecipe(agent);
-const PASSED = /^(PATH|LANG|HOME|SWITCHBOARD_(STATE|RUN|PAPERCLIP_KEY_FILE)|HERMES_CLOUD_SSH_\w+|OPENCLAW_(UPSTREAM_HOST|CLOUD_CONFIG|CLOUD_TOKEN_FILE))$/;
+// OpenClaw runs one answer at a time under both its names. Each Hermes answer is a run of its own, so one agent can't hold up another.
+const slotOf = agent => kindOf(agent) === 'openclaw' ? 'openclaw' : agent;
+const PASSED = /^(PATH|LANG|HOME|SWITCHBOARD_(STATE|RUN|PLANS|PAPERCLIP_KEY_FILE)|HERMES_CLOUD_SSH_\w+|OPENCLAW_(UPSTREAM_HOST|CLOUD_CONFIG|CLOUD_TOKEN_FILE))$/;
 const CANCEL_MS = 1500;
+const REFUSED_MS = 30 * 60_000;
 
-export function createCloudRecipes(source, launch = spawn, programs = PROGRAMS) {
+export function createCloudRecipes(source, launch = spawn, programs = PROGRAMS, now = Date.now) {
   const env = Object.fromEntries(Object.entries(source).filter(([name]) => PASSED.test(name)));
   const busy = new Map();
+  const refused = new Map();
+  clearPlanRuns(env);
   const endGroup = child => { try { process.kill(-child.pid, 'SIGKILL'); } catch {} };
   return {
     // One answer at a time for each real agent. A second one is refused before it starts, so the PC may take it.
+    // So is every question for half an hour after the agent's own hosting page turned this server away. Then one tries again.
+    // So is every question for an agent that needs its own login here, until this server has it.
     start(agent) {
       const kind = CLOUD_AGENTS.includes(agent) && kindOf(agent);
-      if (!kind || busy.has(kind)) throw new Error('unavailable');
-      const child = launch(process.execPath, [fileURLToPath(new URL(programs[kind], import.meta.url))], {
+      const slot = slotOf(agent);
+      if (!kind || busy.has(slot) || now() < refused.get(kind) || !signedIn(kind, env) || !hasLogin(agent, env)) throw new Error('unavailable');
+      const child = launch(process.execPath, [fileURLToPath(new URL(programs[kind], import.meta.url)), ...(NAMED.includes(agent) ? [agent] : [])], {
         env, shell: false, detached: true, stdio: ['pipe', 'pipe', 'ignore'],
       });
-      busy.set(kind, child);
-      const free = () => { if (busy.get(kind) === child) busy.delete(kind); };
+      busy.set(slot, child);
+      const free = () => { if (busy.get(slot) === child) busy.delete(slot); };
       child.once('close', free);
+      child.once('close', () => clearPlanRuns(env, kind, child.pid));
+      child.once('close', code => { if (code === PAGE_REFUSED) refused.set(kind, now() + REFUSED_MS); });
       child.once('error', () => { if (!child.pid) free(); });
       return child;
     },
@@ -68,6 +83,11 @@ export function readServerLoad() {
   return { total, idle, cores: cores.length, free: freemem() };
 }
 
+// A busy processor is no reason to refuse here: an answer mostly waits for another service, and this server is often at
+// 100% for minutes. Too little free memory is, and so is a load that can't be read or was last read over 3 seconds ago.
+const FREE_MB = 1536;
+export const full = pressure => !(pressure.load()?.free_mb >= FREE_MB);
+
 export function startCloudLine({
   env = process.env, dial, stopped, onRefused = () => {}, onRecord, readLoad = readServerLoad, ...options
 }) {
@@ -76,8 +96,9 @@ export function startCloudLine({
   sample();
   const timer = setInterval(sample, 1000);
   const line = runLine({
-    ...createCloudRecipes(env), dial, stopped, agents: [...CLOUD_AGENTS], loaded: pressure.loaded, load: pressure.load, onRecord,
-    safe: text => text.isWellFormed(), maxRuns: 3, ...options,
+    ...createCloudRecipes(env), dial, stopped, agents: [...CLOUD_AGENTS], loaded: () => full(pressure), load: pressure.load, onRecord,
+    safe: text => text.isWellFormed(), // One for each slot above, so no agent or the board waits for another.
+    maxRuns: 8, ...options,
     onRefused(reason) { clearInterval(timer); onRefused(reason); },
   });
   return { close() { clearInterval(timer); line.close(); } };

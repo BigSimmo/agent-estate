@@ -124,11 +124,16 @@ export async function originForLease({ issue, intakePath = DEFAULT_CLOUD_INTAKE,
 
 // ---- run environment
 
+export const REMOTE_RUN_ENV_ALLOWLIST =
+  /^PAPERCLIP_(RUN_ID|API_KEY|TASK_ID|ISSUE_ID|AGENT_ID|COMPANY_ID|WAKE_[A-Z_]+|LINKED_ISSUE_IDS|APPROVAL_[A-Z_]+)$/;
+
 export const STRIPPED_ENV_KEYS = [
   "PAPERCLIP_RUN_ID",
   "PAPERCLIP_API_KEY",
   "PAPERCLIP_WORKER_TOKEN",
   "PAPERCLIP_WORKER_TOKEN_FILE",
+  "EDGE_HUB_CHECKIN_KEY",
+  "EDGE_HUB_CHECKIN_KEY_FILE",
   "ANTHROPIC_API_KEY",
   "OPENAI_API_KEY",
   "GEMINI_API_KEY",
@@ -278,11 +283,14 @@ export class PaperclipCloudWorker {
     this.importFn = options.importFn;
     this.baseEnv = options.baseEnv || process.env;
     this.logFn = options.logFn || ((msg) => process.stdout.write(`${redactForStoreSend(msg)}\n`));
-    this.checkin = options.checkin || new HubCheckin({ env, fetchFn: this.fetchFn, logFn: (m) => this.logFn(m), version: env.PAPERCLIP_CLOUD_WORKER_VERSION });
+    this.active = new Map(); // leaseId -> AbortController for confirmation and child execution
+    this.checkin = options.checkin || new HubCheckin({
+      env, fetchFn: this.fetchFn, logFn: (m) => this.logFn(m),
+      version: env.PAPERCLIP_CLOUD_WORKER_VERSION, activeCountFn: () => this.active.size,
+    });
     this.stopping = false;
     this.completionRetryMs = options.completionRetryMs ?? COMPLETION_RETRY_MS;
     this.completionRetryForMs = options.completionRetryForMs ?? COMPLETION_RETRY_FOR_MS;
-    this.active = new Map(); // leaseId -> AbortController for confirmation and child execution
     this.running = 0; // includes an in-flight poll and any settlement following it
     this.unresolvedReleases = 0;
     this.unresolvedCompletions = 0;
@@ -346,7 +354,10 @@ export class PaperclipCloudWorker {
       strictExpiry: true,
       raceAbort: false,
     });
-    if (hb.expiresAt) return { status: hb.status, expiresAt: hb.expiresAt };
+    if (hb.expiresAt) {
+      this.checkin.touchPoll();
+      return { status: hb.status, expiresAt: hb.expiresAt };
+    }
     return { status: hb.status, fenced: hb.fenced };
   }
 
@@ -421,7 +432,7 @@ export class PaperclipCloudWorker {
     // updates are attributed exactly as if Paperclip had spawned it itself. The adapter then reads the task itself.
     if (lease.kind === "remote_run" && lease.runEnv && typeof lease.runEnv === "object") {
       for (const [k, v] of Object.entries(lease.runEnv)) {
-        if (/^PAPERCLIP_[A-Z_]+$/.test(k) && k !== "PAPERCLIP_API_URL" && typeof v === "string") childEnv[k] = v;
+        if (REMOTE_RUN_ENV_ALLOWLIST.test(k) && typeof v === "string") childEnv[k] = v;
       }
       delete childEnv.PAPERCLIP_PROMPT;
     }
@@ -498,11 +509,16 @@ export class PaperclipCloudWorker {
       if (this.estopActive().active) fence("estop");
       else if (Date.now() >= expiresAt) fence("lease_expired");
     } finally {
+      // Heartbeats stay up through completion so a slow ownership proof cannot expire the lease.
+    }
+
+    const stopRenewal = () => {
       clearInterval(hbTimer);
       clearTimeout(expiryTimer);
       abortController.abort();
       this.active.delete(leaseId);
-    }
+    };
+    try {
 
     // Stopped by shutdown (systemd stop): hand the lease back now so the shim fails fast instead of waiting out the TTL.
     if (this.stopping && !fencedStatus) return this._releaseForShutdown(lease, runDir);
@@ -531,8 +547,14 @@ export class PaperclipCloudWorker {
       body = JSON.stringify(completion);
     }
     const bodyTooLarge = withheldForSize && Buffer.byteLength(body) > MAX_COMPLETION_BYTES;
-    // Heartbeats have stopped. A retry must fit inside the last confirmed lease.
-    const retryUntil = Math.min(expiresAt, Date.now() + this.completionRetryForMs);
+    if (!bodyTooLarge) {
+      const renewed = await this.sendHeartbeat(leaseId, abortController.signal);
+      if (renewed.expiresAt > Date.now()) {
+        expiresAt = renewed.expiresAt;
+        armExpiry();
+      }
+    }
+    const retryUntil = Date.now() + this.completionRetryForMs;
     const completed = bodyTooLarge ? null : await this._leaseClient().complete(leaseId, body, {
       expectedRunId: lease.runId,
       expectedIssueId: lease.issueId,
@@ -566,16 +588,23 @@ export class PaperclipCloudWorker {
     if (receipt.lateAfterCancel === true) {
       this.logFn(`[cloud-worker] Lease ${leaseId}: completion accepted after Paperclip cancelled the run (the task was already closed by this run)`);
     }
+    if (receipt.lateAfterExpiry === true) {
+      this.logFn(`[cloud-worker] Lease ${leaseId}: completion accepted after the lease expired`);
+    }
     if (exitCode === 0 && !withheldForSize && !this.keepRuns) rmSync(runDir, { recursive: true, force: true });
     return {
       status: phi.blocked || withheldForSize ? "withheld" : exitCode === 0 ? "completed" : "failed",
       leaseId, runDir, exitCode, closed: true,
     };
+    } finally {
+      stopRenewal();
+    }
   }
 
   /** Stop claiming, kill running children, and give the loops a moment to hand their leases back. */
   async shutdown(graceMs = 20_000) {
     this.stopping = true;
+    this.checkin.stop?.();
     for (const ac of this.active.values()) ac.abort();
     const deadline = Date.now() + graceMs;
     let remaining;
@@ -605,12 +634,12 @@ async function main() {
     return;
   }
 
-  worker.boot();
-  worker.checkin.start();
   if (!worker.workerToken) {
     process.stderr.write("[cloud-worker] Fatal: no worker key (PAPERCLIP_WORKER_TOKEN or PAPERCLIP_WORKER_TOKEN_FILE); refusing to start\n");
     process.exit(78); // EX_CONFIG
   }
+  worker.boot();
+  worker.checkin.start();
   const stop = () => {
     if (worker.stopping) return;
     void worker.shutdown().then(({ status, pending, unresolvedReleases, unresolvedCompletions }) => {

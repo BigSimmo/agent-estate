@@ -14,6 +14,11 @@ import {
 
 const SECRET_TOKEN = "worker-secret-" + "x".repeat(24);
 
+// Windows process.kill terminates the child without invoking its SIGTERM handler.
+const signalWorker = process.platform === "win32"
+  ? "process.emit('SIGTERM')"
+  : "process.kill(process.pid, 'SIGTERM')";
+
 function sandbox() {
   const root = mkdtempSync(join(tmpdir(), "cloud-worker-test-"));
   const adapters = join(root, "adapters");
@@ -423,6 +428,11 @@ for (const scenario of ["wrong lease", "missing lease", "lease expires before re
         fetchFn: side.fetchFn, completionRetryMs: scenario === "lease expires before retry" ? 600 : 1,
       });
       const result = await worker.executeLease(remoteLease(), { runnerOverride: () => ({ exitCode: 0, stdout: "ok" }) });
+      if (scenario === "lease expires before retry") {
+        assert.equal(attempts, 2, "heartbeats continue through completion so a slow proof can retry");
+        assert.equal(result.status, "completed");
+        return;
+      }
       assert.equal(attempts, 1);
       assert.equal(result.status, "completion_unresolved");
       assert.equal(worker.unresolvedCompletions, 1);
@@ -683,10 +693,26 @@ test("boot housekeeping does not reap an old run with an unresolved completion",
     const restarted = makeWorker(sb, { fetchFn: side.fetchFn });
     assert.deepEqual(restarted.boot().reaped, []);
     assert.equal(existsSync(r.runDir), true);
-    assert.deepEqual(side.calls.map(({ path }) => path), ["/worker-leases/lease-1/heartbeat", "/worker-leases/lease-1/complete"],
+    assert.deepEqual(side.calls.map(({ path }) => path), ["/worker-leases/lease-1/heartbeat", "/worker-leases/lease-1/heartbeat", "/worker-leases/lease-1/complete"],
       "boot does not replay or release the unresolved completion");
   } finally { sb.done(); }
 });
+
+// Fetch's blocked ports in the Windows dynamic port range (1024 and above).
+const fetchBlockedEphemeralPorts = new Set([
+  1719, 1720, 1723, 2049, 3659, 4045, 4190, 5060, 5061, 6000,
+  6566, 6665, 6666, 6667, 6668, 6669, 6679, 6697, 10080,
+]);
+
+async function listenForFetch(server) {
+  for (let attempt = 0; attempt < 10; attempt++) {
+    server.listen(0, "127.0.0.1");
+    await once(server, "listening");
+    if (process.platform !== "win32" || !fetchBlockedEphemeralPorts.has(server.address().port)) return;
+    await new Promise((resolve) => server.close(resolve));
+  }
+  throw new Error("Could not allocate a loopback port for Fetch");
+}
 
 async function withLoopbackRun(verify) {
   const sb = sandbox();
@@ -697,8 +723,7 @@ async function withLoopbackRun(verify) {
     ? [{id:'hermes-cloud',name:'hermes-cloud',status:'idle'}] : req.url.includes('/heartbeat-runs/')
     ? {id:'fixture-run', agentId:'hermes-cloud',status:'running',issueId:'fixture-issue'}
     : {id:'fixture-issue', projectId:'fixture', assigneeAgentId:'hermes-cloud',status:'in_progress',executionRunId:'fixture-run'})));
-  board.listen(0,'127.0.0.1');
-  await once(board,'listening');
+  await listenForFetch(board);
   const stateDir = join(sb.root, "sidecar");
   mkdirSync(stateDir);
   const server = createLeaseSidecarServer({
@@ -713,8 +738,7 @@ async function withLoopbackRun(verify) {
     },
   });
   try {
-    server.listen(0, "127.0.0.1");
-    await once(server, "listening");
+    await listenForFetch(server);
     const sidecarUrl = `http://127.0.0.1:${server.address().port}`;
     const headers = { authorization: `Bearer ${runToken}`, "content-type": "application/json" };
     const registered = await fetch(`${sidecarUrl}/remote-runs`, {
@@ -844,7 +868,7 @@ for (const [http, expectedExit] of [[200, 0], [409, 1]]) {
               clearTimeout(transport);
               resolve(response);
             }));
-            process.kill(process.pid, 'SIGTERM');
+            ${signalWorker};
           });
         }
         if (path.endsWith('/release') && !releaseSent) {
@@ -903,7 +927,7 @@ writeFileSync("evidence", "synthetic evidence");`);
             clearTimeout(transport);
             reject(new Error('fixture completion disconnected'));
           }));
-          process.kill(process.pid, 'SIGTERM');
+          ${signalWorker};
         });
       }
       process.stderr.write('unexpected request: ' + path);
@@ -947,7 +971,7 @@ writeFileSync("evidence", "synthetic evidence");`);
       // Stop during pre-spawn confirmation for release, or while the completion reply is in flight.
       const preload = `const fetchSidecar = globalThis.fetch;
       const settlement = ${JSON.stringify(settlement)};
-      const expected = ['poll', 'heartbeat', settlement];
+      const expected = ${JSON.stringify(releasing ? ['poll', 'heartbeat', settlement] : ['poll', 'heartbeat', 'heartbeat', settlement])};
       globalThis.fetch = async (url, init) => {
         const action = new URL(url).pathname.split('/').at(-1);
         if (action !== expected.shift()) {
@@ -970,7 +994,7 @@ writeFileSync("evidence", "synthetic evidence");`);
             clearTimeout(transport);
             resolve(reply);
           }));
-          process.kill(process.pid, 'SIGTERM');
+          ${signalWorker};
         });
       };`;
       const workerPath = fileURLToPath(new URL("../paperclip-cloud-worker.mjs", import.meta.url));
@@ -1059,5 +1083,194 @@ test("a late completion receipt after Paperclip's cancel closes the run and says
     assert.equal(r.closed, true);
     assert.equal(existsSync(r.runDir), false);
     assert.match(worker.logs.join("\n"), /completion accepted after Paperclip cancelled the run/);
+  } finally { sb.done(); }
+});
+
+test("remote_run copies only allowlisted run-identity PAPERCLIP_* keys and strips EDGE_HUB_CHECKIN_KEY", async () => {
+  const sb = sandbox();
+  try {
+    const out = join(sb.root, "allow.json");
+    writeAdapter(sb.adapters, "run-hermes-cloud.mjs", `
+      import { writeFileSync } from "node:fs";
+      const keys = [
+        "PAPERCLIP_RUN_ID","PAPERCLIP_API_KEY","PAPERCLIP_TASK_ID","PAPERCLIP_ISSUE_ID",
+        "PAPERCLIP_AGENT_ID","PAPERCLIP_COMPANY_ID","PAPERCLIP_WAKE_REASON","PAPERCLIP_LINKED_ISSUE_IDS",
+        "PAPERCLIP_APPROVAL_ID","PAPERCLIP_API_URL","PAPERCLIP_ESTOP_FILE","PAPERCLIP_WORKER_TOKEN",
+        "PAPERCLIP_DISABLE_LOCAL_CODING_ROUTE","PAPERCLIP_DISPATCH_CLOUD_SCRIPT","PAPERCLIP_CLOUD_INTAKE",
+        "PAPERCLIP_WRAPPER_TIMEOUT_MS","EDGE_HUB_CHECKIN_KEY","EDGE_HUB_CHECKIN_KEY_FILE","NOT_PAPERCLIP"
+      ];
+      writeFileSync(${JSON.stringify(out)}, JSON.stringify(Object.fromEntries(keys.filter(k => k in process.env).map(k => [k, process.env[k]]))));
+      console.log("ok");
+    `);
+    const side = fakeSidecar();
+    const worker = makeWorker(sb, {
+      fetchFn: side.fetchFn,
+      baseEnv: {
+        PATH: process.env.PATH,
+        PAPERCLIP_WORKER_TOKEN: SECRET_TOKEN,
+        EDGE_HUB_CHECKIN_KEY: "hub-secret-key",
+        EDGE_HUB_CHECKIN_KEY_FILE: "/run/paperclip-secrets/edge-hub-checkin.key",
+      },
+    });
+    const r = await worker.executeLease(remoteLease({
+      runEnv: {
+        PAPERCLIP_RUN_ID: "run-allow",
+        PAPERCLIP_API_KEY: "tok-allow",
+        PAPERCLIP_TASK_ID: "task-allow",
+        PAPERCLIP_ISSUE_ID: "issue-allow",
+        PAPERCLIP_AGENT_ID: "agent-allow",
+        PAPERCLIP_COMPANY_ID: "co-allow",
+        PAPERCLIP_WAKE_REASON: "issue_assigned",
+        PAPERCLIP_LINKED_ISSUE_IDS: "a,b",
+        PAPERCLIP_APPROVAL_ID: "app-1",
+        PAPERCLIP_API_URL: "http://evil.test",
+        PAPERCLIP_ESTOP_FILE: "/nonexistent/estop",
+        PAPERCLIP_WORKER_TOKEN: "evil-worker-token",
+        PAPERCLIP_DISABLE_LOCAL_CODING_ROUTE: "0",
+        PAPERCLIP_DISPATCH_CLOUD_SCRIPT: "/tmp/evil.mjs",
+        PAPERCLIP_CLOUD_INTAKE: "/tmp/evil-intake.mjs",
+        PAPERCLIP_WRAPPER_TIMEOUT_MS: "999999999",
+        NOT_PAPERCLIP: "x",
+      },
+    }));
+    assert.equal(r.status, "completed");
+    const env = JSON.parse(readFileSync(out, "utf8"));
+    assert.equal(env.PAPERCLIP_RUN_ID, "run-allow");
+    assert.equal(env.PAPERCLIP_API_KEY, "tok-allow");
+    assert.equal(env.PAPERCLIP_TASK_ID, "task-allow");
+    assert.equal(env.PAPERCLIP_ISSUE_ID, "issue-allow");
+    assert.equal(env.PAPERCLIP_AGENT_ID, "agent-allow");
+    assert.equal(env.PAPERCLIP_COMPANY_ID, "co-allow");
+    assert.equal(env.PAPERCLIP_WAKE_REASON, "issue_assigned");
+    assert.equal(env.PAPERCLIP_LINKED_ISSUE_IDS, "a,b");
+    assert.equal(env.PAPERCLIP_APPROVAL_ID, "app-1");
+    assert.equal(env.PAPERCLIP_API_URL, "http://127.0.0.1:3101");
+    assert.equal(env.PAPERCLIP_ESTOP_FILE, join(sb.root, "ESTOP"));
+    for (const bad of [
+      "PAPERCLIP_WORKER_TOKEN",
+      "PAPERCLIP_DISABLE_LOCAL_CODING_ROUTE",
+      "PAPERCLIP_DISPATCH_CLOUD_SCRIPT",
+      "PAPERCLIP_CLOUD_INTAKE",
+      "PAPERCLIP_WRAPPER_TIMEOUT_MS",
+      "EDGE_HUB_CHECKIN_KEY",
+      "EDGE_HUB_CHECKIN_KEY_FILE",
+      "NOT_PAPERCLIP",
+    ]) {
+      assert.equal(bad in env, false, `${bad} must not pass through`);
+    }
+  } finally { sb.done(); }
+});
+
+test("missing worker token exits 78 before boot() creates runsDir or logs Booted", async () => {
+  const sb = sandbox();
+  try {
+    const missingRuns = join(sb.root, "never-created-runs");
+    const workerPath = fileURLToPath(new URL("../paperclip-cloud-worker.mjs", import.meta.url));
+    const { err, stdout, stderr } = await new Promise((resolve) => {
+      execFile(process.execPath, [workerPath], {
+        env: {
+          PATH: process.env.PATH,
+          PAPERCLIP_WORKER_TOKEN: "",
+          PAPERCLIP_WORKER_TOKEN_FILE: join(sb.root, "missing.key"),
+          PAPERCLIP_CLOUD_WORKER_RUNS_DIR: missingRuns,
+          EDGE_HUB_CHECKIN_URL: "http://127.0.0.1:1/api/checkin",
+          EDGE_HUB_CHECKIN_KEY: "unused-key",
+        },
+        timeout: 3000,
+      }, (err, stdout, stderr) => resolve({ err, stdout, stderr }));
+    });
+    assert.equal(err?.code, 78);
+    assert.match(stderr, /no worker key/);
+    assert.doesNotMatch(stdout, /Booted/);
+    assert.equal(existsSync(missingRuns), false);
+  } finally { sb.done(); }
+});
+
+test("buildSanitizedChildEnv and remote_run preserve operational env vars while stripping secrets", async () => {
+  const sb = sandbox();
+  try {
+    const out = join(sb.root, "ops-env.json");
+    const opsEnv = {
+      PATH: process.env.PATH,
+      HOME: "/var/lib/paperclip-worker",
+      TMPDIR: "/tmp",
+      LANG: "C.UTF-8",
+      LC_ALL: "C.UTF-8",
+      TZ: "Australia/Perth",
+      USER: "paperclip-worker",
+      LOGNAME: "paperclip-worker",
+      NODE_OPTIONS: "--max-old-space-size=512",
+      PYTHONPATH: "/opt/paperclip/py",
+      PYTHONUTF8: "1",
+      SSL_CERT_FILE: "/etc/ssl/certs/ca-certificates.crt",
+      REQUESTS_CA_BUNDLE: "/etc/ssl/certs/ca-certificates.crt",
+      HTTP_PROXY: "http://proxy.internal:8080",
+      HTTPS_PROXY: "http://proxy.internal:8080",
+      NO_PROXY: "127.0.0.1,localhost",
+      GH_HOST: "github.com",
+      GIT_AUTHOR_NAME: "paperclip-worker",
+      XDG_CONFIG_HOME: "/var/lib/paperclip-worker/.config",
+      CLOUDFLARE_ACCOUNT_ID: "cf-acct-example",
+      COMPOSIO_BASE_URL: "https://backend.composio.dev",
+      HERMES_CLOUD_SSH_HOST: "hermes-cloud.example.ts.net",
+      HERMES_CLOUD_SSH_USER: "hermes",
+      OPENCLAW_UPSTREAM_HOST: "openclaw.example.ts.net",
+      PAPERCLIP_DISABLE_LOCAL_CODING_ROUTE: "1",
+      PAPERCLIP_BRIDGE_TELEMETRY_LOG: "/var/log/paperclip-worker/bridge-telemetry.jsonl",
+      PAPERCLIP_OPENCLAW_KEEP_GOING: "2",
+    };
+    const keys = [
+      ...Object.keys(opsEnv),
+      "PAPERCLIP_WAKE_COMMENT_ID",
+      "PAPERCLIP_APPROVAL_STEP",
+      "PAPERCLIP_WORKER_TOKEN",
+      "PAPERCLIP_WORKER_TOKEN_FILE",
+      "EDGE_HUB_CHECKIN_KEY",
+      "EDGE_HUB_CHECKIN_KEY_FILE",
+      "OP_SERVICE_ACCOUNT_TOKEN",
+    ];
+    writeAdapter(sb.adapters, "run-hermes-cloud.mjs", `
+      import { writeFileSync } from "node:fs";
+      const keys = ${JSON.stringify(keys)};
+      writeFileSync(${JSON.stringify(out)}, JSON.stringify(Object.fromEntries(keys.filter(k => k in process.env).map(k => [k, process.env[k]]))));
+      console.log("ok");
+    `);
+    const side = fakeSidecar();
+    const worker = makeWorker(sb, {
+      fetchFn: side.fetchFn,
+      baseEnv: {
+        ...opsEnv,
+        PAPERCLIP_WORKER_TOKEN: SECRET_TOKEN,
+        PAPERCLIP_WORKER_TOKEN_FILE: "/run/paperclip-secrets/cloud-worker.key",
+        EDGE_HUB_CHECKIN_KEY: "hub-secret-key",
+        EDGE_HUB_CHECKIN_KEY_FILE: "/run/paperclip-secrets/edge-hub-checkin.key",
+        OP_SERVICE_ACCOUNT_TOKEN: "op-secret-token",
+      },
+    });
+    const r = await worker.executeLease(remoteLease({
+      runEnv: {
+        PAPERCLIP_RUN_ID: "run-ops",
+        PAPERCLIP_API_KEY: "tok-ops",
+        PAPERCLIP_TASK_ID: "task-ops",
+        PAPERCLIP_WAKE_COMMENT_ID: "comment-42",
+        PAPERCLIP_APPROVAL_STEP: "step-1",
+      },
+    }));
+    assert.equal(r.status, "completed");
+    const env = JSON.parse(readFileSync(out, "utf8"));
+    for (const [k, v] of Object.entries(opsEnv)) {
+      assert.equal(env[k], v, `${k} must be preserved`);
+    }
+    assert.equal(env.PAPERCLIP_WAKE_COMMENT_ID, "comment-42");
+    assert.equal(env.PAPERCLIP_APPROVAL_STEP, "step-1");
+    for (const secretKey of [
+      "PAPERCLIP_WORKER_TOKEN",
+      "PAPERCLIP_WORKER_TOKEN_FILE",
+      "EDGE_HUB_CHECKIN_KEY",
+      "EDGE_HUB_CHECKIN_KEY_FILE",
+      "OP_SERVICE_ACCOUNT_TOKEN",
+    ]) {
+      assert.equal(secretKey in env, false, `${secretKey} must stay stripped`);
+    }
   } finally { sb.done(); }
 });

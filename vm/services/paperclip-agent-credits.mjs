@@ -22,7 +22,7 @@ const MAX_RESET_MS = 35 * DAY;
 const PREFIX = String.raw`^(?:\[[^\]\n]{1,60}\]\s*|\d{4}-\d\d-\d\dT[\d:.]+Z?\s+|(?:fatal |api )?error:\s*|■\s*){0,3}`;
 const PLAN_LIMIT = new RegExp(PREFIX + String.raw`(?:you(?:['’]ve| have) (?:hit|reached) your (?:[\w-]+ ){0,3}limit\b|claude cli usage limit reached\b|(?:individual|weekly|usage|baseline model) (?:quota|limit) (?:reached|exceeded|exhausted)\b|usage_limit_reached\b|you(?:['’]ve| have)? exceeded your current quota\b)`, 'i');
 // Keep in sync with src/agentCredits.ts in edge-platform (cross-repo follow-up).
-const NO_CREDIT = new RegExp(PREFIX + String.raw`(?:(?:your )?credit balance is too low\b|insufficient[_ ](?:credits?|quota|balance)\b|billing[_ ]hard[_ ]limit[_ ]reached\b|credit[_ ]limit[_ ]exceeded\b|(?:you(?:['’]re| are) )?out of (?:usage )?credits\b|(?:your )?credits? (?:exhausted|depleted)\b|no usable credits\b|you(?:['’]ve| have) (?:used all|run out of) (?:your |available |of )*credits\b|(?:http )?402:? payment required\b)`, 'i');
+const NO_CREDIT = new RegExp(PREFIX + String.raw`(?:(?:your )?credit balance is too low\b|insufficient[_ ](?:credits?|quota|balance)\b|billing[_ ]hard[_ ]limit[_ ]reached\b|credit[_ ]limit[_ ]exceeded\b|(?:you(?:['’]re| are) )?out of (?:usage )?credits\b|(?:your )?credits? (?:exhausted|depleted)\b|no usable credits\b|you(?:['’]ve| have) (?:used all|run out of) (?:your |available |of )*credits\b|(?:http )?402:? payment required\b|(?:["']?message["']?:\s*["'])?api error \(status 402 payment required\))`, 'i');
 
 const MONTHS = ['jan', 'feb', 'mar', 'apr', 'may', 'jun', 'jul', 'aug', 'sep', 'oct', 'nov', 'dec'];
 
@@ -81,7 +81,7 @@ export function parseReset(text, failedAt) {
 const text = (v) => (typeof v === 'string' ? v : '');
 
 /** The credits notice in a failed run's full record, or null when it failed for any other or unclear reason. */
-export function creditsNotice(run, failedAt) {
+export function creditsNotice(run, failedAt, { includeShort = false } = {}) {
   if (run.status !== 'failed') return null;
   const result = run.resultJson && typeof run.resultJson === 'object' ? run.resultJson : {};
   const outputs = [run.error, run.errorMessage, result.errorMessage, run.stderrExcerpt ?? result.stderr, run.stdoutExcerpt ?? result.stdout];
@@ -92,7 +92,7 @@ export function creditsNotice(run, failedAt) {
   if (!line && !typed) return null;
   const until = (line ? parseReset(line, failedAt) : null)
     ?? (typed ? parseReset(`resets at ${text(result.retryNotBefore) || text(run.retryNotBefore)}`, failedAt) : null);
-  if (until !== null && until - failedAt < MIN_OUTAGE_MS) return null;
+  if (until !== null && until - failedAt < MIN_OUTAGE_MS) return includeShort ? { kind: 'rate_limited', until } : null;
   return { kind: line && !PLAN_LIMIT.test(line) ? 'no_credit' : 'plan_limit', until };
 }
 

@@ -219,6 +219,37 @@ def says_unfinished(text: str) -> bool:
     return bool(OBJECTION_RE.search(said) or HOLD_RE.search(said))
 
 
+# Everyday sayings that borrow a clinical word (josh, 31 Dec 2026). Only these exact sayings count, and only in a title whose
+# every other word is on the short list of plain computing words. Any other word, number or non-ASCII letter keeps the title
+# as written, so it stays his. Mirror of vm/services/paperclip-ops-common.mjs: keep both the same.
+EVERYDAY_RE = re.compile(r"\b(?:doses? of (?:retries|retry|backoff|logging|refactoring)|flowcharts? (?:for|of) (?:the |our )?(?:release|deploy|deployment|build|merge) (?:process|pipeline|steps)|patient transport of (?:files|logs|backups|packets)|restraint on (?:log noise|log volume|logging|retries)|medications (?:repo|repository))\b", re.I | re.A)
+EVERYDAY_WORDS = frozenset((
+    "a add an and api backoff bad board branch bridge broken build builds bump cap check checks ci clean cleanup "
+    "code commit commits config cron cut daily dashboard dependencies deploy deployment draw file files fix flaky "
+    "for from gateway github helper hermes hub in increase into install its job jobs lint limit linter lockfile log "
+    "logging logs lower make merge move mjs nightly notion npm of on our output paperclip pipeline pnpm pr proxy "
+    "pull queue raise readme reduce refactor release remove rename repo repos repository request requests retry "
+    "retries run runner script scripts server service services setup small stale switch sync telegram test tests "
+    "the tidy tidying timeout to too tune typo up upgrade upload uploads webhook with worker workflow workflows "
+).split())
+# The Medications repository holds drug content: releasing it is his, and so is editing it unless the title names the plumbing.
+REPO_RELEASE_RE = re.compile(r"\b(?:deploy|deployment|merge|release)\b")
+REPO_EDIT_RE = re.compile(r"\b(?:add|commit|commits|cut|draw|fix|increase|install|lower|make|move|raise|reduce|refactor|remove|rename|switch|sync|tune|typo|upgrade|upload|uploads)\b")
+REPO_PLUMBING_RE = re.compile(r"\b(?:branch|builds?|ci|dependencies|github|lint|linter|lockfile|npm|pnpm|readme|runner|workflows?)\b")
+# A closing "and a flowchart of the release steps in the gateway" is about that system, not the repo, so the release check skips it.
+OTHER_RELEASE_RE = re.compile(r"\band (?:(?:add|draw|make) )?(?:a |the )?flowcharts? (?:for|of) (?:the |our )?(?:release|deploy|deployment|build|merge) (?:process|pipeline|steps) (?:for|in|of) (?:the |our )?(?:bridge|dashboard|gateway|helper|hermes|hub|notion|paperclip|proxy|telegram)$")
+
+
+def without_everyday_sayings(title: str) -> str:
+    title = title.replace("_", " ")
+    rest = EVERYDAY_RE.sub(" ", title).lower()
+    if rest == title.lower() or re.search(r"[^\x20-\x7e]", title):
+        return title
+    if re.search(r"\bmedications repo", title, re.I) and (REPO_RELEASE_RE.search(OTHER_RELEASE_RE.sub(" ", title.lower())) or (REPO_EDIT_RE.search(rest) and not REPO_PLUMBING_RE.search(rest))):
+        return title
+    return rest if all(word in EVERYDAY_WORDS for word in re.findall(r"[a-z0-9]+", rest)) else title
+
+
 def vital_reasons(text: str) -> list[str]:
     # The patient filter is a piece of code, not a patient.
     text = re.sub(r"\bpatient[\s_-]+filter(s|ing)?\b", " ", text or "", flags=re.I)
@@ -266,7 +297,8 @@ def decide(issue: dict[str, Any], comments: list[dict[str, Any]], truncated: boo
         reasons.append(f"more than {COMMENT_PAGE} comments, so earlier review blocks cannot all be checked")
     if has_unresolved_review_changes(content):
         reasons.append("unresolved review changes requested")
-    vital = vital_reasons(scan)
+    # Only the title is excused: the same saying in the description or a comment is still read as written.
+    vital = vital_reasons("\n".join([without_everyday_sayings(task[0]), *task[1:], *content]))
     if CLINICAL_WORD in words("\n".join(task)) and "clinical sign-off" not in vital:
         reasons.append("the task itself says clinical")
     reasons.extend(vital)

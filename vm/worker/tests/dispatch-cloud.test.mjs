@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import {
-  CallerIdentityError, canonicalSigningBytes, checkSensitive, dispatch, loadSigningKey, parseArgs, signDispatchPayload, sshArgs,
+  CallerIdentityError, canonicalSigningBytes, checkSensitive, dispatch, loadSigningKey, parseArgs, signDispatchPayload, sshArgs, sshRun,
 } from "../adapters/dispatch-cloud.mjs";
 
 const clear = () => ({ frozen: false, reason: "" });
@@ -20,9 +20,10 @@ const ring = (dir, extra = {}) => {
 test("guard: every hard pattern blocks, by name", () => {
   const cases = {
     paperclip_token: "use pcp" + "_abcdef",
-    bearer_literal: "Authorization: Bear" + "er abcdef123456",
+    bearer_literal: "Authorization: Bear" + "er abcd1234efgh5678ijkl9012",
     notion_token: "ntn_" + "A".repeat(14),
     sk_token: "sk-ant-" + "a".repeat(24),
+    xai_token: "xai-" + "x1Y2".repeat(5),
     github_pat: "ghp_" + "a".repeat(24),
     pem_private_key: "-----BEGIN RSA PRIVATE KEY-----",
     wa_health_domain: "mail me at someone@health.wa.gov.au",
@@ -30,18 +31,66 @@ test("guard: every hard pattern blocks, by name", () => {
     patient_ihi: "IHI number 8003 6000",
   };
   for (const [name, text] of Object.entries(cases)) assert.equal(checkSensitive(text), name, name);
+  assert.equal(checkSensitive("sk-svcacct-" + "s".repeat(20)), "sk_token");
+  assert.equal(checkSensitive("sk-proj-" + "p".repeat(16)), "sk_token");
+  for (const key of ["sk-" + "a1B2".repeat(4), "sk-x_" + "a1B2".repeat(4), "sk-" + "7f3a".repeat(4)]) assert.equal(checkSensitive(`key ${key}.`), "sk_token", key);
+  for (const key of ["xai-" + "a1B2".repeat(4), "xai-" + "a1B2".repeat(20), "xai-team-" + "7f3a".repeat(4)]) assert.equal(checkSensitive(`key ${key}.`), "xai_token", key);
+  for (const text of ["sk-weekly-review-1", "sk-report-2026-12", "xai-grok-integration-notes", "xai-provider-status-2026-12-31",
+    "xai-grok-4-fast-reasoning-latest", "xai-integrationdocumentation"]) assert.equal(checkSensitive(text), null, text);
+  for (const text of ["Medicare 2026-12-27 policy update", "Medicare item 123456 reference"]) assert.equal(checkSensitive(text), null, text);
   assert.equal(checkSensitive("Refactor the sidecar and run the tests."), null);
 });
 
-test("guard: a UMRN mention passes only inside an exclusion rule with no data", () => {
+test("guard: bearer_literal lets ordinary prose through and still catches a real-looking token", () => {
+  const word = "Bear" + "er";
+  assert.equal(checkSensitive(`Authorization: ${word} abcd1234efgh5678ijkl9012`), "bearer_literal");
+  for (const ok of [`the ${word} header`, `${word} $TOKEN`, `${word} \${API_TOKEN}`, `use ${word} authentication-middleware`,
+    `${word} authentication is required`, word, "Please carry the bearer of this letter to reception.",
+    `Authorization: ${word} $TOKEN`, `Authorization: ${word} \${API_TOKEN}`]) {
+    assert.equal(checkSensitive(ok), null, ok);
+  }
+  // An explicit authorization header is a credential even when the value is short or has no digit.
+  for (const header of [`Authorization: ${word} abcdef`, `Authorization: ${word} abcdefghijklmnop`,
+    `Authorization: ${word} abcdefghijklmnopqrstuvwxyz`, `Proxy-Authorization: ${word} abcdefghijklmno1`,
+    `{"Authorization":"${word} abcdef"}`, `{"headers":{"Authorization":"${word} abcdefghijklmnopqrstuvwxyz"}}`,
+    `"Authorization": "${word} abcdef"`]) {
+    assert.equal(checkSensitive(header), "bearer_literal", header);
+  }
+});
+
+test("guard: a UMRN mention passes unless it is an identifier pattern", () => {
   assert.equal(checkSensitive("No patient content, UMRN or secrets in any report."), null);
   assert.equal(checkSensitive("Never include a UMRN in the summary"), null);
-  // data in the same clause, no exclusion cue, or a name keeps it blocked
+  assert.equal(checkSensitive("Check the UMRN for this patient"), null);
+  assert.equal(checkSensitive("Do not share the UMRN of Jane Citizen"), null);
+  assert.equal(checkSensitive("Policy rule: never log a patient UMRN or Medicare number in Paperclip comments."), null);
+  // an actual identifier still blocks, including inside an exclusion clause that carries data
   assert.equal(checkSensitive("Never include a UMRN such as 1234567"), "patient_umrn");
-  assert.equal(checkSensitive("Check the UMRN for this patient"), "patient_umrn");
-  assert.equal(checkSensitive("Do not share the UMRN of Jane Citizen"), "patient_umrn");
+  assert.equal(checkSensitive("UMRN 1234567 attended today"), "patient_umrn");
+  assert.equal(checkSensitive("UMRN: A1234567"), "patient_umrn");
   // other patterns never get the exclusion allowance
   assert.equal(checkSensitive("Never mail anyone@health.wa.gov.au"), "wa_health_domain");
+});
+
+test("guard: a UMRN identifier in a structured record still blocks", () => {
+  for (const record of [
+    '{"umrn": "1234567"}', '{"UMRN":"A1234567"}', "'umrn': '1234567'", 'umrn: "1234567"',
+    "| UMRN | 1234567 |", "<umrn>1234567</umrn>", "UMRN,1234567", "umrn -> 1234567",
+    '["umrn", "1234567"]', "UMRN/1234567", "umrn_1234567", "mrn=1234567", "UMRN \u201c1234567\u201d",
+    '{"umrn": ["1234567"]}', '{"UMRN": [1234567]}', "umrn: [1234567]", '{"umrn":[1234567]}', '{"UMRN": ["A1234567"]}',
+    '{"umrn": {"value": "1234567"}}', '{"umrn":{"record":{"value":"1234567"}}}', '{"patient":{"umrn":{"number":1234567}}}',
+    `{"umrn":{"note":"${"n".repeat(120)}","value":"1234567"}}`,
+  ]) {
+    assert.equal(checkSensitive(record), "patient_umrn", record);
+  }
+  assert.equal(checkSensitive('{"umrn":{"value":"1234567"'), "patient_umrn");
+  assert.equal(checkSensitive('{"umrn": {"note": "none"] , "value": "1234567"}}'), "patient_umrn");
+  assert.equal(checkSensitive('{"umrn":\n"1234567"}'), "patient_umrn");
+  assert.equal(checkSensitive("umrn:\n1234567"), "patient_umrn");
+  assert.equal(checkSensitive('umrn:\n"1234567'), "patient_umrn");
+  // mentions with no identifier still pass, even when a number appears in a later sentence or a task id
+  assert.equal(checkSensitive("The UMRN field is required"), null);
+  assert.equal(checkSensitive("The UMRN field. Ticket 1234567 is unrelated"), null);
 });
 
 // ---- caller identity matches the PC signer byte for byte
@@ -72,12 +121,31 @@ test("signing: canonical bytes are ASCII-escaped, sorted, compact", () => {
 
 test("signing: fails closed on a missing, revoked, expired or wrong-sender key", () => {
   const dir = keyDir();
+  const nowMs = Date.parse("2026-12-27T12:00:00Z");
   try {
     assert.throws(() => loadSigningKey("paperclip", { env: {} }), (e) => e.reason === "missing_caller_key");
     assert.throws(() => loadSigningKey("paperclip", { keyFile: join(dir, "nope.json") }), (e) => e.reason === "missing_keyring_file");
     assert.throws(() => loadSigningKey("codex", { keyFile: ring(dir) }), (e) => e instanceof CallerIdentityError && e.reason === "sender_key_not_found");
     assert.throws(() => loadSigningKey("paperclip", { keyFile: ring(dir, { active: false }) }), (e) => e.reason === "sender_key_not_found");
-    assert.throws(() => loadSigningKey("paperclip", { keyFile: ring(dir, { expires_at: 1 }) }), (e) => e.reason === "sender_key_not_found");
+    assert.throws(() => loadSigningKey("paperclip", { keyFile: ring(dir, { expires_at: 1 }), nowMs }), (e) => e.reason === "sender_key_not_found");
+    assert.throws(() => loadSigningKey("paperclip", { keyFile: ring(dir, { expires_at: "2026-12-01T00:00:00Z" }), nowMs }), (e) => e.reason === "sender_key_not_found");
+    assert.throws(() => loadSigningKey("paperclip", { keyFile: ring(dir, { expires_at: "not-a-date" }), nowMs }), (e) => e.reason === "sender_key_not_found");
+    assert.throws(() => loadSigningKey("paperclip", { keyFile: ring(dir, { expires_at: "2026-02-31T00:00:00Z" }), nowMs }), (e) => e.reason === "sender_key_not_found");
+    assert.throws(() => loadSigningKey("paperclip", { keyFile: ring(dir, { expires_at: "Dec 27, 2027" }), nowMs }), (e) => e.reason === "sender_key_not_found");
+    assert.throws(() => loadSigningKey("paperclip", { keyFile: ring(dir, { expires_at: "2027-01-10T25:00:00Z" }), nowMs }), (e) => e.reason === "sender_key_not_found");
+    assert.throws(() => loadSigningKey("paperclip", { keyFile: ring(dir, { expires_at: "2027-01-10T12:00:00+25:00" }), nowMs }), (e) => e.reason === "sender_key_not_found");
+    assert.equal(loadSigningKey("paperclip", { keyFile: ring(dir, { expires_at: "2027-01-10" }), nowMs }).keyId, "paperclip-cloud-test");
+    assert.equal(loadSigningKey("paperclip", { keyFile: ring(dir, { expires_at: "2027-01-10 12:00+08:00" }), nowMs }).keyId, "paperclip-cloud-test");
+    assert.equal(loadSigningKey("paperclip", { keyFile: ring(dir, { expires_at: "2027-01-10T00:00:00Z" }), nowMs }).keyId, "paperclip-cloud-test");
+    assert.equal(loadSigningKey("paperclip", { keyFile: ring(dir, { expires_at: Math.floor(nowMs / 1000) + 60 }), nowMs }).keyId, "paperclip-cloud-test");
+    // No timezone means Perth time: usable until then, refused from that moment (UTC would keep it 8 hours longer).
+    for (const [expires_at, end] of [["2027-01-10 12:00", "2027-01-10T04:00:00Z"], ["2027-01-10T12:00:30", "2027-01-10T04:00:30Z"], ["2027-01-10", "2027-01-09T16:00:00Z"]]) {
+      const keyFile = ring(dir, { expires_at });
+      assert.equal(loadSigningKey("paperclip", { keyFile, nowMs: Date.parse(end) - 1 }).keyId, "paperclip-cloud-test", expires_at);
+      assert.throws(() => loadSigningKey("paperclip", { keyFile, nowMs: Date.parse(end) }), (e) => e.reason === "sender_key_not_found" && !/could not be read/.test(e.message), expires_at);
+    }
+    // A value that cannot be read is still refused, and the error says why.
+    assert.throws(() => loadSigningKey("paperclip", { keyFile: ring(dir, { expires_at: "not-a-date" }), nowMs }), /expires_at could not be read/);
     assert.throws(() => loadSigningKey("paperclip", { keyFile: ring(dir, { secret_hex: "abcd" }) }), (e) => e.reason === "invalid_key_format");
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
@@ -185,6 +253,69 @@ test("flow: a reply carrying a secret marker is redacted before it is returned",
   } finally { h.done(); }
 });
 
+test("guard: a labelled UMRN No. identifier is not split at the label's period", () => {
+  for (const record of ["Patient: Jane Citizen, UMRN No. A1234567, DOB 01/02/1960", "UMRN No. 1234567", "UMRN no.: A1234567",
+    "MRN Nr. 7654321", "URN Num. A7654321", "UMRN Nbr. 1234567", "UMRN Nos. 1234567"]) {
+    assert.equal(checkSensitive(record), "patient_umrn", record);
+  }
+  // A real sentence boundary right after the label word still ends the clause.
+  assert.equal(checkSensitive("Never include a UMRN. 1234567 is a ticket number."), null);
+  assert.equal(checkSensitive("Do not paste the UMRN number. See ticket 1234567 later."), null);
+});
+
+test("guard: a name and UMRN in a table, CSV, label line or before the label still block", () => {
+  for (const record of [
+    "| Name | UMRN |\n|---|---|\n| Jane Citizen | A1234567 |",
+    "name,umrn,dob\nJane Citizen,A1234567,01/01/1970",
+    "name\tumrn\tdob\nJane Citizen\tA1234567\t01/01/1970",
+    "name,umrn,dob\nJane Citizen,1234567,01/01/1970",
+    "Name\nJane Citizen\nUMRN\nA1234567",
+    "Name\nJane Citizen\nUMRN:\n1234567",
+    "Jane Citizen A1234567 (UMRN)",
+    "Patient: Jane Citizen, UMRN A123-4567",
+    "Patient: Jane Citizen, UMRN A123 4567",
+    "Patient: Jane Citizen, UMRN a123 4567",
+    "UMRN Jane Head a1234567",
+    "jane citizen a1234567 (umrn)",
+  ]) {
+    assert.equal(checkSensitive(record), "patient_umrn", record);
+  }
+  // Field names and work text with no identifier still pass.
+  for (const prose of [
+    "The UMRN field is required",
+    "The UMRN field. Ticket 1234567 is unrelated",
+    "Fix UMRN detection (commit e6836968) in JOSA-2284",
+    "merged e6836968 to fix the umrn check",
+    "1. Fix UMRN false alarm\n2. Merge PR 598 at b3a471e\n3. Re-run 1234567 tests",
+  ]) {
+    assert.equal(checkSensitive(prose), null, prose);
+  }
+});
+
+test("flow: a status reply holding a CSV patient row is redacted", async () => {
+  const run_id = "run_" + "c".repeat(32);
+  const h = harness({
+    runSsh: async () => ({ lines: [JSON.stringify({ ok: true, status: "completed", run_id,
+      reply: "name,umrn,dob\nJane Citizen,A1234567,01/01/1970" })], stderr: "", accepted: null, rc: 0 }),
+  });
+  try {
+    const { result } = await dispatch({ status: run_id, json: true }, h.opts);
+    assert.match(result.reply, /^\[redacted by local secret\/PHI guard \(patient_umrn\)\]$/);
+  } finally { h.done(); }
+});
+
+test("flow: a status reply holding a labelled UMRN No. record is redacted", async () => {
+  const run_id = "run_" + "f".repeat(32);
+  const h = harness({
+    runSsh: async () => ({ lines: [JSON.stringify({ ok: true, status: "completed", run_id,
+      reply: "Patient: Jane Citizen, UMRN No. A1234567, DOB 01/02/1960" })], stderr: "", accepted: null, rc: 0 }),
+  });
+  try {
+    const { result } = await dispatch({ status: run_id, json: true }, h.opts);
+    assert.match(result.reply, /^\[redacted by local secret\/PHI guard \(patient_umrn\)\]$/);
+  } finally { h.done(); }
+});
+
 test("flow: after RUN_ACCEPTED a dropped ssh reports the run as still running and never falls back", async () => {
   const dir = keyDir();
   const receipt = join(dir, "receipt.json");
@@ -214,6 +345,28 @@ test("flow: a pre-admission failure is reported, not retried through an inbox", 
     assert.equal(result.ok, false);
     assert.match(result.error, /Connection refused/);
     assert.equal(h.sent.length, 0);
+  } finally { h.done(); }
+});
+
+test("flow: only a local SSH spawn failure writes the plan's no-send receipt", async () => {
+  const h = harness();
+  const receiptfile = join(h.dir, "receipt.json");
+  const args = { ...base, prompt: "hello there", receiptfile };
+  try {
+    const missing = join(h.dir, "nonexistent-ssh");
+    const { result, code } = await dispatch(args, { ...h.opts,
+      runSsh: (payload, options) => sshRun(payload, { ...options, env: { HERMES_CLOUD_SSH_EXE: missing } }),
+    });
+    assert.equal(code, 1);
+    assert.equal(result.error, "Local SSH process could not start");
+    const marker = { local_failure: "ssh_spawn_failed", plan_id: base.planid };
+    assert.deepEqual(JSON.parse(readFileSync(receiptfile, "utf8")), marker);
+    rmSync(receiptfile);
+
+    await dispatch(args, { ...h.opts, runSsh: async () => ({ lines: [JSON.stringify(marker)], rc: 255 }) });
+    assert.throws(() => readFileSync(receiptfile), { code: "ENOENT" });
+    await dispatch(args, { ...h.opts, runSsh: async () => ({ lines: [], timedOut: true, rc: null }) });
+    assert.throws(() => readFileSync(receiptfile), { code: "ENOENT" });
   } finally { h.done(); }
 });
 
@@ -291,4 +444,31 @@ test("ssh: uses only the VM's own key and a pinned known_hosts when configured",
   assert.ok(args.includes("StrictHostKeyChecking=yes"));
   assert.ok(args.includes("-i") && args.includes("/run/paperclip-secrets/hermes-cloud-ssh.key"));
   assert.ok(args.includes("BatchMode=yes"));
+});
+
+test("health url derives from HERMES_CLOUD_SSH_HOST and sshRun caps stderr at 64 KB", async () => {
+  const { DEFAULT_HEALTH_URL, defaultHealthUrl, sshRun } = await import("../adapters/dispatch-cloud.mjs");
+  const { EventEmitter } = await import("node:events");
+  assert.equal(defaultHealthUrl({}), DEFAULT_HEALTH_URL);
+  assert.equal(defaultHealthUrl({ HERMES_CLOUD_SSH_HOST: "hermes-cloud" }), DEFAULT_HEALTH_URL);
+  assert.equal(defaultHealthUrl({ HERMES_CLOUD_SSH_HOST: "alt-hermes.example.ts.net" }), "https://alt-hermes.example.ts.net/health");
+  assert.equal(defaultHealthUrl({ HERMES_CLOUD_SSH_HOST: "svc@alt-hermes.example.ts.net" }), "https://alt-hermes.example.ts.net/health");
+  assert.equal(defaultHealthUrl({ HERMES_CLOUD_SSH_HOST: "https://alt-hermes.example.ts.net/" }), "https://alt-hermes.example.ts.net/health");
+  const spawnFn = () => {
+    const child = new EventEmitter();
+    child.stdout = new EventEmitter();
+    child.stderr = new EventEmitter();
+    child.stdin = Object.assign(new EventEmitter(), { end() {
+      child.stderr.emit("data", Buffer.alloc(40 * 1024, "e"));
+      child.stderr.emit("data", Buffer.alloc(40 * 1024, "f"));
+      child.emit("close", 1);
+    } });
+    child.kill = () => {};
+    return child;
+  };
+  const res = await sshRun({ mode: "health" }, { timeoutSec: 5, spawnFn });
+  assert.equal(res.rc, 1);
+  assert.match(res.stderr, /\[stderr truncated at 64 KB\]$/);
+  const bodyOnly = res.stderr.replace(/\n\[stderr truncated at 64 KB\]$/, "");
+  assert.equal(Buffer.byteLength(bodyOnly, "utf8"), 64 * 1024);
 });

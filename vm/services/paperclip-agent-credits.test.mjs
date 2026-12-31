@@ -20,6 +20,10 @@ const check = (over) => agentsOutOfCredits({ agents: [claude], companyId: 'co', 
 
 test('real credits notices count; other failures do not', () => {
   assert.deepEqual(creditsNotice(run('r', AT), AT), { kind: 'plan_limit', until: RESET });
+  // Grok's own words, as they reach the run record on 31 Dec 2026.
+  const grok = 'Error: Internal error: {\n  "message": "API error (status 402 Payment Required): Grok Build usage balance exhausted",\n  "http_status": 402\n}';
+  assert.equal(creditsNotice(run('r', AT, grok), AT)?.kind, 'no_credit');
+  assert.equal(creditsNotice(run('r', AT, 'The fix handles "API error (status 402 Payment Required)" now.'), AT), null);
   for (const line of ['Credit balance is too low', '[codex] error: insufficient_quota', 'billing_hard_limit_reached', 'error: credit_limit_exceeded', 'insufficient_balance']) assert.equal(creditsNotice(run('r', AT, line), AT)?.kind, 'no_credit', line);
   for (const line of ['HTTP 429 Too Many Requests', 'Error: rate limit exceeded', '[remote-run] queue_unclaimed', 'ESTOP active', '',
     "The note says you've hit your weekly limit.", 'The docs mention billing_hard_limit_reached.', 'You exceeded your current quota, please retry in 38s.']) assert.equal(creditsNotice(run('r', AT, line), AT), null, line);

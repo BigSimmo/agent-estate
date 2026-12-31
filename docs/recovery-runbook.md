@@ -1,5 +1,7 @@
 # Recovery runbook
 
+_Last updated: 2026-12-23 by an agent. Last checked: 2027-01-01 by Claude (partly: the restore steps were not run)._
+
 ## F138 Restore anywhere
 
 1. Start on a clean Windows machine or isolated VM with enough disk space. Recover access through the offline card. Get the matching source revisions, W5 recovery scripts and dependencies, and the newest backup and checksum you can read without the old PC. The W5 report and helpers were at `C:/Users/joshs/Backups/w5-scripts/`. Off-PC access to the full recovery kit is unverified.

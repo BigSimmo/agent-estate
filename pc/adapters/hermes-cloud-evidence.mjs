@@ -24,8 +24,37 @@ with os.fdopen(fd, "rb") as source:
     data = source.read(${LIMIT + 1})
 print("${FRAME}" + base64.b64encode(data).decode("ascii"))`;
 
+// The URL part stays linear by taking the first ":" after the first character, then the first "@" after a one-character
+// password. It still matches a user name with "@" in it and a password that starts with "@".
+const UNSAFE_EVIDENCE_RE = /(?:password|passwd|token|secret|api[_-]?key|sessionid)["']?\s*[:=]|:\/\/[^/\s][^/\s:]*:[^/\s][^/\s@]*@|\bsshpass\b|(?:authorization|cookie|x-auth)\s*:/i;
+// These forms are common in ordinary notes, so they count only with a value that looks like a real secret: a PEM block, or
+// a run of 16 or more letters and digits with both in it. Names, placeholders, paths and UUIDs pass.
+const NAMED_VALUE_RE = /(?:private[_-]?key|authorization|cookie|x-auth)["']?\s*[:=]\s*["'`]?(?:(?:bearer|basic|token)\s+)?([^\s"'`;]*(?:;[ \t]*[^\s"'`;]+)*)/gi;
+const REAL_VALUE_RE = /(?<![a-z0-9])(?=[a-z]*\d)(?=\d*[a-z])[a-z0-9]{16,}/gi;
+const PLACEHOLDER_RE = /example|placeholder|synthetic|dummy|sample|redacted|changeme|x{4}/i;
+
+function namesRealSecret(text) {
+  if (/private[_-]?key["']?\s*[:=]\s*["'`]?-----BEGIN/i.test(text)) return true;
+  for (const [, value] of text.matchAll(NAMED_VALUE_RE)) {
+    if ((value.match(REAL_VALUE_RE) || []).some((run) => !PLACEHOLDER_RE.test(run))) return true;
+  }
+  return false;
+}
+const CURL_CMD_RE = /\bcurl\b/i;
+const CURL_AUTH_FLAG_RE = /(?:\s-[buH]|\s--(?:user|cookie|header))/i;
+// A flag at the very start of the next line, as after a backslash line continuation.
+const NEXT_LINE_FLAG_RE = /^-(?:[buH]|-(?:user|cookie|header))/i;
+
 export function unsafeEvidence(text) {
-  return /(?:password|passwd|token|secret|api[_-]?key|sessionid)["']?\s*[:=]|:\/\/[^/\s]+:[^/\s]+@|\bsshpass\b|\bcurl\b[^\n]*(?:\s-[buH]|\s--(?:user|cookie|header))|(?:authorization|cookie|x-auth)\s*:/i.test(text);
+  const value = String(text ?? "");
+  if (UNSAFE_EVIDENCE_RE.test(value) || namesRealSecret(value)) return true;
+  const lines = value.split(/\r?\n/);
+  for (const [i, line] of lines.entries()) {
+    const match = CURL_CMD_RE.exec(line);
+    if (match && (CURL_AUTH_FLAG_RE.test(line.slice(match.index + match[0].length)) ||
+        NEXT_LINE_FLAG_RE.test(lines[i + 1] ?? ""))) return true;
+  }
+  return false;
 }
 
 export function evidenceComment(content) {

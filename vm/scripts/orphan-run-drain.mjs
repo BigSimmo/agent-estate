@@ -94,8 +94,20 @@ async function sidecarJson(baseUrl, pathname, token, { method = 'GET', body = nu
   return { status: res.status, json };
 }
 
-function isCleanDrain(drain) {
-  return Boolean(drain && drain.ok === true && drain.sidecarIdle === true && drain.unknownRuns === 0);
+const DRAIN_COUNTS = ['unknownRuns', 'activeLeases', 'queued', 'running', 'inFlightAdmissions',
+  'terminalUncollected', 'unadoptableRuns'];
+
+function drainSummary(drain) {
+  if (!drain) return null;
+  const fields = ['ok', 'sidecarIdle', 'bootReconciliationPending', ...DRAIN_COUNTS];
+  return Object.fromEntries(fields.map(key => [key, drain[key] ?? null]));
+}
+
+function validDrain(drain) {
+  return drain?.ok === true && typeof drain.sidecarIdle === 'boolean' &&
+    typeof drain.bootReconciliationPending === 'boolean' &&
+    DRAIN_COUNTS.every(key => Number.isSafeInteger(drain[key]) && drain[key] >= 0) &&
+    drain.sidecarIdle === (!drain.bootReconciliationPending && DRAIN_COUNTS.every(key => drain[key] === 0));
 }
 
 export async function runOrphanDrain({
@@ -120,7 +132,11 @@ export async function runOrphanDrain({
       settlements: [],
     };
   }
-  const before = beforeRes.json;
+  const before = drainSummary(beforeRes.json);
+  if (!validDrain(before)) {
+    return { ok: false, mode: apply ? 'apply' : 'dry-run', error: 'inconsistent_drain_readiness',
+      before, after: null, settlements: [] };
+  }
 
   const statusRes = await sidecarJson(baseUrl, '/worker-leases/status', token, { fetchFn });
   if (statusRes.status !== 200 || !Array.isArray(statusRes.json?.activeLeases)) {
@@ -182,20 +198,14 @@ export async function runOrphanDrain({
     ? await sidecarJson(baseUrl, '/worker-leases/drain-readiness', token, { fetchFn })
     : beforeRes;
   const after = afterRes.status === 200 && afterRes.json ? afterRes.json : null;
-  const clean = isCleanDrain(after);
+  const clean = validDrain(after) && after.sidecarIdle;
   const hasSettlementFailure = settlements.some((s) => !s.ok);
 
   return {
     ok: clean && !hasSettlementFailure,
     mode: apply ? 'apply' : 'dry-run',
     sidecarUrl: baseUrl,
-    before: {
-      sidecarIdle: before.sidecarIdle,
-      unknownRuns: before.unknownRuns,
-      activeLeases: before.activeLeases,
-      queued: before.queued,
-      running: before.running,
-    },
+    before,
     activeLeaseRunIds: [...activeRunIds].sort(),
     ledger: {
       inspected: ledger.inspected,
@@ -207,13 +217,10 @@ export async function runOrphanDrain({
     skippedActive,
     skippedAdoptable,
     settlements,
-    after: after ? {
-      sidecarIdle: after.sidecarIdle,
-      unknownRuns: after.unknownRuns,
-      activeLeases: after.activeLeases,
-      queued: after.queued,
-      running: after.running,
-    } : null,
+    after: drainSummary(after),
+    ...(after?.terminalUncollected > 0 ? {
+      nextStep: 'Collect outstanding results before restart. For confirmed synthetic lease loss, preview the exact run using the cloud worker runbook. Orphan settlement cannot collect results.',
+    } : {}),
   };
 }
 

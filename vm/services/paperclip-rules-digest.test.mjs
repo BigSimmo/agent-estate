@@ -1,4 +1,5 @@
 import test from 'node:test';
+import { join } from 'node:path';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { run, readReceipt, DOC_KEY } from './paperclip-rules-digest.mjs';
@@ -6,6 +7,7 @@ import { run, readReceipt, DOC_KEY } from './paperclip-rules-digest.mjs';
 const SHA = 'a'.repeat(40);
 const KEY = 'synthetic-secret-key-123';
 const env = { PAPERCLIP_RULES_ISSUE_ID: 'JOSA-1', PAPERCLIP_RULES_WRITER_KEY: KEY, RULES_DIR: '/r', RULES_RECEIPT: '/rc.json' };
+const corePath = join(env.RULES_DIR, 'core.md');
 const CORE = '# Core\nRule one.\n';
 const CSHA = createHash('sha256').update(CORE).digest('hex');
 const NOW = Date.parse('2026-12-20T05:00:00Z');
@@ -13,7 +15,7 @@ const CHECKED = '2026-12-20T04:30:00Z';
 const receipt = (o = {}) => JSON.stringify({ schema: 1, status: 'installed', commit: SHA, installed_utc: '2026-12-20T01:02:03Z',
   checked_utc: CHECKED, files: [{ path: 'core.md', dest: '/opt/ai-rules/core.md', sha256: CSHA }], ...o });
 const reader = (files) => (p) => { if (!(p in files)) throw new Error('ENOENT'); return files[p]; };
-const files = (o = {}) => ({ '/rc.json': receipt(), '/r/core.md': CORE, ...o });
+const files = (o = {}) => ({ '/rc.json': receipt(), [corePath]: CORE, ...o });
 const res = (status, json) => ({ status, ok: status >= 200 && status < 300, json: async () => json });
 function fake(replies) {
   const calls = [];
@@ -64,7 +66,7 @@ test('failed write throws', async () => {
 });
 
 test('bad receipts refuse without any request', async () => {
-  for (const bad of ['', 'not json', receipt({ status: 'refused' }), receipt({ commit: 'abc' }), receipt({ installed_utc: 'x' }), receipt({ checked_utc: undefined })]) {
+  for (const bad of ['', 'not json', receipt({ status: 'refused' }), receipt({ status: 'waiting-canary-overdue' }), receipt({ status: 'waiting-canary', checked_utc: '2026-12-20T02:59:00Z' }), receipt({ status: 'waiting-canary', checked_utc: undefined }), receipt({ commit: 'abc' }), receipt({ installed_utc: 'x' }), receipt({ checked_utc: undefined })]) {
     const { fetcher, calls } = fake([]);
     await assert.rejects(run({ now: () => NOW, env, fetcher, read: reader(files({ '/rc.json': bad })), log: () => {} }), /receipt/);
     assert.equal(calls.length, 0);
@@ -72,9 +74,18 @@ test('bad receipts refuse without any request', async () => {
   assert.throws(() => readReceipt('/nope', reader({})), /missing or unparsable/);
 });
 
+test('a rules version still on trial is a normal finish: nothing read or written', async () => {
+  const { fetcher, calls } = fake([]);
+  const c = capture();
+  const waiting = receipt({ status: 'waiting-canary', commit: '', installed_utc: '', files: [] });
+  assert.equal(await run({ now: () => NOW, env, fetcher, read: reader(files({ '/rc.json': waiting })), log: c.log }), 'waiting');
+  assert.equal(calls.length, 0);
+  assert.match(c.out[0], /waiting for the rules trial/);
+});
+
 test('missing or empty core.md refuses', async () => {
-  for (const f of [{ '/r/core.md': '  \n' }, null]) {
-    const base = files(f ?? {}); if (!f) delete base['/r/core.md'];
+  for (const f of [{ [corePath]: '  \n' }, null]) {
+    const base = files(f ?? {}); if (!f) delete base[corePath];
     const { fetcher, calls } = fake([]);
     await assert.rejects(run({ now: () => NOW, env, fetcher, read: reader(base), log: () => {} }), /core\.md/);
     assert.equal(calls.length, 0);
@@ -110,7 +121,7 @@ test('key never appears in output or errors', async () => {
 
 test('core.md differing from the receipt hash refuses, no request', async () => {
   const { fetcher, calls } = fake([]);
-  await assert.rejects(run({ now: () => NOW, env, fetcher, read: reader(files({ '/r/core.md': '# New\n' })), log: () => {} }), /does not match the receipt/);
+  await assert.rejects(run({ now: () => NOW, env, fetcher, read: reader(files({ [corePath]: '# New\n' })), log: () => {} }), /does not match the receipt/);
   assert.equal(calls.length, 0);
 });
 

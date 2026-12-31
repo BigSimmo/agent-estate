@@ -36,6 +36,12 @@ def read():
         if not reply.get("ok"):
             raise ValueError("usage.status refused")
         return {"credits": credits_from(reply.get("payload") or {})}
+    except watchdog_gw.UpstreamRefused as exc:
+        # Keep the refusal actionable without exposing the route or response.
+        code = getattr(exc, "status", None)
+        if isinstance(code, str) and code in ("401", "403", "429", "503"):
+            return {"error": "UpstreamRefused HTTP " + code}
+        return {"error": "UpstreamRefused"}
     except Exception as exc:
         # Our own wording only: a library error could carry the address or the token.
         return {"error": str(exc) if str(exc) in KNOWN else type(exc).__name__}

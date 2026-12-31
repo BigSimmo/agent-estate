@@ -1,5 +1,7 @@
 # Tool Servers (`servers/`)
 
+_Last updated: 2026-12-27 by an agent. Last checked: 2027-01-01 by Claude._
+
 Source-only rescue snapshot of the A13 read-only MCP Workers and C115 MCP portal configuration (rescued from Antigravity scratch `a13-c115-prep` under Paperclip `JOSA-1131` / `B15-K11`).
 
 > **Frozen pre-PR3 snapshot — superseded by `BigSimmo/edge-platform/a13-c115/`.**

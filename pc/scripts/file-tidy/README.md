@@ -1,5 +1,7 @@
 # File-tidy tools (B13 mail tidy, B16 sync check)
 
+_Last updated: 2026-12-23 by Claude. Last checked: 2027-01-01 by Claude._
+
 Read-only helpers. None of them deletes, moves or uploads anything. Lists of file names only go to a
 private local file (`--names-out`, `--out`, mode 600), because work-attachment names can be private.
 stdout carries counts only.

@@ -2,10 +2,11 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import {
-  JOSH_USER_ID, MARKER, approvalTarget, checkComment, findCoveringApproval, loadUsed, parseBlock, promptPair, recordUsed, typedOwnerYes,
+  JOSH_USER_ID, MARKER, approvalTarget, checkComment, findCoveringApproval, loadUsed, parseBlock, promptPair, recordUsed, taskMaterialDigest, typedOwnerYes,
 } from "../owner-approval.mjs";
 import { approvalNotice, claimDecision, evidenceComment, notifyApprovalUsed } from '../hermes-cloud-evidence.mjs';
 import { noticeOutcome, pendingApproval, relayApproval, waitingNote } from "../run-hermes-cloud.mjs";
@@ -29,7 +30,8 @@ function comment(over = {}) {
   return { id: "c1", issueId: ISSUE, authorUserId: JOSH_USER_ID, authorAgentId: null,
     createdAt: "2026-12-13T02:41:00.000Z", body: body(), ...over };
 }
-const opts = { issueId: ISSUE, issueIdentifier: "JOSA-500", event: EVENT, now: NOW };
+const ACTIVITY_PATH = "/api/issues/" + ISSUE + "/activity";
+const opts = { issueId: ISSUE, issueIdentifier: "JOSA-500", event: EVENT, now: NOW, activity: [] };
 
 test("prompt pair is read from the Hermes MCP prompt, namespaced tool names included", () => {
   assert.equal(promptPair(EVENT), "crosswalk/post");
@@ -54,14 +56,35 @@ test("agent-key and other-user comments never count", () => {
   assert.match(checkComment(comment({ authorAgentId: "a1" }), opts).reason, /agent key/);
 });
 
-test("wrong issue, tool not allowed, expired, future, no timezone, ESTOP release all refuse", () => {
+test("wrong issue, tool not allowed, future, no timezone, ESTOP release all refuse", () => {
   assert.match(checkComment(comment({ body: body({ plan: "JOSA-1" }) }), opts).reason, /different issue/);
   assert.match(checkComment(comment({ issueId: "x" }), opts).reason, /another issue/);
   assert.match(findCoveringApproval([comment({ body: body({ allow: "crosswalk/read" }) })], opts).reason, /does not cover/);
-  assert.match(checkComment(comment(), { ...opts, now: NOW + 3 * 3600e3 }).reason, /older than/);
   assert.match(checkComment(comment({ body: body({ said_at: "2026-12-13T11:30:00+08:00" }) }), opts).reason, /future/);
   assert.match(checkComment(comment({ body: body({ said_at: "2026-12-13T10:40:00" }) }), opts).reason, /timezone/);
   assert.match(checkComment(comment({ body: body({ scope: "release the ESTOP" }) }), opts).reason, /ESTOP/);
+});
+
+test("an approval stays valid after two hours and lapses only when the task changes materially", () => {
+  assert.equal(checkComment(comment(), { ...opts, now: NOW + 3 * 3600e3 }).ok, true);
+  assert.equal(checkComment(comment(), { ...opts, now: NOW + 48 * 3600e3 }).ok, true);
+  const issue = { id: ISSUE, identifier: "JOSA-500", title: "Post the weekly summary", description: "Send the Friday note." };
+  const digest = taskMaterialDigest(issue);
+  assert.equal(checkComment(comment(), { ...opts, issue, approvedDigest: digest }).ok, true);
+  assert.match(checkComment(comment(), { ...opts, issue: { ...issue, description: "Send a different note." }, approvedDigest: digest }).reason, /task changed/);
+  assert.match(checkComment(comment(), { ...opts, issue: { ...issue, title: "A new title" }, approvedDigest: digest }).reason, /task changed/);
+  assert.match(checkComment(comment(), { ...opts, issue: { ...issue, headSha: "b".repeat(40) }, approvedDigest: digest }).reason, /task changed/);
+  const later = [{ action: "issue.updated", createdAt: "2026-12-13T03:10:00.000Z", details: { changes: { description: { to: "edited" } } } }];
+  assert.match(checkComment(comment(), { ...opts, activity: later }).reason, /task changed/);
+  const earlier = [{ action: "issue.updated", createdAt: "2026-12-13T02:00:00.000Z", details: { changes: { description: { to: "edited" } } } }];
+  assert.equal(checkComment(comment(), { ...opts, activity: earlier }).ok, true);
+  const laterTitle = [{ action: "issue.updated", createdAt: "2026-12-13T03:10:00.000Z", details: { _previous: { title: "Old title" } } }];
+  assert.match(checkComment(comment(), { ...opts, activity: laterTitle }).reason, /task changed/);
+  // Without the activity log, a change cannot be ruled out: refuse.
+  const { activity: _none, ...noActivity } = opts;
+  assert.match(checkComment(comment(), noActivity).reason, /task changed/);
+  assert.match(checkComment(comment(), { ...opts, activity: null }).reason, /task changed/);
+  assert.match(findCoveringApproval([comment()], noActivity).reason, /task changed/);
 });
 
 test("block must be well formed", () => {
@@ -137,10 +160,50 @@ test("missing, ambiguous, mismatched and owner-only requests fail closed", () =>
   for (const event of [{ command: " " }, { command, choices: ["deny"] }, { command: "agent-unpause" }, { command: "estop" }]) {
     assert.equal(approvalTarget(event), null);
   }
-  for (const fields of [{ said_in: "Claude decision card tap" }, { words: "yes (button)" }, { words: "no" },
-    { words: "yes, wait" }, { words: "yes except this" }, { words: "yes only read" }, { words: "I decided for Josh" }, { said_in: "agent" }, { kind: "card" }, { allow: "cmd:abc" }]) {
-    assert.equal(checkComment(comment({ body: body({ allow, ...fields }) }), opts).ok, false);
+  for (const fields of [{ said_in: "Claude decision card tap" }, { said_in: "Claude card" }, { said_in: "poll chat" },
+    { words: "yes (button)" }, { words: "yes card" }, { words: "yes poll" }, { scope: "button click" }, { scope: "tap card" },
+    { words: "no" }, { words: "yes, wait" }, { words: "yes except this" }, { words: "yes only read" },
+    { words: "I decided for Josh" }, { said_in: "agent" }, { kind: "card" }, { allow: "cmd:abc" }]) {
+    assert.equal(checkComment(comment({ body: body({ allow, ...fields }) }), opts).ok, false, JSON.stringify(fields));
   }
+  assert.equal(checkComment(comment({ body: "card tap\n" + body({ allow }) }), opts).ok, false);
+  for (const scope of ["approved on the decision card", "Josh chose Yes on cards 1-3", "from the poll answer Josh picked"]) {
+    assert.equal(checkComment(comment({ body: body({ allow, scope }) }), opts).ok, false, scope);
+  }
+  assert.equal(checkComment(comment({ body: body({ allow, said_at: "2026-02-31T10:00:00+08:00" }) }), opts).ok, false);
+});
+
+test("a script name that sounds like a delay does not undo a typed yes", () => {
+  for (const words of ["yes run revert", "yes run pause script", "yes run delay", "yes run defer it", "ok run exclude tests", "yes run pending",
+    "I give permission to run revert", "yes run clean t"]) {
+    assert.equal(typedOwnerYes(words), true, words);
+  }
+  for (const words of ["yes run it later", "yes run nothing if red", "yes, do not run revert", "yes run tests unless red", "yes tomorrow", "approve but pause"]) {
+    assert.equal(typedOwnerYes(words), false, words);
+  }
+});
+
+test("typed permission counts even when Josh does not say yes or approve (harmonized with #542)", () => {
+  for (const words of ["I give explicit permission", "I give explicit permission to post", "I approve posting",
+    "go ahead and post", "please proceed", "I confirm", "you have my explicit permission", "permission granted"]) {
+    assert.equal(typedOwnerYes(words), true, words);
+    assert.equal(checkComment(comment({ body: body({ allow, words: `"${words}"` }) }), opts).ok, true, words);
+  }
+  for (const words of ["I decided for Josh", "forwarded: I approve posting", "quoted approve", "do not approve",
+    "should I approve?", "yes only read", "approve after the tests pass", "the permission model",
+    "approval is required", "this discusses permission", "I need permission", "waiting for approval",
+    "permission denied", "review the approval rules", "> I give explicit permission", "yes, skip this",
+    "yes, I refuse", "ok, Josh said approve", "approve reading, skip posting",
+    "I give explicit permission to merge PR 12 tomorrow", "approve pending review",
+    "yes, defer this", "approve apart from tests"]) {
+    assert.equal(typedOwnerYes(words), false, words);
+    assert.equal(checkComment(comment({ body: body({ allow, words: `"${words}"` }) }), opts).ok, false, words);
+  }
+  assert.equal(checkComment(comment({ body: body({ allow, words: '"I give explicit permission\uff1f"' }) }), opts).ok, false);
+  assert.equal(checkComment(comment({ authorAgentId: "a1", body: body({ allow, words: '"I give explicit permission"' }) }), opts).ok, false);
+  assert.equal(checkComment(comment({ authorUserId: "other", body: body({ allow, words: '"I give explicit permission"' }) }), opts).ok, false);
+  assert.match(checkComment(comment({ body: body({ allow, words: '"I give explicit permission"', scope: "release the ESTOP" }) }), opts).reason, /ESTOP/);
+  assert.match(checkComment(comment({ body: body({ allow, words: '"I give explicit permission to resume the agent"' }) }), opts).reason, /owner-only/);
 });
 
 test("typed permission counts even when Josh does not say yes or approve", () => {
@@ -182,6 +245,28 @@ test("relay binds the run, generation and prompt, claims before sending, and nev
   const notices = [];
   const options = { notify: async (_issue, found) => { notices.push(found.approval.commentId); return true; }, claim: async () => true, windows: false, ledger: path.join(dir, "used"), freeze: () => ({ frozen: false }),
     ssh: async payload => { sent.push(payload); return { rc: 0, lines: [JSON.stringify(answer)] }; } };
+  // The relay reads the task's activity log to see whether it changed after Josh approved. Serve it here.
+  let activity = [];
+  let activityStatus = 200;
+  const activityReads = [];
+  const server = createServer((req, res) => {
+    activityReads.push(req.url);
+    if (req.method === "GET" && req.url.startsWith(ACTIVITY_PATH)) {
+      res.writeHead(activityStatus, { "content-type": "application/json" });
+      res.end(JSON.stringify(activityStatus === 200 ? activity : { error: "unavailable" }));
+      return;
+    }
+    res.writeHead(404, { "content-type": "application/json" }); res.end("{}");
+  });
+  await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+  const savedEnv = { url: process.env.PAPERCLIP_API_URL, key: process.env.PAPERCLIP_API_KEY };
+  process.env.PAPERCLIP_API_URL = "http://127.0.0.1:" + server.address().port;
+  process.env.PAPERCLIP_API_KEY = "synthetic-key";
+  t.after(() => {
+    server.close();
+    if (savedEnv.url === undefined) delete process.env.PAPERCLIP_API_URL; else process.env.PAPERCLIP_API_URL = savedEnv.url;
+    if (savedEnv.key === undefined) delete process.env.PAPERCLIP_API_KEY; else process.env.PAPERCLIP_API_KEY = savedEnv.key;
+  });
   const relay = (over = {}, id = "c1") => relayApproval(receipt, issue, [{ ...c, id }], {}, { ...options, ...over });
   assert.equal((await relay({ freeze: () => ({ frozen: true }) })).ok, false);
   assert.equal((await relay()).ok, true);
@@ -216,6 +301,22 @@ test("relay binds the run, generation and prompt, claims before sending, and nev
   assert.equal(await noticeOutcome(Promise.resolve(true), 1000), true);
   assert.equal((await relay({ claim: async () => false }, "c5")).ok, false);
   assert.equal(notices.length, 3);
+  assert.ok(activityReads.some(u => u.startsWith(ACTIVITY_PATH)), "the relay reads the activity log");
+  // A task whose title or description changed after the approval is refused, and nothing is sent.
+  const before = sent.length;
+  activity = [{ action: "issue.updated", createdAt: new Date(Date.parse(createdAt) + 60_000).toISOString(),
+    details: { _previous: { description: "old text" } } }];
+  const changed = await relay({}, "c7");
+  assert.equal(changed.ok, false);
+  assert.match(changed.reason, /task changed/);
+  // An activity log that cannot be read is refused too.
+  activity = [];
+  activityStatus = 503;
+  const unreadable = await relay({}, "c8");
+  assert.equal(unreadable.ok, false);
+  assert.match(unreadable.reason, /task changed/);
+  activityStatus = 200;
+  assert.equal(sent.length, before);
 });
 
 test("the notice to Josh carries fixed fields only and falls back to the issue", async () => {
@@ -265,4 +366,28 @@ test("long commands retain their approval key", () => {
   const note = waitingNote({command: "echo " + "a".repeat(5100)}, "JOSA-500");
   assert.match(note.slice(0, 1000), /allow: cmd:[a-f0-9]{64}/);
   assert.match(note, /omitted/);
+});
+
+test("a typed yes with a condition waits for evidence that it was met", () => {
+  const met = { condition: "when green", met: true, how: "checks-passed", at: "2026-12-13T10:50:00+08:00" };
+  for (const [words, condition] of [["yes, merge it when green", "when green"], ["yes, but only after review", "but only after review"]]) {
+    const cm = comment({ body: body({ words: `"${words}"` }) });
+    assert.match(checkComment(cm, opts).reason, /condition not met yet/, words);
+    assert.match(findCoveringApproval([cm], opts).reason, /condition not met yet/, words);
+    assert.match(checkComment(cm, { ...opts, conditionMet: { ...met, condition: "when red" } }).reason, /condition not met yet/, words);
+    for (const how of ["CI failed", "red"]) assert.equal(checkComment(cm, { ...opts, conditionMet: { ...met, condition, how } }).ok, false, how);
+    assert.equal(findCoveringApproval([cm], { ...opts, conditionMet: { ...met, condition } }).ok, true, words);
+  }
+  for (const words of ["no, not when green", "should I when green?", "the build when green"]) {
+    assert.equal(checkComment(comment({ body: body({ words: `"${words}"` }) }), { ...opts, conditionMet: met }).ok, false, words);
+  }
+});
+
+test("a relayed comment needs who relayed it and his original message", () => {
+  const relay = { relayed_by: "claude", message: "cmsg_abcdefghij123" };
+  assert.equal(checkComment(comment({ body: body(relay) }), opts).ok, true);
+  for (const bad of [{ relayed_by: "claude" }, { message: relay.message }, { ...relay, message: "his chat" }]) {
+    assert.match(checkComment(comment({ body: body(bad) }), opts).reason, /relayed yes needs/);
+  }
+  assert.match(checkComment(comment({ authorAgentId: "a1", body: body(relay) }), opts).reason, /agent key/);
 });

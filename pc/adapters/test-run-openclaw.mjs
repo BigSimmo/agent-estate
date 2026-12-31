@@ -91,6 +91,12 @@ test("a pending run is re-attached until it is older than the limit", () => {
 test("re-attach results distinguish pending, uncertain, reconciliation and final replies", () => {
   const j = (o) => JSON.stringify(o);
   assert.equal(classifyRewait({ exitCode: 1, timedOut: true, stdout: "" }), "retry_later");
+  for (const upstreamStatus of [401, 403, 429]) {
+    assert.equal(classifyRewait({ exitCode: 1, stdout: j({ ok: false, upstreamStatus }) }), "reconcile");
+  }
+  for (const upstreamStatus of [503, "403", null]) {
+    assert.equal(classifyRewait({ exitCode: 1, stdout: j({ ok: false, upstreamStatus, error: "HTTP 403" }) }), "retry_later");
+  }
   assert.equal(classifyRewait({ exitCode: 1, stdout: j({ ok: false, pending: true }) }), "pending");
   assert.equal(classifyRewait({ exitCode: 1, stdout: j({ ok: false, error: "gateway connect failed" }) }), "retry_later");
   assert.equal(classifyRewait({ exitCode: 1, stdout: "" }), "retry_later");

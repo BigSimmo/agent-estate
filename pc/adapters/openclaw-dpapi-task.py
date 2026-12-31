@@ -90,7 +90,7 @@ def message_signature(msg):
 
 
 def find_new_messages(msgs, before_sigs):
-    """Return messages appended after the baseline snapshot, handling 50-message window rotation."""
+    """Return messages appended after the baseline snapshot, handling window rotation."""
     dict_msgs = [m for m in msgs if isinstance(m, dict)]
     if not before_sigs:
         return dict_msgs
@@ -285,6 +285,11 @@ def connect_with_retry(attempts=3, connect_timeout_s=25.0, backoff_s=1.5, deadli
                 return g, conn, last_redact
             last_err = f"connect failed: {conn}"
         except Exception as exc:
+            refusal = getattr(watchdog_gw, "UpstreamRefused", None)
+            if isinstance(refusal, type) and isinstance(exc, refusal) and str(exc.status) in ("401", "403", "429"):
+                safe_close(g)
+                return None, {"ok": False, "error": f"upstream refused (HTTP {exc.status})",
+                              "upstreamStatus": int(exc.status)}, last_redact
             last_err = f"{type(exc).__name__}: {exc}"
         safe_close(g)
         if attempt < attempts:
@@ -297,6 +302,10 @@ def connect_with_retry(attempts=3, connect_timeout_s=25.0, backoff_s=1.5, deadli
             if wait > 0:
                 time.sleep(wait)
     return None, {"ok": False, "error": last_err}, last_redact
+
+
+class ReconnectRefused(Exception):
+    """Keep a rejected reconnect out of the normal pending/poll path."""
 
 
 def call_read_with_retry(state, method, params, timeout_s=25.0, attempts=2, deadline=None, reconnect_attempts=2):
@@ -339,6 +348,8 @@ def call_read_with_retry(state, method, params, timeout_s=25.0, attempts=2, dead
             if redact is not None:
                 state["redact"] = redact
             if g is None:
+                if "upstreamStatus" in conn:
+                    raise ReconnectRefused(conn)
                 return conn
             state["g"] = g
             state["boot_at"] = hello_boot_at(conn)
@@ -511,7 +522,62 @@ def cap_reply_utf8(text, max_bytes=MAX_REPLY_BYTES):
     return encoded[:max_bytes].decode("utf-8", errors="ignore"), True
 
 
-def poll_for_final(state, session_key, select_new, wait_s, token, history_limit=50, started_at=None):
+def emit_scrolled_out_reply(state, session_key, run_id, token, history, msgs):
+    """The run's opening message is no longer in the history window: ask the gateway about the run by its ID.
+
+    Emits the finished reply or the run's failure. Otherwise returns "live" when the gateway says the run is
+    still going, "known" when it finished without a usable reply, and "" when it can't say.
+    """
+    if not state.get("agent_wait"):
+        return ""
+    result = call_read_with_retry(state, "agent.wait", {"runId": run_id, "timeoutMs": 0}, timeout_s=2.0, attempts=1)
+    terminal = result.get("payload") if isinstance(result, dict) and result.get("ok") else None
+    if not isinstance(terminal, dict) or terminal.get("runId") != run_id:
+        return ""
+    status = terminal.get("status")
+    info = history.get("sessionInfo")
+    active = isinstance(info, dict) and info.get("hasActiveRun") is True
+    if status == "error" or (status == "timeout" and terminal.get("endedAt") is not None):
+        if active:
+            return "live"  # as in poll_for_final, don't report a failure while the chat is still working
+        emit({"ok": False, "sessionKey": session_key, "runToken": token,
+              "gatewayError": True, "status": "blocked", "error": f"gateway run ended with status {status}"},
+             1, state["redact"])
+    if status != "ok":
+        # A timeout with no end time can also mean the gateway has never heard of the run.
+        return "live" if status == "pending" else ""
+    if terminal.get("yielded") is True or active:
+        return "live"
+    snapshot = terminal.get("terminalReply")
+    text = snapshot.get("text") if isinstance(snapshot, dict) and snapshot.get("disposition") == "visible" else None
+    if not isinstance(text, str) or not text.strip():
+        return "known"
+    # The gateway caps this reply at 4,096 UTF-16 units; a shorter one ending in "…" is the agent's own text.
+    cut = text.endswith("…") and len(text.encode("utf-16-le", "surrogatepass")) // 2 >= 4095
+    reply, stop, row = text, "stop", None
+    for msg in reversed([m for m in msgs if isinstance(m, dict) and m.get("role") == "assistant"]):
+        full = extract_text(msg).strip()
+        longer = (cut and full.startswith(text[:-1].lstrip())
+                  and len(full.encode("utf-16-le", "surrogatepass")) > 8192)
+        if longer or (not cut and full == text.strip()):
+            msg_stop = str(msg.get("stopReason") or msg.get("stop_reason") or "").strip().lower()
+            if "tool" in msg_stop:
+                continue
+            reply, stop, row, cut = full, msg_stop or "stop", msg, False
+            break
+    # The gateway shortens long replies. Without the full text, never let the shortened one close a task.
+    reply_capped, reply_truncated = cap_reply_utf8(reply)
+    failed = bool(row and (row.get("error") or row.get("errorMessage")))
+    payload = {"ok": True, "sessionKey": session_key, "runToken": token, "model": row.get("model") if row else None,
+               "status": "incomplete" if cut else classify_reply_status(reply, stop_reason=stop, msg=row),
+               "stopReason": "length" if cut else "error" if failed else stop, "reply": reply_capped}
+    if cut or reply_truncated:
+        payload["truncated"] = True
+    emit(payload, 0, state["redact"])
+
+
+def poll_for_final(state, session_key, select_new, wait_s, token, history_limit=WAIT_HISTORY_LIMIT, started_at=None,
+                   unconfirmed=False):
     """Poll the run's chat history for a confirmed reply or a stable reply on older gateways.
 
     Emits {pending: true, runToken} when the wait budget ends first; the run keeps going on
@@ -523,6 +589,8 @@ def poll_for_final(state, session_key, select_new, wait_s, token, history_limit=
     stable_since = 0.0
     last_window = []
     run_id = chat_run_id(session_key, token)
+    seen = False
+    live = False  # the gateway's latest word, by exact run ID, that a run missing from the chat is going
 
     params = {"sessionKey": session_key, "limit": history_limit}
     while time.monotonic() < deadline:
@@ -535,6 +603,12 @@ def poll_for_final(state, session_key, select_new, wait_s, token, history_limit=
             continue
         msgs = unwrap_messages(poll)
         new_msgs = select_new(msgs)
+        live = False
+        if new_msgs is not None or any(owns_run_message(m, token) for m in msgs if isinstance(m, dict)):
+            seen = True
+        else:
+            answer = emit_scrolled_out_reply(state, session_key, run_id, token, history, msgs)
+            seen, live = seen or bool(answer), answer == "live"
         if new_msgs is None:
             # Compaction may hide a live run. Keep polling without a stall
             # signature or a stale candidate that could trigger a resend.
@@ -648,6 +722,19 @@ def poll_for_final(state, session_key, select_new, wait_s, token, history_limit=
                 payload["truncated"] = True
             emit(payload, 0, state["redact"])
 
+    if unconfirmed and not seen:
+        # Nothing shows this dispatch was ever accepted. Say so, instead of waiting for a run that may not
+        # exist. It isn't proof that nothing was sent, so this never carries notSent.
+        poll = call_read_with_retry(state, "chat.history", params, timeout_s=25.0, attempts=2)
+        history = scoped_history(poll, session_key)
+        if history is not None:
+            info = history.get("sessionInfo")
+            active = isinstance(info, dict) and info.get("hasActiveRun") is True
+            owned = any(owns_run_message(m, token) for m in unwrap_messages(poll) if isinstance(m, dict))
+            if not active and not owned:
+                emit({"ok": False, "unconfirmed": True, "status": "blocked", "sessionKey": session_key, "runToken": token,
+                      "error": "no sign that OpenClaw accepted this dispatch; nothing was resent"}, 1, state["redact"])
+
     extra = {}
     if started_at:
         # Re-attach only: before reporting "still running", make sure the run can still finish.
@@ -658,17 +745,27 @@ def poll_for_final(state, session_key, select_new, wait_s, token, history_limit=
         if history_ok:
             session_info = history.get("sessionInfo")
             session_active = isinstance(session_info, dict) and session_info.get("hasActiveRun") is True
-            last = select_new(unwrap_messages(poll))
-            if last is None:
+            fresh = unwrap_messages(poll)
+            last = select_new(fresh)
+            live = live and last is None
+            if last is None and not live:
                 extra = {"tokenMissing": True, "hasActiveRun": session_active}
             # Never reuse a stale progress signature after losing the token.
             last_window = last or []
+        # Tells the wrapper whether this wait really saw the run, or only failed to read it.
+        extra["historyRead"] = history_ok or bool(last_window)
         # Only judge the run from a successful, fresh read; on a failed read stay pending.
         # Run run_looks_dead() even when select_new() returns None so a restart or inactive stale run is detected,
         # but preserve pending when fresh hasActiveRun=true contradicts the missing-history stale heuristic.
         reason = run_looks_dead(state, last, started_at) if history_ok else None
-        if reason == "stale" and last is None and session_active:
-            reason = None
+        if reason and last is None:
+            if live or (reason == "stale" and session_active):
+                reason = None
+            elif session_active:
+                # After a restart, an active chat counts only if something was written in it since.
+                boot = gateway_started_at(state)
+                if boot is not None and any((message_epoch(m) or 0) > boot for m in fresh if isinstance(m, dict)):
+                    reason = None
         if reason:
             emit({"ok": False, "lost": True, "reason": reason, "sessionKey": session_key, "runToken": token,
                   "error": f"run can no longer finish ({reason})"}, 1, state["redact"])
@@ -748,6 +845,70 @@ def archived_fallback_slugs(session_slug, token=None):
     return slugs
 
 
+def pending_root():
+    root = os.getenv("PAPERCLIP_OPENCLAW_PENDING_DIR")
+    if root:
+        return pathlib.Path(root)
+    return pathlib.Path(os.getenv("LOCALAPPDATA") or pathlib.Path.home()) / "paperclip/openclaw-pending"
+
+
+def admission_path(token):
+    # Original and returned slugs must resolve to the same reservation.
+    return pending_root() / "admissions" / hashlib.sha256(token.encode()).hexdigest()
+
+
+PIN_STATES = ("reserved", "sent", "refused")
+
+
+def pin_chat(path, session, slug, first, status="reserved"):
+    """Record what is known about a dispatch: reserved (about to send), sent (accepted) or refused.
+
+    Only the process that won O_EXCL may advance the record; later writes replace it in one step.
+    """
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    target = path if first else path.with_name(f"{path.name}.{uuid.uuid4().hex}")
+    try:
+        with os.fdopen(os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w", encoding="ascii") as stream:
+            stream.write(f"{session}\n{slug}\n{status}\n")
+            stream.flush()
+            os.fsync(stream.fileno())
+        if not first:
+            os.replace(target, path)
+    except FileExistsError:
+        raise
+    except OSError:
+        try:
+            target.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
+def note_pin(path, session, slug, status):
+    """Best effort after the send: a record left at "reserved" only means "not confirmed"."""
+    try:
+        pin_chat(path, session, slug, False, status)
+    except OSError:
+        pass
+
+
+def bound_chat(path, session):
+    """Return (slug, status) for a recorded dispatch, or (None, None) when there is no record."""
+    try:
+        with path.open(encoding="ascii") as stream:
+            record = stream.read(100)
+    except FileNotFoundError:
+        return None, None
+    original, slug, status, end = (record.split("\n") + [""] * 4)[:4]
+    suffix = re.search(r"-u([0-9a-f]{1,8})$", slug)
+    # A name cut at 40 characters can end in a hyphen, so check its shape rather than cleaning it again.
+    if (not re.fullmatch(r"[a-z0-9-]{1,40}", original) or session not in (original, slug)
+            or status not in PIN_STATES or end or record.count("\n") != 3
+            or slug not in archived_fallback_slugs(original, suffix[1] if suffix else None)):
+        raise ValueError("incomplete OpenClaw admission, reconcile before retrying")
+    return slug, status
+
+
 def task_checkpoint(source, session):
     """Persist only the last admitted chat slug, never task content or replies."""
     issue = os.getenv("PAPERCLIP_TASK_ID") or os.getenv("PAPERCLIP_ISSUE_ID")
@@ -755,10 +916,7 @@ def task_checkpoint(source, session):
     if not issue or not agent:
         return None, None
     key = hashlib.sha256(json.dumps([source, agent, issue, session]).encode()).hexdigest()
-    root = os.getenv("PAPERCLIP_OPENCLAW_PENDING_DIR")
-    if not root:
-        root = pathlib.Path(os.getenv("LOCALAPPDATA") or pathlib.Path.home()) / "paperclip/openclaw-pending"
-    path = pathlib.Path(root) / "chats" / key
+    path = pending_root() / "chats" / key
     try:
         with path.open(encoding="ascii") as stream:
             slug = stream.read(41)
@@ -810,7 +968,34 @@ def main():
 
     state = {"g": None, "redact": None, "token": None, "version": {}}
     send_succeeded = False
+    unconfirmed = False
     try:
+        options = args[2:] if mode == "send" else args[1:]
+        token = safe_name(get_opt(options, "--token", ""))
+        if mode == "send":
+            # Only a new wrapper dispatch supplies --fresh-dispatch. Old callers
+            # presenting --token might be retrying a pre-upgrade admission.
+            legacy = "--token" in options and "--fresh-dispatch" not in options
+            if "--token" in options and (not token or options.count("--token") != 1):
+                raise ValueError("ambiguous dispatch identity")
+            token = token or uuid.uuid4().hex[:16]
+            admission = admission_path(token)
+            pinned, pin_status = bound_chat(admission, session_slug)
+            if legacy or pinned:
+                # Never send a retry, even if the gateway forgot the acknowledgement.
+                mode = "wait"
+                unconfirmed = pin_status != "sent"
+                session_key = f"agent:main:peer-{pinned or session_slug}"
+                if pinned:
+                    record_session_choice(get_opt(args, "--session-out", ""), pinned)
+        elif mode == "wait" and token:
+            try:
+                pinned, pin_status = bound_chat(admission_path(token), session_slug)
+            except (OSError, ValueError):
+                pinned, pin_status = None, None  # an unreadable record proves nothing: wait as asked
+            if pinned:
+                session_key = f"agent:main:peer-{pinned}"
+                unconfirmed = pin_status != "sent"
         guard_deadline = time.monotonic() + 34.0 if mode == "guards" else None
         if mode == "guards":
             g, conn, redact = connect_with_retry(attempts=1, connect_timeout_s=25.0, backoff_s=0.0, deadline=guard_deadline)
@@ -826,6 +1011,7 @@ def main():
                     "ok": False,
                     "sessionKey": session_key,
                     **({"notSent": True} if mode == "send" else {}),
+                    **({"upstreamStatus": conn["upstreamStatus"]} if "upstreamStatus" in conn else {}),
                     "error": f"gateway connect failed: {conn.get('error')}",
                 },
                 1,
@@ -863,7 +1049,6 @@ def main():
 
         if mode == "wait":
             # Re-attach to a run started earlier (same session, same run token) without resending.
-            token = safe_name(get_opt(args, "--token", ""))
             if not token:
                 emit({"ok": False, "sessionKey": session_key, "error": "wait needs --token"}, 1, state["redact"])
             wait_s = max(10, min(parse_int(get_opt(args, "--wait", "180"), 180), 780))
@@ -873,22 +1058,22 @@ def main():
             except ValueError:
                 started_at = None
             poll_for_final(state, session_key, lambda msgs: select_run_messages(msgs, token), wait_s, token,
-                           history_limit=WAIT_HISTORY_LIMIT, started_at=started_at)
+                           history_limit=WAIT_HISTORY_LIMIT, started_at=started_at, unconfirmed=unconfirmed)
 
         task_text = args[1] if len(args) > 1 else ""
         if not task_text or task_text.startswith("--"):
             emit({"ok": False, "sessionKey": session_key, "notSent": True, "error": "no task text"}, 1, state["redact"])
 
         wait_s = max(10, min(parse_int(get_opt(args, "--wait", "180"), 180), 780))
-        token = safe_name(get_opt(args, "--token", "")) or uuid.uuid4().hex[:16]
         body = f"[From {from_slug} via Paperclip DPAPI route] [run:{token}] {task_text}"
         checkpoint, previous = task_checkpoint(from_slug, session_slug)
         candidates = archived_fallback_slugs(session_slug, token)
         if previous:
             candidates = [previous] + [slug for slug in candidates if slug != previous]
+        first_pin = True
         for candidate in candidates:
             session_key = f"agent:main:peer-{candidate}"
-            hist_before = call_read_with_retry(state, "chat.history", {"sessionKey": session_key, "limit": 50}, timeout_s=25.0, attempts=2)
+            hist_before = call_read_with_retry(state, "chat.history", {"sessionKey": session_key, "limit": WAIT_HISTORY_LIMIT}, timeout_s=25.0, attempts=2)
             if not isinstance(hist_before, dict) or not hist_before.get("ok"):
                 if is_archived_error(hist_before):
                     continue
@@ -896,11 +1081,21 @@ def main():
             if scoped_history(hist_before, session_key) is None:
                 emit({"ok": False, "sessionKey": session_key, "notSent": True, "error": "baseline history did not match the requested session"}, 1, state["redact"])
             before_msgs = [m for m in unwrap_messages(hist_before) if isinstance(m, dict)]
+            try:
+                pin_chat(admission, session_slug, candidate, first_pin)
+            except FileExistsError:
+                raise  # another process holds this dispatch and may be sending it
+            except OSError as exc:
+                # Every earlier chat refused as archived, so nothing has gone out.
+                emit({"ok": False, "sessionKey": session_key, "notSent": True, "status": "blocked",
+                      "error": f"could not record the dispatch before sending: {type(exc).__name__}"}, 1, state["redact"])
+            first_pin = False
             if any(owns_run_message(msg, token) for msg in before_msgs):
                 # A caller retry may arrive after the original turn was admitted or archived.
                 # Reattach to that turn without sending the task into a follow-on session.
                 before_sigs = []
                 send_succeeded = True
+                note_pin(admission, session_slug, candidate, "sent")
                 record_session_choice(get_opt(args, "--session-out", ""), candidate)
                 break
             before_sigs = [message_signature(m) for m in before_msgs]
@@ -920,12 +1115,14 @@ def main():
             )
             if isinstance(send_res, dict) and send_res.get("ok"):
                 send_succeeded = True
+                note_pin(admission, session_slug, candidate, "sent")
                 record_session_choice(get_opt(args, "--session-out", ""), candidate)
                 if previous != candidate:
                     save_checkpoint(checkpoint, candidate)
                 break
             if is_archived_error(send_res):
                 continue
+            note_pin(admission, session_slug, candidate, "refused")
             emit({"ok": False, "sessionKey": session_key, "error": f"send failed: {send_res}"}, 1, state["redact"])
         else:
             emit({"ok": False, "sessionKey": session_key, "archived": True, "notSent": True,
@@ -937,6 +1134,11 @@ def main():
                        wait_s, token)
     except SystemExit:
         raise
+    except ReconnectRefused as exc:
+        payload = {**exc.args[0], "sessionKey": session_key}
+        if mode == "send" and not send_succeeded:
+            payload["notSent"] = True
+        emit(payload, 1, state["redact"])
     except Exception as exc:
         payload = {"ok": False, "sessionKey": session_key, "error": str(exc)[:300]}
         if send_succeeded or mode == "wait":
