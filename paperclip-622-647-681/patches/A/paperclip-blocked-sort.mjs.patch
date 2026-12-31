@@ -1,0 +1,32 @@
+diff --git a/vm/services/paperclip-blocked-sort.mjs b/vm/services/paperclip-blocked-sort.mjs
+index 1667a934..a03ff2fe 100644
+--- a/vm/services/paperclip-blocked-sort.mjs
++++ b/vm/services/paperclip-blocked-sort.mjs
+@@ -4,7 +4,7 @@
+ //
+ // PAPERCLIP_BLOCKED_SORT: off (default), report (plan only, no writes), on.
+ // Undo: runBlockedSortUndo with the reopen list kept in state.blockedSort.reopen (also in the task document).
+-import { latestHumanStatusChange, ownerMarks, readEstop, takenFromOwner, textHasValidProof } from './paperclip-ops-common.mjs';
++import { allowAgentTaskOps, latestHumanStatusChange, ownerMarks, readEstop, takenFromOwner, textHasValidProof } from './paperclip-ops-common.mjs';
+ import { fullList, handsOff, isLive, isLocked, kvOf, labelNames, lower } from './paperclip-recovery-guards.mjs';
+ 
+ export const GROUPS = ['clinical', 'waiting_on_josh', 'handled_elsewhere', 'proof_present', 'duplicate', 'dated_wait',
+@@ -233,7 +233,7 @@ async function sortBlocked(ctx, out, mode) {
+     if (read?.statusCode !== 200 || fresh?.id !== issue.id) { hold('issue_state_unavailable'); continue; }
+     if (!sameTask(issue, fresh)) { hold('issue_changed'); continue; }
+     if (fresh.projectId && !fresh.project?.name) { hold('project_unavailable'); continue; }
+-    const why = handsOff(fresh, nowMs) ?? (isLocked(fresh) ? 'issue_locked' : null) ??
++    const why = handsOff(fresh, nowMs, { enforceOwnerHold: !allowAgentTaskOps(options) }) ?? (isLocked(fresh) ? 'issue_locked' : null) ??
+       (fresh.executionRecovery || fresh.recoveryHold || fresh.executionUncertain ? 'recovery_hold' : null);
+     if (why) { hold(why); continue; }
+     if (to === 'todo') {
+@@ -252,7 +252,8 @@ async function sortBlocked(ctx, out, mode) {
+     if (!runs || runs.some(isLive)) { hold(runs ? 'run_active_or_unknown' : 'run_history_unavailable'); continue; }
+     const activity = fullList(await get(`${route}/activity`), 'activity');
+     if (!activity) { hold('activity_unavailable'); continue; }
+-    if (takenFromOwner(fresh, activity)) { hold('owner_closes_only'); continue; }
++    // With agent task ops allowed (the default) a task an agent took from a person is no longer held here.
++    if (!allowAgentTaskOps(options) && takenFromOwner(fresh, activity)) { hold('owner_closes_only'); continue; }
+     if (latestHumanStatusChange(activity)?.status === fresh.status) { hold('status_set_by_person'); continue; }
+     if (readEstop(estopFile).active) { fail('estop_active'); stopped = true; continue; }
+ 

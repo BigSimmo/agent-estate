@@ -1,0 +1,135 @@
+diff --git a/vm/services/paperclip-friction-recover.mjs b/vm/services/paperclip-friction-recover.mjs
+index cfded44b..5985aa03 100644
+--- a/vm/services/paperclip-friction-recover.mjs
++++ b/vm/services/paperclip-friction-recover.mjs
+@@ -2,7 +2,7 @@
+ // replies that finished without accepted completion proof. Never closes without assignment-scoped proof,
+ // never touches clinical / waiting-on-Josh / tracking-only / locked / ESTOP tasks, and never requeues a
+ // task a person marked needs=josh.
+-import { allowAgentTaskOps, commentsSinceCheckout, completeProofList, ownerMarks, readEstop } from './paperclip-ops-common.mjs';
++import { allowAgentTaskOps, clinicalOrPrivateMarks, commentsSinceCheckout, completeProofList, ownerMarks, readEstop } from './paperclip-ops-common.mjs';
+ import { assignmentCompletionEvidence } from './paperclip-completion-evidence.mjs';
+ import { redactForStoreSend } from './paperclip-phi.mjs';
+ 
+@@ -96,7 +96,10 @@ function revisionChanged(issue, current) {
+   return Boolean(issue?.updatedAt && current?.updatedAt && current.updatedAt !== issue.updatedAt);
+ }
+ 
+-function ownerHoldReason(issue) {
++function ownerHoldReason(issue, { enforceOwnerHold = true } = {}) {
++  // With agent task ops allowed (the default) only a clinical or private mark keeps a stranded task blocked.
++  if (clinicalOrPrivateMarks(issue).length > 0) return 'owner_closes_only';
++  if (!enforceOwnerHold) return null;
+   if (ownerMarks(issue).length > 0) return 'owner_closes_only';
+   if (String(issue?.kvLabels?.needs ?? '').toLowerCase() === 'josh') return 'owner_closes_only';
+   if (issue?.assigneeUserId && !issue?.assigneeAgentId) return 'owner_closes_only';
+@@ -159,8 +162,10 @@ function joshResolvedWait(issue, comments, boardUserId) {
+ }
+ 
+ /** Josh / board-user waits stay blocked, same as owner-closes-only. Mechanical retry-cap text is not a Josh wait. */
+-export function boardUserHold(issue, comments = [], boardUserId = '') {
+-  if (ownerHoldReason(issue)) return 'owner_closes_only';
++export function boardUserHold(issue, comments = [], boardUserId = '', { enforceOwnerHold = true } = {}) {
++  // With agent task ops allowed (the default) no admin owner mark keeps a stranded task blocked. A task that is
++  // genuinely waiting on the board user, or on another open task, is not an owner-mark hold and still waits.
++  if (ownerHoldReason(issue, { enforceOwnerHold })) return 'owner_closes_only';
+   if (unblockOwnerIsBoardUser(issue)) return 'owner_closes_only';
+   const currentFields = [issue?.unblockDescriptor?.action, issue?.title, issue?.description].filter(Boolean).join('\n');
+   if (BOARD_WAIT_RE.test(currentFields)) return 'owner_closes_only';
+@@ -246,6 +251,7 @@ export async function runRetryRecoverPass({ report, issues, call, dryRun, writer
+   if (mode === 'off') return;
+   const write = mode === 'apply' && !dryRun;
+   const boardUserId = boardUserIdFrom(options);
++  const ownerHold = { enforceOwnerHold: !allowAgentTaskOps(options) };
+   try {
+     const blocked = issues.filter((i) => i.status === 'blocked' && i.assigneeAgentId && !trackingOnly(i))
+       .sort((a, b) => (Date.parse(b.updatedAt) || 0) - (Date.parse(a.updatedAt) || 0))
+@@ -261,7 +267,7 @@ export async function runRetryRecoverPass({ report, issues, call, dryRun, writer
+       const label = issue.identifier || issue.id;
+       const hold = (reason) => out.held.push({ issueId: issue.id, identifier: label, reason });
+       if (locked(issue)) { hold('execution_locked'); continue; }
+-      const owner = boardUserHold(issue, comments, boardUserId);
++      const owner = boardUserHold(issue, comments, boardUserId, ownerHold);
+       if (owner) { hold(owner); continue; }
+       const waiting = await waitingOnOpenTask(issue, comments, issues, call);
+       if (waiting) { hold(waiting); continue; }
+@@ -276,7 +282,13 @@ export async function runRetryRecoverPass({ report, issues, call, dryRun, writer
+       const count = recoverCount(comments);
+       const since = strandStartedAt(issue, comments);
+       const due = nowMs - since >= recoverBackoffMs(count);
+-      const action = proved ? 'close_done' : count >= RETRY_RECOVER_MAX ? 'exhausted' : due ? 'requeue' : 'backoff';
++      // With agent task ops allowed an exhausted mechanical strand still gets a durable disposition outside blocked,
++      // so it stops being a dead end. It keeps the same backoff, so it cannot spin every sweep. The flag off keeps
++      // the cap hold.
++      const exhausted = count >= RETRY_RECOVER_MAX;
++      const action = proved ? 'close_done'
++        : exhausted ? (allowAgentTaskOps(options) ? (due ? 'exhausted_requeue' : 'backoff') : 'exhausted')
++        : due ? 'requeue' : 'backoff';
+       out.candidates.push({ issueId: issue.id, identifier: label, action, recoveries: count });
+       if (action === 'backoff') { hold('backoff'); continue; }
+       if (action === 'exhausted') { hold('recover_cap'); continue; }
+@@ -292,11 +304,11 @@ export async function runRetryRecoverPass({ report, issues, call, dryRun, writer
+           revisionChanged(issue, current)) {
+         hold('issue_changed'); continue;
+       }
+-      if (boardUserHold(current, comments, boardUserId)) { hold('owner_closes_only'); continue; }
++      if (boardUserHold(current, comments, boardUserId, ownerHold)) { hold('owner_closes_only'); continue; }
+       commentCache.delete(issue.id);
+       const freshComments = commentList(await readComments(call, current, commentCache));
+       if (!freshComments || !isRetryStrand(current, freshComments)) { hold('issue_changed'); continue; }
+-      if (boardUserHold(current, freshComments, boardUserId)) { hold('owner_closes_only'); continue; }
++      if (boardUserHold(current, freshComments, boardUserId, ownerHold)) { hold('owner_closes_only'); continue; }
+       const stillWaiting = await waitingOnOpenTask(current, freshComments, issues, call);
+       if (stillWaiting) { hold(stillWaiting); continue; }
+       if (proved) {
+@@ -307,8 +319,9 @@ export async function runRetryRecoverPass({ report, issues, call, dryRun, writer
+       if (!proved) {
+         const freshCount = recoverCount(freshComments);
+         const freshSince = strandStartedAt(current, freshComments);
+-        if (freshCount >= RETRY_RECOVER_MAX) { hold('recover_cap'); continue; }
++        if (freshCount >= RETRY_RECOVER_MAX && !allowAgentTaskOps(options)) { hold('recover_cap'); continue; }
+         if (nowMs - freshSince < recoverBackoffMs(freshCount)) { hold('backoff'); continue; }
++        // The exhausted requeue still needs a genuine strand, so a task that is no longer stranded is not moved.
+       }
+ 
+       if (proved) {
+@@ -323,8 +336,11 @@ export async function runRetryRecoverPass({ report, issues, call, dryRun, writer
+       }
+ 
+       const next = recoverCount(freshComments) + 1;
+-      const comment = redactForStoreSend(`${RETRY_RECOVER_MARKER} recovery ${next}/${RETRY_RECOVER_MAX}. ` +
+-        'Automatic repair retries ran out and the task was left blocked. The sweeper is putting it back to todo so the assigned agent can finish it with proof, or name a real blocker. ' +
++      const pastCap = next > RETRY_RECOVER_MAX;
++      const comment = redactForStoreSend(`${RETRY_RECOVER_MARKER} recovery ${next}${pastCap ? '' : `/${RETRY_RECOVER_MAX}`}. ` +
++        (pastCap
++          ? 'Automatic repair retries are exhausted and the task was left blocked. The sweeper is putting it back to todo so the assigned agent can finish it with proof, or name a real blocker. '
++          : 'Automatic repair retries ran out and the task was left blocked. The sweeper is putting it back to todo so the assigned agent can finish it with proof, or name a real blocker. ') +
+         'This needs no manual Retry from Josh.');
+       const patched = await call('PATCH', route, { status: 'todo', unblockDescriptor: null, comment }).catch(() => null);
+       if (!patched || patched.statusCode < 200 || patched.statusCode >= 300) {
+@@ -348,6 +364,7 @@ export async function runMissingProofPass({ report, issues, call, dryRun, writer
+   if (mode === 'off') return;
+   const write = mode === 'on' && !dryRun;
+   const boardUserId = boardUserIdFrom(options);
++  const ownerHold = { enforceOwnerHold: !allowAgentTaskOps(options) };
+   try {
+     const blocked = issues.filter((i) => missingProofBlock(i) && i.assigneeAgentId && !trackingOnly(i))
+       .sort((a, b) => (Date.parse(b.updatedAt) || 0) - (Date.parse(a.updatedAt) || 0))
+@@ -361,7 +378,7 @@ export async function runMissingProofPass({ report, issues, call, dryRun, writer
+       const label = issue.identifier || issue.id;
+       const hold = (reason) => out.held.push({ issueId: issue.id, identifier: label, reason });
+       if (locked(issue)) { hold('execution_locked'); continue; }
+-      if (boardUserHold(issue, comments, boardUserId)) { hold('owner_closes_only'); continue; }
++      if (boardUserHold(issue, comments, boardUserId, ownerHold)) { hold('owner_closes_only'); continue; }
+       const waiting = await waitingOnOpenTask(issue, comments, issues, call);
+       if (waiting) { hold(waiting); continue; }
+ 
+@@ -391,7 +408,7 @@ export async function runMissingProofPass({ report, issues, call, dryRun, writer
+       commentCache.delete(issue.id);
+       const freshComments = commentList(await readComments(call, current, commentCache));
+       if (!freshComments) { hold('issue_changed'); continue; }
+-      if (boardUserHold(current, freshComments, boardUserId)) { hold('owner_closes_only'); continue; }
++      if (boardUserHold(current, freshComments, boardUserId, ownerHold)) { hold('owner_closes_only'); continue; }
+       const stillWaiting = await waitingOnOpenTask(current, freshComments, issues, call);
+       if (stillWaiting) { hold(stillWaiting); continue; }
+       if (proved) {

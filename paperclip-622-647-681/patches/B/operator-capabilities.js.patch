@@ -1,0 +1,43 @@
+diff --git a/vm/mcp-operator/operator-capabilities.js b/vm/mcp-operator/operator-capabilities.js
+index 4b4476ce..35188b74 100644
+--- a/vm/mcp-operator/operator-capabilities.js
++++ b/vm/mcp-operator/operator-capabilities.js
+@@ -13,7 +13,7 @@
+ // `admitted` runs in the patched executor before any stored result is looked up, and hides the tools elsewhere.
+ import { createHash } from "node:crypto";
+ import { execFile } from "node:child_process";
+-import { closeSync, constants, existsSync, fstatSync, openSync, readFileSync, statSync } from "node:fs";
++import { closeSync, constants, fstatSync, lstatSync, openSync, readFileSync } from "node:fs";
+ import { pathToFileURL } from "node:url";
+ import { z } from "zod";
+ import { McpApiError, company, requestId, boundedLimit, object, pick, rows, pathId } from "./contracts.js";
+@@ -80,16 +80,23 @@ const mayResume = (principal) => principal.actor?.type === "board" && ["resume",
+ // The one form the relay writes: a full UTC time. Date.parse alone also accepts loose dates such as "2020".
+ const UTC_TIME = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,3})?Z$/;
+ 
+-/** The guard proxy also blocks these calls. This covers a stop set after the request passed it, or another way in. */
+-export function estopActive() {
++/** False only when there is certainly no file. A broken link, or a folder that can't be reached, counts as a stop. */
++function markerPresent(file) {
+     try {
+-        statSync(operatorSettings.estopFile);
++        lstatSync(file);
++        return true;
+     }
+     catch (error) {
+-        if (error?.code !== "ENOENT") return true; // Cannot tell means stopped.
+-        // While the hub relay clears its stop, the marker is briefly here. Same rule as readEstop.
+-        return existsSync(`${operatorSettings.estopFile}.releasing`) || existsSync(operatorSettings.estopFile);
++        return error?.code !== "ENOENT";
+     }
++}
++
++/** The guard proxy also blocks these calls. This covers a stop set after the request passed it, or another way in. */
++export function estopActive() {
++    // The relay renames the file while it lifts a stop. Until that has finished, readEstop still counts it as a stop, and so does this.
++    if (!markerPresent(operatorSettings.estopFile))
++        return markerPresent(`${operatorSettings.estopFile}.releasing`)
++            || markerPresent(operatorSettings.estopFile); // put back between the first two looks
+     try {
+         const { expires_at: until, reason = "" } = JSON.parse(readFileSync(operatorSettings.estopFile, "utf8"));
+         // The shared reader (readEstop) keeps the stop when it cannot turn the reason into text. Any reason but text keeps it here.

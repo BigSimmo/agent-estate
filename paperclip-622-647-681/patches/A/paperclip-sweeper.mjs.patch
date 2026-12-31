@@ -1,0 +1,120 @@
+diff --git a/vm/services/paperclip-sweeper.mjs b/vm/services/paperclip-sweeper.mjs
+index 6a86bf6b..331b9bfa 100644
+--- a/vm/services/paperclip-sweeper.mjs
++++ b/vm/services/paperclip-sweeper.mjs
+@@ -14,7 +14,7 @@ import https from 'node:https';
+ import fs from 'node:fs';
+ import path from 'node:path';
+ import { pathToFileURL } from 'node:url';
+-import { allowAgentTaskOps, commentsSinceCheckout, completeProofList, isCompletionProof, findStoredAssigneeProof, hasStalledClosure, latestHumanStatusChange, ownerClosesOnly, ownerMarks, readEstop, storedAssigneeProofRefusal, takenFromOwner, textHasValidProof, WorkerKeyStore } from './paperclip-ops-common.mjs';
++import { allowAgentTaskOps, clinicalOrPrivateMarks, commentsSinceCheckout, completeProofList, isCompletionProof, findStoredAssigneeProof, hasStalledClosure, latestHumanStatusChange, ownerClosesOnly, ownerMarks, readEstop, storedAssigneeProofRefusal, takenFromOwner, textHasValidProof, WorkerKeyStore } from './paperclip-ops-common.mjs';
+ import { loadPaperclipConfig } from './paperclip-config-schema.mjs';
+ import { redactForStoreSend } from './paperclip-phi.mjs';
+ import { reconcileShadow } from './paperclip-shadow.mjs';
+@@ -1238,10 +1238,12 @@ export function latestCloseRequest(comments, allowedAgents = new Set()) {
+  */
+ const markedOrHeldByPerson = (issue) => ownerMarks(issue).length > 0 || Boolean(issue.assigneeUserId && !issue.assigneeAgentId);
+ async function ownerCloseHold(fresh, call, his = markedOrHeldByPerson, options = {}) {
+-  // Clinical, private, and waiting-on-Josh marks (ownerMarks) are ALWAYS held for Josh even when allowAgentTaskOps is on.
++  // Clinical and private tasks are always Josh's to close, and an unread project could be one of those. With agent task
++  // ops allowed (the default) the sweeper closes any other task. PAPERCLIP_GUARD_ALLOW_AGENT_TASK_OPS=0 restores the rest.
+   if (fresh.projectId && !fresh.project?.name) return 'project_unavailable';
+-  if (ownerMarks(fresh).length > 0) return 'owner_closes_only';
++  if (clinicalOrPrivateMarks(fresh).length > 0) return 'owner_closes_only';
+   if (allowAgentTaskOps(options)) return null;
++  if (ownerMarks(fresh).length > 0) return 'owner_closes_only';
+   if (his(fresh)) return 'owner_closes_only';
+   const activity = completeProofList(
+     await call('GET', `/api/issues/${encodeURIComponent(fresh.id)}/activity`).catch(() => null), 'activity');
+@@ -1453,12 +1455,15 @@ export function retryCapEvents(issue, comments, nowMs) {
+   });
+ }
+ 
+-export function retryCapComment(count, latestReason, priorStatus = 'unknown') {
++export function retryCapComment(count, latestReason, priorStatus = 'unknown', destination = 'blocked') {
+   const reason = briefText(latestReason, 120) || 'not given';
+   const prior = /^[a-z_]+$/.test(String(priorStatus)) ? priorStatus : 'unknown';
++  const lead = destination === 'todo'
++    ? 'The sweeper has put this task back to todo so Paperclip stops repeating the notice. '
++    : 'The sweeper has set this task to blocked so Paperclip stops repeating the notice. ';
+   return redactForStoreSend(`${RETRY_CAP_MARKER} prior_status=${prior} The automatic disposition-repair retry cap was reached: ${count} ` +
+     `"disposition repair exhausted" notices in the last 24 hours. Latest recovery reason: ${reason}. ` +
+-    'The sweeper has set this task to blocked so Paperclip stops repeating the notice. ' +
++    lead +
+     'Assigned agent: check what the task actually needs (the last real result, any missing proof, a stuck status or lock), ' +
+     'then either finish it with proof, or post one clear blocker comment naming the missing input. ' +
+     'This needs no manual action from Josh.');
+@@ -1510,6 +1515,9 @@ export async function runRetryCapPass({ report, issues, call, dryRun, writerKey,
+           await call('GET', `/api/issues/${encodeURIComponent(issue.id)}/activity`).catch(() => null), 'activity');
+         if (activity) {
+           completedWork = hasCompletionProofForClose(commentsSinceCheckout(issue, activity, comments), comments);
++        } else {
++          // Without the activity feed stale proof cannot be ruled out, so this task is held, never parked as blocked.
++          rc.held.push({ issueId: issue.id, reason: 'activity_unavailable' }); continue;
+         }
+       }
+       const latest = events.reduce((a, b) => (Date.parse(b.createdAt) > Date.parse(a.createdAt) ? b : a));
+@@ -1518,8 +1526,8 @@ export async function runRetryCapPass({ report, issues, call, dryRun, writerKey,
+         ...(completedWork ? { action: 'close_done' } : {}) });
+       rc.count = rc.candidates.length;
+       if (!write) continue;
+-      // Auto-closes count against the per-run cap like blocks do.
+-      if (rc.capped.length + (rc.closed?.length ?? 0) >= cfg.maxPerRun) { rc.held.push({ issueId: issue.id, reason: 'per_run_cap' }); continue; }
++      // Auto-closes, parks and requeues all count against the per-run cap.
++      if (rc.capped.length + (rc.closed?.length ?? 0) + (rc.requeued?.length ?? 0) >= cfg.maxPerRun) { rc.held.push({ issueId: issue.id, reason: 'per_run_cap' }); continue; }
+       const fail = (reason) => rc.failures.push({ issueId: issue.id, reason });
+       if (!writerKey) {
+         if (!keyReported) { fail('writer credential required'); keyReported = true; }
+@@ -1551,16 +1559,26 @@ export async function runRetryCapPass({ report, issues, call, dryRun, writerKey,
+         continue;
+       }
+       // 'board', not the agent: naming the agent wakes it again, which is the loop this ends.
+-      const patched = await call('PATCH', route, { status: 'blocked',
+-        unblockDescriptor: { owner: 'board', action: 'Check what the task needs, then finish it with proof or name the missing input.' },
+-        comment: retryCapComment(events.length, latest.metadata?.recovery?.reason, current.status) }).catch(() => null);
++      // With agent task ops allowed (the default) the sweeper never parks a task as blocked: a task it cannot
++      // prove finished goes back to todo so the assigned agent can finish it or name a real blocker.
++      const requeue = allowAgentTaskOps(options) && clinicalOrPrivateMarks(current).length === 0;
++      const parkBody = requeue
++        ? { status: 'todo', unblockDescriptor: null,
++            comment: retryCapComment(events.length, latest.metadata?.recovery?.reason, current.status, 'todo') }
++        : { status: 'blocked',
++            unblockDescriptor: { owner: 'board', action: 'Check what the task needs, then finish it with proof or name the missing input.' },
++            comment: retryCapComment(events.length, latest.metadata?.recovery?.reason, current.status) };
++      const patched = await call('PATCH', route, parkBody).catch(() => null);
+       if (!patched || patched.statusCode < 200 || patched.statusCode >= 300) {
+         fail(patched ? `HTTP ${patched.statusCode}` : 'request failed');
+         if (patched?.statusCode === 401 || patched?.statusCode === 403) stopped = true;
+         continue;
+       }
+-      rc.capped.push({ issueId: issue.id, count: events.length, priorStatus: current.status });
+-      report.retryCapped.push(label);
++      if (requeue) (rc.requeued ??= []).push({ issueId: issue.id, count: events.length, priorStatus: current.status });
++      else {
++        rc.capped.push({ issueId: issue.id, count: events.length, priorStatus: current.status });
++        report.retryCapped.push(label);
++      }
+     }
+   } catch (error) {
+     rc.error = String(error?.message || error).slice(0, 200);
+@@ -2797,7 +2815,7 @@ export async function sweepOnce(options = {}) {
+     return report;
+   }
+   if (options.repeatBlockUndo) {
+-    await runRepeatBlockUndo({ report, issues: open, call, apply: options.repeatBlockUndoApply === true, writerKey, estopFile: options.estopFile, nowMs });
++    await runRepeatBlockUndo({ report, issues: open, call, apply: options.repeatBlockUndoApply === true, writerKey, estopFile: options.estopFile, nowMs, options });
+     return report;
+   }
+   if (options.blockedSortUndo) {
+@@ -3396,7 +3414,10 @@ export async function sweepOnce(options = {}) {
+       if (storedProof && bound) {
+         report.provenCloseCandidates.push(identifier);
+         if (applyProvenClose) {
+-          // Stored proof cannot fence a concurrent checkout. No atomic close API is available.
++          // Stored proof cannot fence a concurrent checkout. No atomic close API is available, and an unconditional
++          // PATCH carries no row-version, lock or assignment precondition, so a checkout or reassignment that lands
++          // after the row is read is closed over. This stays report-only until the server can conditionally close
++          // the same unlocked assignment and reject a changed row.
+           const reason = report.leaseCheckUnavailable ? 'lease_check_unavailable'
+             : leasedIds.has(issue.id) ? 'lease_present'
+             : issue.executionLockedAt || issue.executionRunId || issue.checkoutRunId ? 'execution_locked'

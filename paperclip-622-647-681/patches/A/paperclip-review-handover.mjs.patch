@@ -1,0 +1,110 @@
+diff --git a/vm/services/paperclip-review-handover.mjs b/vm/services/paperclip-review-handover.mjs
+index 4a063e4a..e1bff394 100644
+--- a/vm/services/paperclip-review-handover.mjs
++++ b/vm/services/paperclip-review-handover.mjs
+@@ -15,7 +15,7 @@
+ // A verdict counts only when the agent currently assigned wrote it, for the exact commit.
+ // A verdict never closes a clinical task or one of Josh's: that is held, with the reason in the report.
+ // It never posts to GitHub, approves, merges, or moves a job marked for one agent or mentioning private material.
+-import { allowAgentTaskOps, ownerClosesOnly, ownerMarks, readEstop, takenFromOwner } from './paperclip-ops-common.mjs';
++import { allowAgentTaskOps, clinicalOrPrivateMarks, ownerClosesOnly, ownerMarks, readEstop, takenFromOwner } from './paperclip-ops-common.mjs';
+ import { handsOff } from './paperclip-recovery-guards.mjs';
+ 
+ const MIN = 60_000;
+@@ -259,13 +259,17 @@ export async function runReviewHandoverPass({ report, issues, call, readLeases,
+   /** Write the verdict on the task and close it. Returns why not, or null. */
+   const record = async ({ issue, route, head, verdict, by, extra = '' }) => {
+     const enforceOwnerHold = !allowAgentTaskOps(options);
+-    // Clinical, private, and waiting-on-Josh marks (ownerMarks) are ALWAYS held for Josh even when allowAgentTaskOps is on.
+-    if (ownerMarks(issue).length > 0 || (enforceOwnerHold && ownerClosesOnly(issue))) return 'josh_or_clinical';
++    // Clinical and private tasks always wait for Josh. With agent task ops allowed (the default) no other owner hold
++    // stops the verdict closing the task. PAPERCLIP_GUARD_ALLOW_AGENT_TASK_OPS=0 restores the legacy holds.
++    if (clinicalOrPrivateMarks(issue).length > 0) return 'josh_or_clinical';
++    if (enforceOwnerHold && (ownerMarks(issue).length > 0 || ownerClosesOnly(issue))) return 'josh_or_clinical';
+     if (write) {
+       const fresh = await read(route, 'issue');
+-      if (fresh.projectId && !fresh.project?.name) return 'project_unavailable';
+-      if (ownerMarks(fresh).length > 0 || (enforceOwnerHold && ownerClosesOnly(fresh))) return 'josh_or_clinical';
+-      if (!sameJob(issue, fresh)) return 'changed';
++      if (fresh.projectId && !fresh.project?.name) return 'project_unavailable'; // it could be a clinical or private one
++      if (clinicalOrPrivateMarks(fresh).length > 0) return 'josh_or_clinical';
++      if (enforceOwnerHold && (ownerMarks(fresh).length > 0 || ownerClosesOnly(fresh))) return 'josh_or_clinical';
++      // The identity fence stays: the job must still be the same job when the verdict is written.
++      if (!sameJob(issue, fresh, { enforceOwnerHold })) return 'changed';
+       if (enforceOwnerHold && takenFromOwner(fresh, await read(`${route}/activity`, 'activity'))) return 'josh_or_clinical';
+       await send('PATCH', route, { status: 'done', kvLabels: { ...labelsOf(fresh), verdict: verdict.verdict, verdict_head: head },
+         comment: `Review verdict recorded: ${verdict.verdict} for ${head}, by ${by} (comment ${verdict.commentId}).${extra}\n` +
+@@ -283,8 +287,8 @@ export async function runReviewHandoverPass({ report, issues, call, readLeases,
+     const fault = earlierFault(issue, await read(`${route}/comments`, 'comments'), head, lower(labelsOf(issue).verdict_head) === head ? since : 0);
+     if (fault) return record({ issue, route, head, verdict: fault, by: fault.by });
+     const fresh = await read(route, 'issue');
+-    if (!sameJob(issue, fresh)) return 'changed';
+     if (mustStay(fresh)) return mustStay(fresh);
++    if (!sameJob(issue, fresh, { enforceOwnerHold: !allowAgentTaskOps(options) })) return 'changed';
+     if (locked(fresh)) return 'still_locked';
+     const earlier = labelsOf(fresh).earlier_reviewer;
+     const labels = { ...labelsOf(fresh) };
+@@ -336,6 +340,7 @@ export async function runReviewHandoverPass({ report, issues, call, readLeases,
+     const id = issue.identifier ?? issue.id;
+     const route = `/api/issues/${encodeURIComponent(issue.id)}`;
+     const hold = (reason) => out.held.push({ id, reason });
++    const enforceOwnerHold = !allowAgentTaskOps(options);
+     try {
+       const kv = labelsOf(issue);
+       const problem = enrolmentProblem(issue, agentsByName);
+@@ -427,7 +432,7 @@ export async function runReviewHandoverPass({ report, issues, call, readLeases,
+         const reason = limit ?? (used >= MAX_HANDOVERS ? 'already_moved_once' : 'no_reviewer_available');
+         if (write) {
+           const fresh = await read(route, 'issue');
+-          if (!sameJob(issue, fresh)) { hold('changed'); continue; }
++          if (!sameJob(issue, fresh, { enforceOwnerHold })) { hold('changed'); continue; }
+           // The current reviewer keeps the job, and a late verdict from it is still recorded.
+           await send('PATCH', route, { kvLabels: { ...labelsOf(fresh), handover: 'stuck', handover_reason: `${due}:${reason}` } });
+           newEscalations.push({ identifier: id, title: 'Review stalled', reason: `${due}, ${reason}`, firstAt: nowMs });
+@@ -448,19 +453,23 @@ export async function runReviewHandoverPass({ report, issues, call, readLeases,
+       // 1. End the old run and prove it. 2. Look once more for a verdict. 3. Take the job off the old reviewer.
+       // 4. With nobody assigned, check it all again, then assign. If step 4 can't finish, the next sweep carries on from there.
+       const before = await read(route, 'issue');
+-      if (!sameJob(issue, before)) { hold('changed'); continue; }
+       if (mustStay(before)) { hold(mustStay(before)); continue; }
++      if (!sameJob(issue, before, { enforceOwnerHold })) { hold('changed'); continue; }
+       const blocked = await clear(issue, route);
+       if (blocked) { hold(blocked); continue; }
+       if (findVerdict(await read(`${route}/comments`, 'comments'), mine)) { hold('verdict_arrived'); continue; } // recorded on the next sweep
+       const fresh = await read(route, 'issue');
+-      if (!sameJob(issue, fresh)) { hold('changed'); continue; }
+       if (mustStay(fresh)) { hold(mustStay(fresh)); continue; }
++      if (!sameJob(issue, fresh, { enforceOwnerHold })) { hold('changed'); continue; }
+       if (locked(fresh)) { hold('still_locked'); continue; }
+       const labels = { ...labelsOf(fresh), handovers: String(used + 1), earlier_reviewer: reviewer.id };
+       for (const key of ['for', 'reviewer']) if (labels[key]) labels[key] = lower(next.name);
+-      const parked = { assigneeAgentId: null, assigneeUserId: null, status: 'blocked', kvLabels: labels,
+-        unblockDescriptor: { owner: 'board', action: `Assign the next reviewer (${lower(next.name)}).` } };
++      // With agent task ops allowed (the default) the job is never parked as blocked waiting on the board:
++      // clear() already proved the old run ended, so it goes straight to the next reviewer.
++      const parked = enforceOwnerHold
++        ? { assigneeAgentId: null, assigneeUserId: null, status: 'blocked', kvLabels: labels,
++            unblockDescriptor: { owner: 'board', action: `Assign the next reviewer (${lower(next.name)}).` } }
++        : { assigneeAgentId: null, assigneeUserId: null, status: 'todo', kvLabels: labels, unblockDescriptor: null };
+       await send('PATCH', route, parked);
+       const entry = attempts[issue.id] = { agentId: null, head, at: nowMs, from: attempt.at, due };
+       const reason = await assign({ issue: { ...fresh, ...parked }, route, head, next, entry, due });
+@@ -497,10 +506,16 @@ export async function runReviewHandoverPass({ report, issues, call, readLeases,
+ }
+ 
+ /** The task still asks for the same review of the same commit by the same agent. */
+-function sameJob(before, now) {
++function sameJob(before, now, { enforceOwnerHold = true } = {}) {
+   const a = labelsOf(before);
+   const b = labelsOf(now);
+-  return before.id === now.id && OPEN.has(now.status) && now.visibility !== 'private' && lower(b.needs) !== 'josh' && !now.assigneeUserId && !humanReviewOnly(now) &&
++  const same = before.id === now.id && OPEN.has(now.status) &&
+     (before.assigneeAgentId ?? null) === (now.assigneeAgentId ?? null) && (before.description ?? '') === (now.description ?? '') &&
+     ['head', 'author', 'handover', 'handovers', 'round', 'only', 'private', 'owner_only', 'size', 'pc'].every((k) => (a[k] ?? null) === (b[k] ?? null));
++  // The person conditions are an owner hold, not an identity check; with agent task ops allowed they no longer stop a
++  // verdict being recorded on the task it was given for. A task that became clinical or private is never moved on.
++  const locked = (issue) => clinicalOrPrivateMarks(issue).length > 0;
++  return same && (locked(before) || !locked(now)) && now.visibility !== 'private' && (enforceOwnerHold
++    ? lower(b.needs) !== 'josh' && !now.assigneeUserId && !humanReviewOnly(now)
++    : true);
+ }

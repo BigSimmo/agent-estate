@@ -1,0 +1,122 @@
+diff --git a/vm/services/paperclip-ops-common.mjs b/vm/services/paperclip-ops-common.mjs
+index 6607d0b1..0766df4e 100644
+--- a/vm/services/paperclip-ops-common.mjs
++++ b/vm/services/paperclip-ops-common.mjs
+@@ -545,7 +545,7 @@ export function ownerMarks(issue) {
+   const marks = (Array.isArray(issue?.labels) ? issue.labels : []).map((label) => markWords(label?.name ?? label))
+     .filter((label) => OWNER_LABEL_RE.test(label)).map((label) => `label:${label}`);
+   for (const [key, value] of Object.entries({ lane: issue?.metadata?.lane, ...kv })) {
+-    if (['', 'false', '0', 'no', 'none', 'null'].includes(String(value ?? '').trim().toLowerCase())) continue;
++    if (NOT_SET.includes(String(value ?? '').trim().toLowerCase())) continue;
+     if (OWNER_KV_RE.test(markWords(`${key}-${value}`))) marks.push(`kv:${key}`);
+   }
+   if (issue?.needsJosh === true) marks.push('needsJosh');
+@@ -557,6 +557,98 @@ export function ownerMarks(issue) {
+   return marks;
+ }
+ 
++const CLINICAL_RE = /(^|-)clinical(-|$)/;
++const PRIVATE_RE = /(^|-)(?<!(^|-)non-)private(-|$)/;
++const PRIVATE_KEYS = ['private', 'visibility', 'privacy', 'lane'];
++// Any sign-off wording, joined up or not ("clinicalsignoff", "signoff_status"), but not "sign offer" or "design office".
++const SIGNOFF_RE = /(?<!de)sign(s|ed|ing)?-?off(?!er|ice|line|set|ic|load)/;
++// Whole labels that name code, not a sign-off or a private matter. Anything else with the word locks.
++const TOOL_LABEL_RE = /^(sign-?off-(tools?|tooling|gates?|scripts?|code)|private-(api|repo|package|registry))$/;
++const JOSH_RE = /(^|-)(josh|owner)(-|$)/;
++// markWords, with camelCase split: clinicalSignoff reads as clinical-signoff.
++const camelWords = (value) => markWords(String(value ?? '').normalize('NFKC').replace(/([a-z0-9])([A-Z])/g, '$1-$2'));
++const NOT_SET = ['', 'false', '0', 'no', 'none', 'null'];
++/**
++ * The marks no agent may close past or remove, whatever PAPERCLIP_GUARD_ALLOW_AGENT_TASK_OPS says: clinical (including
++ * any sign-off label, key or value) and private. In wording, "clinical sign-off" in a title counts alone; any other sign-off in
++ * the title or description counts only on a task that also needs Josh, so other work on the sign-off tools stays open. The
++ * other owner marks (owner_only, needs josh, holds) are admin and follow the flag.
++ */
++export function clinicalOrPrivateMarks(issue) {
++  // ownerMarks lets kvLabels.lane hide metadata.lane, so the lane in metadata is read on its own.
++  const lane = CLINICAL_RE.test(markWords(issue?.metadata?.lane));
++  const kv = issue?.kvLabels && typeof issue.kvLabels === 'object' ? issue.kvLabels : {};
++  const marks = ownerMarks(issue).filter((mark) => mark === 'project' || mark === 'text' ||
++    (mark.startsWith('label:') && CLINICAL_RE.test(mark.slice(6))) ||
++    (mark.startsWith('kv:') && CLINICAL_RE.test(markWords(`${mark.slice(3)}-${kv[mark.slice(3)] ?? ''}`))));
++  if (lane && !marks.includes('kv:lane')) marks.push('kv:lane');
++  const labels = (Array.isArray(issue?.labels) ? issue.labels : []).map((label) => camelWords(label?.name ?? label)).filter((label) => !TOOL_LABEL_RE.test(label));
++  const metadata = issue?.metadata && typeof issue.metadata === 'object' ? issue.metadata : {};
++  const pairs = [...Object.entries(kv), ...Object.entries(metadata).filter(([key]) => PRIVATE_KEYS.includes(camelWords(key)) || SIGNOFF_RE.test(camelWords(key)))]
++    .filter(([, value]) => !NOT_SET.includes(String(value ?? '').trim().toLowerCase())).map(([key, value]) => [camelWords(key), camelWords(value), key]);
++  if (issue?.visibility === 'private') marks.push('private');
++  if (labels.some((label) => PRIVATE_RE.test(label)) ||
++    pairs.some(([key, value]) => key === 'private' || (value === 'private' && PRIVATE_KEYS.includes(key)))) marks.push('private-label');
++  for (const label of labels) if (CLINICAL_RE.test(label) && !marks.some((mark) => mark.startsWith('label:'))) marks.push(`label:${label}`);
++  for (const [key, , raw] of pairs) if (CLINICAL_RE.test(key) && !marks.includes(`kv:${raw}`)) marks.push(`kv:${raw}`);
++  if (labels.some((label) => SIGNOFF_RE.test(label)) || pairs.some(([key, value]) => SIGNOFF_RE.test(key) || SIGNOFF_RE.test(value))) marks.push('signoff');
++  if (!marks.includes('text') && /(^|-)clinical-sign-?offs?(-|$)/.test(markWords(issue?.title))) marks.push('text');
++  const waitsOnJosh = issue?.needsJosh === true || labels.some((label) => JOSH_RE.test(label)) ||
++    pairs.some(([key, value]) => OWNER_KV_RE.test(`${key}-${value}`) && JOSH_RE.test(`${key}-${value}`));
++  if (waitsOnJosh && [issue?.title, issue?.description].some((text) => SIGNOFF_RE.test(camelWords(text)))) marks.push('signoff-text');
++  return marks;
++}
++
++// Words that could mean a patient, clinical work, a sign-off, an approval, a hold or Josh. Read as stems on purpose, so
++// plurals and joined-up spellings count. They matter only on a task with a private label.
++const DOUBT_RE = /patient|clinic|medic|doctor|referral|diagnos|prescri|josh|owner|approv|signature|consent|sign(s|ed|ing)?-?off|(^|-)sign(s|ed|ing)?-([a-z0-9]+-){1,5}off(-|$)|(^|-)(on)?(holds?|holding|held)(-|$)/g;
++const WAIT_KEY_RE = /(^|-)(needs?|waiting|awaiting|pending|blocked|reviewer)(-|$)/;
++const doubtWords = (value) => String(value ?? '').normalize('NFKC').replace(/\p{Cf}/gu, '')
++  .replace(/([a-z0-9])([A-Z])/g, '$1-$2').toLowerCase().replace(/[^a-z0-9]+/g, '-');
++
++/**
++ * Everything beside the private label that could mean the task is Josh's, clinical or about a patient, one entry each.
++ * An entry holds the whole label or key and value, so changing one counts as removing it.
++ */
++export function doubtMarks(issue) {
++  const marks = [...ownerMarks(issue), ...clinicalOrPrivateMarks(issue)].filter((mark) => mark !== 'private-label');
++  const labels = Array.isArray(issue?.labels) ? issue.labels : issue?.labels ? [issue.labels] : [];
++  for (const label of labels) {
++    const words = doubtWords(typeof label === 'string' ? label : label?.name);
++    if (words.search(DOUBT_RE) >= 0 || /^-?$/.test(words)) marks.push(`label=${words}`);
++  }
++  for (const field of ['kvLabels', 'metadata']) {
++    const set = issue?.[field];
++    if (set && (typeof set !== 'object' || Array.isArray(set))) { marks.push(`${field}=${JSON.stringify(set)}`); continue; }
++    for (const [key, value] of Object.entries(set ?? {})) {
++      const text = value && typeof value === 'object' ? JSON.stringify(value) : String(value ?? '');
++      if (NOT_SET.includes(text.trim().toLowerCase())) continue;
++      const words = doubtWords(`${key}: ${text}`);
++      if (words.search(DOUBT_RE) >= 0 || WAIT_KEY_RE.test(doubtWords(key))) marks.push(`${field}=${words}`);
++    }
++  }
++  for (const field of ['title', 'description']) {
++    for (const [word] of doubtWords(issue?.[field]).matchAll(DOUBT_RE)) marks.push(`${field}=${word}`);
++  }
++  if (!NOT_SET.includes(String(issue?.needsJosh ?? '').trim().toLowerCase())) marks.push('needsJosh');
++  if (issue?.assigneeUserId) marks.push(`assigneeUserId=${issue.assigneeUserId}`);
++  if (String(issue?.status ?? '').toLowerCase() === 'in_review') marks.push('in_review');
++  if (issue?.unblockDescriptor?.owner && !issue.unblockDescriptor.owner.agentId) marks.push('unblockDescriptor');
++  return [...new Set(marks)];
++}
++
++export const hasPrivateLabel = (issue) => clinicalOrPrivateMarks(issue).includes('private-label');
++
++/**
++ * True when a private label or key is the only thing that locks the task and it is open work with nothing else in
++ * doubt. josh, 31 Dec 2026: "a "private" label alone doesn't stop an agent closing a finished task, but my sign-off
++ * tasks stay locked".
++ */
++export function onlyPrivateLabel(issue) {
++  return hasPrivateLabel(issue) && ['backlog', 'todo', 'in_progress'].includes(String(issue?.status ?? '').toLowerCase()) &&
++    doubtMarks(issue).length === 0;
++}
++
+ /**
+  * True when an agent took a task off a person, whoever made it, and no person has since given it to an agent. An
+  * agent that handed over its own task may take it back once a person has commented. A task made with nobody on it
+@@ -588,7 +680,8 @@ export function ownerClosesOnly(issue) {
+ 
+ // Default-on flag (PAPERCLIP_GUARD_ALLOW_AGENT_TASK_OPS) allowing any authenticated agent,
+ // MCP connector, automation caller, or board caller to edit, update, reassign, checkout,
+-// reopen, resolve, and close Paperclip tasks without owner/proof/terminal/assignee holds.
++// reopen, resolve, and close Paperclip tasks without owner/proof/terminal/assignee holds, except clinical and
++// private tasks (clinicalOrPrivateMarks), which stay Josh's to close.
+ // Set PAPERCLIP_GUARD_ALLOW_AGENT_TASK_OPS=0 (or false/off/no) to restore legacy strict holds.
+ export function allowAgentTaskOps(options = {}, env = process.env) {
+   if (typeof options === 'boolean') return options;
