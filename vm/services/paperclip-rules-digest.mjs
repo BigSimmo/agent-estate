@@ -51,19 +51,30 @@ const isCurrent = (doc, receipt) => {
   return Number.isFinite(stored) && Date.parse(receipt.checkedUtc) - stored <= REFRESH_AFTER_MS;
 };
 
+// A new rules version waiting out its trial is normal: nothing is installed yet, so there is nothing to publish.
+// Only while the pull is still checking. An overdue wait has its own status and is refused like any other.
+function waitingForTrial(file, read, maxMin, nowMs) {
+  let r;
+  try { r = JSON.parse(read(file, 'utf8')); } catch { return false; }
+  const checked = r?.status === 'waiting-canary' && typeof r.checked_utc === 'string' ? Date.parse(r.checked_utc) : NaN;
+  return nowMs - checked <= maxMin * 60_000;
+}
+
 export async function run({ env = process.env, fetcher = fetch, read = readFileSync, log = console.log, dryRun = false, now = Date.now } = {}) {
   const issueId = env.PAPERCLIP_RULES_ISSUE_ID;
   const key = env.PAPERCLIP_RULES_WRITER_KEY || env.PAPERCLIP_SWEEPER_WRITER_KEY;
   if (!issueId) throw new Refusal('PAPERCLIP_RULES_ISSUE_ID is required');
   if (!key && !dryRun) throw new Refusal('no writer key (PAPERCLIP_RULES_WRITER_KEY or PAPERCLIP_SWEEPER_WRITER_KEY)');
-  const receipt = readReceipt(env.RULES_RECEIPT || DEFAULT_RECEIPT, read);
+  const receiptFile = env.RULES_RECEIPT || DEFAULT_RECEIPT;
+  const maxMin = Number(env.RULES_MAX_CHECK_AGE_MIN) > 0 ? Number(env.RULES_MAX_CHECK_AGE_MIN) : DEFAULT_MAX_CHECK_AGE_MIN;
+  if (waitingForTrial(receiptFile, read, maxMin, now())) { log('waiting for the rules trial; nothing published'); return 'waiting'; }
+  const receipt = readReceipt(receiptFile, read);
   let core;
   try { core = read(join(env.RULES_DIR || DEFAULT_RULES_DIR, 'core.md'), 'utf8'); } catch { core = ''; }
   if (!core.trim()) throw new Refusal('core.md is missing or empty');
   if (sha256(core) !== receipt.coreSha256) {
     throw new Refusal('core.md does not match the receipt (install in progress or rolled back); not publishing');
   }
-  const maxMin = Number(env.RULES_MAX_CHECK_AGE_MIN) > 0 ? Number(env.RULES_MAX_CHECK_AGE_MIN) : DEFAULT_MAX_CHECK_AGE_MIN;
   if (now() - Date.parse(receipt.checkedUtc) > maxMin * 60_000) {
     throw new Refusal(`receipt was last checked ${iso(receipt.checkedUtc)}, more than ${maxMin} minutes ago; the rules pull may have stopped`);
   }

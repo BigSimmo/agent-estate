@@ -66,12 +66,21 @@ test('failed write throws', async () => {
 });
 
 test('bad receipts refuse without any request', async () => {
-  for (const bad of ['', 'not json', receipt({ status: 'refused' }), receipt({ status: 'waiting-canary' }), receipt({ commit: 'abc' }), receipt({ installed_utc: 'x' }), receipt({ checked_utc: undefined })]) {
+  for (const bad of ['', 'not json', receipt({ status: 'refused' }), receipt({ status: 'waiting-canary-overdue' }), receipt({ status: 'waiting-canary', checked_utc: '2026-12-20T02:59:00Z' }), receipt({ status: 'waiting-canary', checked_utc: undefined }), receipt({ commit: 'abc' }), receipt({ installed_utc: 'x' }), receipt({ checked_utc: undefined })]) {
     const { fetcher, calls } = fake([]);
     await assert.rejects(run({ now: () => NOW, env, fetcher, read: reader(files({ '/rc.json': bad })), log: () => {} }), /receipt/);
     assert.equal(calls.length, 0);
   }
   assert.throws(() => readReceipt('/nope', reader({})), /missing or unparsable/);
+});
+
+test('a rules version still on trial is a normal finish: nothing read or written', async () => {
+  const { fetcher, calls } = fake([]);
+  const c = capture();
+  const waiting = receipt({ status: 'waiting-canary', commit: '', installed_utc: '', files: [] });
+  assert.equal(await run({ now: () => NOW, env, fetcher, read: reader(files({ '/rc.json': waiting })), log: c.log }), 'waiting');
+  assert.equal(calls.length, 0);
+  assert.match(c.out[0], /waiting for the rules trial/);
 });
 
 test('missing or empty core.md refuses', async () => {
