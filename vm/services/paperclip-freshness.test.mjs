@@ -162,6 +162,7 @@ test('tasks that are only reported leave room for one that waits just for the PC
   const actions = plan([1, 2, 3].map((n) => pcBlock({ id: `p${n}`, identifier: `JOSA-P${n}`, ...other })).concat(pcBlock({ id: 'p4', identifier: 'JOSA-P4' })),
     { pcHealth: null, state: { pcLife: { lastPollAt: NOW - 60_000 } } });
   assert.deepEqual(actions.map((a) => a.reportOnly), ['no_pc_health_check', 'no_pc_health_check', 'no_pc_health_check', undefined]);
+  assert.equal(actions[3].kind, 'pc_resume');
 });
 
 test('blocked again because the PC went off again just waits; a quiet agent alone still escalates', () => {
