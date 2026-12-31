@@ -56,11 +56,11 @@ test('openclaw supermemory-guard hot-reloads memory_auto_capture and memory_pati
     writeFileSync(switchesFile, JSON.stringify({ memory_auto_capture: true, memory_patient_filter: false }));
     await sleep(300);
     assert.equal((await client.addMemory(patient)).saved, patient);
-    // Secrets (outbound_secret_filter, a hard line) still stop the text. A lone Medicare number is a notice only
-    // (Josh, 30 Dec 2026), so it is saved.
+    // Secrets (outbound_secret_filter, a hard line) still stop the text, and so does a lone Medicare number
+    // (held again 31 Dec 2026).
     await assert.rejects(() => client.addMemory(['password: ', 'Zebra', '-Quartz', '-8841'].join('')));
     const medicare = `{"medicare": "${['2', '123', '45670', '1'].join('')}"}`;
-    assert.equal((await client.addMemory(medicare)).saved, medicare);
+    await assert.rejects(() => client.addMemory(medicare));
 
     // Back ON live
     writeFileSync(switchesFile, JSON.stringify({ memory_auto_capture: true, memory_patient_filter: true }));

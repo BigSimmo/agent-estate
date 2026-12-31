@@ -30,11 +30,13 @@ const DEFAULT_TTL_MS = 18 * 60 * 1000; // 18m (within 15-20m)
 const DEFAULT_HEARTBEAT_INTERVAL_MS = 60 * 1000;
 // How long one registration may wait for a PC slot (never a second dispatch). 20 Dec: 2 min was shorter than a
 // typical job, so with both PC slots busy most waiting runs expired and retried (11 in 3 min). Capped by maxQueueMs.
+// 31 Dec: the cap is 30 min (was 5), so PAPERCLIP_QUEUE_TTL_MS can let runs wait longer for a busy PC. The default stays 5 min.
 const envMs = (name, fallback) => {
   const v = Number(process.env[name]);
   return Number.isFinite(v) && v >= 1000 ? v : fallback;
 };
 const DEFAULT_QUEUE_TTL_MS = envMs('PAPERCLIP_QUEUE_TTL_MS', 5 * 60_000);
+const MAX_QUEUE_MS = 30 * 60_000;
 const DEFAULT_REQUEST_TIMEOUT_MS = 5_000;
 // Claim-loop board reads. 5 s matched requestTimeoutMs and aborted under VM load (4–37 s reads on 30 Dec), so
 // queued runs sat in board_not_ready until queue_unclaimed. A 15 s live hotfix still cut off the slowest reads.
@@ -592,7 +594,7 @@ export function createLeaseSidecarServer(userOptions = {}) {
     lateCompletionGraceMs: userOptions.lateCompletionGraceMs ?? 5 * 60 * 1000,
     maxRemoteRunFences: Math.min(userOptions.maxRemoteRunFences ?? MAX_REMOTE_RUN_FENCES, MAX_REMOTE_RUN_FENCES),
     ttlMs: userOptions.ttlMs ?? DEFAULT_TTL_MS,
-    queueTtlMs: Math.min(userOptions.queueTtlMs ?? cfg.PAPERCLIP_QUEUE_TTL_MS ?? DEFAULT_QUEUE_TTL_MS, userOptions.maxQueueMs ?? 5 * 60_000),
+    queueTtlMs: Math.min(userOptions.queueTtlMs ?? cfg.PAPERCLIP_QUEUE_TTL_MS ?? DEFAULT_QUEUE_TTL_MS, userOptions.maxQueueMs ?? MAX_QUEUE_MS),
     requestTimeoutMs: userOptions.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS,
     // Tests that pin requestTimeoutMs keep the short claim budget unless they also set claimBoardTimeoutMs.
     claimBoardTimeoutMs: userOptions.claimBoardTimeoutMs ??
@@ -622,7 +624,7 @@ export function createLeaseSidecarServer(userOptions = {}) {
     maxCloudLaneWip: userOptions.maxCloudLaneWip ?? cfg.PAPERCLIP_CLOUD_LANE_WIP,
     maxQueueWaitMs: userOptions.maxQueueWaitMs ?? cfg.PAPERCLIP_MAX_QUEUE_WAIT_MS ?? DEFAULT_MAX_QUEUE_WAIT_MS,
     queueAlertHoldMs: userOptions.queueAlertHoldMs ?? DEFAULT_QUEUE_ALERT_HOLD_MS,
-    maxQueueMs: userOptions.maxQueueMs ?? 5 * 60_000,
+    maxQueueMs: userOptions.maxQueueMs ?? MAX_QUEUE_MS,
     maxExecutionMs: userOptions.maxExecutionMs ?? 30 * 60_000,
     // openclaw-local jobs at once. Env PAPERCLIP_OPENCLAW_LOCAL_WIP (whole number >= 1) overrides the default of 1.
     maxOpenclawLocalWip: userOptions.maxOpenclawLocalWip ?? cfg.PAPERCLIP_OPENCLAW_LOCAL_WIP,

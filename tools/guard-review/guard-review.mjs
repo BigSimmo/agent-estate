@@ -14,8 +14,8 @@
 // `REVIEW: APPROVE <full 40-char sha>` (no trailing text, no indentation); a later trusted
 // `REVIEW: CHANGES` comment cancels earlier approvals; a PR with no author login and a truncated
 // API listing both fail closed.
-// BigSimmo/edge-platform runs the same script from scripts/guard-review. Keep the two in step: only the config differs.
-// Runs from the default branch only (see .github/workflows/guard-review.yml); PR code is never executed.
+// One copy serves every repository. .github/workflows/pr-gate.yml runs it, and other repositories call that workflow with
+// the path of their own config (GUARD_REVIEW_CONFIG), read from their default branch. PR code is never executed.
 import { execFileSync } from 'node:child_process';
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -57,11 +57,11 @@ const PR_LIST = String.raw`${PR_REF}(?:\s*(?:,\s*(?:and\s+)?|and\s+|&\s*)(?:(?:p
 const GRANT_FULL_RE = new RegExp(String.raw`^(?:(?:yes|yep|yeah|ok|okay)[,.]?\s+)?(?:please\s+)?(?:`
   + String.raw`(?:i\s+)?(?:give|grant)\s+(?:you\s+)?(?:(?:explicit|full)\s+)?permission(?:\s+to\s+(?:override|approve|merge)(?:\s+and\s+merge)?)?`
   + String.raw`|you have my(?:\s+(?:explicit|full))?\s+permission(?:\s+to\s+(?:override|approve|merge))?`
-  + String.raw`|permission granted`
-  + String.raw`|(?:i\s+)?approve(?:d)?(?:\s+merging)?`
-  + String.raw`|(?:i\s+)?override(?:\s+(?:the\s+)?(?:(?:agent|guard|outside|independent)\s+)?(?:reviews?|checks?))?`
+  + String.raw`|(?:permission granted|explicit permission)(?:\s+to\s+(?:override|approve|merge))?`
+  + String.raw`|(?:i\s+)?approve(?:d)?(?:\s+(?:merging|merge))?`
+  + String.raw`|(?:i\s+)?override(?:\s+(?:the\s+)?(?:(?:agent|guard|outside|independent)\s+)?(?:reviews?|checks?|blockers?))?`
   + String.raw`|(?:yes,?\s+)?merge`
-  + String.raw`|go ahead(?:\s+with)?`
+  + String.raw`|go ahead(?:\s+with|\s+and\s+merge)?`
   + String.raw`)(?:\s+(?:and\s+merge|the\s+review|reviews?|on|for|of))*\s+`
   + PR_LIST
   + String.raw`(?:\s+and\s+merge(?:\s+(?:it|them|both))?)?(?:\s*,?\s*(?:please|now))?[.!]?$`, 'i');
@@ -80,8 +80,10 @@ export function explicitPrNumbers(text) {
   return found;
 }
 export function grantsOverride(words, number) {
-  const text = String(words || '').replace(GRANT_APOSTROPHE_RE, "'").trim().replace(/\s+/g, ' ');
+  const text = withoutPoliteEnd(String(words || '')).replace(/\s+/g, ' ');
   if (!text || !Number(number)) return false;
+  // Permission to review a PR is a different step from overriding its review or merging it.
+  if (/\breviews?\b/i.test(text) && !/\b(?:merge|merging|override)\b/i.test(text)) return false;
   if (GRANT_REFUSAL_RE.test(text) || GRANT_CONDITION_RE.test(text) || GRANT_RELAY_RE.test(text)) return false;
   if (!GRANT_FULL_RE.test(text)) return false;
   return explicitPrNumbers(text).has(Number(number));
@@ -102,7 +104,7 @@ export const PAGE_LIMIT = 30;
 const AUTHOR_AGENT_RE = /^AUTHOR-AGENT:[ \t]*([A-Za-z0-9._-]+)(?![A-Za-z0-9._-])/im;
 const REVIEWER_RE = /^REVIEWER:[ \t]*([A-Za-z0-9._-]+)(?![A-Za-z0-9._-])/im;
 
-export function loadConfig(path = join(dirname(fileURLToPath(import.meta.url)), 'guard-review.config.json')) {
+export function loadConfig(path = process.env.GUARD_REVIEW_CONFIG || join(dirname(fileURLToPath(import.meta.url)), 'guard-review.config.json')) {
   return validateConfig(JSON.parse(readFileSync(path, 'utf8')));
 }
 
@@ -114,7 +116,7 @@ export function validateConfig(config) {
   for (const key of ['paths', 'words']) {
     if (!strings(config[key]) || config[key].length === 0) throw new Error(`guard-review config "${key}" must be a non-empty list of strings`);
   }
-  for (const key of ['prefixes', 'basenames', 'exemptAuthors', 'topPaths', 'topPrefixes', 'recordPrefixes', 'testWorkflows', 'ownerWordsPaths', 'ownerWordsBasenames', 'ownerWordsWords']) {
+  for (const key of ['prefixes', 'basenames', 'exemptAuthors', 'topPaths', 'topPrefixes', 'recordPrefixes', 'testWorkflows', 'appYesPaths', 'ownerWordsPaths', 'ownerWordsBasenames', 'ownerWordsWords']) {
     if (config[key] !== undefined && !strings(config[key])) throw new Error(`guard-review config "${key}" must be a list of strings`);
   }
   if (config.phiBasenameWord !== undefined && typeof config.phiBasenameWord !== 'boolean') throw new Error('guard-review config "phiBasenameWord" must be true or false');
@@ -149,6 +151,17 @@ export const isDocOrTest = (path) => {
   // so there the ordinary path rules decide.
   return /\.(md|txt|rst)$/.test(base)
     || /^test[-_].*\.(mjs|cjs|js|ts|py)$/.test(base) || /\.(test|spec|e2e)\.[a-z0-9]+$/.test(base) || /_test\.py$/.test(base);
+};
+// Narrower than isDocOrTest, for going without Josh's words: only a named test in a test language, not a helper or data file. A change to documents alone
+// never needed his words; a document beside a protected test does, because it may be the rule text that agents follow.
+const HELPER_NAME_RE = /(?:^|[-_.])(?:helpers?|utils?|fixtures?|data|common|support|setup|mocks?|stubs?|shared|lib)(?=[-_.])/;
+// Named like a test but shared set-up that other tests import.
+const NOT_TESTS = new Set(['vm/switchboard/test-gateway.mjs']);
+export const needsNoWords = (path) => {
+  const base = path.split('/').pop().replace(/([a-z0-9])([A-Z])/g, '$1-$2').toLowerCase();
+  if (NOT_TESTS.has(path.toLowerCase())) return false;
+  return isDocOrTest(path) && !HELPER_NAME_RE.test(base)
+    && /^test[-_].*\.(mjs|cjs|js|ts|py)$|\.(test|spec|e2e)\.(mjs|cjs|js|jsx|ts|tsx)$|_test\.py$/.test(base);
 };
 export function neverReviewed(path, config) {
   const low = path.toLowerCase();
@@ -219,6 +232,11 @@ export function parseApproval(body) {
   }
   return null;
 }
+
+// On an owner-words path, a PR that changes only named tests needs an independent review but not Josh's words
+// (Josh, 31 Dec 2026 20:24 AWST). The reviewer must say, on its own line, that no test was made easier to pass.
+const TESTS_CHECKED_RE = /^TESTS-CHECKED: no test is easier to pass$/;
+const testsChecked = (body) => lines(body).some((l) => TESTS_CHECKED_RE.test(l));
 
 export const requestsChanges = (body) => lines(body).some((l) => CHANGES_RE.test(l));
 
@@ -316,16 +334,79 @@ export function ownerWordsPaths(files, config) {
 // Josh's words on an owner-words path must carry a real date, no later than the comment or review that quotes them, and
 // must not read as a refusal or a question ("no", "do not merge", "wait?"). The words are still copied in, not proven.
 // Curly and look-alike apostrophes are read as a plain one first, so "don’t merge" is a refusal, as is any "n't".
+// "I approve PR 7, including the emergency stop" names a thing, so it is not read as a refusal. Only in a quote that opens
+// with an approval, and only right after a word that lists or describes the change: "use the emergency stop" still refuses.
+const OPENS_WITH_YES_RE = /^(?:(?:yes|ok|okay)[,.]?\s+)?(?:please\s+)?(?:i\s+)?(?:approve|merge|override)\b/i;
+const NAMED_THING_RE = /\b(including|includes|include|and|covers|covering|for|to|in|so|changes|updates)\s+the\s+(?:emergency[ -]stop|held\s+(?:commands?|messages?|requests?|files?))\b/gi;
 const REFUSAL_RE = /\?|n't\b|\b(?:no|not|nope|dont|wont|cant|cannot|never|stop|wait|hold|holding|held|reject|rejected|refuse|refused|decline|declined|deny|denied|cancel|cancelled|canceled|revoke|revoked)\b/i;
+// A polite sign-off is no refusal: "I approve merging PR 7. No need to ask me again." It is dropped only as a whole
+// sentence at the end, and only when everything before it is one plain approval of numbered PRs and nothing more. With any
+// other wording the whole text is judged as before. (Josh, 31 Dec 2026 20:24 AWST: guard fixes that only clear false alarms.)
+const POLITE_END_RE = /[.!]\s+(?:no worries|no rush|no problem|no need to ask(?: me)? again|(?:you )?don't need to ask(?: me)? again|don't ask(?: me)? again)[.!]?\s*$/i;
+const plainGrant = (t) => GRANT_FULL_RE.test(t) && !GRANT_REFUSAL_RE.test(t) && !GRANT_CONDITION_RE.test(t) && !GRANT_RELAY_RE.test(t);
+export const withoutPoliteEnd = (text) => {
+  const t = plainQuotes(text).trim();
+  const rest = t.replace(POLITE_END_RE, '.').replace(/\s+/g, ' ');
+  return POLITE_END_RE.test(t) && plainGrant(rest) ? rest : t;
+};
 const plainQuotes = (text) => String(text).replace(/[\u2018\u2019\u201b\u02bc\u2032\uff07`\u00b4]/g, "'");
+// The word that makes a quote read as a refusal or question, or '' when there is none.
+export const refusalWord = (words) => {
+  const text = withoutPoliteEnd(words);
+  return REFUSAL_RE.exec(OPENS_WITH_YES_RE.test(text) ? text.replace(NAMED_THING_RE, '$1 it') : text)?.[0] || '';
+};
 const ownerWordsLine = (ls, postedAt) => ls.some((l) => {
   const m = JOSH_WORDS_RE.exec(l);
-  if (!m || REFUSAL_RE.test(plainQuotes(m[1]))) return false;
+  if (!m || refusalWord(m[1])) return false;
   const spoken = spokenAt(m);
   if (Number.isNaN(spoken)) return false;
   const posted = Date.parse(postedAt || '');
   return Number.isNaN(posted) || spoken <= posted;
 });
+// The agents' App may record an OWNER-OVERRIDE Josh typed in any of his own chats (Josh, 31 Dec 2026 20:23 AWST). The same
+// comment then needs `JOSH-MESSAGE: <link to his message>`, every quote must be a plain yes that names this repo and PR, and it
+// counts for 24 hours from when he said it. The words, the time and the link are taken on trust: this script can't open a
+// private chat, and every agent can post as the App. So it is weaker than a note from Josh's own account, and it is accepted
+// only for files on the short `appYesPaths` list, never for owner-words files (see appMayRecord).
+export const OWNER_WORDS_MS = 24 * 3_600_000;
+// One particular chat, project or message, not a site's front page or a public channel.
+const JOSH_MESSAGE_RE = /^JOSH-MESSAGE: https:\/\/(?:(?:claude\.ai\/(?:chat|code|share)|chatgpt\.com\/(?:(?:g\/[\w-]+\/)?c|share|codex))\/(?:[\w-]{1,99}\/){0,3}[\w-]{16,}(?:[#?][^\s()<>]*)?|t\.me\/c\/\d+\/\d+)$/;
+const escapeRe = (t) => t.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+export function clearAppYes(words, repo, number) {
+  const name = String(repo || '').split('/').pop();
+  if (!name || !Number(number)) return false;
+  // "PR 7" alone could be another repo's PR 7.
+  const here = new RegExp(`(?<![\\w.-])(?:bigsimmo/)?${escapeRe(name)}\\s+(?=(?:prs?|pull requests?)\\s*#?${Number(number)}(?!\\d))`, 'gi');
+  const text = plainQuotes(words).trim();
+  return text.search(here) >= 0 && grantsOverride(text.replace(here, ''), number);
+}
+export function appRecordedYes(c, now, repo, number) {
+  if ((c?.user?.login || '').toLowerCase() !== 'bigsimmo-agents[bot]' || !trustedCommenter(c)) return false;
+  // An edited note could swap the words or the link after they were checked.
+  const posted = Date.parse(c.created_at || '');
+  if (Number.isNaN(posted) || (c.updated_at && c.updated_at !== c.created_at)) return false;
+  const ls = lines(c.body);
+  if (!ls.some((l) => JOSH_MESSAGE_RE.test(l))) return false;
+  // Every quote in the note must be a clear yes and in date, so a good one can't carry a stale, doubtful or unreadable one.
+  const quotes = ls.filter((l) => /^\s*JOSH-WORDS\b/i.test(l)).map((l) => JOSH_WORDS_RE.exec(l));
+  return quotes.length > 0 && quotes.every((m) => {
+    if (!m) return false;
+    const at = spokenAt(m);
+    return clearAppYes(m[1], repo, number) && at <= posted && now - at <= OWNER_WORDS_MS;
+  });
+}
+// Wide on purpose: a match only means the note must come from Josh's own account, as before.
+const STOP_OR_FILTER_RE = /stop|halt|brake|filter|mask|phi|patient|u?mrn|medicare|sensitive|upload[-_]?scan|guard[-_]?proxy|memory[-_]?guard|security|privacy|redact|client[-_]?policy|text[-_]?key|share[-_]?check|ops[-_]?common|item8-save-path/i;
+export const stopOrFilterPaths = (files) => files.filter((f) => STOP_OR_FILTER_RE.test(f));
+// Every changed file must be on the short `appYesPaths` list, or be a named test or an unprotected document. So a file that
+// holds stop, filter or approval rules under any name keeps the App out. A missing list means none.
+export function appMayRecord(files, config) {
+  if (stopOrFilterPaths(files).length || ownerWordsPaths(files, config).length) return false;
+  const listed = new Set((config.appYesPaths || []).map((p) => p.toLowerCase()));
+  const guarded = new Set([...guardPaths(files, config), ...topPaths(files, config)]);
+  return files.length > 0 && files.every((f) => listed.has(f.toLowerCase()) || needsNoWords(f) || (isDocOrTest(f) && !guarded.has(f)));
+}
+
 export function hasOwnerWords(comments, reviews, head, cutoff = '') {
   if (typeof head !== 'string' || !/^[0-9a-f]{40}$/i.test(head)) return false;
   // Owner authorization on hard safety paths must come directly from a human repository OWNER
@@ -405,6 +486,28 @@ export function selfReviewed(comments, head, author, authorAgent) {
   });
 }
 
+// Easy-to-undo changes need only the author's own adversarial review (Josh, 31 Dec 2026 21:27 AWST). A list of what is
+// allowed, not of what is dangerous: in a listed workflow, only its times, time limits, cancelling, path filters and
+// comments may change, line for line, and never in the merge check or its trigger. Anything else listed still gets the
+// outside review, because a script can't tell a harmless edit from a harmful one in code.
+const EASY_LINE_RE = /^\s*(?:#.*|- cron: ['"]?[\d*/, -]+['"]?(?:\s+#.*)?|timeout-minutes: [1-9]\d*|cancel-in-progress: (?:true|false)|- ['"]?[\w.*-]*[\w*.][/*.][\w./*-]*['"]?)?\s*$/;
+export function easyToUndo(files, patches, config) {
+  const guarded = guardPaths(files, config);
+  return guarded.length > 0 && !topPaths(files, config).length && !ownerWordsPaths(files, config).length && !stopOrFilterPaths(files).length
+    && guarded.every((f) => {
+      const patch = patches.get(f);
+      if (!/^\.github\/workflows\/[^/]+$/.test(f) || /pr-gate/i.test(f) || typeof patch !== 'string') return false;
+      const changed = patch.split('\n').filter((l) => /^[+-]/.test(l));
+      const crons = (sign) => changed.filter((l) => l.startsWith(sign) && /- cron:/.test(l)).length;
+      return changed.length > 0 && crons('+') === crons('-') && changed.every((l) => EASY_LINE_RE.test(l.slice(1)));
+    });
+}
+// For a set time Josh lets each PR be reviewed by its own agent (`ownReviewUntil`): "For the next 24 hours... All PRs can be
+// revied as an adversarial review by their own agent" (31 Dec 2026 21:48 AWST; at 21:49 he included the emergency stop and
+// patient filter). The status says it was the author's own review, never an independent one. It replaces only the outside
+// review: a REVIEW: CHANGES still holds, and owner-words files still need his words. It ends by itself.
+export const ownReviewOpen = (config, now) => now < Date.parse(config.ownReviewUntil || '');
+
 // Verdicts from someone other than the author, oldest first, as { at, changes, sha }. A changes verdict that names no
 // commit still holds the PR (see changesCutoff) but has an empty sha, so it never uses up a round.
 // The bigsimmo-agents[bot] App speaks for every agent, so its verdicts count as rounds like a MEMBER's only when they
@@ -470,18 +573,19 @@ export function mustFixClosed(comments, head, author, authorAgent, cutoff, autho
 
 // Josh's quoted words must be typed permission naming this PR by number, at a stated time after the last verdict of any kind. The
 // note itself must also have been first posted after that verdict: editing an old note never makes it newer.
-export function ownerOverride(comments, head, author, after = '', number = 0) {
+export function ownerOverride(comments, head, author, after = '', number = 0, { allowApp = false, now = Date.now(), repo = '' } = {}) {
   if (!head || !author || !number) return false;
   const last = after ? Date.parse(after) : -Infinity;
   return comments.some((c) => {
-    if (!TRUSTED_ASSOCIATIONS.has(c.author_association)) return false;
+    const app = allowApp && appRecordedYes(c, now, repo, number);
+    if (!app && !TRUSTED_ASSOCIATIONS.has(c.author_association)) return false;
     const posted = Date.parse(c.created_at || '');
     if (after && !(posted > last)) return false;
-    if ((c.user?.login || '').toLowerCase() !== author.toLowerCase()) return false;
+    if (!app && (c.user?.login || '').toLowerCase() !== author.toLowerCase()) return false;
     const ls = lines(c.body);
     if (!ls.some((l) => {
       const m = JOSH_WORDS_RE.exec(l);
-      if (!m || !grantsOverride(m[1], number)) return false;
+      if (!m || !(app || grantsOverride(m[1], number))) return false; // an App note's words are already checked
       const spoken = spokenAt(m);
       return spoken > last && spoken <= posted;
     })) return false;
@@ -569,7 +673,7 @@ const effectiveAt = (c) => c.updated_at || c.created_at || '';
 const byEffectiveTime = (comments) => [...comments].sort((a, b) => (effectiveAt(a) < effectiveAt(b) ? -1 : effectiveAt(a) > effectiveAt(b) ? 1 : 0));
 
 // `cutoff` (from changesCutoff) also drops approvals posted at or before the latest changes request.
-export function commentApproval(comments, head, author, authorAgent, cutoff = '', { requireDifferentLogin = false, requireDistinctAgent = false } = {}) {
+export function commentApproval(comments, head, author, authorAgent, cutoff = '', { requireDifferentLogin = false, requireDistinctAgent = false, requireTestsChecked = false } = {}) {
   let approvedBy = null;
   for (const c of byEffectiveTime(comments)) {
     if (!trustedCommenter(c)) continue;
@@ -580,6 +684,7 @@ export function commentApproval(comments, head, author, authorAgent, cutoff = ''
     if (requestsChanges(c.body)) { approvedBy = null; continue; }
     if (cutoff && !(effectiveAt(c) > cutoff)) continue;
     if (!shaMatches(parseApproval(c.body), head)) continue;
+    if (requireTestsChecked && !testsChecked(c.body)) continue;
     if (TRUSTED_REVIEWER_BOTS.has(login)) {
       const reviewer = declared(c.body, REVIEWER_RE);
       if (requireDifferentLogin && (!author || !login || login === author.toLowerCase())) continue;
@@ -624,7 +729,7 @@ export function changesCutoff(comments, reviews) {
 }
 
 // Formal GitHub review: APPROVED reviews or COMMENTED reviews from trusted reviewers carrying REVIEW: APPROVE <head>.
-export function reviewApproval(reviews, head, author, authorAgent = null, cutoff = '', { requireDifferentLogin = false, requireDistinctAgent = false } = {}) {
+export function reviewApproval(reviews, head, author, authorAgent = null, cutoff = '', { requireDifferentLogin = false, requireDistinctAgent = false, requireTestsChecked = false } = {}) {
   if (!author && requireDifferentLogin) return null;
   const sorted = [...reviews].sort((a, b) => {
     const ta = a.submitted_at || '', tb = b.submitted_at || '';
@@ -648,6 +753,7 @@ export function reviewApproval(reviews, head, author, authorAgent = null, cutoff
     if (!trustedCommenter(r)) continue;
     if (isBot && !(user.type === 'Bot' && TRUSTED_REVIEWER_BOTS.has(login))) continue;
     if (r.state === 'DISMISSED' || r.state === 'CHANGES_REQUESTED') continue;
+    if (requireTestsChecked && !testsChecked(r.body)) continue;
     if (r.state === 'COMMENTED' && !shaMatches(parseApproval(r.body), head)) continue;
     if (r.state === 'APPROVED' && !shaMatches((r.commit_id || '').toLowerCase(), head)) continue;
     if (r.commit_id && !shaMatches((r.commit_id || '').toLowerCase(), head)) continue;
@@ -676,7 +782,7 @@ const clip = (s) => (s.length > 140 ? s.slice(0, 137) + '...' : s);
 // `patches` maps a changed path to its patch text. A protected path without one is judged by its path alone.
 // `prCommits` lists the PR's own commits; `changedSince` lists earlier heads proven to differ from this one in the
 // reviewed part. Left out, no round counts and no must-fix can be closed by its author.
-export function evaluate({ pr, files, comments, reviews, config, sameDiff = [], patches = new Map(), prCommits = [], changedSince = [] }) {
+export function evaluate({ pr, files, comments, reviews, config, sameDiff = [], cleanUpdate = [], patches = new Map(), prCommits = [], changedSince = [], now = Date.now() }) {
   const headSha = pr.head?.sha || '';
   if (!headSha) return { state: 'failure', description: 'no head sha' };
   const head = [headSha, ...sameDiff.filter((s) => /^[0-9a-f]{40}$/i.test(s))];
@@ -706,10 +812,17 @@ export function evaluate({ pr, files, comments, reviews, config, sameDiff = [], 
   const lowRisk = !guards.length && !flagged;
   const author = pr.user?.login || '';
   const authorAgent = authorAgentOf(pr.body);
+  const allowApp = appMayRecord(files, config);
   const opts = { requireDifferentLogin: config.requireDifferentLogin === true, requireDistinctAgent: needsOwnerWords.length > 0 };
   const cutoff = changesCutoff(comments, reviews);
   const reviewer = commentApproval(comments, head, author, authorAgent, cutoff, opts)
     || reviewApproval(reviews, head, author, authorAgent, cutoff, opts);
+  // Named tests only, on an owner-words path: an independent check of the tests at this exact head is enough. No
+  // carry-over here, because edits to tests don't end an older approval.
+  const testsOnly = needsOwnerWords.length > 0 && files.every(needsNoWords);
+  const strict = { ...opts, requireTestsChecked: true };
+  const testsReviewer = testsOnly && (commentApproval(comments, headSha, author, authorAgent, cutoff, strict)
+    || reviewApproval(reviews, headSha, author, authorAgent, cutoff, strict));
   // A must-fix is never dropped. After the second round the author closes it with a tested fix instead of a third
   // review; on a low-risk PR, which needs no outside review at all, the author may do that after the first.
   const verdicts = independentVerdicts(comments, reviews, author, authorAgent);
@@ -720,13 +833,14 @@ export function evaluate({ pr, files, comments, reviews, config, sameDiff = [], 
   // Owner-words paths (ESTOP, PHI, secret scanner, approval rules) never pass on the author's closing note or an
   // agent-posted OWNER-OVERRIDE: they always need an independent approval plus a human OWNER's JOSH-WORDS (below).
   const ownerWordsHold = needsOwnerWords.length > 0;
+  const ownReview = !reviewer && !cutoff && ownReviewOpen(config, now) && selfReviewed(comments, headSha, author, authorAgent);
   if (!ownerWordsHold && !reviewer && fixed && (capped || lowRisk) && mustFixClosed(comments, head, author, authorAgent, cutoff, pr.user?.type)) {
     return { state: 'success', description: clip(`${capped ? 'two review rounds used' : 'low risk'}; must-fixes closed with a test by ${authorAgent} at ${headSha.slice(0, 12)}`) };
   }
   // Josh decides a disagreement: after two rounds his words, given after the last verdict, settle it, on any PR.
   if (!ownerWordsHold && !reviewer && (cutoff ? capped : !lowRisk)) {
     const lastVerdictAt = [cutoff, verdicts.at(-1)?.at || ''].sort().at(-1);
-    if (ownerOverride(comments, head, author, lastVerdictAt, pr.number) && (reviewer || selfReviewed(comments, head, author, authorAgent))) {
+    if (ownerOverride(comments, head, author, lastVerdictAt, pr.number, { allowApp, now, repo: pr.base?.repo?.name }) && (reviewer || selfReviewed(comments, head, author, authorAgent))) {
       return { state: 'success', description: clip(`OWNER-OVERRIDE (Josh's words) + ${reviewer ? `independent approval by ${reviewer}` : `SELF-REVIEW by ${authorAgent}`} for ${headSha.slice(0, 12)}`) };
     }
   }
@@ -742,20 +856,38 @@ export function evaluate({ pr, files, comments, reviews, config, sameDiff = [], 
     // SELF-REVIEW comment; green checks and resolved threads are enough. A REVIEW: CHANGES hold is handled above.
     return { state: 'success', description: reviewer ? clip(`low risk; independent approval for ${headSha.slice(0, 12)} by ${reviewer}`) : 'low risk; no high-risk path or RISK line' };
   }
+  // Sent back and not fixed yet: the author's turn. Fixed since: a reviewer's turn, for the fixes only. Saying which stops
+  // unchanged code being reviewed again, and stops fixed code waiting for its author.
+  const sentBack = lastWasChanges && !fixed && shaMatches(verdicts.at(-1).sha, head);
   if (needsOwnerWords.length > 0) {
-    if (!reviewer) {
+    if (testsReviewer) return { state: 'success', description: clip(`only tests; independent approval by ${testsReviewer} for ${headSha.slice(0, 12)}`) };
+    if (!reviewer && sentBack) {
+      return { state: 'failure', description: 'REVIEW: CHANGES holds this PR; fix every must-fix in one push, then ask for a check of those fixes only' };
+    }
+    if (!reviewer && !ownReview) {
       return { state: 'failure', description: clip(`owner-words path (${needsOwnerWords[0]}); needs independent REVIEW: APPROVE <head sha> + JOSH-WORDS`) };
     }
-    if (!hasOwnerWords(comments, reviews, headSha, cutoff)) {
+    // His yes was to this change. When Git proves the head is that commit merged cleanly with the base (compareHeads), with
+    // every owner-words file byte for byte the same, it still counts. An edited document or test doesn't. Emergency stop and patient
+    // filter files are excluded: those need his words on the exact version.
+    const spokenFor = stopOrFilterPaths(files).length ? [headSha] : [headSha, ...cleanUpdate];
+    if (!spokenFor.some((sha) => hasOwnerWords(comments, reviews, sha, cutoff))) {
+      const bad = [...comments, ...reviews].flatMap((c) => lines(c.body)).map((l) => JOSH_WORDS_RE.exec(l)).filter(Boolean).map((m) => refusalWord(m[1])).find(Boolean);
+      if (bad) return { state: 'failure', description: clip(`JOSH-WORDS for ${headSha.slice(0, 12)} not accepted: "${bad}" reads as a refusal or question. Ask Josh for a plain yes; never reword his`) };
       return { state: 'failure', description: clip(`owner-words path (${needsOwnerWords[0]}); needs column-0 JOSH-WORDS bound to ${headSha.slice(0, 12)}`) };
     }
-    return { state: 'success', description: clip(`independent approval by ${reviewer} + JOSH-WORDS for ${headSha.slice(0, 12)}`) };
+    return { state: 'success', description: clip(`${reviewer ? `independent approval by ${reviewer}` : `own-agent review by ${authorAgent} (Josh's 24-hour rule)`} + JOSH-WORDS for ${headSha.slice(0, 12)}`) };
   }
   // An independent approval of this head is enough: SELF-REVIEW is only the fallback when no other reviewer approved.
   if (reviewer) return { state: 'success', description: clip(`independent approval for ${headSha.slice(0, 12)} by ${reviewer}`) };
+  if (ownReview) return { state: 'success', description: clip(`own-agent review by ${authorAgent} (Josh's 24-hour rule) for ${headSha.slice(0, 12)}`) };
   // A Codex state never carries over (its security review is per head): only the exact head's clean state counts.
   if (!topLevel && !all && !cutoff && codexClean(comments, headSha) && selfReviewed(comments, head, author, authorAgent)) {
     return { state: 'success', description: clip(`clean automatic Codex review of ${headSha.slice(0, 12)} + SELF-REVIEW by ${authorAgent}`) };
+  }
+  if (!topLevel && !all && !cutoff && !declaredHighRisk(pr.body, riskSources) && easyToUndo(files, patches, config)
+    && selfReviewed(comments, headSha, author, authorAgent)) {
+    return { state: 'success', description: clip(`easy to undo; SELF-REVIEW by ${authorAgent} for ${headSha.slice(0, 12)}`) };
   }
   const why = authorAgent
     ? `needs REVIEW: APPROVE <full 40-char head sha> + REVIEWER: <name != ${authorAgent}>`
@@ -766,6 +898,7 @@ export function evaluate({ pr, files, comments, reviews, config, sameDiff = [], 
       ? 'two review rounds used; fix each must-fix, then MUST-FIX-CLOSED: <head sha> + TEST: <proof>. Disagree? One card to Josh'
       : 'two review rounds used and the reviewed code has changed since; tell Josh what changed (OWNER-OVERRIDE with JOSH-WORDS)' };
   }
+  if (cutoff && fixed) return { state: 'failure', description: clip(`fixed since the last verdict; needs a check of those fixes only: ${why}`) };
   if (cutoff) return { state: 'failure', description: clip(`${what}; REVIEW: CHANGES holds it; ${why}`) };
   if (!topLevel && !all) return { state: 'failure', description: clip(`${what}; needs any other agent's REVIEW: APPROVE, or a clean Codex review (@codex review) + SELF-REVIEW`) };
   return { state: 'failure', description: clip(`${top.length ? `top level (${top[0]})` : what}; ${why}`) };
@@ -877,7 +1010,7 @@ export function cleanMergeHeads({ repo, token, base, head, shas, keepExact = [],
 export async function compareHeads({ repo, token, api, pr, comments, reviews = [], config }) {
   const head = (pr.head?.sha || '').toLowerCase();
   const base = pr.base?.sha;
-  const out = { same: [], changed: [] };
+  const out = { same: [], changed: [], clean: [] };
   if (!head || !base) return out;
   const cited = citedShas(comments, reviews).filter((s) => s !== head).slice(-10);
   if (!cited.length) return out;
@@ -895,17 +1028,22 @@ export async function compareHeads({ repo, token, api, pr, comments, reviews = [
       if (got) out[got === want ? 'same' : 'changed'].push(s);
     }
   }
-  const rest = cited.filter((s) => !out.same.includes(s));
-  if (!rest.length || !api.cleanMerge || !config) return out;
+  if (!api.cleanMerge || !config) return out;
   // `changed` lets an author close a must-fix, so a commit that can't be told apart from a clean update is left out of it.
-  let merged = { same: [], unproven: rest };
+  let merged = { same: [], unproven: cited.filter((s) => !out.same.includes(s)) };
+  let clean = [];
   try {
     const files = await api.paged(`/repos/${repo}/pulls/${pr.number}/files`, token);
     const keepExact = ownerWordsPaths(files.flatMap((f) => [f.filename, f.previous_filename].filter(Boolean)), config);
-    merged = await api.cleanMerge({ repo, token, base: pr.base.ref || base, head, shas: rest, keepExact });
+    // Commits already known to hold the same change are looked at again only where Josh's words matter.
+    const shas = keepExact.length ? cited : merged.unproven;
+    if (shas.length) {
+      merged = await api.cleanMerge({ repo, token, base: pr.base.ref || base, head, shas, keepExact });
+      clean = merged.same;
+    }
   } catch { /* not proven: a fresh verdict is needed */ }
   const known = [...merged.same, ...merged.unproven];
-  return { same: [...out.same, ...merged.same], changed: out.changed.filter((s) => !known.includes(s)) };
+  return { same: [...new Set([...out.same, ...merged.same])], changed: out.changed.filter((s) => !known.includes(s)), clean };
 }
 export const sameDiffHeads = async (args) => (await compareHeads(args)).same;
 
@@ -938,10 +1076,10 @@ export async function processPr({ repo, number, token, config, api, onlyIfChange
     const [comments, reviews] = await verdicts();
     const cfg = typeof config === 'function' ? config() : config;
     await dropChangedModes({ repo, token, api, pr, patches, config: cfg });
-    const { same: sameDiff, changed: changedSince } = await compareHeads({ repo, token, api, pr, comments, reviews, config: cfg });
+    const { same: sameDiff, changed: changedSince, clean: cleanUpdate } = await compareHeads({ repo, token, api, pr, comments, reviews, config: cfg });
     const prCommits = citedShas(comments, reviews).length
       ? (await api.paged(`/repos/${repo}/pulls/${number}/commits`, token)).map((c) => c.sha || '') : [];
-    const result = evaluate({ pr, files, comments, reviews, config: cfg, sameDiff, patches, prCommits, changedSince });
+    const result = evaluate({ pr, files, comments, reviews, config: cfg, sameDiff, cleanUpdate, patches, prCommits, changedSince });
     console.log(`PR #${number} head ${head}: ${result.state} (${result.description})`);
     if (current && current.state === result.state && current.description === result.description) return result;
     // Two runs can overlap. A verdict posted since this one read them must not be covered by an older success.

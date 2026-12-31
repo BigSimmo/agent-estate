@@ -41,10 +41,10 @@ jobs:
           raw=https://raw.githubusercontent.com/BigSimmo/ai-rules
           mkdir -p vm/services/vendor "$RUNNER_TEMP/patient-filter"
           for name in patient-filter.mjs sensitive-patterns.json; do
-            curl --fail --retry 5 --retry-all-errors --silent --show-error --location "$raw/1301e31f3aa0b9c4a476dd7518c0315757a5698d/$name" --output "vm/services/vendor/$name"
+            curl --fail --retry 5 --retry-all-errors --silent --show-error --location "$raw/5cf30ead2d040a702cbb19f59525fc6cfe406f3d/$name" --output "vm/services/vendor/$name"
           done
           for name in patient_filter.py patient-filter.mjs sensitive-patterns.json; do
-            curl --fail --retry 5 --retry-all-errors --silent --show-error --location "$raw/1301e31f3aa0b9c4a476dd7518c0315757a5698d/$name" --output "$RUNNER_TEMP/patient-filter/$name"
+            curl --fail --retry 5 --retry-all-errors --silent --show-error --location "$raw/5cf30ead2d040a702cbb19f59525fc6cfe406f3d/$name" --output "$RUNNER_TEMP/patient-filter/$name"
           done
           git init --quiet "$RUNNER_TEMP/ai-rules"
           git -C "$RUNNER_TEMP/ai-rules" fetch --quiet --depth 1 https://github.com/BigSimmo/ai-rules.git 3575f13fd8a9d70173697f5b5ca7f701ab82a426
@@ -94,7 +94,7 @@ jobs:
         if: runner.os == 'Windows'
         shell: bash
         run: |
-          source_url=https://raw.githubusercontent.com/BigSimmo/ai-rules/1301e31f3aa0b9c4a476dd7518c0315757a5698d
+          source_url=https://raw.githubusercontent.com/BigSimmo/ai-rules/5cf30ead2d040a702cbb19f59525fc6cfe406f3d
           vendor_dir=vm/services/vendor
           mkdir -p "$vendor_dir"
           curl --fail --retry 5 --retry-all-errors --silent --show-error --location "$source_url/patient-filter.mjs" --output "$vendor_dir/patient-filter.mjs"
@@ -104,7 +104,7 @@ jobs:
         if: runner.os == 'Windows'
         shell: bash
         run: |
-          source_url=https://raw.githubusercontent.com/BigSimmo/ai-rules/1301e31f3aa0b9c4a476dd7518c0315757a5698d
+          source_url=https://raw.githubusercontent.com/BigSimmo/ai-rules/5cf30ead2d040a702cbb19f59525fc6cfe406f3d
           export PATIENT_FILTER_DIR="$RUNNER_TEMP/patient-filter"
           mkdir -p "$PATIENT_FILTER_DIR"
           for name in patient_filter.py patient-filter.mjs sensitive-patterns.json; do

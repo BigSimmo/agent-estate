@@ -4884,6 +4884,22 @@ test('the sweeper passes worker status to the PC check and saves signs of life b
   assert.equal(JSON.parse(readFileSync(input.stateFile, 'utf8')).automationDirect.pc.lastSeenAt, polledAt);
 });
 
+test('a poll from another worker never counts as the PC being back, sweep after sweep', async (t) => {
+  let nowMs = at('05:20:00');
+  let worker = 'desk';
+  const { options } = await mockSweep(t, { '/worker-leases/status': () => ({ activeLeases: [], lastPoll: { pc: { at: nowMs - 60_000, workerId: worker } } }) });
+  const life = async () => { await sweepOnce({ ...options, dryRun: false, writerKey: 'synthetic-writer', nowMs }); return JSON.parse(readFileSync(options.stateFile, 'utf8')).pcLife; };
+  const known = await life();
+  assert.deepEqual([known.workerId, known.lastPollAt], ['desk', nowMs - 60_000]);
+  worker = 'stranger';
+  for (let i = 0; i < 2; i += 1) {
+    nowMs += 60 * 60_000;
+    const after = await life();
+    assert.equal(after.workerId, 'desk');
+    assert.notEqual(after.lastPollAt, nowMs - 60_000);
+  }
+});
+
 test('a PC job is late while the PC worker polls, and waits only while the PC is really off, with the real register', async (t) => {
   const register = JSON.parse(readFileSync(new URL('../../docs/automation-register.json', import.meta.url), 'utf8'));
   const start = at('05:20:00');
@@ -5522,6 +5538,8 @@ test('cancelled retry cannot mask an earlier routed adapter credit refusal on fi
   const now = at('06:00:00');
   const runs = [
     {id:'retry',agentId:'ag-codex',status:'cancelled',finishedAt:new Date(now-1000).toISOString()},
+    ...[1,2,3,4,5,6].map(n => ({id:'restart'+n,issueId:'old-job',agentId:'ag-codex',status:'failed',errorCode:'adapter_failed',
+      finishedAt:new Date(now-1000-n*1000).toISOString()})),
     {id:'refused',issueId:'old-job',agentId:'ag-codex',status:'failed',errorCode:'adapter_failed',
       finishedAt:new Date(now-7200000).toISOString()},
   ];
@@ -5539,7 +5557,7 @@ test('cancelled retry cannot mask an earlier routed adapter credit refusal on fi
   assert.equal(mock.writes().length,0);
 });
 
-test('allowance hold moves only unstarted, unpinned, automated work and persists across a missing feed', async t => {
+test('allowance hold moves only unstarted, unpinned work and persists across a missing feed', async t => {
   const now = at('06:00:00');
   const issue = { id:'quota-task', identifier:'JOSA-11111', title:'Read public notes', status:'todo',
     projectId:'ops', assigneeAgentId:'ag-codex', updatedAt:new Date(now - 60000).toISOString() };
@@ -5566,9 +5584,9 @@ test('allowance hold moves only unstarted, unpinned, automated work and persists
   current.kvLabels.pinned = 'true';
   await sweep();
   delete current.kvLabels.pinned;
-  current.createdByUserId = 'person';
+  current.description = 'For codex only: nobody else can do this.';
   await sweep();
-  delete current.createdByUserId;
+  delete current.description;
   current.startedAt = issue.updatedAt;
   await sweep();
   delete current.startedAt;
@@ -5576,9 +5594,67 @@ test('allowance hold moves only unstarted, unpinned, automated work and persists
   await sweep();
   delete current.metadata;
   assert.equal(mock.writes().length,0);
+  // josh, 31 Dec 2026: work a person gave to an agent moves too, once that agent is out of usage.
+  current.createdByUserId = 'person';
+  current.kvLabels.for = 'codex';
   const result = await sweep();
   assert.equal(result.stuckReassign.reassigned.length,1,JSON.stringify(result.stuckReassign));
+  assert.notEqual(mock.current[issue.id].kvLabels.for,'codex');
   assert.notEqual(mock.current[issue.id].assigneeAgentId,issue.assigneeAgentId);
+});
+
+test('a task parked for lack of usage moves once, unless work was done, and goes back when usage returns', async t => {
+  const now = at('06:00:00');
+  const iso = (ms) => new Date(now + ms).toISOString();
+  const refusal = { authorAgentId:'ag-codex', createdAt:iso(-290000),
+    body:'[codex] Run exited 1:\nerror: Your AI credits balance is too low to continue.' };
+  const parked = { owner:{agentId:'ag-codex'}, action:'This agent has run out of usage. The task moves to another agent.' };
+  const saved = {};
+  t.after(() => { for (const [k,v] of Object.entries(saved)) if (v == null) delete process.env[k]; else process.env[k] = v; });
+  const setup = async ({ comments=[refusal], reason='no_credit', nextCheck=now+3600000, ran=60000, errorCode, extra, laterLeases }={}) => {
+    const issue = { id:'parked-task', identifier:'JOSA-22222', title:'Read public notes', status:'blocked', projectId:'ops',
+      assigneeAgentId:'ag-codex', startedAt:iso(-400000), updatedAt:iso(-280000), unblockDescriptor:parked, ...extra };
+    const mock = await reassignSweep(t, { issues:[issue], runs:[] });
+    const file = join(mock.estopDir,'availability.json');
+    const blocked = reason !== 'available';
+    writeFileSync(file, JSON.stringify({ checkedAt:now, agents:[], pools:{'agent:ag-codex':{reason,at:now-300000,blocked,count:1,until:null,nextCheck:blocked?nextCheck:null}} }));
+    for (const [k,v] of Object.entries({ PAPERCLIP_WORKING_AGENTS:'on', PAPERCLIP_STUCK_REASSIGN:'allowance-only',
+      PAPERCLIP_AVAILABILITY:'on', PAPERCLIP_AVAILABILITY_FILE:file })) {
+      if (!(k in saved)) saved[k] = process.env[k];
+      process.env[k] = v;
+    }
+    mock.routes['/api/issues/parked-task/runs'] = [{id:'r1',agentId:'ag-codex',status:'failed',errorCode,startedAt:iso(-300000-ran),finishedAt:iso(-300000)}];
+    mock.routes['/api/issues/parked-task/activity'] = [];
+    mock.routes['/api/issues/parked-task/comments'] = comments;
+    let leaseReads = 0;
+    if (laterLeases) mock.routes['/worker-leases/status'] = () => ({ activeLeases: ++leaseReads === 1 ? [] : laterLeases });
+    const report = await sweepOnce({...mock.options, nowMs:now, stuckReassignApply:true, pcHealth:{ok:true,checkedAt:iso(0)}});
+    return { report, saved:mock.current['parked-task'] };
+  };
+  const moved = await setup();
+  assert.equal(moved.report.stuckReassign.reassigned.length,1,JSON.stringify(moved.report.stuckReassign));
+  assert.notEqual(moved.saved.assigneeAgentId,'ag-codex');
+  assert.equal(moved.saved.status,'todo');
+  for (const worked of [{comments:[refusal,{...refusal,body:'Pushed the first half.'}]},{ran:1200000}]) {
+    const kept = await setup(worked);
+    assert.deepEqual(kept.report.stuckReassign.held.map(h => h.reason),['has_started_before']);
+    assert.equal(kept.saved.status,'blocked');
+  }
+  const kept = await setup({ reason:'available', extra:{ recoveryHold:true } });
+  assert.equal(kept.saved.status,'blocked');
+  assert.equal(kept.report.usageReleased[0].held,'held_for_another_reason');
+  // Leases are read again just before the write: a new or unreadable lease keeps the task parked.
+  for (const [laterLeases, held] of [[[{ leaseId:'l1', issueId:'parked-task', expiresAt:now+60000 }],'lease_present'],['unreadable','lease_state_unavailable']]) {
+    const leased = await setup({ reason:'available', laterLeases });
+    assert.equal(leased.saved.status,'blocked');
+    assert.equal(leased.report.usageReleased[0].held,held);
+  }
+  for (const back of [{reason:'available'},{reason:'available',errorCode:'usage_limit_reached'},{nextCheck:now-1000}]) {
+    const released = await setup(back);
+    assert.deepEqual(released.report.usageReleased,[{identifier:'JOSA-22222',agent:'codex'}]);
+    assert.equal(released.saved.status,'todo');
+    assert.equal(released.saved.assigneeAgentId,'ag-codex');
+  }
 });
 
 test('shared allowance exhaustion alone cannot replace an accepted reviewer', async t => {

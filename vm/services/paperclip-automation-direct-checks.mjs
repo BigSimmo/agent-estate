@@ -102,19 +102,25 @@ export function notePcLife(saved, status, nowMs) {
       || !Array.isArray(body.activeLeases)) return null;
   const times = [saved.lastSeenAt];
   let stranger = false;
+  const polledAt = [];
   for (const poll of [body.lastPoll.pc, body.lastPoll['pc:cloud']]) {
     if (!poll) continue;
     // Anyone holding the worker token writes the same entry, so only the first worker name seen counts.
     saved.workerId ||= poll.workerId || undefined;
     if (saved.workerId && poll.workerId !== saved.workerId) stranger = true;
-    else times.push(poll.at);
+    else polledAt.push(poll.at);
   }
   // Leases the sidecar makes or renews by itself (boot reconciliation, remote runs) say nothing about the PC.
   for (const lease of body.activeLeases) {
     if (lease?.workerProfile === 'pc' && !['remote_run', 'reconciled'].includes(lease.kind)) times.push(lease.lastHeartbeatAt);
   }
-  const seen = times.filter((ms) => Number.isFinite(ms) && ms <= nowMs + SKEW_MS);
-  saved.lastSeenAt = seen.length ? Math.max(...seen) : undefined;
+  const newest = (list) => {
+    const seen = list.filter((ms) => Number.isFinite(ms) && ms <= nowMs + SKEW_MS);
+    return seen.length ? Math.max(...seen) : undefined;
+  };
+  saved.lastSeenAt = newest([...times, ...polledAt]);
+  // Kept apart: only a poll shows the worker is asking for work.
+  saved.lastPollAt = newest(polledAt);
   return { stranger };
 }
 

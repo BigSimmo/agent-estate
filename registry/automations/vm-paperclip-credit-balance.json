@@ -1,0 +1,20 @@
+{
+  "name": "ChatGPT credit balance reader",
+  "source": "https://github.com/BigSimmo/agent-estate/blob/review-base/vm/services/paperclip-credit-balance.timer",
+  "checker": {
+    "id": "vm-paperclip-credit-balance",
+    "owner": "paperclip-ops",
+    "host": "paperclip-vm",
+    "schedule": {
+      "cron": "4-59/10 * * * *",
+      "tz": "UTC"
+    },
+    "purpose": "Read the latest ChatGPT credit balance so jobs skip agents that are out of credits; pauses nobody",
+    "maxGapMinutes": "unknown",
+    "evidence": "Journal of paperclip-credit-balance.service on the server",
+    "status": "active",
+    "undo": "Disable paperclip-credit-balance.timer and set this record to paused",
+    "source": "vm/services/paperclip-credit-balance.timer"
+  },
+  "checkerOrder": 43
+}

@@ -243,3 +243,38 @@ test('only confirmed cancellation is collected once, never a racing completion',
     assert.doesNotMatch(output,/fixture-private/);
   }
 });
+
+test('a job refused for lack of usage parks its task instead of being restarted', async () => {
+  const board = async ({ summary, reason, exitCode = 1, issue = {}, lifts = 0 }) => {
+    const task = { id: 'job', status: 'in_progress', assigneeAgentId: 'seat', ...issue };
+    const writes = [];
+    const server = createServer(async (req, res) => {
+      let body = '';
+      for await (const chunk of req) body += chunk;
+      if (req.method === 'PATCH') {
+        writes.push(JSON.parse(body));
+        if (lifts-- <= 0) task.status = 'blocked';
+      }
+      res.end(JSON.stringify(task));
+    });
+    server.listen(0, '127.0.0.1');
+    await once(server, 'listening');
+    const code = await runShim((req, res) => {
+      if (req.method === 'POST') queued(res);
+      else status(res, { status: 'failed', exitCode, reason, summary });
+    }, null, 1000, { PAPERCLIP_REMOTE_RUN_BOARD: `http://127.0.0.1:${server.address().port}`, PAPERCLIP_TASK_ID: 'job', PAPERCLIP_AGENT_ID: 'seat' });
+    server.closeAllConnections();
+    await new Promise((resolve) => server.close(resolve));
+    return { code, writes };
+  };
+  const refused = await board({ summary: 'error: Your AI credits balance is too low to continue.' });
+  assert.equal(refused.code, 1);
+  assert.equal(refused.writes.length, 1);
+  assert.equal(refused.writes[0].status, 'blocked');
+  assert.match(refused.writes[0].unblockDescriptor.action, /^This agent has run out of usage\./);
+  // A hold without a current reading that names this agent proves nothing about its usage.
+  assert.equal((await board({ summary: 'availability_hold', reason: 'availability_hold', exitCode: 69 })).writes.length, 0);
+  assert.equal((await board({ summary: 'Insufficient credits', lifts: 5 })).writes.length, 2);
+  for (const untouched of [{ summary: 'Tests failed.' }, { summary: 'Insufficient credits', issue: { assigneeAgentId: 'other' } },
+    { summary: 'Insufficient credits', issue: { status: 'done' } }]) assert.equal((await board(untouched)).writes.length, 0);
+});

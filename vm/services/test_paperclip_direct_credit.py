@@ -45,14 +45,14 @@ class Tests(unittest.TestCase):
             root = Path(directory)
             run = vm["run"]
             wire = json.dumps(sample(reply("2.4"), pin, 100))
-            self.assertEqual(run("publish", root, 100, None), 1)
+            self.assertEqual(run("publish", root, 100, None), 3)
             self.assertEqual(run("receive", root, 102, io.StringIO(wire)), 0)
             with self.assertRaises(ValueError):
                 run("receive", root, 103, io.StringIO(wire))
             self.assertEqual(run("publish", root, 250, None), 0)
             out = root / "balance.json"
             self.assertEqual(json.loads(out.read_text()), {"credits": 2.4, "at": "1970-01-01T00:01:40+00:00"})
-            self.assertEqual(run("publish", root, 371, None), 1)
+            self.assertEqual(run("publish", root, 371, None), 3)
             self.assertNotIn("credits", json.loads(out.read_text()))
 
 

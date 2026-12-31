@@ -12,7 +12,10 @@
   "_liveRepos": "Repositories where the robot sets labels and the pr-gate status. Everywhere else it only prints. Take a name out to switch it off there; labels already set stay until someone removes them.",
   "claimHours": 4,
   "maxClaimHours": 12,
-  "projects": [{ "name": "AI System", "bodyContains": "/project/chan_01BaTuiGUafwqMfScjhxbqJx" }],
+  "projects": [
+    { "name": "AI System", "bodyContains": "/project/chan_01BaTuiGUafwqMfScjhxbqJx" },
+    { "name": "AI System", "bodyContains": "/project/chan_013jGhBw2NdNqoc71PKFCxPP" }
+  ],
   "_projects": "A PR whose body links to a listed project belongs to it (Josh, 22 Dec 2026 21:43 AWST: each project finishes what it built). Without a link nothing is guessed: the first OWNER or CLAIM comment decides.",
   "joshPaths": { "BigSimmo/PsychSift": ["supabase/"] },
   "_joshPaths": "PRs touching these folders are labelled needs-josh and never shown as ready. The check stays green so that Josh can press Merge himself."

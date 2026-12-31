@@ -2,11 +2,12 @@
 # Puts Claude Code and Antigravity on the Paperclip server for the Switchboard line only, each with its own login.
 # Run as root, from a checkout of this repository, after "cloud-line-install.sh install".
 #   get                          fetches the two exact programs and checks their fingerprints. Signs in to nothing.
-#   sign-in claude|antigravity   the owner signs in once, in this window. The login is never shown again or copied elsewhere.
+#   sign-in claude|antigravity   the owner signs in once, through pc/scripts/switchboard-cloud-sign-in.ps1. The login is never shown or copied elsewhere.
 #   sign-out claude|antigravity  removes this server's login, so the PC answers for that agent again.
 # To cancel a login itself, remove Claude Code in the Claude account's settings, or Antigravity in the Google account's connected apps.
 # It touches no other login, program, setting or service.
 set -euo pipefail
+HERE="$(cd "$(dirname "$0")" && pwd)"
 umask 077
 ROOT=/opt/switchboard-agents
 LINE=/opt/switchboard-line/vm/switchboard
@@ -22,8 +23,8 @@ as_worker() { runuser -u "$WORKER" -- /usr/bin/env -i -C / "$@"; }
 
 agent() {
   case "${1:-}" in
-    claude) name=claude login=claude-login signin=claude-signin.mjs ;;
-    antigravity) name=antigravity login=antigravity-oauth-token-unified signin=agy-signin.mjs ;;
+    claude) name=claude login=claude-login runner=/usr/bin/python3 signin="$HERE/claude-signin-quiet.py" ;;
+    antigravity) name=antigravity login=antigravity-oauth-token-unified runner=/usr/bin/node signin="$LINE/agy-signin.mjs" ;;
     *) echo "claude or antigravity" >&2; exit 2 ;;
   esac
 }
@@ -48,14 +49,14 @@ case "${1:-}" in
     ;;
   sign-in)
     agent "${2:-}"
-    [ -t 0 ] && [ -t 1 ] || { echo "this needs a real window" >&2; exit 1; }
     # The program runs as the line's own user, never root. Its folder sits inside one that only root can change, and that user
     # reads the finished login out, so a link put in its place can't make root open another file.
     work="$(mktemp -d /opt/.switchboard-sign-in.XXXXXX)"
     trap 'rm -rf "$work"; rm -f "$ROOT/$name/.$login.new"' EXIT
     chmod 0711 "$work"
     install -d -m 0700 -o "$WORKER" -g "$WORKER" "$work/own"
-    as_worker /usr/bin/node "$LINE/$signin" "$work/own/$login" "$ROOT/$name/$name"
+    if [ "$name" = claude ]; then install -m 0644 "$signin" "$work/sign-in"; signin="$work/sign-in"; fi # That user can't read the checkout.
+    as_worker "$runner" "$signin" "$work/own/$login" "$ROOT/$name/$name"
     as_worker /bin/cat "$work/own/$login" > "$ROOT/$name/.$login.new"
     [ -s "$ROOT/$name/.$login.new" ] || { echo "no login was made" >&2; exit 1; }
     chown "root:$WORKER" "$ROOT/$name/.$login.new"; chmod 0440 "$ROOT/$name/.$login.new"

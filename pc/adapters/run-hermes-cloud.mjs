@@ -14,6 +14,7 @@ import {
   isAckOnlyIssue,
   isMentionWakeReason,
   isNonFinalEvidence,
+  reviewVerdict,
   ownsActiveIssue,
   isOwnReviewWake,
   reviewerPreamble,
@@ -370,7 +371,7 @@ function statusLineValue(line) {
   if (words === "done") return CROSSED_OUT.test(line) ? "unclear" : "done";
   return words.match(/^(blocked|in review|in progress)(?!\S)/)?.[1].replace(" ", "_") ?? "unclear";
 }
-export function statedOutcome(reply) {
+export function statedOutcome(reply, issue) {
   const lines = String(reply ?? "").split(/\r?\n/).filter((line) => line.trim() && !/^\s*(?:```|~~~)/.test(line));
   if (!lines.length) return undefined;
   const first = statusLineValue(lines[0]);
@@ -381,7 +382,9 @@ export function statedOutcome(reply) {
   const notDone = OPENS_NOT_DONE.test(plainLine(lines[0])) ||
     lines.some((line, i) => SAYS_NOT_DONE.test(plainLine(line)) || SAYS_BLOCKED.test(plainLine(line)) ||
       (BARE_HEADING.test(plainLine(line)) && OPENS_NOT_DONE.test(plainLine(lines[i + 1] ?? ""))));
-  return notDone || isNonFinalEvidence(String(reply)) ? "unclear" : first;
+  // A finished review that asks for changes is done, though its findings read like unfinished work.
+  const findings = !notDone && issue && reviewVerdict(String(reply), issue) === "CHANGES";
+  return notDone || (!findings && isNonFinalEvidence(String(reply))) ? "unclear" : first;
 }
 
 // A successful launcher/receipt only says Cloud returned. Only a reply from the
@@ -405,7 +408,7 @@ export async function reportCloudResult(brief, {
   const reply = (useApi ? String(receipt?.reply || "") : String(res?.stdout || "")).trim();
   const received = verifiedCloudResult(res, receipt, useApi);
   const correlated = useApi && matchesCloudDispatch(receipt, runId, originalPlan);
-  const outcomeLine = useApi ? statedOutcome(reply) : undefined;
+  const outcomeLine = useApi ? statedOutcome(reply, brief.issue) : undefined;
   // Proof closes a task only when the same reply plainly says Status: done.
   const evidence = received && correlated && !stale && brief.issue && outcomeLine === "done" &&
     !isAckOnlyIssue(brief.issue) && !hasSensitiveContent(reply).blocked && completionProof(reply, brief.issue);
