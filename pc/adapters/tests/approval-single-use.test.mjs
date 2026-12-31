@@ -10,6 +10,9 @@ import { after, test } from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { canonicalV2, claimOwnerApproval, claimOwnerApprovalOnTask, findOwnerApprovalForRun, loadRunLedger, MARKER_V2, NO_APPROVAL_TEXT, usedDocumentKey, withOwnerApprovalLine } from "../owner-approval.mjs";
 
+// A task that has not changed: its log holds only the creation entry.
+const UNCHANGED = [{ action: "issue.created", createdAt: "2020-01-01T00:00:00Z" }];
+
 const ADAPTERS = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const root = mkdtempSync(path.join(os.tmpdir(), "single-use-"));
 after(() => rmSync(root, { recursive: true, force: true }));
@@ -23,7 +26,7 @@ const record = { v: 1, id: "made-up-1", kind: "typed", msg_ref: "m", words: "yes
 record.sig = sign(null, canonicalV2(record), privateKey).toString("base64");
 const comments = [{ id: "c1", body: `${MARKER_V2} ${JSON.stringify(record)}` }];
 const find = (ledgerPath, target = "cloud", extra = {}) =>
-  findOwnerApprovalForRun(comments, { issue: { identifier: "JOSA-1" }, activity: [], target, publicKeys: keys, now, ledgerPath, ...extra });
+  findOwnerApprovalForRun(comments, { issue: { identifier: "JOSA-1" }, activity: UNCHANGED, target, publicKeys: keys, now, ledgerPath, ...extra });
 
 // Paperclip's document rules: first create 201, second 409, a locked document redirects the write to another key.
 function board() {
@@ -87,7 +90,7 @@ test("a local folder that cannot be written is found before the approval is used
 });
 
 test("a yes that is not for the disk command in the task is explained in the prompt, with the line that will work", () => {
-  const out = withOwnerApprovalLine("Clear-Disk -Number 9", comments, { issue: { identifier: "JOSA-1" }, activity: [], target: "cloud", publicKeys: keys, now, ledgerPath: path.join(dir(), "l") });
+  const out = withOwnerApprovalLine("Clear-Disk -Number 9", comments, { issue: { identifier: "JOSA-1" }, activity: UNCHANGED, target: "cloud", publicKeys: keys, now, ledgerPath: path.join(dir(), "l") });
   assert.equal(out.line, null);
   assert.ok(out.prompt.includes(NO_APPROVAL_TEXT));
   assert.match(out.prompt, /\nApproval ref: target=JOSA-1 step=openclaw-run hard=unrecoverable-delete\n/);
@@ -145,7 +148,7 @@ test("run-openclaw: one approval across computers, and across a failed recording
   const issue = { id: "i1", identifier: "JOSA-1", companyId: "co", assigneeAgentId: "me", status: "in_progress", statusVersion: 1,
     executionRunId: "run1", checkoutRunId: "run1", title: "t", description: "Tidy the made-up folder." };
   let b = board(), putsDown = false, stopOnPut = null;
-  let activity = [];
+  let activity = UNCHANGED;
   const log = [];
   const server = createServer((req, res) => {
     let raw = ""; req.on("data", x => { raw += x; }); req.on("end", () => {
@@ -180,6 +183,18 @@ test("run-openclaw: one approval across computers, and across a failed recording
     assert.ok(second.prompt.includes(NO_APPROVAL_TEXT));
     assert.doesNotMatch(second.prompt, /owner approval already given/);
     assert.match(second.out, /not claimed: already-used/);
+    // The real job starter: a document added since, or a log that arrives a page at a time, cancels the approval; a comment does not.
+    const later = action => [{ action, createdAt: new Date().toISOString(), details: { key: "plan" } }, ...UNCHANGED];
+    for (const list of [later("issue.document_created"), later("issue.updated").map(e => ({ ...e, details: { title: "New" } })),
+      { activity: UNCHANGED, nextCursor: "c2" }, null]) {
+      b = board(); activity = list;
+      const cancelled = await run();
+      assert.ok(cancelled.prompt.includes(NO_APPROVAL_TEXT), JSON.stringify(list));
+      assert.match(cancelled.out, /owner approval refused: task-changed/);
+    }
+    b = board(); activity = later("issue.comment_added");
+    assert.match((await run()).prompt, /owner approval already given: made-up-1/);
+    activity = UNCHANGED;
     // The use cannot be recorded: nothing is sent, and the same computer can still deliver the approval later.
     b = board(); putsDown = true;
     const home = dir();
