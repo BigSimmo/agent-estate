@@ -10,11 +10,12 @@
   "Tidy the page (no patient details)",
   "This change has no patient details.",
   "It contains no patient data.",
-  "Tidy one page.\nNo patient details.\nRun the tests.",
   "Rename a page\n\nNo patient details.",
-  "- No patient details\n- Tests should pass",
-  "No patient details. Review only.",
-  "No patient data, secrets or keys. Run the tests."
+  "Review the change.\n- Tests should pass\n- No patient details",
+  "Tidy one page.\nNo patient details.\n\nRun the tests.",
+  "Review it. No patient details.",
+  "**No patient details.**",
+  "There are no patient details."
  ],
  "mention": [
   "No patient details yet",
@@ -60,6 +61,21 @@
   "No patient details\n- initials",
   "No patient details. Initials are shown.",
   "No patient details (initials remain).",
-  "No patient details. Names and birth dates are in the file."
+  "No patient details. Names and birth dates are in the file.",
+  "Tidy one page.\nNo patient details.\nRun the tests.",
+  "- No patient details\n- Tests should pass",
+  "No patient details. Review only.",
+  "No patient data, secrets or keys. Run the tests.",
+  "No patient details. Full telephone numbers are included.",
+  "No patient details.\u00a0Except telephone numbers.",
+  "No patient details.\u2028Except initials.",
+  "No patient details.\n\nFull telephone numbers are included.",
+  "No patient details:\n\n- initials",
+  "Check there are:\n- no patient details",
+  "Check each of these:\n- tests\n- no patient details",
+  "The next line is false. No patient details.",
+  "Tidy the page, no patient details but one.",
+  "The text shows\nno patient details",
+  "No patient details. Two are left in."
  ]
 }

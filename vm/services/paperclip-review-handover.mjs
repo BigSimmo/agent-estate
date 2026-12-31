@@ -40,22 +40,22 @@ const OPEN = new Set(['todo', 'in_progress', 'in_review', 'blocked']);
 const SENSITIVE = /\bprivate (?:code|repo(?:sitory)?|source|branch)\b|\b(?:real|identifiable) patient\b|\bpatient (?:data|details?|information|records?|names?)\b|\b(?:on )?(?:the |josh'?s )?PC only\b|\bonly on (?:the |josh'?s )?PC\b/i;
 
 // "No patient details" says there are none, so it is not a mention of private material (josh, 31 Dec 2026, 9:41 pm).
-// Only a plain statement counts: a sentence with a doubt, a condition or an exception is read in full, and any other
-// mention in the text still counts. Mirrored in pc/bridges/paperclip-review-autoclose.py. The patient filter is separate.
-const NONE_HEDGED = /\b(?:not|never|isn|aren|wasn|weren|don|doesn|didn|can|cannot|if|whether|unless|until|yet|except\w*|exclud\w*|exception\w*|but|just|apart|aside|save|bar|barring|other\s+than|besides|beyond|although|though|however|still|remains?|should|must|may|might|could|will|would|check|checks|checked|confirm|ensure|verify|make\s+sure|sure|assume|assuming|hopefully|probably|think|longer|more|later|some|claims?|says?|said|claimed)\b|['\u2019]t\b|\?|patient\b[^.!?]*\bonly\b/i;
-const NONE_IDENTIFIER = /\b(?:initials?|surnames?|birth\w*|dob|umrn|mrn|address\w*|identif(?:y|ies|ied|iers?))\b|(?<!patient )\bnames?\b/i;
-// What follows can take it back too: "No patient details. Except initials."
+// Any other mention in the text still counts. Mirrored in pc/bridges/paperclip-review-autoclose.py. The patient filter is separate.
+// A denial is taken out only when it is the last thing in its paragraph and stands alone there, as a line, a sentence or a
+// closing bracket. Anything unusual stays counted.
+const NONE_LAST = /(^|[.!?] +|[.!?]\n|\n(?=[ ]*[-*>\u2022] )| \()((?:[ ]*[-*>\u2022] )?[*_]{0,2}(?:(?:synthetic|made-up|invented)(?: (?:text|data|examples?))?(?: only)?[,;.] ?)?(?:(?:(?:this|the) (?:change|task|pr|page|review|text|diff)|it|this) (?:has|contains|includes|uses) |(?:contains|includes|uses|has) |there (?:is|are) )?)(?:no|without(?: any)?|zero) (?:(?:secrets?|keys?|passwords?|tokens?|credentials?)(?:, ?| or | and )){0,3}(?:(?:real|identifiable|real or identifiable) )?patient (?:data|details?|information)(?:,?(?: (?:or|and))? (?:secrets?|keys?|passwords?|tokens?|credentials?)){0,3}(?: (?:(?:is|are|was|were) )?(?:involved|used|included|present|touched|needed|here))?(?=[.!)*_]{0,4}[ \n]*$)/i;
+const NONE_TAKEN_BACK = /:[ ]*\n|\b(?:false|untrue|not true|wrong|incorrect|following|confirm|ensure|verify|make sure|pretend|claims?|says?|said)\b/i;
 const NONE_NEXT = /^[\s\-*_`#>\u2022\d.)(]*(?:except\w*|exclud\w*|exception\w*|with|but|apart|aside|save|bar|barring|other|besides|beyond|although|though|however|only|just|unless|if|plus|and|or|also|still|some|yet|not)\b/i;
-const NONE_PHRASE = /\b(?:no|without(?: any)?|zero)\s+(?:(?:secrets?|keys?|passwords?|tokens?|credentials?)(?:\s*,\s*|\s+or\s+|\s+and\s+)){0,3}(?:(?:real|identifiable|real or identifiable)\s+)?patient\s+(?:data|details?|information|records?|names?)(?:,?(?:\s+(?:or|and))?\s+(?:secrets?|keys?|passwords?|tokens?|credentials?)){0,3}(?:\s+(?:(?:is|are|was|were)\s+)?(?:involved|used|included|present|touched|needed|here))?(?=\s*(?:[.)\]!]|$))/gi;
-// A wrapped line stays in its sentence, so "no patient details,\nexcept initials" keeps its exception. A blank line or list mark ends it, unless a comma or colon runs on.
-const NONE_SENTENCE = /(?:[,;:][ \t\r]*\n+|[^.!?\n]|\n(?![ \t\r]*\n|[ \t]*(?:[-*#>\u2022]|\d+[.)])))+[.!?]?/g;
+const NONE_IDENTIFIER = /\b(?:initials?|surnames?|names?|birth\w*|dob|umrn|mrn|address\w*|tele\w*|phones?|mobiles?|e-?mails?|medicare|identif(?:y|ies|ied|iers?))\b/i;
 export const withoutNoPatientPhrases = (value) => {
-  const text = String(value ?? '');
-  return text.replace(NONE_SENTENCE, (sentence, at) => {
-    if (NONE_HEDGED.test(sentence) || NONE_IDENTIFIER.test(sentence)) return sentence;
-    const next = /^[\s\-*_`#>\u2022\d.)(]*[^.!?\n]*/.exec(text.slice(at + sentence.length, at + sentence.length + 400))[0];
-    return NONE_NEXT.test(next) || NONE_IDENTIFIER.test(next) ? sentence : sentence.replace(NONE_PHRASE, ' ');
-  });
+  const text = String(value ?? '').replace(/[\u00ad\u200b-\u200f\u202a-\u202e\u2060\ufeff]/g, '')
+    .replace(/\r\n?|[\v\f\x85\u2028\u2029]/g, '\n').replace(/[\t\xa0\u1680\u2000-\u200a\u202f\u205f\u3000]/g, ' ');
+  const parts = text.split(/\n[ ]*\n\s*/);
+  return parts.map((part, i) => {
+    const next = (parts[i + 1] ?? '').split('\n')[0];
+    if (NONE_TAKEN_BACK.test(part) || /:[ ]*$/.test(parts[i - 1] ?? '') || NONE_NEXT.test(next) || NONE_IDENTIFIER.test(next)) return part;
+    return part.length > 20000 ? part : part.replace(NONE_LAST, '$1$2 ');
+  }).join('\n\n');
 };
 
 const lower = (v) => String(v ?? '').trim().toLowerCase();

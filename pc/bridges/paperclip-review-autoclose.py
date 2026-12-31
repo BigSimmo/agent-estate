@@ -219,29 +219,28 @@ def says_unfinished(text: str) -> bool:
     return bool(OBJECTION_RE.search(said) or HOLD_RE.search(said))
 
 
-# "No patient details" says there are none, so it is not a mention of a patient (josh, 31 Dec 2026, 9:41 pm). Only a
-# plain statement counts: a sentence with a doubt, a condition or an exception is read in full, and any other mention in
-# the text still counts. Mirror of vm/services/paperclip-review-handover.mjs. The patient filter itself is separate.
-NONE_HEDGED = re.compile(r"\b(?:not|never|isn|aren|wasn|weren|don|doesn|didn|can|cannot|if|whether|unless|until|yet|except\w*|exclud\w*|exception\w*|but|just|apart|aside|save|bar|barring|other\s+than|besides|beyond|although|though|however|still|remains?|should|must|may|might|could|will|would|check|checks|checked|confirm|ensure|verify|make\s+sure|sure|assume|assuming|hopefully|probably|think|longer|more|later|some|claims?|says?|said|claimed)\b|['’]t\b|\?|patient\b[^.!?]*\bonly\b", re.I | re.A)
-NONE_IDENTIFIER = re.compile(r"\b(?:initials?|surnames?|birth\w*|dob|umrn|mrn|address\w*|identif(?:y|ies|ied|iers?))\b|(?<!patient )\bnames?\b", re.I | re.A)
-# What follows can take it back too: "No patient details. Except initials."
+# "No patient details" says there are none, so it is not a mention of a patient (josh, 31 Dec 2026, 9:41 pm). Any
+# other mention in the text still counts. Mirror of vm/services/paperclip-review-handover.mjs. The patient filter itself is separate.
+# A denial is taken out only when it is the last thing in its paragraph and stands alone there, as a line, a sentence or a
+# closing bracket. Anything unusual stays counted.
+NONE_LAST = re.compile(r"(^|[.!?] +|[.!?]\n|\n(?=[ ]*[-*>•] )| \()((?:[ ]*[-*>•] )?[*_]{0,2}(?:(?:synthetic|made-up|invented)(?: (?:text|data|examples?))?(?: only)?[,;.] ?)?(?:(?:(?:this|the) (?:change|task|pr|page|review|text|diff)|it|this) (?:has|contains|includes|uses) |(?:contains|includes|uses|has) |there (?:is|are) )?)(?:no|without(?: any)?|zero) (?:(?:secrets?|keys?|passwords?|tokens?|credentials?)(?:, ?| or | and )){0,3}(?:(?:real|identifiable|real or identifiable) )?patient (?:data|details?|information)(?:,?(?: (?:or|and))? (?:secrets?|keys?|passwords?|tokens?|credentials?)){0,3}(?: (?:(?:is|are|was|were) )?(?:involved|used|included|present|touched|needed|here))?(?=[.!)*_]{0,4}[ \n]*\Z)", re.I | re.A)
+NONE_TAKEN_BACK = re.compile(r":[ ]*\n|\b(?:false|untrue|not true|wrong|incorrect|following|confirm|ensure|verify|make sure|pretend|claims?|says?|said)\b", re.I | re.A)
 NONE_NEXT = re.compile(r"^[\s\-*_`#>•\d.)(]*(?:except\w*|exclud\w*|exception\w*|with|but|apart|aside|save|bar|barring|other|besides|beyond|although|though|however|only|just|unless|if|plus|and|or|also|still|some|yet|not)\b", re.I | re.A)
-NONE_PHRASE = re.compile(r"\b(?:no|without(?: any)?|zero)\s+(?:(?:secrets?|keys?|passwords?|tokens?|credentials?)(?:\s*,\s*|\s+or\s+|\s+and\s+)){0,3}(?:(?:real|identifiable|real or identifiable)\s+)?patient\s+(?:data|details?|information|records?|names?)(?:,?(?:\s+(?:or|and))?\s+(?:secrets?|keys?|passwords?|tokens?|credentials?)){0,3}(?:\s+(?:(?:is|are|was|were)\s+)?(?:involved|used|included|present|touched|needed|here))?(?=\s*(?:[.)\]!]|\Z))", re.I | re.A)
-# A wrapped line stays in its sentence, so "no patient details,\nexcept initials" keeps its exception. A blank line or list mark ends it, unless a comma or colon runs on.
-NONE_SENTENCE = re.compile(r"(?:[,;:][ \t\r]*\n+|[^.!?\n]|\n(?![ \t\r]*\n|[ \t]*(?:[-*#>•]|\d+[.)])))+[.!?]?", re.A)
-NONE_AFTER = re.compile(r"[\s\-*_`#>•\d.)(]*[^.!?\n]*", re.A)
+NONE_IDENTIFIER = re.compile(r"\b(?:initials?|surnames?|names?|birth\w*|dob|umrn|mrn|address\w*|tele\w*|phones?|mobiles?|e-?mails?|medicare|identif(?:y|ies|ied|iers?))\b", re.I | re.A)
 
 
 def without_no_patient_phrases(text: str) -> str:
-    text = text or ""
-
-    def strip(m: re.Match) -> str:
-        if NONE_HEDGED.search(m[0]) or NONE_IDENTIFIER.search(m[0]):
-            return m[0]
-        after = NONE_AFTER.match(text[m.end():m.end() + 400])[0]
-        return m[0] if NONE_NEXT.search(after) or NONE_IDENTIFIER.search(after) else NONE_PHRASE.sub(" ", m[0])
-
-    return NONE_SENTENCE.sub(strip, text)
+    text = re.sub("[\u00ad\u200b-\u200f\u202a-\u202e\u2060\ufeff]", "", text or "")
+    text = re.sub("\r\n?|[\v\f\x85\u2028\u2029]", "\n", text)
+    text = re.sub("[\t\xa0\u1680\u2000-\u200a\u202f\u205f\u3000]", " ", text)
+    parts = re.split(r"\n[ ]*\n\s*", text, flags=re.A)
+    out = []
+    for i, part in enumerate(parts):
+        after = parts[i + 1].split("\n")[0] if i + 1 < len(parts) else ""
+        kept = (NONE_TAKEN_BACK.search(part) or (i and re.search(r":[ ]*\Z", parts[i - 1])) or NONE_NEXT.search(after)
+                or NONE_IDENTIFIER.search(after) or len(part) > 20000)
+        out.append(part if kept else NONE_LAST.sub(r"\1\2 ", part))
+    return "\n\n".join(out)
 
 
 def vital_reasons(text: str) -> list[str]:
