@@ -1022,12 +1022,12 @@ test('proven closure defaults to preview and reuses stored proof without posting
   assert.deepEqual(writes(), []);
 });
 
-test('proven closure with agent task ops closes an unlocked blocked task, and a lease or unreadable lease state stops it', async (t) => {
+test('proven closure stays report-only: an unconditional close cannot fence a checkout that lands after the row is read', async (t) => {
   const ack = fromRun('agent', '[agent] ACK', '2026-12-12T03:30:00Z');
   const valid = '[PROOF] command=check exit_code=0 scope=assignment';
   const comment = fromRun('agent', valid, '2026-12-12T04:00:00Z', 'run-locked');
   const comments = [stalled('2026-12-12T04:00:00Z'), ack, comment];
-  // Unlocked: no checkout or execution lock, so the close is allowed to proceed.
+  // Unlocked, with valid bound proof: the one case that looked safe to close.
   const issue = { ...blockedIssue, id: 'free', identifier: 'free', statusVersion: 3 };
   const routes = {
     '/api/companies/company/issues': [issue],
@@ -1035,52 +1035,14 @@ test('proven closure with agent task ops closes an unlocked blocked task, and a 
     '/api/issues/free/comments': comments,
     '/api/issues/free/runs': [{ id: 'run-locked' }],
     '/api/issues/free': ({ method }) => (method === 'GET' ? issue : { ...issue, status: 'done' }),
+    '/worker-leases/status': { activeLeases: [] },
   };
-
-  // 1. No lease: the sweeper closes it and records the close.
-  const clean = await mockSweep(t, { ...routes, '/worker-leases/status': { activeLeases: [] } });
-  const cleanResult = await sweepOnce({ ...clean.options, allowAgentTaskOps: true, writerKey: 'synthetic' });
-  assert.deepEqual(cleanResult.provenClosed, ['free']);
-  assert.equal(clean.writes().some(([m, , b]) => m === 'PATCH' && b?.status === 'done'), true);
-
-  // 2. A lease in the sweep-start snapshot holds the close before the write branch is even reached.
-  const leased = await mockSweep(t, { ...routes, '/worker-leases/status': { activeLeases: [{ leaseId: 'l1', issueId: 'free', expiresAt: at('06:00:00') }] } });
-  const leasedResult = await sweepOnce({ ...leased.options, allowAgentTaskOps: true, writerKey: 'synthetic' });
-  assert.deepEqual(leasedResult.provenClosed, []);
-  assert.deepEqual(leased.writes(), []);
-
-  // 3. A lease that appears only after the snapshot is caught by the fresh re-read immediately before the write.
-  let leaseReads = 0;
-  const lateLease = await mockSweep(t, {
-    ...routes,
-    '/worker-leases/status': () => (++leaseReads === 1
-      ? { activeLeases: [] }
-      : { activeLeases: [{ leaseId: 'l2', issueId: 'free', expiresAt: at('06:00:00') }] }),
-  });
-  const lateResult = await sweepOnce({ ...lateLease.options, allowAgentTaskOps: true, writerKey: 'synthetic' });
-  assert.deepEqual(lateResult.provenClosed, []);
-  assert.deepEqual(lateResult.provenCloseFailures, [{ identifier: 'free', reason: 'lease_present' }]);
-  assert.deepEqual(lateLease.writes(), []);
-
-  // 4. Lease state that cannot be read on the fresh read fails closed.
-  let unreadableReads = 0;
-  const unreadable = await mockSweep(t, {
-    ...routes,
-    '/worker-leases/status': () => {
-      if (++unreadableReads === 1) return { activeLeases: [] };
-      return { statusCode: 503 }; // sidecar down: the fresh read cannot prove no lease
-    },
-  });
-  const unreadableResult = await sweepOnce({ ...unreadable.options, allowAgentTaskOps: true, writerKey: 'synthetic' });
-  assert.deepEqual(unreadableResult.provenClosed, []);
-  assert.deepEqual(unreadableResult.provenCloseFailures, [{ identifier: 'free', reason: 'lease_state_unavailable' }]);
-  assert.deepEqual(unreadable.writes(), []);
-
-  // 5. The flag off never writes here.
-  const strict = await mockSweep(t, { ...routes, '/worker-leases/status': { activeLeases: [] } });
-  const strictResult = await sweepOnce({ ...strict.options, allowAgentTaskOps: false, writerKey: 'synthetic' });
-  assert.deepEqual(strictResult.provenClosed, []);
-  assert.deepEqual(strict.writes(), []);
+  // Even with agent task ops allowed and a writer key, nothing is written: there is no conditional close to fence a
+  // checkout or reassignment that lands after the row is read.
+  const run = await mockSweep(t, routes);
+  const result = await sweepOnce({ ...run.options, allowAgentTaskOps: true, writerKey: 'synthetic' });
+  assert.deepEqual(result.provenClosed, []);
+  assert.equal(run.writes().some(([m, , b]) => m === 'PATCH' && b?.status === 'done'), false);
 });
 
 test('proven closure ignores ACK and proof from before the latest checkout or reassignment', async (t) => {

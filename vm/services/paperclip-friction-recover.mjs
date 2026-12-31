@@ -281,7 +281,13 @@ export async function runRetryRecoverPass({ report, issues, call, dryRun, writer
       const count = recoverCount(comments);
       const since = strandStartedAt(issue, comments);
       const due = nowMs - since >= recoverBackoffMs(count);
-      const action = proved ? 'close_done' : count >= RETRY_RECOVER_MAX ? 'exhausted' : due ? 'requeue' : 'backoff';
+      // With agent task ops allowed an exhausted mechanical strand still gets a durable disposition outside blocked,
+      // so it stops being a dead end. It keeps the same backoff, so it cannot spin every sweep. The flag off keeps
+      // the cap hold.
+      const exhausted = count >= RETRY_RECOVER_MAX;
+      const action = proved ? 'close_done'
+        : exhausted ? (allowAgentTaskOps(options) ? (due ? 'exhausted_requeue' : 'backoff') : 'exhausted')
+        : due ? 'requeue' : 'backoff';
       out.candidates.push({ issueId: issue.id, identifier: label, action, recoveries: count });
       if (action === 'backoff') { hold('backoff'); continue; }
       if (action === 'exhausted') { hold('recover_cap'); continue; }
@@ -312,8 +318,9 @@ export async function runRetryRecoverPass({ report, issues, call, dryRun, writer
       if (!proved) {
         const freshCount = recoverCount(freshComments);
         const freshSince = strandStartedAt(current, freshComments);
-        if (freshCount >= RETRY_RECOVER_MAX) { hold('recover_cap'); continue; }
+        if (freshCount >= RETRY_RECOVER_MAX && !allowAgentTaskOps(options)) { hold('recover_cap'); continue; }
         if (nowMs - freshSince < recoverBackoffMs(freshCount)) { hold('backoff'); continue; }
+        // The exhausted requeue still needs a genuine strand, so a task that is no longer stranded is not moved.
       }
 
       if (proved) {
@@ -328,8 +335,11 @@ export async function runRetryRecoverPass({ report, issues, call, dryRun, writer
       }
 
       const next = recoverCount(freshComments) + 1;
-      const comment = redactForStoreSend(`${RETRY_RECOVER_MARKER} recovery ${next}/${RETRY_RECOVER_MAX}. ` +
-        'Automatic repair retries ran out and the task was left blocked. The sweeper is putting it back to todo so the assigned agent can finish it with proof, or name a real blocker. ' +
+      const pastCap = next > RETRY_RECOVER_MAX;
+      const comment = redactForStoreSend(`${RETRY_RECOVER_MARKER} recovery ${next}${pastCap ? '' : `/${RETRY_RECOVER_MAX}`}. ` +
+        (pastCap
+          ? 'Automatic repair retries are exhausted and the task was left blocked. The sweeper is putting it back to todo so the assigned agent can finish it with proof, or name a real blocker. '
+          : 'Automatic repair retries ran out and the task was left blocked. The sweeper is putting it back to todo so the assigned agent can finish it with proof, or name a real blocker. ') +
         'This needs no manual Retry from Josh.');
       const patched = await call('PATCH', route, { status: 'todo', unblockDescriptor: null, comment }).catch(() => null);
       if (!patched || patched.statusCode < 200 || patched.statusCode >= 300) {

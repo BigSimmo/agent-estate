@@ -125,11 +125,19 @@ test('retry recover: backoff, recover cap, lock, ESTOP, report mode and a missin
   assert.deepEqual(early.writes, []);
   early.cleanup();
 
-  const capped = harness({ comments: [exhausted(ago(20)),
+  const cappedComments = [exhausted(ago(20)),
     { id: 'r1', body: `${RETRY_RECOVER_MARKER} 1`, createdAt: ago(15) },
     { id: 'r2', body: `${RETRY_RECOVER_MARKER} 2`, createdAt: ago(8) },
     { id: 'r3', body: `${RETRY_RECOVER_MARKER} 3`, createdAt: ago(4) },
-    exhausted(ago(3))] });
+    exhausted(ago(3))];
+  // With agent task ops allowed an exhausted strand is never left parked at the cap: it waits on the same backoff,
+  // then goes back to todo.
+  const cappedOpen = harness({ comments: cappedComments });
+  await cappedOpen.recover();
+  assert.notEqual(cappedOpen.report.retryRecover.held[0]?.reason, 'recover_cap');
+  cappedOpen.cleanup();
+  // PAPERCLIP_GUARD_ALLOW_AGENT_TASK_OPS=0 restores the cap hold, with no writes.
+  const capped = harness({ comments: cappedComments, options: { allowAgentTaskOps: false } });
   await capped.recover();
   assert.equal(capped.report.retryRecover.held[0].reason, 'recover_cap');
   assert.deepEqual(capped.writes, []);
@@ -156,7 +164,7 @@ test('retry recover: backoff, recover cap, lock, ESTOP, report mode and a missin
     }
     if (route.endsWith('/activity')) return { statusCode: 200, json: [{ action: 'issue.checked_out', createdAt: ago(2.5) }] };
     return { statusCode: 200, json: lostProofIssue };
-  }, dryRun: false, writerKey: 'k', estopFile: join(lostProof.dir, 'estop'), nowMs: NOW, options: { retryCap: 'apply', allowAgentTaskOps: true } });
+  }, dryRun: false, writerKey: 'k', estopFile: join(lostProof.dir, 'estop'), nowMs: NOW, options: { retryCap: 'apply', allowAgentTaskOps: false } });
   assert.deepEqual(lostProof.writes, []);
   assert.equal(lostProof.report.retryRecover.held[0].reason, 'recover_cap');
   lostProof.cleanup();

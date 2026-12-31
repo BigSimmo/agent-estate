@@ -236,10 +236,15 @@ test("scanForTaskOpsGates names every dist file that still raises the review or 
       'throw conflict("An agent currently owns execution.", { code: "MCP_ACTIVE_EXECUTION" });\n', "utf8");
     fs.writeFileSync(path.join(dist, "app.js"), "export const app = 1;\n", "utf8");
 
-    const found = scanForTaskOpsGates(dist);
+    const { found, unreadable } = scanForTaskOpsGates(dist);
+    assert.deepEqual(unreadable, []);
     assert.deepEqual(found.map((f) => f.file).sort(), ["routes/public-mcp.js", "services/public-mcp/capabilities.js"]);
     assert.deepEqual(found.find((f) => f.file === "routes/public-mcp.js").codes, ["MCP_REVIEW_REQUIRED"]);
     assert.deepEqual(found.find((f) => f.file === "services/public-mcp/capabilities.js").codes, ["MCP_ACTIVE_EXECUTION"]);
+    // Single quotes and flexible spacing are matched too.
+    fs.writeFileSync(path.join(dist, "routes", "quoted.js"),
+      "throw conflict('x', { code:'MCP_ACTIVE_EXECUTION' });\n", "utf8");
+    assert.deepEqual(scanForTaskOpsGates(dist).found.find((f) => f.file === "routes/quoted.js").codes, ["MCP_ACTIVE_EXECUTION"]);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }

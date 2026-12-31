@@ -273,11 +273,15 @@ export function isPatchedText(src) {
 export function scanForTaskOpsGates(dist) {
   const codes = ["MCP_REVIEW_REQUIRED", "MCP_ACTIVE_EXECUTION"];
   const found = [];
+  const unreadable = [];
+  // Both quote styles and flexible spacing: the upstream emits `code: "X"` and `code:'X'`.
+  const matches = (text, code) => new RegExp(`code\\s*:\\s*['"]${code}['"]`).test(text);
   const walk = (dir) => {
     let entries;
     try {
       entries = fs.readdirSync(dir, { withFileTypes: true });
     } catch {
+      unreadable.push(path.relative(dist, dir).split(path.sep).join("/"));
       return;
     }
     for (const entry of entries) {
@@ -288,14 +292,17 @@ export function scanForTaskOpsGates(dist) {
       try {
         text = fs.readFileSync(full, "utf8");
       } catch {
+        // An unreadable file cannot be proven clean, so it is reported rather than skipped.
+        unreadable.push(path.relative(dist, full).split(path.sep).join("/"));
         continue;
       }
-      const hits = codes.filter((code) => text.includes(`code: "${code}"`));
-      if (hits.length) found.push({ file: path.relative(dist, full), codes: hits });
+      const hits = codes.filter((code) => matches(text, code));
+      // Normalise to POSIX so the comparison with TARGET_REL holds on Windows too.
+      if (hits.length) found.push({ file: path.relative(dist, full).split(path.sep).join("/"), codes: hits });
     }
   };
   walk(dist);
-  return found;
+  return { found, unreadable };
 }
 
 export function runPatchCli(argv = process.argv.slice(2), env = process.env) {
@@ -332,8 +339,23 @@ export function runPatchCli(argv = process.argv.slice(2), env = process.env) {
     }
     // Report any file in dist other than this patch's own target that still raises one of the two gates, so a
     // deployment can prove no gate is left behind somewhere this patch does not cover. routes/issues.js keeps its
-    // MCP_ACTIVE_EXECUTION on purpose: an agent that is actively working a task still owns execution.
-    const remaining = scanForTaskOpsGates(dist).filter((hit) => hit.file !== TARGET_REL);
+    // MCP_ACTIVE_EXECUTION on purpose: an agent that is actively working a task still owns execution. Any other
+    // gate in that file, and any unreadable file, fails the check.
+    const scan = scanForTaskOpsGates(dist);
+    const targetRelPosix = TARGET_REL.split(path.sep).join("/");
+    const remaining = scan.found.filter((hit) => hit.file !== targetRelPosix);
+    const unexpectedInTarget = scan.found.filter(
+      (hit) => hit.file === targetRelPosix && hit.codes.some((code) => code !== "MCP_ACTIVE_EXECUTION"),
+    );
+    if (scan.unreadable.length) {
+      throw new Error(`cannot verify ${scan.unreadable.length} file(s) under dist: ${scan.unreadable.slice(0, 5).join(", ")}`);
+    }
+    if (unexpectedInTarget.length) {
+      throw new Error(`unexpected gate still raised in ${targetRelPosix}: ${unexpectedInTarget[0].codes.join(", ")}`);
+    }
+    if (remaining.length && !allowUnverifiedSha) {
+      throw new Error(`gates this patch does not cover are still raised: ${remaining.map((r) => `${r.file} (${r.codes.join(", ")})`).join("; ")}`);
+    }
     return { status: "ok", mode, target, sha256: currentSha, remainingGates: remaining };
   }
 
@@ -352,6 +374,10 @@ export function runPatchCli(argv = process.argv.slice(2), env = process.env) {
       throw new Error(`backup SHA-256 mismatch: expected ${record.originalSha256}, got ${originalSha}`);
     }
     // Never overwrite a live file that is no longer the one this patch wrote (a version bump, or a later edit).
+    // A record with no patched hash cannot prove what is installed, so it is refused too.
+    if (!record.patchedSha256 && !allowUnverifiedSha) {
+      throw new Error("refusing to undo: the install record has no patchedSha256, so the live file cannot be verified");
+    }
     if (record.patchedSha256 && record.patchedSha256 !== currentSha && !allowUnverifiedSha) {
       throw new Error(
         `refusing to undo: ${TARGET_REL} is ${currentSha}, install record says ${record.patchedSha256}. ` +

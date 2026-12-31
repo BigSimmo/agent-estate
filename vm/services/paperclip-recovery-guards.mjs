@@ -34,11 +34,15 @@ export function handsOff(issue, nowMs, { enforceOwnerHold = true } = {}) {
   if (enforceOwnerHold) {
     if (issue?.visibility === 'private' || lower(kv.private) === 'true') return 'private';
     if (ownerClosesOnly(issue) || issue?.assigneeUserId || lower(kv.owner_only) === 'true') return 'josh_or_clinical';
+  }
+  // Order matters and is the same as before this flag existed: a tracking-only brief must report tracking_only even
+  // when it also carries an ordinary hold, because the brief writer compares for that exact reason.
+  if (lower(kv['tracking-only']) === 'true' || lower(kv.kind) === 'tracker' ||
+      /tracking only, no automatic dispatch, retry or closure/i.test(issue?.description ?? '')) return 'tracking_only';
+  if (enforceOwnerHold) {
     // The self-assign rules already name holds and the clinical lane; a missing project is not a hold here.
     const excluded = selfAssignExclusion({ ...issue, projectId: 'any' });
     if (excluded) return excluded;
   }
-  if (lower(kv['tracking-only']) === 'true' || lower(kv.kind) === 'tracker' ||
-      /tracking only, no automatic dispatch, retry or closure/i.test(issue?.description ?? '')) return 'tracking_only';
   return parked(issue, nowMs) ? 'parked_until_later' : null;
 }

@@ -2059,15 +2059,22 @@ export function createGuardProxyServer(userOptions = {}) {
           Boolean(currentIssue.checkoutRunId || currentIssue.executionRunId)
         );
         if (needsCloseDoor) {
-          // The privileged forwarder must never carry unrelated field edits.
-          if (Object.keys(parsedBody).some(k => !['status', 'comment', 'commentClientRequestId'].includes(k))) {
-            return sendRefusal(res, 422, { error: 'chat_close_only' }, { method, pathname, caller, req });
-          }
-          const scopedClose = opts.chatCloseAgentIds.size > 0 && !opts.allowAgentTaskOps;
-          if (scopedClose && (typeof parsedBody.comment !== 'string' || !parsedBody.comment.trim())) {
-            return sendRefusal(res, 422, { error: 'closure_reason_required' }, { method, pathname, caller, req });
-          }
-          const agentTag = safeLogCode(caller.agentSlug || caller.agentId) || caller.agentId;
+          // The privileged forwarder must never carry unrelated field edits. With agent task ops allowed such a
+          // request is an ordinary task edit, so it falls through to the caller's own credentials instead of being
+          // refused here; the privileged door is only for a bare close that has to interrupt a live run.
+          const carriesEdits = Object.keys(parsedBody).some(k => !['status', 'comment', 'commentClientRequestId'].includes(k));
+          if (carriesEdits && opts.allowAgentTaskOps) {
+            // fall through to forwardToUpstream on the caller's token
+          } else {
+            if (carriesEdits) {
+              return sendRefusal(res, 422, { error: 'chat_close_only' }, { method, pathname, caller, req });
+            }
+            // Interrupting a live run with the operator key needs the owner's exact-task approval in BOTH modes.
+            const scopedClose = opts.chatCloseAgentIds.size > 0;
+            if (scopedClose && (typeof parsedBody.comment !== 'string' || !parsedBody.comment.trim())) {
+              return sendRefusal(res, 422, { error: 'closure_reason_required' }, { method, pathname, caller, req });
+            }
+            const agentTag = safeLogCode(caller.agentSlug || caller.agentId) || caller.agentId;
           const checkEstop = () => {
             const estop = readEstop(opts.estopFile);
             if (estop.active) {
@@ -2174,6 +2181,7 @@ export function createGuardProxyServer(userOptions = {}) {
             'x-paperclip-chat-close-door': '1',
           });
           return res.end(up.text);
+          }
         }
       }
 
