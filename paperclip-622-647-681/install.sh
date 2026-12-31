@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
-# Puts agent-estate PRs 622 (A), 647 (B, D) and 681 (C) on the live Paperclip server as patches on the LIVE files.
-#   sudo bash install.sh check A|B|C|D    changes nothing
-#   sudo bash install.sh apply A|B|C|D    checks again, backs up, then writes
-#   sudo bash install.sh undo  A|B|C|D    puts the newest backup of that group back
+# Puts agent-estate PRs 622 (A), 647 (B, D), 681 (C) and 694 (D, E) on the live Paperclip server as patches on the LIVE files.
+#   sudo bash install.sh check A|B|C|D|E    changes nothing
+#   sudo bash install.sh apply A|B|C|D|E    checks again, backs up, then writes
+#   sudo bash install.sh undo  A|B|C|D|E    puts the newest backup of that group back
 # It never restarts anything. One file that doesn't fit stops the whole group before anything is written.
 set -euo pipefail
 umask 077
 case "${1:-}" in check|apply|undo) ;; *) sed -n 2,6p "$0" >&2; exit 2 ;; esac
-case "${2:-}" in A|B|C|D) ;; *) sed -n 2,6p "$0" >&2; exit 2 ;; esac
+case "${2:-}" in A|B|C|D|E) ;; *) sed -n 2,6p "$0" >&2; exit 2 ;; esac
 [ $# -eq 2 ] || { echo "one group at a time" >&2; exit 2; }
 R="${ROOT:-}"   # test prefix only
 [ -n "$R" ] || [ "$(id -u)" = 0 ] || { echo "STOP: run as root" >&2; exit 1; }
@@ -43,21 +43,27 @@ const GROUPS = {
     ['/opt/paperclip/patches/mcp-operator/operator-capabilities.js', ['operator-capabilities.js.patch']],
     [`${SVC}/paperclip-guard-proxy.mjs`, ['paperclip-guard-proxy.mjs.patch', 'paperclip-guard-proxy.mjs.live-20261231.patch']]],
   C: [[`${W}/hub-checkin.mjs`, ['hub-checkin.mjs.patch']], [`${W}/paperclip-cloud-worker.mjs`, ['paperclip-cloud-worker.mjs.patch']],
-    [`${W}/fetch-cloud-secrets.sh`, ['fetch-cloud-secrets.sh.patch']],
-    ['/etc/systemd/system/paperclip-cloud-worker.service', ['paperclip-cloud-worker.service.patch']]],
-  D: [[`${W}/adapters/owner-approval.mjs`, ['owner-approval.mjs.patch']], [`${W}/adapters/hermes-cloud-evidence.mjs`, ['hermes-cloud-evidence.mjs.patch']],
-    [`${W}/adapters/run-openclaw.mjs`, ['run-openclaw.mjs.patch', 'run-openclaw.mjs.live-20261231.patch']]],
+    [`${W}/fetch-cloud-secrets.sh`, ['fetch-cloud-secrets.sh.patch']]],
+  D: ['paperclip-run-helper.mjs', 'owner-approval.mjs', 'hermes-cloud-evidence.mjs', 'run-hermes-cloud.mjs', 'run-openclaw.mjs']
+    .map((n) => [`${W}/adapters/${n}`, [`${n}.patch`]]),
+  E: [svc('paperclip-owner-approval-v2.mjs')],
 };
 // Whole-file hashes read by hand that already hold this kit's change in different surroundings.
 const HAS_CHANGE = { fa224353a36f77216439b6b05ae06d36e8ad7b1b421394094c00067665a11586: 'live copy of 31 Dec 2026 5:15 pm' };
+// Live text read on 1 Jan 2027: this one is changed only from exactly that text.
+const ONLY_FROM = {
+  [`${W}/fetch-cloud-secrets.sh`]: '9aae45b194166156951d41af1a23ede96dd6ce8aa82742453088abb0b6eb4465',
+};
 const LOAD = { A: [`${SVC}/paperclip-guard-proxy.mjs`, `${SVC}/paperclip-sweeper.mjs`],
   B: [`${SVC}/paperclip-guard-proxy.mjs`, `${W}/adapters/dispatch-cloud.mjs`], C: [`${W}/paperclip-cloud-worker.mjs`],
-  D: [`${W}/adapters/owner-approval.mjs`, `${W}/adapters/hermes-cloud-evidence.mjs`] };
+  D: [`${W}/adapters/paperclip-run-helper.mjs`, `${W}/adapters/owner-approval.mjs`, `${W}/adapters/hermes-cloud-evidence.mjs`],
+  E: [`${SVC}/paperclip-guard-proxy.mjs`] };
 const RESTART = {
   A: 'systemctl restart paperclip-guard-proxy   (then the sign-in check)',
   B: 'systemctl restart paperclip-guard-proxy   (then the sign-in check). Dispatch is read by the next Hermes Cloud job.',
-  C: 'systemctl daemon-reload && systemctl restart paperclip-cloud-worker   (only with no cloud job running)',
+  C: 'systemctl restart paperclip-cloud-worker   (only with no cloud job running)',
   D: 'nothing: each cloud job reads these files when it starts',
+  E: 'systemctl restart paperclip-guard-proxy   (one restart for A and E together, on josh\'s yes; then the sign-in check)',
 };
 const sha = (b) => createHash('sha256').update(b).digest('hex');
 const short = (h) => h.slice(0, 12);
@@ -202,6 +208,7 @@ function plan() {
       }
       const done = HAS_CHANGE[old] ? HAS_CHANGE[old] : hunksOf(files[0]) && already(text, hunksOf(files[0])) ? 'every change present' : '';
       if (done) { console.log(`has it  ${p} ${short(old)} (${done}); left alone`); rows.push({ p, st, old, buf, next: text, same: true }); continue; }
+      if (ONLY_FROM[p] && old !== ONLY_FROM[p]) stop(`${p} ${short(old)} is not the text this change was made for (${short(ONLY_FROM[p])})`);
       if (!out) stop(`${p} ${short(old)} has unknown differences\n        ${why.join('\n        ')}`);
       const row = { p, st, old, buf, next: out.text, want: sha(out.text) };
       rows.push(row);
@@ -224,7 +231,7 @@ function place(p, data, st) {
     fs.renameSync(tmp, R + p);
   } finally { fs.rmSync(tmp, { force: true }); }
 }
-const now = (p) => { try { return sha(readLive(p).buf); } catch { return 'missing'; } };
+const now = (p) => { try { return sha(readLive(p).buf); } catch { return 'unreadable'; } };
 
 function putBack(dir, files) {
   let ok = true;
@@ -265,7 +272,7 @@ function apply() {
 }
 
 function undo() {
-  const dirs = fs.readdirSync(STORE).filter((n) => /^[ABCD]-\d{8}T\d{6}Z-\d+$/.test(n) && n.startsWith(`${group}-`) && fs.existsSync(path.join(STORE, n, 'manifest.json'))).sort();
+  const dirs = fs.readdirSync(STORE).filter((n) => /^[ABCDE]-\d{8}T\d{6}Z-\d+$/.test(n) && n.startsWith(`${group}-`) && fs.existsSync(path.join(STORE, n, 'manifest.json'))).sort();
   if (!dirs.length) stop(`no backup of ${group} to put back`);
   const dir = path.join(STORE, dirs.at(-1));
   const { files } = JSON.parse(fs.readFileSync(path.join(dir, 'manifest.json'), 'utf8'));

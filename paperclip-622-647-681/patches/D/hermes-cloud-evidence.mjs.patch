@@ -1,5 +1,3 @@
-diff --git a/pc/adapters/hermes-cloud-evidence.mjs b/pc/adapters/hermes-cloud-evidence.mjs
-index f33d8b53..1877726c 100644
 --- a/pc/adapters/hermes-cloud-evidence.mjs
 +++ b/pc/adapters/hermes-cloud-evidence.mjs
 @@ -24,8 +24,37 @@ with os.fdopen(fd, "rb") as source:

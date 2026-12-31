@@ -1,0 +1,34 @@
+--- a/pc/adapters/run-hermes-cloud.mjs
++++ b/pc/adapters/run-hermes-cloud.mjs
+@@ -7,6 +7,7 @@ import {
+   assignmentTextDigest,
+   checkAndAdvanceRoute,
+   checkFreezeMarker,
++  completeProofList,
+   completionProof,
+   ensureRunComment,
+   execChecked,
+@@ -608,6 +609,15 @@ export function pendingCloudDispatchFromComments(comments, agentId = currentClou
+   return findPendingCloudDispatch(comments, author => author === agentId);
+ }
+ 
++// The issue's activity log, for checking whether the task changed after Josh approved it. Null when it cannot be read,
++// which refuses the approval (approvals no longer lapse by time).
++export async function readIssueActivity(issueId, request = paperclipFetch) {
++  try {
++    const res = await request('/issues/' + encodeURIComponent(issueId) + '/activity');
++    return completeProofList({ statusCode: res?.ok ? 200 : (res?.status || 0), json: res?.body }, 'activity');
++  } catch { return null; }
++}
++
+ // Overlap one comment: Paperclip returns an empty page for a lost cursor.
+ // Incomplete history is not permission to submit the assignment again.
+ export async function readCloudHistory(issueId, request = paperclipFetch) {
+@@ -709,6 +719,7 @@ export async function relayApproval(receipt, issue, comments, env, {
+   try {
+     found = findCoveringApproval(comments, {
+       issueId: issue.id, issueIdentifier: issue.identifier, event, used: loadUsed(ledger),
++      issue, activity: await readIssueActivity(issue.id),
+     });
+     if (!found.ok) return found;
+     if (!recordUsed(ledger, { comment_id: found.approval.commentId, pair: found.pair, run_id: runId,
