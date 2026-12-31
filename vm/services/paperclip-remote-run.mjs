@@ -70,29 +70,40 @@ async function register(signal) {
 // The sweeper then moves the task to an agent with usage, or gives it back when this one's usage returns.
 // Best effort: the run ends the same way whatever happens here.
 async function parkForUsage() {
-  const id = process.env.PAPERCLIP_TASK_ID || process.env.PAPERCLIP_ISSUE_ID;
   const agentId = process.env.PAPERCLIP_AGENT_ID;
-  if (!id || !agentId) return;
-  const board = async (method, body) => {
-    const res = await fetch(`${BOARD}/api/issues/${encodeURIComponent(id)}`, {
+  const board = async (method, path, body) => {
+    const res = await fetch(`${BOARD}/api/${path}`, {
       method, redirect: "error", signal: AbortSignal.timeout(15000),
       headers: { authorization: `Bearer ${token}`, "content-type": "application/json", "X-Paperclip-Run-Id": runId },
       body: body && JSON.stringify(body),
     });
-    const json = res.ok ? await res.json() : null;
-    return json?.issue ?? json;
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    return res.json();
   };
   try {
+    let id = process.env.PAPERCLIP_TASK_ID || process.env.PAPERCLIP_ISSUE_ID;
+    if (!id && agentId) {
+      // Paperclip does not always name the task when it starts a run, so ask the run itself (JOSA-2501).
+      const run = await board("GET", `heartbeat-runs/${encodeURIComponent(runId)}`);
+      const context = run?.contextSnapshot || run?.context_snapshot || {};
+      if (run?.id === runId && run.agentId === agentId) id = run.issueId || context.issueId || context.taskId;
+    }
+    if (!id || !agentId) { log("task not parked: no task named"); return; }
+    const path = `issues/${encodeURIComponent(id)}`;
     // Paperclip can lift the first block set during a task's own run, so look again and set it once more.
     for (let attempt = 0; attempt < 2; attempt++) {
-      const issue = await board("GET");
+      const json = await board("GET", path);
+      const issue = json?.issue ?? json;
       if (issue?.id !== id || issue.assigneeAgentId !== agentId || issue.assigneeUserId ||
-          !["todo", "in_progress"].includes(issue.status)) return;
-      await board("PATCH", { status: "blocked", unblockDescriptor: { owner: { agentId },
+          !["todo", "in_progress"].includes(issue.status)) {
+        if (!attempt) log("task not parked: it is no longer this agent's open task");
+        return;
+      }
+      await board("PATCH", path, { status: "blocked", unblockDescriptor: { owner: { agentId },
         action: "This agent has run out of usage. The task moves to another agent, or restarts here when usage returns." } });
       log("task parked: out of usage");
     }
-  } catch { log("task could not be parked"); }
+  } catch (err) { log(`task could not be parked${/^HTTP \d{3}$/.test(err?.message) ? `: ${err.message}` : ""}`); }
 }
 
 async function main() {

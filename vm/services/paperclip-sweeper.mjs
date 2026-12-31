@@ -26,7 +26,7 @@ import { isPaidTask, paidAgentNames, autoHandoffNote, checkHandoff, evaluateRepa
 import { FRESHNESS_LIMITS, applyFreshness, backlogExempt, freshnessEnabled, notePcOff, pcIsOff, pcOffMsBetween, pcRouteState, planFreshness, pruneFreshnessState, readHubPcOff, readPcHealth } from './paperclip-freshness.mjs';
 import { humanReviewOnly, runReviewHandoverPass, usesReviewHandover } from './paperclip-review-handover.mjs';
 import { adapterRefusal, availabilityMode, availabilityBlocked, trialAgents, refreshAvailability, refusal, limited, low, usageParked } from './paperclip-availability.mjs';
-import { availabilityAlerts, deliverAllowanceNotices, publishAllowanceStatus } from './paperclip-availability-alerts.mjs';
+import { availabilityAlerts, deliverAllowanceNotices, markUsageTitles, publishAllowanceStatus } from './paperclip-availability-alerts.mjs';
 import { requiredSkills } from './paperclip-discipline.mjs';
 import { agentsOutOfCredits } from './paperclip-agent-credits.mjs';
 import { runHubClearedAlertsPass } from './paperclip-hub-cleared-alerts.mjs';
@@ -3043,6 +3043,9 @@ export async function sweepOnce(options = {}) {
     // Returning usage lifts only the usage hold. Any other hold on the task stays.
     if (issueReplayHold({ ...fresh, status: 'todo', unblockDescriptor: null }) || fresh.executionBlocker || fresh.activeRecoveryAction ||
         leasedIds.has(issue.id)) return 'held_for_another_reason';
+    const currentLeases = await readLeases();
+    if (!currentLeases) return 'lease_state_unavailable';
+    if (currentLeases.some((l) => l.issueId === issue.id)) return 'lease_present';
     const res = await call('PATCH', route, { status: 'todo', unblockDescriptor: null }).catch(() => null);
     return res?.statusCode >= 200 && res.statusCode < 300 ? null : 'not_saved';
   };
@@ -3482,7 +3485,7 @@ export async function sweepOnce(options = {}) {
       if (owner && !['paused', 'terminated'].includes(owner.status) && !availabilityBlocked(owner, nowMs) && !usageReleased.has(pool)) {
         const identifier = issue.identifier || issue.id;
         const why = dryRun ? 'preview' : await releaseParked(issue);
-        if (limited(owner) && why !== 'held_for_another_reason') usageReleased.add(pool);
+        if (limited(owner) && !['held_for_another_reason', 'lease_present'].includes(why)) usageReleased.add(pool);
         report.usageReleased.push({ identifier, agent: sanitizeAgentLabel(owner.name, 'unknown'), ...(why && { held: why }) });
         continue;
       }
@@ -4010,6 +4013,7 @@ export async function sweepOnce(options = {}) {
     report.allowanceCard = await publishAllowanceStatus(call, process.env.PAPERCLIP_AVAILABILITY_ISSUE, report.availability,
       async route => completeProofList(await call('GET', route), 'comments'), () => readEstop(options.estopFile).active)
       .catch(() => 'unconfirmed');
+    report.usageTitles = await markUsageTitles(call, [...agentsById.values()], () => readEstop(options.estopFile).active);
   }
   if (!dryRun && availability === 'on') {
     await deliverAllowanceNotices(state, notify, formatEscalationAlert, () => saveSweeperState(stateFile, state),

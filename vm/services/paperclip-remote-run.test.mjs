@@ -245,12 +245,15 @@ test('only confirmed cancellation is collected once, never a racing completion',
 });
 
 test('a job refused for lack of usage parks its task instead of being restarted', async () => {
-  const board = async ({ summary, reason, exitCode = 1, issue = {}, lifts = 0 }) => {
+  const board = async ({ summary, reason, exitCode = 1, issue = {}, lifts = 0, run, refuse, env = { PAPERCLIP_TASK_ID: 'job' } }) => {
     const task = { id: 'job', status: 'in_progress', assigneeAgentId: 'seat', ...issue };
     const writes = [];
+    let output = '';
     const server = createServer(async (req, res) => {
       let body = '';
       for await (const chunk of req) body += chunk;
+      if (req.url === '/api/heartbeat-runs/synthetic') return res.end(JSON.stringify(run ?? {}));
+      if (refuse && req.method === 'PATCH') return res.writeHead(refuse).end('{}');
       if (req.method === 'PATCH') {
         writes.push(JSON.parse(body));
         if (lifts-- <= 0) task.status = 'blocked';
@@ -262,10 +265,11 @@ test('a job refused for lack of usage parks its task instead of being restarted'
     const code = await runShim((req, res) => {
       if (req.method === 'POST') queued(res);
       else status(res, { status: 'failed', exitCode, reason, summary });
-    }, null, 1000, { PAPERCLIP_REMOTE_RUN_BOARD: `http://127.0.0.1:${server.address().port}`, PAPERCLIP_TASK_ID: 'job', PAPERCLIP_AGENT_ID: 'seat' });
+    }, (child) => child.stderr.on('data', (chunk) => { output += chunk; }), 1000,
+    { PAPERCLIP_REMOTE_RUN_BOARD: `http://127.0.0.1:${server.address().port}`, PAPERCLIP_AGENT_ID: 'seat', ...env });
     server.closeAllConnections();
     await new Promise((resolve) => server.close(resolve));
-    return { code, writes };
+    return { code, writes, output };
   };
   const refused = await board({ summary: 'error: Your AI credits balance is too low to continue.' });
   assert.equal(refused.code, 1);
@@ -277,4 +281,14 @@ test('a job refused for lack of usage parks its task instead of being restarted'
   assert.equal((await board({ summary: 'Insufficient credits', lifts: 5 })).writes.length, 2);
   for (const untouched of [{ summary: 'Tests failed.' }, { summary: 'Insufficient credits', issue: { assigneeAgentId: 'other' } },
     { summary: 'Insufficient credits', issue: { status: 'done' } }]) assert.equal((await board(untouched)).writes.length, 0);
+  // JOSA-2501: Paperclip started the run without naming the task, so the launcher reads it from its own run.
+  const unnamed = { summary: 'Insufficient credits', env: {} };
+  const own = { id: 'synthetic', agentId: 'seat', contextSnapshot: { issueId: 'job' } };
+  assert.equal((await board({ ...unnamed, run: own })).writes.length, 1);
+  for (const run of [undefined, { ...own, agentId: 'other' }, { ...own, id: 'another-run' }]) {
+    const left = await board({ ...unnamed, run });
+    assert.equal(left.writes.length, 0);
+    assert.match(left.output, /task not parked: no task named/);
+  }
+  assert.match((await board({ summary: 'Insufficient credits', refuse: 422 })).output, /task could not be parked: HTTP 422/);
 });

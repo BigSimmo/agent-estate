@@ -23,7 +23,7 @@ Any other review task without these labels is only ever closed, never moved: whe
 
 | Seen | Action |
 | --- | --- |
-| No start within 30 minutes (longer or shorter limits per agent are in `REVIEWERS`) | Stop the run, prove it ended, look once more for a verdict, take the job off that reviewer, check it all again, then assign the next one |
+| No start within 10 minutes (longer or shorter limits per agent are in `REVIEWERS`) | Stop the run, prove it ended, look once more for a verdict, take the job off that reviewer, check it all again, then assign the next one |
 | The old run restarts during the move | Stop it. If it won't stop, nobody is assigned; the next sweep carries on, and an hour's wait is reported once |
 | Run ended with no verdict | Same, after 10 minutes' grace |
 | Moved once already | Keep it where it is, label it `handover=stuck`, alert once |

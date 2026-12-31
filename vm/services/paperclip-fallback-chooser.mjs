@@ -130,8 +130,11 @@ const QUICK_MS = 10 * 60_000; // includes the wait for a free PC slot
 /** Why a task parked for lack of usage may already have been worked on, or null when every attempt was simply refused. */
 export function workedBeforeRefusal(issue, runs, comments) {
   if (!comments) return 'comments_unavailable';
-  if (runs.some((r) => r.agentId !== issue.assigneeAgentId || !['failed', 'cancelled'].includes(r.status) ||
-      (r.startedAt !== null && !(Date.parse(r.finishedAt) - Date.parse(r.startedAt) <= QUICK_MS)))) return 'has_started_before';
+  // Work was done, or may have been: a run that wasn't simply refused. A read-only job is safe to repeat, so a run that
+  // only timed out waiting for its agent does not count against it (JOSA-2501).
+  const refused = (r) => ['failed', 'cancelled'].includes(r.status) &&
+    (r.startedAt === null || Date.parse(r.finishedAt) - Date.parse(r.startedAt) <= QUICK_MS);
+  if (runs.some((r) => r.agentId !== issue.assigneeAgentId || !(refused(r) || (r.status === 'timed_out' && readOnlyJob(issue))))) return 'has_started_before';
   return comments.some((c) => !c.deletedAt && (c.authorAgentId || c.derivedAuthorAgentId) && !refusalComment(c.body)) ? 'has_started_before' : null;
 }
 

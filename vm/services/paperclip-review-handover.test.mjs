@@ -57,15 +57,15 @@ test('mode is report unless switched on', () => {
   assert.equal(reviewHandoverMode({}, { SWEEPER_REVIEW_HANDOVER: 'typo' }), 'report');
 });
 
-test('a review nobody starts moves once at 30 minutes, then is reported, never moved again', async (t) => {
+test('a review nobody starts moves once at 10 minutes, then is reported, never moved again', async (t) => {
   const b = board(t);
   assert.deepEqual((await b.sweep(0)).onTime, ['JOSA-1']);
-  assert.deepEqual((await b.sweep(29)).onTime, ['JOSA-1']);
-  assert.deepEqual((await b.sweep(30)).moved, [{ id: 'JOSA-1', from: 'hermes-cloud', to: 'openclaw-cloud', due: 'not_started' }]);
+  assert.deepEqual((await b.sweep(9)).onTime, ['JOSA-1']);
+  assert.deepEqual((await b.sweep(10)).moved, [{ id: 'JOSA-1', from: 'hermes-cloud', to: 'openclaw-cloud', due: 'not_started' }]);
   assert.equal(b.issue.assigneeAgentId, 'id-openclaw-cloud');
   assert.equal(b.issue.kvLabels.handovers, '1');
-  assert.deepEqual((await b.sweep(55)).onTime, ['JOSA-1']);
-  assert.equal((await b.sweep(61)).stuck[0].reason, 'already_moved_once');
+  assert.deepEqual((await b.sweep(19)).onTime, ['JOSA-1']);
+  assert.equal((await b.sweep(21)).stuck[0].reason, 'already_moved_once');
   assert.equal(b.issue.assigneeAgentId, 'id-openclaw-cloud');
   assert.equal(b.issue.kvLabels.handover, 'stuck');
   await b.sweep(90);
@@ -231,8 +231,8 @@ test('a new commit restarts the clock and voids the old run as proof', async (t)
   await b.sweep(0);
   b.issue = job({ head: OLD }, { description: `Check ${OLD}` });
   assert.equal((await b.sweep(44)).onTime.length, 1);
-  assert.equal((await b.sweep(60)).onTime.length, 1);
-  assert.equal((await b.sweep(74)).moved[0].due, 'not_started');
+  assert.equal((await b.sweep(53)).onTime.length, 1);
+  assert.equal((await b.sweep(54)).moved[0].due, 'not_started');
 });
 
 test('an unassigned job gets the first available reviewer', async (t) => {
