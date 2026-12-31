@@ -14,3 +14,11 @@ test('direct Telegram sender caches the process handle before reading ExitCode',
   assert.ok(start >= 0 && wait > start, 'sender launch not found');
   assert.ok(handle > start && handle < wait, 'cache $p.Handle before waiting on the process');
 });
+
+test('every alert is written first, then sent straight from the PC', () => {
+  const written = source.indexOf('Move-Item -LiteralPath $tmp -Destination $final');
+  const sent = source.indexOf('Send-TelegramDirectLocal $text', written);
+  const filed = source.indexOf("Join-Path $alerts 'failed-local-sent'", sent);
+  assert.ok(written > 0 && sent > written && filed > sent, 'write, then send, then file');
+  assert.doesNotMatch(source, /cloudStale/, 'no alert waits for Hermes Cloud');
+});

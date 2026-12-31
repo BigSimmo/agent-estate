@@ -1,7 +1,8 @@
 ﻿# notify-josh.ps1 - unified local alert bus (L-NOTIFY / P0-2). Usage: notify-josh.ps1 "<note text>"
 # Route: writes severity-tagged alert text atomically (.tmp then rename to <stamp>-<SEV>-<hex>.txt) into
-# C:\Users\joshs\hermes-cloud-inbox\alerts\new\ for Cloud relay, OR sends immediately via direct Telegram Bot API
-# when severity is RED/ESTOP and cloud-snapshot.json is >15m stale (filing to failed-local-sent\).
+# C:\Users\joshs\hermes-cloud-inbox\alerts\new\, then sends it straight to Telegram and files it to failed-local-sent\.
+# The file comes first, so an alert outlives a failed send or a caller that gives up waiting: watchdog.ps1 sends
+# anything still in new\ after 12 minutes. Hermes Cloud is not needed (josh, 31 Dec 2026).
 # Calm Mode mutes AMBER/INFO (queuing AMBER to morning-queue.jsonl), while RED/ESTOP (and fail-safe severity-less
 # watchdog alarm JSON + urgent WA Health alerts) ALWAYS bypass Calm Mode.
 param(
@@ -10,7 +11,7 @@ param(
   [string]$CalmStatePath = 'C:\Users\joshs\AppData\Local\hermes\run\calm-mute.json',
   [string]$ContextModePath,
   [string]$MorningQueuePath,
-  [string]$CloudSnapshotPath = 'C:\Users\joshs\hermes-cloud-inbox\status\cloud-snapshot.json',
+  [string]$CloudSnapshotPath,  # no longer used; kept so older callers don't fail
   [string]$QuietHoursPath,
   [string]$PerthTimeOverride,
   [int]$PerthHourOverride = -1,
@@ -169,22 +170,6 @@ function Resolve-AlertSeverity([string]$msg) {
     return 'RED'
   }
   return 'AMBER'
-}
-
-function Test-CloudSnapshotStale([string]$snapPath, [double]$staleMinutes = 15.0) {
-  if (-not (Test-Path -LiteralPath $snapPath -PathType Leaf)) { return $true }
-  try {
-    $snap = Get-Content -LiteralPath $snapPath -Raw -Encoding UTF8 | ConvertFrom-Json -ErrorAction Stop
-    $stamp = $null
-    if ($snap.completed_utc) {
-      $stamp = [DateTimeOffset]::Parse([string]$snap.completed_utc).UtcDateTime
-    } else {
-      $stamp = (Get-Item -LiteralPath $snapPath).LastWriteTimeUtc
-    }
-    return (([datetime]::UtcNow - $stamp).TotalMinutes -gt $staleMinutes)
-  } catch {
-    return $true
-  }
 }
 
 function Get-EstateContextMode([string]$Path) {
@@ -418,7 +403,6 @@ if (-not $DryRun -and $severity -eq 'ESTOP') {
   Send-PhotonCriticalAlert -sev $severity -msgText $text -alertKey $AlertId
 }
 
-$cloudStale = ($severity -in @('ESTOP', 'RED')) -and (Test-CloudSnapshotStale -snapPath $CloudSnapshotPath -staleMinutes 15.0)
 if ($DryRun) {
   if ($Json) {
     [ordered]@{
@@ -429,7 +413,7 @@ if ($DryRun) {
       urgent_bypass = [bool]$urgentBypass
       bypass_reason = $bypassReason
       severity      = $severity
-      direct_bypass = [bool]$cloudStale
+      direct_bypass = $true
       text          = $text
       chars         = $text.Length
     } | ConvertTo-Json -Compress
@@ -442,31 +426,6 @@ if ($DryRun) {
 $hex = -join ((1..6) | ForEach-Object { '{0:x}' -f (Get-Random -Maximum 16) })
 $name = if ($AlertId) { $AlertId } else { '{0}-{1}-{2}' -f (Get-Date).ToString('yyyyMMdd-HHmmss'), $severity, $hex }
 
-# P0-2: If RED/ESTOP and Cloud snapshot >15m stale, fire direct Telegram immediately and file to failed-local-sent\.
-if ($cloudStale) {
-  $directSent = $false
-  try { $directSent = Send-TelegramDirectLocal $text } catch { }
-  if ($directSent -is [bool] -and $directSent) {
-    $receiptFile = $null
-    try {
-      $sentDir = Join-Path $alerts 'failed-local-sent'
-      New-Item -ItemType Directory -Force $sentDir -ErrorAction Stop | Out-Null
-      $tmpDirect = Join-Path $sentDir "$name-$hex.tmp"
-      $finalDirect = Join-Path $sentDir "$name.txt"
-      [IO.File]::WriteAllText($tmpDirect, $text, (New-Object Text.UTF8Encoding($false)))
-      Move-Item -LiteralPath $tmpDirect -Destination $finalDirect -Force -ErrorAction Stop
-      $receiptFile = "$name.txt"
-      Log ("direct-bypass: sent {0} ({1} chars) via local Telegram API (cloud snapshot stale >15m)" -f "$name.txt", $text.Length)
-    } catch {
-      Log ("direct-bypass: sender reported success; local receipt write failed ({0})" -f $_.Exception.GetType().Name)
-    }
-    if ($Json) {
-      [ordered]@{ ok = $true; dry_run = $false; muted = $false; severity = $severity; direct_bypass = $true; file = $receiptFile; receipt_written = ($null -ne $receiptFile) } | ConvertTo-Json -Compress
-    }
-    exit 0
-  }
-}
-
 # One retry after a failed queue write (2026-11-20 audit); each attempt is logged.
 foreach ($attempt in 1, 2) {
   try {
@@ -475,9 +434,19 @@ foreach ($attempt in 1, 2) {
     $tmp = Join-Path $alerts "new\$name-$hex.tmp"; $final = Join-Path $alerts "new\$name.txt"
     [IO.File]::WriteAllText($tmp, $text, (New-Object Text.UTF8Encoding($false)))
     Move-Item -LiteralPath $tmp -Destination $final -ErrorAction Stop
-    Log ("attempt {0}: queued {1} ({2} chars) for cloud relay" -f $attempt, "$name.txt", $text.Length)
+    Log ("attempt {0}: queued {1} ({2} chars)" -f $attempt, "$name.txt", $text.Length)
+    $directSent = $false
+    try { $directSent = (Send-TelegramDirectLocal $text) -eq $true } catch { }
+    if ($directSent) {
+      try {
+        $sentDir = Join-Path $alerts 'failed-local-sent'
+        New-Item -ItemType Directory -Force $sentDir -ErrorAction Stop | Out-Null
+        Move-Item -LiteralPath $final -Destination (Join-Path $sentDir "$name.txt") -Force -ErrorAction Stop
+        Log ("direct: sent {0}" -f "$name.txt")
+      } catch { Log ("direct: sent {0}, but could not file it ({1})" -f "$name.txt", $_.Exception.GetType().Name) }
+    } else { Log ("direct: NOT sent {0}; left in new for the watchdog" -f "$name.txt") }
     if ($Json) {
-      [ordered]@{ ok = $true; dry_run = $false; muted = $false; severity = $severity; direct_bypass = $false; file = "$name.txt" } | ConvertTo-Json -Compress
+      [ordered]@{ ok = $true; dry_run = $false; muted = $false; severity = $severity; direct_bypass = $directSent; file = "$name.txt" } | ConvertTo-Json -Compress
     }
     exit 0
   } catch {
@@ -485,5 +454,12 @@ foreach ($attempt in 1, 2) {
     try { if ($tmp -and (Test-Path -LiteralPath $tmp)) { Remove-Item -LiteralPath $tmp -Force } } catch { }
     if ($attempt -eq 1) { Start-Sleep -Seconds 5 }
   }
+}
+# The file could not be written (a full disk, say): send it anyway.
+$directSent = $false
+try { $directSent = (Send-TelegramDirectLocal $text) -eq $true } catch { }
+if ($directSent) {
+  if ($Json) { [ordered]@{ ok = $true; dry_run = $false; muted = $false; severity = $severity; direct_bypass = $true; file = $null } | ConvertTo-Json -Compress }
+  exit 0
 }
 exit 1
