@@ -104,7 +104,8 @@ const STORE_SEND_PATTERNS = [
 ];
 
 const CLINICAL_DETAIL_RE =
-  /\b(?:diagnos(?:is|ed)|schizophrenia|bipolar|psychosis|suicid(?:al|e)|involuntary|inpatient|admitted|discharged|prescribed|clozapine|lithium|olanzapine|risperidone|depot|MSE|mental\s+state\s+exam|risk\s+assessment|triage\s+note|discharge\s+summary|referral\s+letter|wa\s+health|health\.wa\.gov\.au)\b/i;
+  /\b(?:diagnos(?:is|ed)|schizophrenia|bipolar|psychosis|suicid(?:al|e)|involuntary|inpatient|admitted|discharged|prescribed|clozapine|lithium|olanzapine|risperidone|depot|MSE|mental\s+state\s+exam|risk\s+assessment|triage\s+note|discharge\s+summary|referral\s+letter)\b/i;
+const WA_HEALTH_TEXT_RE = /\b(?:wa\s+health|health\.wa\.gov\.au)\b/i;
 
 const DOB_RE =
   /\b(?:DOB|D\.O\.B\.?|date\s+of\s+birth)\s*[:#-]?\s*(?:\d{1,2}[/.-]\d{1,2}[/.-]\d{2,4}|\d{4}-\d{2}-\d{2})\b/i;
@@ -396,6 +397,74 @@ export function checkSecrets(payload) {
   };
 }
 
+// Clinical words alone don't hold a message: something in it must also point at a person. The name rules above decide
+// what a likely name is; this is the wider "could be a person" test, used only beside clinical words. It holds on any
+// capitalised word that isn't a listed ordinary, clinical, medicine or place word ("Jane was admitted", "JC admitted"),
+// initials, a hospital-style number, a birth date, or an unlisted word straight before "was admitted" and the like.
+const ORDINARY_WORDS = new Set(`
+a about access act action active add added adding after agent agents alert alerts all also an and any app are as ask at audit
+australia australian automation backlog backup be because been before block blocked blocks both build but by call can case
+caring change changed changes check checked checklist checks claude clean clear close closed code codex comment comments
+complete completed config contacts copy could create created cron current daily data date deploy did do doc docs document
+documents does done draft drafts edge either error errors every example failed file files filter finish finished fix fixed
+flow for form found friday from full gateway gemini get github guard guide guideline guidelines guides had has have health
+help here hermes hold hub if implementation important in index info into is issue it item items its job keep last later
+library link links list local log look make many mental message messages missing monday more most must need needed needs new
+next no none normal not note notes notion now of off old on once one only open or orders other our out owner page paperclip
+pass passed paused pending perth plan please policy prepare process progress project proposed protocol proxy psych published
+question questions queue read ready reason recommendation reference reminder remove rename repair replace report reports
+request requested research result results review reviewed reviews rewrite rule rules run same saturday search section see
+send sent service services set short should show sift since so some source sources start started status step still stop
+subject such summaries summary sunday table task tasks telegram template templates test tests text than that the their them
+then there these they thing this those through thursday title to today todo tomorrow topic true tuesday under unit until
+update updated updates urgent use used using version ward was we wednesday week weekly were western what when where whether
+which while who why with work worker works would write yes yesterday you your
+january february march july september october november december
+admission admissions admitted adult adults antidepressant antipsychotic antipsychotics assessment assessments bipolar blood
+care clinic clinical clinician clinicians community consumer consumers criteria delirium dementia depot depression diagnosed
+diagnosis diagnostic discharge discharged disorder dosage dose doses doctor doctors dosing drug drugs emergency exam
+hospital hospitals inpatient inpatients involuntary letter letters level levels mania medication medications medicine medicines
+mood monitoring nurse nurses nursing outpatient outpatients patient patients people person persons prescribed prescribing
+prescription psychiatric psychiatrist psychiatrists psychiatry psychosis psychotic referral referrals relapse risk
+schizophrenia screening side effects staff state suicidal suicide symptoms toxicity treatment triage voluntary
+aripiprazole clozapine diazepam haloperidol lamotrigine lithium lorazepam olanzapine paliperidone quetiapine risperidone
+sertraline valproate ziprasidone
+adhd api awst cbt ci cto dsm ecg ect ed fbc gp icd icu josa mha mse nsw ocr pbs pc pdf pr prs ptsd qa qld rag sa tga ui url
+vm wa
+`.trim().split(/\s+/));
+// Listed words that are also given names or surnames: they still count as a person straight before "was admitted".
+const ALSO_NAMES = new Set(['claude', 'gemini', 'hermes', 'link', 'page', 'perth', 'ward']);
+const LOOSE_WORD_RE = /\p{L}[\p{L}\p{M}'’]*/gu;
+const INITIALS_RE = /(?<!\p{L})\p{Lu}\.[ \t]*\p{Lu}(?!\p{L})/u;
+const BIRTH_WORD_RE = /\b(?:d\.?o\.?b|birth\s*dates?|date\s+of\s+birth|born)\b/i;
+const HOSPITAL_STYLE_NUMBER_RE = /(?<![A-Za-z0-9])(?:[A-Za-z]{1,2}[ -]?)?\d(?:[ -]?\d){5,}(?![A-Za-z0-9])/;
+const PERSON_EVENT_RE =
+  /(\p{L}[\p{L}\p{M}'’]*)[\s,]+(?:(?:is|was|were|has|had|been|being|got|who|now|re-?|recently|previously|newly)[\s,]+){0,4}(?:admitted|readmitted|diagnosed|discharged|prescribed|involuntary|suicidal|psychotic)\b/giu;
+// Words a name often follows ("for jane citizen"), used with the start of a line or phrase to spot a lower-case pair.
+const NAME_FOLLOWS = new Set(`re regarding about for of with from to and by saw see admit admitted discharged diagnosed
+prescribed reviewed review patient patients pt client`.split(/\s+/));
+export function hasPossiblePatientSignal(text) {
+  const ordinary = (word) => ORDINARY_WORDS.has(word.toLowerCase());
+  const numbers = stripGitShaIds(stripUuidIds(text)).replace(JOSA_ID_RE, ' ');
+  if (hasUmrnSignal(text) || HOSPITAL_STYLE_NUMBER_RE.test(numbers)) return true;
+  if (BIRTH_WORD_RE.test(text) || INITIALS_RE.test(text)) return true;
+  let prev = null;
+  let opens = false; // the previous word sits where a name usually starts
+  for (const m of text.matchAll(LOOSE_WORD_RE)) {
+    const word = m[0];
+    const unlisted = !ordinary(word);
+    if (unlisted && /^\p{Lu}/u.test(word)) return true;
+    const gap = prev ? text.slice(prev.end, m.index) : '';
+    if (prev && opens && prev.unlisted && unlisted && /^[ \t_]+$/.test(gap)) return true;
+    opens = !prev || /[^\s_]|\n/.test(gap) || NAME_FOLLOWS.has(prev.lower);
+    prev = { end: m.index + word.length, lower: word.toLowerCase(), unlisted };
+  }
+  for (const m of text.matchAll(PERSON_EVENT_RE)) {
+    if (!ordinary(m[1]) || ALSO_NAMES.has(m[1].toLowerCase())) return true;
+  }
+  return false;
+}
+
 /**
  * Strict `store_send` egress check for anything leaving Paperclip
  * (e.g. 08:30 AWST Telegram digest, Notion, Crosswalk).
@@ -415,7 +484,9 @@ export function checkStoreSendEgress(text) {
   const nameKind = hasNameSignal(norm);
   if (nameKind && DOB_RE.test(norm)) reasons.push('name_plus_dob');
   if (nameKind && CLINICAL_DETAIL_RE.test(norm)) reasons.push('name_plus_clinical_detail');
-  if (CLINICAL_DETAIL_RE.test(norm)) reasons.push('wa_health_or_clinical_prose');
+  if (WA_HEALTH_TEXT_RE.test(norm) || (CLINICAL_DETAIL_RE.test(norm) && (nameKind || hasPossiblePatientSignal(norm)))) {
+    reasons.push('wa_health_or_clinical_prose');
+  }
 
   return {
     blocked: reasons.length > 0,
