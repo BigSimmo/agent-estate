@@ -132,7 +132,7 @@ test('blocked again because the PC went off again just waits; a quiet agent alon
   const off = { ok: false, checkedAt: ago(0.05) };
   assert.deepEqual(plan([pcBlock()], { state: state(), agents: quiet, pcHealth: off }), []);
   assert.equal(plan([pcBlock()], { state: state(), agents: quiet })[0].kind, 'pc_repeat');
-  assert.equal(plan([pcBlock()], { state: { ...state(), automationDirect: { pc: { lastSeenAt: NOW - 60_000 } } }, agents: quiet, pcHealth: off })[0].kind, 'pc_repeat');
+  assert.equal(plan([pcBlock()], { state: { ...state(), pcLife: { lastSeenAt: NOW - 60_000 } }, agents: quiet, pcHealth: off })[0].kind, 'pc_repeat');
 });
 
 test('pcIsOff needs a recent failed check and a silent agent and worker', () => {

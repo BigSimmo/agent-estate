@@ -4132,7 +4132,13 @@ export async function sweepOnce(options = {}) {
   const checkEvery = Number(options.automationCheckIntervalMs ?? process.env.PAPERCLIP_AUTOMATION_CHECK_INTERVAL_MS) || DEFAULT_CHECK_INTERVAL_MS;
   // Does nothing until the checker has started watching the PC worker.
   if (!dryRun) notePcLife(state.automationDirect?.pc, workerStatus, nowMs);
-  if (!dryRun) notePcOff(state, pcIsOff([...agentsById.values()], Object.hasOwn(options, 'pcHealth') ? options.pcHealth : readPcHealth(), nowMs, state.automationDirect?.pc?.lastSeenAt), nowMs);
+  if (!dryRun) {
+    // Kept whether or not the worker is a registered job, and for a worker of any name: a poll proves the PC is on.
+    const life = { lastSeenAt: state.pcLife?.lastSeenAt };
+    notePcLife(life, workerStatus, nowMs);
+    state.pcLife = { lastSeenAt: life.lastSeenAt };
+    notePcOff(state, pcIsOff([...agentsById.values()], Object.hasOwn(options, 'pcHealth') ? options.pcHealth : readPcHealth(), nowMs, life.lastSeenAt), nowMs);
+  }
   if (!automationOff && (dryRun || nowMs - (state.lastAutomationCheckAt || 0) >= checkEvery)) {
     try {
       let register = options.automationRegister;

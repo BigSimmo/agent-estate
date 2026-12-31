@@ -284,7 +284,7 @@ export function planFreshness({ issues, agents, nowMs, state = {}, pcHealth = nu
   const lastAt = (id, kind) => memory[id]?.[kind] || 0;
   const recently = (id, kind, windowMs) => nowMs - lastAt(id, kind) < windowMs;
   const pcState = pcRouteState(agents, pcHealth, nowMs, limits);
-  const pcOff = pcIsOff(agents, pcHealth, nowMs, state.automationDirect?.pc?.lastSeenAt, limits);
+  const pcOff = pcIsOff(agents, pcHealth, nowMs, state.pcLife?.lastSeenAt, limits);
   const actions = [];
   let pcResumes = 0;
 

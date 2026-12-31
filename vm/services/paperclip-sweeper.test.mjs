@@ -4827,6 +4827,28 @@ test('the sweeper passes worker status to the PC check and saves signs of life b
   assert.equal(JSON.parse(readFileSync(input.stateFile, 'utf8')).automationDirect.pc.lastSeenAt, polledAt);
 });
 
+test('a PC job is late while the PC worker polls, and waits only while the PC is really off, with the real register', async (t) => {
+  const register = JSON.parse(readFileSync(new URL('../../docs/automation-register.json', import.meta.url), 'utf8'));
+  const start = at('05:20:00');
+  const hub = { id: 'hub', identifier: register.hubIssue, status: 'backlog', projectId: 'ops' };
+  for (const [polling, expected] of [[true, 'stale'], [false, 'held']]) {
+    let nowMs = start;
+    const { options } = await mockSweep(t, {
+      '/api/companies/company/issues': ({ url }) => url.includes('?q=') ? [] : [hub],
+      '/api/issues/hub/documents/schedule': { body: `| pc-leak-alarm | ${new Date(start - 25 * 3_600_000).toISOString()} |` },
+      '/worker-leases/status': () => ({ activeLeases: [], lastPoll: polling ? { pc: { at: nowMs - 60_000, workerId: 'desk' } } : {} }),
+    });
+    const input = { ...options, dryRun: false, writerKey: 'synthetic-writer', automationHubIssueId: 'hub', automationDocKeys: ['schedule'],
+      automationRegister: { ...register, jobs: register.jobs.filter((j) => j.id === 'pc-leak-alarm') }, automationCheckIntervalMs: 1 };
+    let report;
+    for (let m = 0; m <= 120; m += 20) {
+      nowMs = start + m * 60_000;
+      report = await sweepOnce({ ...input, nowMs, pcHealth: { ok: false, checkedAt: new Date(nowMs).toISOString() } });
+    }
+    assert.equal(report.automationCheck.results[0].state, expected, `worker polling: ${polling}`);
+  }
+});
+
 test('test expiry never claims or clears a stop that happened close to its own write', async (t) => {
   for (const [label, offsetMs] of [['another writer, just before this write', 5], ['a board clock 30 s behind', -30_000]])
     await t.test(label, async (t) => {
