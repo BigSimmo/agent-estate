@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { autoEnrolment, chooseReviewer, findVerdict, moveLimit, reviewHandoverMode, runReviewHandoverPass, usesReviewHandover, withoutNoPatientPhrases } from './paperclip-review-handover.mjs';
+import { autoEnrolment, chooseReviewer, findVerdict, moveLimit, reviewHandoverMode, runReviewHandoverPass, usesReviewHandover } from './paperclip-review-handover.mjs';
 
 const HEAD = 'a'.repeat(40);
 const OLD = 'b'.repeat(40);
@@ -564,15 +564,4 @@ test('a clinical or owner mark added after enrolment stops the move', async (t) 
     const out = await late.sweep(0, undefined, { issues: [job()] });
     assert.deepEqual([out.moved, out.held[0].reason, late.writes], [[], 'josh_or_clinical', []]);
   }
-});
-
-test('"no patient details" is not a mention of private material; anything unclear or real still is', () => {
-  const cases = JSON.parse(fs.readFileSync(new URL('./fixtures/no-patient-phrases.json', import.meta.url), 'utf8'));
-  const limit = (text) => moveLimit(job({}, { description: `${text}\n\n${HEAD}` }));
-  for (const text of cases.none) assert.equal(limit(text), null, text);
-  for (const text of ['No patient details yet', 'No patient details. Uses patient data.', 'Has patient names, no patient details.',
-    'No patient details, only initials.', 'No patient details,\nexcept initials.', 'No patient details,\n\nonly initials.', 'Check there are no patient details.', 'No patient details. Real patient notes attached.']) {
-    assert.equal(limit(text), 'private_material', text);
-  }
-  for (const text of cases.mention) assert.match(withoutNoPatientPhrases(text), /patient/i, text);
 });

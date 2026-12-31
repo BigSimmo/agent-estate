@@ -219,33 +219,9 @@ def says_unfinished(text: str) -> bool:
     return bool(OBJECTION_RE.search(said) or HOLD_RE.search(said))
 
 
-# "No patient details" says there are none, so it is not a mention of a patient (josh, 31 Dec 2026, 9:41 pm). Any
-# other mention in the text still counts. Mirror of vm/services/paperclip-review-handover.mjs. The patient filter itself is separate.
-# A denial is taken out only when it is the last thing in its paragraph and stands alone there, as a line, a sentence or a
-# closing bracket. Anything unusual stays counted.
-NONE_LAST = re.compile(r"(^|[.!?] +|[.!?]\n|\n(?=[ ]*[-*>•] )| \()((?:[ ]*[-*>•] )?[*_]{0,2}(?:(?:synthetic|made-up|invented)(?: (?:text|data|examples?))?(?: only)?[,;.] ?)?(?:(?:(?:this|the) (?:change|task|pr|page|review|text|diff)|it|this) (?:has|contains|includes|uses) |(?:contains|includes|uses|has) |there (?:is|are) )?)(?:no|without(?: any)?|zero) (?:(?:secrets?|keys?|passwords?|tokens?|credentials?)(?:, ?| or | and )){0,3}(?:(?:real|identifiable|real or identifiable) )?patient (?:data|details?|information)(?:,?(?: (?:or|and))? (?:secrets?|keys?|passwords?|tokens?|credentials?)){0,3}(?: (?:(?:is|are|was|were) )?(?:involved|used|included|present|touched|needed|here))?(?=[.!)*_]{0,4}[ \n]*\Z)", re.I | re.A)
-NONE_TAKEN_BACK = re.compile(r":[ ]*\n|\b(?:false|untrue|not true|wrong|incorrect|following|confirm|ensure|verify|make sure|pretend|claims?|says?|said)\b", re.I | re.A)
-NONE_NEXT = re.compile(r"^[\s\-*_`#>•\d.)(]*(?:except\w*|exclud\w*|exception\w*|with|but|apart|aside|save|bar|barring|other|besides|beyond|although|though|however|only|just|unless|if|plus|and|or|also|still|some|yet|not)\b", re.I | re.A)
-NONE_IDENTIFIER = re.compile(r"\b(?:initials?|surnames?|names?|birth\w*|dob|umrn|mrn|address\w*|tele\w*|phones?|mobiles?|e-?mails?|medicare|identif(?:y|ies|ied|iers?))\b", re.I | re.A)
-
-
-def without_no_patient_phrases(text: str) -> str:
-    text = re.sub("[\u00ad\u200b-\u200f\u202a-\u202e\u2060\ufeff]", "", text or "")
-    text = re.sub("\r\n?|[\v\f\x85\u2028\u2029]", "\n", text)
-    text = re.sub("[\t\xa0\u1680\u2000-\u200a\u202f\u205f\u3000]", " ", text)
-    parts = re.split(r"\n[ ]*\n\s*", text, flags=re.A)
-    out = []
-    for i, part in enumerate(parts):
-        after = parts[i + 1].split("\n")[0] if i + 1 < len(parts) else ""
-        kept = (NONE_TAKEN_BACK.search(part) or (i and re.search(r":[ ]*\Z", parts[i - 1])) or NONE_NEXT.search(after)
-                or NONE_IDENTIFIER.search(after) or len(part) > 20000)
-        out.append(part if kept else NONE_LAST.sub(r"\1\2 ", part))
-    return "\n\n".join(out)
-
-
 def vital_reasons(text: str) -> list[str]:
     # The patient filter is a piece of code, not a patient.
-    text = re.sub(r"\bpatient[\s_-]+filter(s|ing)?\b", " ", without_no_patient_phrases(text), flags=re.I)
+    text = re.sub(r"\bpatient[\s_-]+filter(s|ing)?\b", " ", text or "", flags=re.I)
     return [name for name, pat in VITAL_PATTERNS if pat.search(text)]
 
 
@@ -290,7 +266,7 @@ def decide(issue: dict[str, Any], comments: list[dict[str, Any]], truncated: boo
         reasons.append(f"more than {COMMENT_PAGE} comments, so earlier review blocks cannot all be checked")
     if has_unresolved_review_changes(content):
         reasons.append("unresolved review changes requested")
-    vital = vital_reasons("\n\n".join(task + content))
+    vital = vital_reasons(scan)
     if CLINICAL_WORD in words("\n".join(task)) and "clinical sign-off" not in vital:
         reasons.append("the task itself says clinical")
     reasons.extend(vital)

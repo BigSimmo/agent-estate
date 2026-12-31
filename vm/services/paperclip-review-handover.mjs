@@ -39,25 +39,6 @@ const ENDED = new Set(['succeeded', 'completed', 'interrupted', 'failed', 'cance
 const OPEN = new Set(['todo', 'in_progress', 'in_review', 'blocked']);
 const SENSITIVE = /\bprivate (?:code|repo(?:sitory)?|source|branch)\b|\b(?:real|identifiable) patient\b|\bpatient (?:data|details?|information|records?|names?)\b|\b(?:on )?(?:the |josh'?s )?PC only\b|\bonly on (?:the |josh'?s )?PC\b/i;
 
-// "No patient details" says there are none, so it is not a mention of private material (josh, 31 Dec 2026, 9:41 pm).
-// Any other mention in the text still counts. Mirrored in pc/bridges/paperclip-review-autoclose.py. The patient filter is separate.
-// A denial is taken out only when it is the last thing in its paragraph and stands alone there, as a line, a sentence or a
-// closing bracket. Anything unusual stays counted.
-const NONE_LAST = /(^|[.!?] +|[.!?]\n|\n(?=[ ]*[-*>\u2022] )| \()((?:[ ]*[-*>\u2022] )?[*_]{0,2}(?:(?:synthetic|made-up|invented)(?: (?:text|data|examples?))?(?: only)?[,;.] ?)?(?:(?:(?:this|the) (?:change|task|pr|page|review|text|diff)|it|this) (?:has|contains|includes|uses) |(?:contains|includes|uses|has) |there (?:is|are) )?)(?:no|without(?: any)?|zero) (?:(?:secrets?|keys?|passwords?|tokens?|credentials?)(?:, ?| or | and )){0,3}(?:(?:real|identifiable|real or identifiable) )?patient (?:data|details?|information)(?:,?(?: (?:or|and))? (?:secrets?|keys?|passwords?|tokens?|credentials?)){0,3}(?: (?:(?:is|are|was|were) )?(?:involved|used|included|present|touched|needed|here))?(?=[.!)*_]{0,4}[ \n]*$)/i;
-const NONE_TAKEN_BACK = /:[ ]*\n|\b(?:false|untrue|not true|wrong|incorrect|following|confirm|ensure|verify|make sure|pretend|claims?|says?|said)\b/i;
-const NONE_NEXT = /^[\s\-*_`#>\u2022\d.)(]*(?:except\w*|exclud\w*|exception\w*|with|but|apart|aside|save|bar|barring|other|besides|beyond|although|though|however|only|just|unless|if|plus|and|or|also|still|some|yet|not)\b/i;
-const NONE_IDENTIFIER = /\b(?:initials?|surnames?|names?|birth\w*|dob|umrn|mrn|address\w*|tele\w*|phones?|mobiles?|e-?mails?|medicare|identif(?:y|ies|ied|iers?))\b/i;
-export const withoutNoPatientPhrases = (value) => {
-  const text = String(value ?? '').replace(/[\u00ad\u200b-\u200f\u202a-\u202e\u2060\ufeff]/g, '')
-    .replace(/\r\n?|[\v\f\x85\u2028\u2029]/g, '\n').replace(/[\t\xa0\u1680\u2000-\u200a\u202f\u205f\u3000]/g, ' ');
-  const parts = text.split(/\n[ ]*\n\s*/);
-  return parts.map((part, i) => {
-    const next = (parts[i + 1] ?? '').split('\n')[0];
-    if (NONE_TAKEN_BACK.test(part) || /:[ ]*$/.test(parts[i - 1] ?? '') || NONE_NEXT.test(next) || NONE_IDENTIFIER.test(next)) return part;
-    return part.length > 20000 ? part : part.replace(NONE_LAST, '$1$2 ');
-  }).join('\n\n');
-};
-
 const lower = (v) => String(v ?? '').trim().toLowerCase();
 const labelsOf = (issue) => (issue?.kvLabels && typeof issue.kvLabels === 'object' ? issue.kvLabels : {});
 const time = (v) => (typeof v === 'string' ? Date.parse(v) : NaN);
@@ -99,7 +80,7 @@ function enrolmentProblem(issue, agentsByName) {
 export function moveLimit(issue) {
   const kv = labelsOf(issue);
   if (kv.only || lower(kv.private) === 'true') return 'limited_to_one_agent';
-  if (SENSITIVE.test(withoutNoPatientPhrases(`${issue.title ?? ''}\n\n${issue.description ?? ''}`))) return 'private_material';
+  if (SENSITIVE.test(`${issue.title ?? ''}\n${issue.description ?? ''}`)) return 'private_material';
   return null;
 }
 
@@ -155,7 +136,7 @@ export function autoEnrolment(issue, reviewer, agentsByName, nowMs) {
   if (kv.handover || !reviewer || !(nowMs - time(issue.createdAt) < ENROL_MAX_AGE_MS)) return null;
   const text = `${issue.title ?? ''}\n${issue.description ?? ''}`;
   const { head, reason } = unlabelledReview(issue, reviewer, nowMs) ?? { reason: 'not_a_review' };
-  if (reason || ownerMarks(issue).length || moveLimit(issue) || ONE_AGENT.test(text) || MAYBE_PRIVATE.test(withoutNoPatientPhrases(`${issue.title ?? ''}\n\n${issue.description ?? ''}`))) return null;
+  if (reason || ownerMarks(issue).length || moveLimit(issue) || ONE_AGENT.test(text) || MAYBE_PRIVATE.test(text)) return null;
   if (issue.projectId && !issue.project?.name) return null; // it could be a clinical or private project
   const authors = [...text.matchAll(/\bAUTHOR-AGENT:[ \t]*([\w-]+)(?=([^\n]{0,9}))/gi)];
   // "claude-code, codex", "claude-code and codex", "claude-code (with codex)": more than one agent may have written it.

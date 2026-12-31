@@ -4,7 +4,6 @@ from __future__ import annotations
 import contextlib
 import importlib.util
 import io
-import json
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -293,13 +292,6 @@ class ReviewFixTests(unittest.TestCase):
                      "Review threads: none unresolved.", "Typo corrected and page reloaded fine."):
             self.closes(body + "\n" + PROOF)
         self.closes(issue={"labels": ["non-clinical", "docs"]}, project="Agent Ops")
-
-    def test_no_patient_phrases(self) -> None:
-        cases = json.loads((Path(__file__).resolve().parents[2] / "vm/services/fixtures/no-patient-phrases.json").read_text("utf-8"))
-        for text in cases["none"]:
-            self.closes(issue={"title": "Tidy the page", "description": text})
-        for text in cases["mention"]:
-            self.held(issue={"title": "Tidy the page", "description": text})
 
 
 class FakeSync:
