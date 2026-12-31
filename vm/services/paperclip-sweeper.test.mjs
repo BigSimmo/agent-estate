@@ -2187,27 +2187,27 @@ test('selectFallbackAgent picks by role among the 5 live roles only, idle/runnin
   assert.equal(selectFallbackAgent(issue, agentsMap(bothIdle), ['ag-codex'])?.id, 'ag-antigravity');
 });
 
-test('classifyStaleIssue triggers reassignment at 2h for non-runnable owner, immediately for stuck-canary, and escalates after its one move', () => {
+test('classifyStaleIssue triggers reassignment at 1h for non-runnable owner, immediately for stuck-canary, and escalates after its one move', () => {
   const now = at('06:00:00');
   const agents = agentsMap();
   const base = { id: 's1', identifier: 'JOSA-900', status: 'todo', projectId: 'proj-1', assigneeAgentId: 'ag-claude' };
-  // Under 2h -> no action.
-  assert.deepEqual(classifyStaleIssue({ ...base, updatedAt: new Date(now - 119 * 60_000).toISOString() }, agents, now), { action: null });
-  // Exactly 2h -> reassign for paused, error, and NO_REWAKE_AGENT_NAMES.
-  const twoH = new Date(now - 2 * 3600_000).toISOString();
-  assert.equal(classifyStaleIssue({ ...base, updatedAt: twoH }, agents, now).action, 'reassign');
+  // Under 1h -> no action.
+  assert.deepEqual(classifyStaleIssue({ ...base, updatedAt: new Date(now - 59 * 60_000).toISOString() }, agents, now), { action: null });
+  // Exactly 1h -> reassign for paused, error, and NO_REWAKE_AGENT_NAMES.
+  const oneH = new Date(now - 3600_000).toISOString();
+  assert.equal(classifyStaleIssue({ ...base, updatedAt: oneH }, agents, now).action, 'reassign');
   const errAgents = agentsMap(LIVE_AGENTS.map((a) => (a.id === 'ag-codex' ? { ...a, status: 'error' } : a)));
-  assert.equal(classifyStaleIssue({ ...base, assigneeAgentId: 'ag-codex', status: 'in_progress', updatedAt: twoH }, errAgents, now).action, 'reassign');
+  assert.equal(classifyStaleIssue({ ...base, assigneeAgentId: 'ag-codex', status: 'in_progress', updatedAt: oneH }, errAgents, now).action, 'reassign');
   assert.equal(NO_REWAKE_AGENT_NAMES.has('dot'), true);
-  assert.equal(classifyStaleIssue({ ...base, assigneeAgentId: 'ag-dot', updatedAt: twoH }, agents, now).action, 'reassign');
-  assert.equal(classifyStaleIssue({ ...base, assigneeAgentId: 'ag-desktop', updatedAt: twoH }, agents, now).action, 'reassign');
+  assert.equal(classifyStaleIssue({ ...base, assigneeAgentId: 'ag-dot', updatedAt: oneH }, agents, now).action, 'reassign');
+  assert.equal(classifyStaleIssue({ ...base, assigneeAgentId: 'ag-desktop', updatedAt: oneH }, agents, now).action, 'reassign');
   // Never reassign private, backlog, blocked, in_review, or human-owned tasks.
-  assert.deepEqual(classifyStaleIssue({ ...base, visibility: 'private', updatedAt: twoH }, agents, now), { action: null });
-  assert.deepEqual(classifyStaleIssue({ ...base, status: 'backlog', updatedAt: twoH }, agents, now), { action: null });
-  assert.deepEqual(classifyStaleIssue({ ...base, status: 'blocked', updatedAt: twoH }, agents, now), { action: null });
-  assert.deepEqual(classifyStaleIssue({ ...base, status: 'in_review', updatedAt: twoH }, agents, now), { action: null });
-  assert.deepEqual(classifyStaleIssue({ ...base, assigneeAgentId: null, assigneeUserId: 'josh', updatedAt: twoH }, agents, now), { action: null });
-  // b10_gate=stuck-canary rescues immediately (< 2h), both for non-runnable owner and once for runnable owner.
+  assert.deepEqual(classifyStaleIssue({ ...base, visibility: 'private', updatedAt: oneH }, agents, now), { action: null });
+  assert.deepEqual(classifyStaleIssue({ ...base, status: 'backlog', updatedAt: oneH }, agents, now), { action: null });
+  assert.deepEqual(classifyStaleIssue({ ...base, status: 'blocked', updatedAt: oneH }, agents, now), { action: null });
+  assert.deepEqual(classifyStaleIssue({ ...base, status: 'in_review', updatedAt: oneH }, agents, now), { action: null });
+  assert.deepEqual(classifyStaleIssue({ ...base, assigneeAgentId: null, assigneeUserId: 'josh', updatedAt: oneH }, agents, now), { action: null });
+  // b10_gate=stuck-canary rescues immediately (< 1h), both for non-runnable owner and once for runnable owner.
   const freshAt = new Date(now - 10 * 60_000).toISOString();
   const canaryIssue = { ...base, status: 'in_progress', updatedAt: freshAt, kvLabels: { b10_gate: 'stuck-canary', b10_stalled_at: freshAt } };
   assert.equal(classifyStaleIssue(canaryIssue, agents, now).action, 'reassign');
@@ -2216,11 +2216,11 @@ test('classifyStaleIssue triggers reassignment at 2h for non-runnable owner, imm
   // Once rescued to a runnable owner (count >= 1), do not reassign again.
   assert.deepEqual(classifyStaleIssue(runnableCanary, agents, now, { rewakes: {}, reassignments: { s1: { count: 1 } } }), { action: null });
   // After its one reassignment, escalate instead of moving it again.
-  const capped = classifyStaleIssue({ ...base, updatedAt: twoH }, agents, now, { rewakes: {}, reassignments: { s1: { count: 1 } } });
+  const capped = classifyStaleIssue({ ...base, updatedAt: oneH }, agents, now, { rewakes: {}, reassignments: { s1: { count: 1 } } });
   assert.equal(capped.action, 'escalate');
   assert.match(capped.reason, /1_reassignments/);
   // When feature disabled, keeps 24h escalation only.
-  assert.deepEqual(classifyStaleIssue({ ...base, updatedAt: twoH }, agents, now, { rewakes: {} }, new Map(), { stuckReassignEnabled: false }), { action: null });
+  assert.deepEqual(classifyStaleIssue({ ...base, updatedAt: oneH }, agents, now, { rewakes: {} }, new Map(), { stuckReassignEnabled: false }), { action: null });
   assert.equal(classifyStaleIssue({ ...base, updatedAt: new Date(now - 24 * 3600_000).toISOString() }, agents, now, { rewakes: {} }, new Map(), { stuckReassignEnabled: false }).action, 'escalate');
 });
 
