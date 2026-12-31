@@ -1,8 +1,8 @@
-# Signs the Paperclip server in to the owner's Claude, Antigravity or ChatGPT plan for the Switchboard line. Run as the owner, in a normal window.
-# ChatGPT works the other way round: the server makes the short code, and the owner pastes it on ChatGPT's page.
+# Signs the Paperclip server in to the owner's Claude, Antigravity, ChatGPT or Grok plan for the Switchboard line. Run as the owner, in a normal window.
+# ChatGPT and Grok work the other way round: the server makes the short code, and the owner enters or checks it on their page.
 # It opens the sign-in page in the owner's browser and sends the short code the owner copies there straight to the server.
 # The code goes from the clipboard to the server only: it is never shown, saved or logged, and the clipboard is cleared after. Clipboard history can keep it, but it works once.
-param([Parameter(Mandatory)][ValidateSet('claude','antigravity','chatgpt')][string]$Agent,
+param([Parameter(Mandatory)][ValidateSet('claude','antigravity','chatgpt','grok')][string]$Agent,
     [string]$Server='paperclip-cloud',
     [Parameter(Mandatory)][ValidatePattern('\A/[A-Za-z0-9._/-]+/cloud-(plans|chatgpt)-install\.sh\z')][string]$Installer,
     [string]$Ssh="$env:SystemRoot\System32\OpenSSH\ssh.exe",
@@ -13,7 +13,7 @@ param([Parameter(Mandatory)][ValidateSet('claude','antigravity','chatgpt')][stri
     [scriptblock]$Clip={ Get-Clipboard -Raw },
     [scriptblock]$Wipe={ Set-Clipboard -Value ' ' })
 $ErrorActionPreference='Stop'
-if (($Agent -eq 'chatgpt') -ne ($Installer -clike '*/cloud-chatgpt-install.sh')) { throw 'That installer is for another agent' }
+if (($Agent -in 'chatgpt','grok') -ne ($Installer -clike '*/cloud-chatgpt-install.sh')) { throw 'That installer is for another agent' }
 $command=if ($Agent -eq 'chatgpt') { 'sign-in' } else { "sign-in $Agent" }
 $shape=if ($Agent -eq 'claude') { '\A[\w-]{20,500}#[\w-]{20,500}\z' } else { '\A[\x21-\x7e]{10,4000}\z' }
 $site=if ($Agent -eq 'claude') { '\Ahttps://claude\.(ai|com)/\S+\z' } else { '\Ahttps://accounts\.google\.com/\S+\z' }
@@ -62,6 +62,14 @@ try {
             Write-Host "If no page opens, open this link: $link"
             & $Open $link
             Write-Host 'Waiting for you to finish on the page. The code lasts 15 minutes.'
+        }
+        elseif ($Agent -eq 'grok' -and $line -cmatch '\AOpen (https://(?:[a-z0-9-]+\.)*x\.ai/\S+) and check that it shows this code: ([A-Za-z0-9-]{4,20})\z') {
+            $link=$Matches[1]
+            Write-Host "The page should show this code: $($Matches[2])" -ForegroundColor Cyan
+            Write-Host 'If it does, approve. If it differs, close the page and this window. Never send the code to anyone.'
+            Write-Host "If no page opens, open this link: $link"
+            & $Open $link
+            Write-Host 'Waiting for you to finish on the page.'
         }
         elseif ($line -ceq 'CODE' -or $line -clike 'Then paste the code*') { Send-Code $process }
         elseif ($line -ceq 'AGAIN' -or $line -clike 'That was not it.*') {

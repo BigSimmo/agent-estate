@@ -1,19 +1,20 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  COALESCE_INDEX, OFFICIAL_HOT_INDEXES, createIndexSql, dropIndexSql, estateMirrorName,
+  COALESCE_INDEX, RECOVERY_ACTION_INDEX, OFFICIAL_HOT_INDEXES, createIndexSql, dropIndexSql, estateMirrorName, limitsFor,
   planHotIndexes, redactDbText, runHotIndexes,
 } from './paperclip-db-hot-indexes.mjs';
 
 const official = OFFICIAL_HOT_INDEXES.map((row) => row.name);
 
-test('a complete 2026.1117.0 index set only adds the coalesce lookup', () => {
+test('a complete 2026.1117.0 index set only adds the two lookup indexes', () => {
   const plan = planHotIndexes([...official, 'issues_pkey']);
   assert.deepEqual(plan.missingOfficial, []);
-  assert.equal(plan.create.length, 1);
-  assert.equal(plan.create[0].name, COALESCE_INDEX.name);
+  assert.deepEqual(plan.create.map((step) => step.name), [COALESCE_INDEX.name, RECOVERY_ACTION_INDEX.name]);
   assert.match(plan.create[0].sql, /^CREATE INDEX CONCURRENTLY estate_/);
   assert.match(plan.create[0].sql, /coalesce\(context_snapshot ->> 'issueId'/);
+  assert.equal(plan.create[1].sql, 'CREATE INDEX CONCURRENTLY estate_heartbeat_runs_ctx_recovery_action_created_idx ' +
+    "ON public.heartbeat_runs (company_id, (context_snapshot ->> 'recoveryActionId'), created_at DESC, id DESC)");
 });
 
 test('a missing official index gets an estate copy, never the Paperclip name', () => {
@@ -34,7 +35,7 @@ test('dry run is read only and writes require one specific candidate', () => {
     assert.match(args.at(-1), /^SELECT/);
     return JSON.stringify(catalog);
   };
-  assert.equal(runHotIndexes({ query }).planned.length, 1);
+  assert.equal(runHotIndexes({ query }).planned.length, 2);
   assert.throws(() => runHotIndexes({ query, apply: true }), /select_one/);
   assert.throws(() => runHotIndexes({ query, apply: true, index: 'issues_pkey' }), /not_in_plan/);
   assert.throws(() => runHotIndexes({ query, apply: true, rollback: true }), /select_one/);
@@ -80,6 +81,13 @@ test('refuse invalid, misdirected and unconfirmed builds without retry', () => {
   const query = args => args.at(-1).startsWith('SELECT') ? JSON.stringify(catalog) : ++writes;
   assert.throws(() => runHotIndexes({ query, index, apply: true }), /unconfirmed/);
   assert.equal(writes, 1);
+});
+
+test('only a concurrent build or drop waits longer, and Postgres always gives up before the process does', () => {
+  for (const sql of [createIndexSql(index, 'heartbeat_runs', COALESCE_INDEX.columns), dropIndexSql(index)]) {
+    assert.deepEqual(limitsFor(sql), { lock: 120, statement: 300, processMs: 330_000 });
+  }
+  assert.deepEqual(limitsFor('SELECT 1'), { lock: 3, statement: 90, processMs: 120_000 });
 });
 
 test('database URLs are redacted', () => {

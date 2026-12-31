@@ -8,11 +8,12 @@ Paperclip 2026.1117.0 already defines indexes for the usual `issues`, `activity_
 
 Dry-run is the default. It lists official hot indexes that are missing, and the `estate_*` indexes it would create with `CREATE INDEX CONCURRENTLY`.
 
-- If the official indexes are present, the only new index is `estate_heartbeat_runs_ctx_issue_or_task_created_idx`. Version 2026.1117.0 indexes `context_snapshot->>'issueId'` and `->>'taskId'` separately, so a `coalesce(...)` lookup cannot use either one.
+- `estate_heartbeat_runs_ctx_recovery_action_created_idx` serves Paperclip's recovery check, which asks for the newest run with a given `context_snapshot->>'recoveryActionId'`. Measured on 31 Dec 2026 (22:11 to 22:37 AWST): with no matching run it read every run, up to 16.5 s at a time, and was the largest database load in both a quiet spell and a half-hourly sweep. The match to that check is from the code and the index counters; the live statement was cut off before its filter. Paperclip 2026.1221.0 still has no index for it.
+- If the official indexes are present, the other new index is `estate_heartbeat_runs_ctx_issue_or_task_created_idx`. Version 2026.1117.0 indexes `context_snapshot->>'issueId'` and `->>'taskId'` separately, so a `coalesce(...)` lookup cannot use either one.
 - If an official hot index is missing, the tool creates an `estate_` copy of those columns. It never creates the official name.
 Set PGDATABASE explicitly and check the host, database, schema, workload, free space, backup and existing equivalent indexes before applying. Keep other schema changes out of this window. The catalog checks names, tables and validity only. Confirm actual demand from a query plan before selecting one candidate.
 
-Use `--apply --index=NAME` for one planned index. Save the returned OID with the database identity. For undo on the same database, preview `--rollback --index=NAME --oid=OID` and add `--apply` to execute. The OID detects replacements within the same database. It does not prove who created the index. Use only the receipt from this change. If interrupted, inspect the catalog for a partial build before any retry.
+Use `--apply --index=NAME` for one planned index. Save the returned OID with the database identity. For undo on the same database, preview `--rollback --index=NAME --oid=OID` and add `--apply` to execute. The OID detects replacements within the same database. It does not prove who created the index. Use only the receipt from this change. A build or drop waits up to 120 seconds for reads that are already open, and gives up after 300 seconds in all; normal reads and writes carry on meanwhile. If it gives up it can leave an invalid index, which the undo removes. If interrupted, inspect the catalog for a partial build before any retry.
 
 ## Old run snapshots (`vm/scripts/paperclip-heartbeat-snapshot-retention.mjs`)
 

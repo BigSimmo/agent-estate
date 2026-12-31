@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
-# Gives the Switchboard line its own copy of Hermes and its own ChatGPT login, for Codex and Hermes Local.
+# Gives the Switchboard line its own copy of Hermes and its own logins: ChatGPT for Codex and Hermes Local, and Grok for Grok Bot.
 # Run as root on the Paperclip server, from a checkout of this repository, with the line already installed.
 #   get       fetches the exact reviewed Hermes, its locked packages and its Python. Signs in to nothing.
-#   sign-in   prints one page and one short code for the owner to enter there. The login itself is never shown.
-#   sign-out  removes this server's login, so Hermes Cloud answers for both again.
-# To cancel the login itself, use ChatGPT's settings. It touches no other login, program, setting or service.
+#   sign-in [grok]   prints one page and one short code for the owner to enter there. The login itself is never shown.
+#   sign-out [grok]  removes this server's login, so the PC answers instead.
+# To cancel the login itself, use ChatGPT's or Grok's settings. It touches no other login, program, setting or service.
 set -euo pipefail
 umask 077
 ROOT=/opt/switchboard-agents/chatgpt
@@ -17,6 +17,12 @@ UV_SHA256=aab924fd522efd06f1c5f3b93a243864fc453132c94b2dc49f1371b528a4b967
 [ "$(id -u)" = 0 ] || { echo "run as root" >&2; exit 1; }
 
 as_worker() { runuser -u "$WORKER" -- /usr/bin/env -i -C / "$@"; }
+
+case "${2:-}" in
+  "") name=chatgpt folder=hermes ;;
+  grok) name=grok folder=hermes-grok ;;
+  *) echo "only grok can be named" >&2; exit 2 ;;
+esac
 
 case "${1:-}" in
   get)
@@ -49,12 +55,12 @@ case "${1:-}" in
   sign-in)
     [ -e "$ROOT/ready" ] || { echo "get first" >&2; exit 1; }
     as_worker /usr/bin/mkdir -p "$LOGIN"
-    as_worker /usr/bin/node "$LINE/hermes-signin.mjs" "$LOGIN/hermes/auth.json"
-    echo "chatgpt: signed in on this server"
+    as_worker /usr/bin/node "$LINE/hermes-signin.mjs" "$LOGIN/$folder/auth.json" ${2:+"$2"}
+    echo "$name: signed in on this server"
     ;;
   sign-out)
-    as_worker /bin/rm -rf "$LOGIN"
-    echo "chatgpt: signed out on this server"
+    as_worker /bin/rm -rf "$LOGIN/$folder"
+    echo "$name: signed out on this server"
     ;;
-  *) echo "usage: $0 get | sign-in | sign-out" >&2; exit 2 ;;
+  *) echo "usage: $0 get | sign-in [grok] | sign-out [grok]" >&2; exit 2 ;;
 esac

@@ -20,31 +20,18 @@ export function hermesArgs(env) {
   return ['-T', ...options.flatMap(option => ['-o', option]), ...(key ? ['-i', key] : []), user ? `${user}@${host}` : host, REMOTE_COMMAND];
 }
 
-// On the PC, Hermes Local answers for itself, so host.mjs puts no label on its replies. Codex's label already names the Hermes model.
-export const LOCAL_LABEL = '[Hermes Local, answered by Hermes Cloud, text only] ';
-
 // 75 (subscription limit) passes through. Every other failure, including ssh's own 255, is 1.
-export function ask(prompt, env = process.env, launch = spawn, label = '', write = output => process.stdout.write(output)) {
+export function ask(prompt, env = process.env, launch = spawn) {
   const input = frame(prompt);
   return new Promise(resolve => {
-    const child = launch(env.HERMES_CLOUD_SSH_EXE || 'ssh', hermesArgs(env), { shell: false, stdio: ['pipe', label ? 'pipe' : 'inherit', 'ignore'] });
-    let output = '';
-    if (label) child.stdout.setEncoding('utf8').on('data', part => { if (output.length <= 8192) output += part; });
+    const child = launch(env.HERMES_CLOUD_SSH_EXE || 'ssh', hermesArgs(env), { shell: false, stdio: ['pipe', 'inherit', 'ignore'] });
     child.once('error', () => resolve(1));
-    child.once('close', code => {
-      if (code !== 0 || !label) return resolve(code === 0 || code === 75 ? code : 1);
-      try {
-        const { text: said, ...rest } = JSON.parse(output);
-        if (typeof said !== 'string' || !said.trim()) return resolve(1);
-        write(`${JSON.stringify({ text: label + said, ...rest })}\n`);
-        resolve(0);
-      } catch { resolve(1); }
-    });
+    child.once('close', code => resolve(code === 0 || code === 75 ? code : 1));
     child.stdin.on('error', () => {});
     child.stdin.end(input);
   });
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
-  process.exitCode = await text(process.stdin).then(prompt => ask(prompt, process.env, spawn, process.argv[2] === 'hermes-local' ? LOCAL_LABEL : '')).catch(() => 1);
+  process.exitCode = await text(process.stdin).then(prompt => ask(prompt)).catch(() => 1);
 }
