@@ -125,7 +125,9 @@ test('every local module the installed cloud worker imports is copied beside it'
 
 test('every local module the installed lease sidecar imports is copied to /opt/paperclip/services/', () => {
   const script = readFileSync(new URL('./vm/worker/install-worker.sh', import.meta.url), 'utf8');
-  const installed = new Set([...script.matchAll(/^run install .*\/opt\/paperclip\/services\/$/gm)].flatMap(([line]) => line.match(/[\w.-]+\.mjs/g) ?? []));
+  // $SVC is the folder in the install lines; it is only overridden by tests, so its default must be the live path.
+  assert.match(script, /^SVC="\$\{SERVICES_INSTALL_DIR:-\/opt\/paperclip\/services\}"$/m);
+  const installed = new Set([...script.matchAll(/^run install .*"\$SVC\/"$/gm)].flatMap(([line]) => line.match(/[\w.-]+\.mjs/g) ?? []));
   assert.ok(installed.has('paperclip-lease-sidecar.mjs'));
   const seen = new Set();
   const visit = name => {

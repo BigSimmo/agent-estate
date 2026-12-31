@@ -9,9 +9,9 @@ StartLimitIntervalSec=0
 Type=simple
 User=paperclip-worker
 Group=paperclip-worker
-# Runs first, before any key is read. It may wait up to 15 minutes, so the start timeout has to be longer than that.
+# Runs first, before any key is read. It may wait up to 15 minutes, plus 1Password reads, so allow 30 minutes total.
 ExecCondition=+/opt/paperclip/worker/start-gate.sh
-TimeoutStartSec=20min
+TimeoutStartSec=30min
 # Secrets are written to /run/paperclip-secrets (tmpfs, root-only) at every boot by fetch-cloud-secrets.sh.
 ExecStartPre=+/opt/paperclip/worker/fetch-cloud-secrets.sh
 EnvironmentFile=/etc/paperclip/cloud-worker.env
