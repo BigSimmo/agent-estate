@@ -43,7 +43,7 @@ A check that has never been pinged may never alert, so the install isn't finishe
 
 ## Paperclip change window
 
-Removed on 31 Dec 2026: josh, 21:27 AWST, "Remove the Paperclip window." Paperclip server work, the alert installer included, runs at any hour. The other checks still apply: emergency stop off, no active cutover, no backup or agent answer running, one change at a time.
+Removed on 31 Dec 2026: josh, 21:27 AWST, "Remove the Paperclip window." Paperclip server work, the alert installer included, runs at any hour. The installer itself checks only the emergency stop, the files it depends on, the Telegram settings and file hashes. Whoever runs it must first check that no cutover, backup or agent answer is running and that no other change is under way. To bring the hold back, revert PR 661.
 
 ## Install
 
