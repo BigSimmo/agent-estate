@@ -11,7 +11,9 @@
    "kind": "rules",
    "watches": [
     "curated-memory/runtime"
-   ]
+   ],
+   "checkedOn": "2027-01-01",
+   "partly": true
   },
   {
    "repo": "ai-rules",
@@ -21,7 +23,9 @@
     "memory/recall-questions.json",
     "scripts/memory_recall_test.py",
     "scripts/memory_retire.py"
-   ]
+   ],
+   "checkedOn": "2027-01-01",
+   "partly": true
   },
   {
    "repo": "ai-rules",
@@ -29,12 +33,16 @@
    "kind": "guide",
    "watches": [
     "curated-memory/runtime"
-   ]
+   ],
+   "checkedOn": "2027-01-01",
+   "partly": true
   },
   {
    "repo": "ai-rules",
    "path": "core-facts.md",
-   "kind": "rules"
+   "kind": "rules",
+   "checkedOn": "2027-01-01",
+   "partly": true
   }
  ]
 }

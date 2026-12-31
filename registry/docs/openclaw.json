@@ -11,21 +11,16 @@
    "kind": "guide",
    "watches": [
     "openclaw"
-   ]
-  },
-  {
-   "repo": "agent-estate",
-   "path": "pc/adapters/tests/openclaw-pc-fixture/README.md",
-   "kind": "guide",
-   "watches": [
-    "pc/adapters/tests/openclaw-pc-fixture/pc_workflow.py",
-    "pc/adapters/tests/openclaw-pc-fixture/test_pc_workflow.py"
-   ]
+   ],
+   "checkedOn": "2027-01-01",
+   "partly": true
   },
   {
    "repo": "agent-backups",
    "path": "hermes-config/README.md",
-   "kind": "guide"
+   "kind": "guide",
+   "checkedOn": "2027-01-01",
+   "partly": true
   }
  ]
 }

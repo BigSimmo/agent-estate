@@ -44,6 +44,20 @@
    "repo": "agent-estate",
    "path": "docs/operator-door.md",
    "kind": "guide"
+  },
+  {
+   "repo": "agent-estate",
+   "path": "docs/paperclip-rebuild-runbook.md",
+   "kind": "runbook"
+  },
+  {
+   "repo": "agent-estate",
+   "path": "docs/paperclip-agent-availability.md",
+   "kind": "guide",
+   "watches": [
+    "vm/services/paperclip-availability.mjs",
+    "vm/services/paperclip-fallback-chooser.mjs"
+   ]
   }
  ]
 }

@@ -13,6 +13,11 @@
     "vm/services/paperclip-sweeper.mjs",
     "pc/bridges/openclaw-health-probe.py"
    ]
+  },
+  {
+   "repo": "agent-estate",
+   "path": "docs/alert-routes.md",
+   "kind": "guide"
   }
  ]
 }

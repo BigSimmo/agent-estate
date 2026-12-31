@@ -1,11 +1,14 @@
 # Shared rules digest
 
+_Last updated: 2026-12-20 by Claude. Last checked: 2027-01-01 by Claude (partly: live install)._
+
 Some agents cannot load the ai-rules repo: Dot, Claude Duet and the cloud Grok bot. They all read Paperclip. This small service copies the current shared rules (`core.md`) into one Paperclip document called `shared-rules`, every 30 minutes, so those agents can read the latest rules each run.
 
 ## What it does
 
 - Reads the receipt the rules pull writes (`/var/lib/ai-rules-cloud/receipt.json`) and `core.md` from the install folder (`/opt/ai-rules`).
 - Refuses to write (exit 2, nothing changed) if the receipt is missing, unreadable or not a successful install (`status` of `installed` or `unchanged`), if `core.md` is missing or empty, if the sha256 of `core.md` on disk differs from the one the receipt records for `core.md` (an install in progress, or a rollback), or if the receipt's `checked_utc` is missing or more than 2 hours old (`RULES_MAX_CHECK_AGE_MIN` overrides; it means the rules pull timer may be dead).
+- Finishes normally and writes nothing while a new rules version is still on its 30-minute trial (`waiting-canary`), as long as the receipt was checked within those 2 hours. An overdue trial (`waiting-canary-overdue`) is still refused.
 - Writes a short header (source commit, installed time, checked time, "read and follow", "say so if the checked time is more than 1 day old"), a hidden `<!-- rules-sha256: ... -->` marker (the `core.md` hash), then `core.md` unchanged.
 - It does nothing if the marker matches and the stored checked time is within 12 hours of the receipt's. Otherwise it rewrites, so the page is refreshed at least twice a day without writing every 30 minutes. After a write it reads the document back and fails (exit 1) if the marker is not there.
 - `--dry-run` prints the body and writes nothing.

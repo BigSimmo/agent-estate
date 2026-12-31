@@ -1,5 +1,7 @@
 # Alert routes watch
 
+_Last updated: 2026-12-31 by Claude. Last checked: 2027-01-01 by Claude (partly: live install and outside check timing)._
+
 A small job on the Paperclip VM that makes sure an alert can reach Josh, and tells him if it can't. Josh approved it on 22 Dec 2026.
 
 Every 5 minutes it checks the data disk, the main disk, the emergency stop and when the worker keys run out, tests Telegram and Pushover without sending a message, checks from outside Cloudflare that the hub and the tool gateway answer and that no private page opens without Cloudflare's sign-in, and pings its own Healthchecks.io check. It reads no tasks and it can't start, repair or change anything.

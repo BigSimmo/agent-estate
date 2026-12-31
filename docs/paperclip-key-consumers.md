@@ -1,5 +1,7 @@
 # Paperclip key consumers
 
+_Last updated: 2026-12-20 by an agent. Last checked: 2027-01-01 by Claude (partly: source groups)._
+
 Before revoking a key, collect a current binding-name inventory for each relevant Worker and environment in the edge-hub and gateway, each relevant PC process environment and agent config, and each Paperclip VM service environment file. Use the Paperclip board key ID where possible, especially if names are reused. Run the check with Node.js 24.
 
 ```sh

@@ -20,7 +20,6 @@ the weekly registry run reports areas that are overdue, missing or behind the co
 | [Memory](#memory) | What agents save to memory, the namespaces, core facts and the recall test. | claude-duet | not checked | 30 days |
 | [Money, usage and limits](#money-limits) | Spending caps, per-service allowances, job and concurrency limits and where each is enforced. | claude-duet | not checked | 30 days |
 | [Approval relay and Telegram notary](#notary-relay) | How the notary signs approvals relayed from Telegram and how to switch it on or off. | claude-duet | not checked | 30 days |
-| [Notion guides (AI Productivity Atlas)](#notion-guides) | Josh's readable guides in Notion: Atlas home, agent field guide and system map. They are copies; GitHub docs win where they differ. | codex | not checked | 7 days |
 | [OpenClaw (local and cloud)](#openclaw) | OpenClaw's managed rules, health checks and PC integrations. | claude-duet | not checked | 30 days |
 | [Paperclip task tracker](#paperclip) | The master task board: server, workers, leases, queue limits and keys. | claude-duet | not checked | 30 days |
 | [PC setup and browser](#pc) | Rebuilding the PC, file tidy and the browser ladder. | claude-duet | not checked | 60 days |
@@ -54,6 +53,7 @@ Which agents exist, where they run, how they wake and what each is for.
 
 - [ai-rules/docs/AGENT-HANDBOOK.md](https://github.com/BigSimmo/ai-rules/blob/HEAD/docs/AGENT-HANDBOOK.md) - guide (describes: `scripts/handbook-drift.mjs`)
 - [agent-estate/registry/views/manual.md](https://github.com/BigSimmo/agent-estate/blob/HEAD/registry/views/manual.md) - generated (describes: `registry/agents`, `registry/build.py`)
+- [ai-rules/docs/WHICH-AGENT.md](https://github.com/BigSimmo/ai-rules/blob/HEAD/docs/WHICH-AGENT.md) - guide
 
 ## Approvals
 <a id="approvals"></a>
@@ -71,6 +71,7 @@ Every cron job and automated task, its host, cadence and freshness limit.
 
 - [agent-estate/docs/automation-register.md](https://github.com/BigSimmo/agent-estate/blob/HEAD/docs/automation-register.md) - guide (describes: `docs/automation-register.json`, `registry/automations`)
 - [ai-rules/scripts/handbook-weekly-routine.md](https://github.com/BigSimmo/ai-rules/blob/HEAD/scripts/handbook-weekly-routine.md) - runbook
+- [agent-estate/docs/estate-monitoring.md](https://github.com/BigSimmo/agent-estate/blob/HEAD/docs/estate-monitoring.md) - guide
 
 ## Backups and recovery
 <a id="backups-recovery"></a>
@@ -100,6 +101,9 @@ What is guarded, the shared patient-detail filter, hooks, pause and emergency st
 - [ai-rules/docs/privacy-tripwire.md](https://github.com/BigSimmo/ai-rules/blob/HEAD/docs/privacy-tripwire.md) - runbook (describes: `guard-tripwire.ps1`)
 - [ai-rules/docs/agent-pause.md](https://github.com/BigSimmo/ai-rules/blob/HEAD/docs/agent-pause.md) - runbook (describes: `scripts/agent-pause.mjs`)
 - [ai-rules/docs/public-pr-check.md](https://github.com/BigSimmo/ai-rules/blob/HEAD/docs/public-pr-check.md) - runbook
+- [agent-estate/docs/hub-estop-relay.md](https://github.com/BigSimmo/agent-estate/blob/HEAD/docs/hub-estop-relay.md) - runbook
+- [agent-estate/docs/guard-proxy-install.md](https://github.com/BigSimmo/agent-estate/blob/HEAD/docs/guard-proxy-install.md) - runbook
+- [ai-rules/docs/safety-limits.md](https://github.com/BigSimmo/ai-rules/blob/HEAD/docs/safety-limits.md) - guide (describes: `safety-limits.json`)
 
 ## Hermes (local and cloud)
 <a id="hermes"></a>
@@ -126,8 +130,6 @@ The central hub: check-ins, health lights, Needs-you, inbox and the dashboard.
 The clinical library index, its cloud copy, document conversion and Zotero search.
 
 - [clinical-rag-mcp/README.md](https://github.com/BigSimmo/clinical-rag-mcp/blob/HEAD/README.md) - guide (describes: `pipeline`)
-- [cloud-docling-mcp/README.md](https://github.com/BigSimmo/cloud-docling-mcp/blob/HEAD/README.md) - guide (describes: `src`)
-- [zotero-local-mcp/README.md](https://github.com/BigSimmo/zotero-local-mcp/blob/HEAD/README.md) - guide (describes: `zotero_mcp_http.py`, `zotero_search.py`)
 
 ## Mail gateway
 <a id="mail"></a>
@@ -162,22 +164,12 @@ How the notary signs approvals relayed from Telegram and how to switch it on or 
 
 **Gap:** The switch-on runbook exists only in the project's shared files, not in a repository. Owner: B4 approval relay.
 
-## Notion guides (AI Productivity Atlas)
-<a id="notion-guides"></a>
-
-Josh's readable guides in Notion: Atlas home, agent field guide and system map. They are copies; GitHub docs win where they differ.
-
-- [Notion: Atlas home and weekly reviews](https://app.notion.com/p/4387889e8a228148adf1ef72be3b782d) - guide
-- [Notion: Agent field guide](https://app.notion.com/p/4387889e8a228136990ac557ceca5650) - guide
-- [Notion: System map](https://app.notion.com/p/4387889e8a22815dae63f42cae33fee2) - guide
-
 ## OpenClaw (local and cloud)
 <a id="openclaw"></a>
 
 OpenClaw's managed rules, health checks and PC integrations.
 
 - [ai-rules/openclaw/README.md](https://github.com/BigSimmo/ai-rules/blob/HEAD/openclaw/README.md) - guide (describes: `openclaw`)
-- [agent-estate/pc/adapters/tests/openclaw-pc-fixture/README.md](https://github.com/BigSimmo/agent-estate/blob/HEAD/pc/adapters/tests/openclaw-pc-fixture/README.md) - guide (describes: `pc/adapters/tests/openclaw-pc-fixture/pc_workflow.py`, `pc/adapters/tests/openclaw-pc-fixture/test_pc_workflow.py`)
 - [agent-backups/hermes-config/README.md](https://github.com/BigSimmo/agent-backups/blob/HEAD/hermes-config/README.md) - guide
 
 ## Paperclip task tracker
@@ -191,6 +183,8 @@ The master task board: server, workers, leases, queue limits and keys.
 - [agent-estate/docs/stale-lock-release.md](https://github.com/BigSimmo/agent-estate/blob/HEAD/docs/stale-lock-release.md) - runbook
 - [agent-estate/docs/paperclip-key-consumers.md](https://github.com/BigSimmo/agent-estate/blob/HEAD/docs/paperclip-key-consumers.md) - guide
 - [agent-estate/docs/operator-door.md](https://github.com/BigSimmo/agent-estate/blob/HEAD/docs/operator-door.md) - guide
+- [agent-estate/docs/paperclip-rebuild-runbook.md](https://github.com/BigSimmo/agent-estate/blob/HEAD/docs/paperclip-rebuild-runbook.md) - runbook
+- [agent-estate/docs/paperclip-agent-availability.md](https://github.com/BigSimmo/agent-estate/blob/HEAD/docs/paperclip-agent-availability.md) - guide (describes: `vm/services/paperclip-availability.mjs`, `vm/services/paperclip-fallback-chooser.mjs`)
 
 ## PC setup and browser
 <a id="pc"></a>
@@ -247,13 +241,15 @@ The one skill source, how skills install on each agent and the skill ledger.
 Every Telegram route that is kept, its daily test and health light.
 
 - [agent-estate/docs/telegram-routes.md](https://github.com/BigSimmo/agent-estate/blob/HEAD/docs/telegram-routes.md) - guide (describes: `vm/services/paperclip-sweeper.mjs`, `pc/bridges/openclaw-health-probe.py`)
+- [agent-estate/docs/alert-routes.md](https://github.com/BigSimmo/agent-estate/blob/HEAD/docs/alert-routes.md) - guide
 
 ## Tool servers (MCP)
 <a id="tool-servers"></a>
 
 Every tool server, where it runs, who uses it and how it is managed.
 
-- [agent-estate/docs/tool-servers-inventory.md](https://github.com/BigSimmo/agent-estate/blob/HEAD/docs/tool-servers-inventory.md) - guide (describes: `servers`)
+- [agent-estate/docs/tool-servers-inventory.md](https://github.com/BigSimmo/agent-estate/blob/HEAD/docs/tool-servers-inventory.md) - guide
 - [agent-estate/servers/README.md](https://github.com/BigSimmo/agent-estate/blob/HEAD/servers/README.md) - guide (describes: `servers`)
 - [agent-estate/vm/mcp-management/README.md](https://github.com/BigSimmo/agent-estate/blob/HEAD/vm/mcp-management/README.md) - guide (describes: `vm/mcp-management`)
-- [outlook-local-mcp/README.md](https://github.com/BigSimmo/outlook-local-mcp/blob/HEAD/README.md) - guide (describes: `bin`, `scripts`)
+- [mcp-servers/servers/README.md](https://github.com/BigSimmo/mcp-servers/blob/HEAD/servers/README.md) - guide (describes: `servers`)
+- [mcp-servers/AGENTS.md](https://github.com/BigSimmo/mcp-servers/blob/HEAD/AGENTS.md) - agent-instructions

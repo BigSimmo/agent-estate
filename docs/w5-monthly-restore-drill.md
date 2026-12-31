@@ -1,5 +1,7 @@
 # W5 monthly restore drill (JOSA-952)
 
+_Last updated: 2026-12-19 by an agent. Last checked: 2027-01-01 by Claude (partly: the PC install)._
+
 This is an offline rehearsal of the restore and evidence path, **not a test of estate backups**. The runner generates a deterministic unencrypted synthetic ZIP, checks its SHA-256 against a pinned reference, extracts the complete fixture to a new scratch directory, checks every restored file on disk against its pinned SHA-256, then removes the scratch directory. The runner accepts no input or output arguments. It does not read backup folders, invoke historical W5 tooling, access a key, open a database, start a service, or send a report off-host. The Claude artifact’s design sections could not be verified; this standalone staging does not imply approval for activation, real-data testing, or credential access.
 
 ## Run and interpret

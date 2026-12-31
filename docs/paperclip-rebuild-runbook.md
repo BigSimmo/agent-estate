@@ -1,5 +1,7 @@
 # Rebuild Paperclip from R2
 
+_Last updated: 2026-12-20 by Claude. Last checked: 2027-01-01 by Claude (partly: live version)._
+
 This is the recovery drill record for JOSA-977. The drill uses the existing PC and a temporary WSL namespace, with no new compute or standby. The production VM is outside the drill. Query the existing Paperclip API only for read-only comparison counts.
 
 ## Select and time the backup

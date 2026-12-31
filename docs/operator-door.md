@@ -1,5 +1,7 @@
 # Operator door: agents cancel runs and pause agents (never resume)
 
+_Last updated: 2026-12-30 by an agent. Last checked: 2027-01-01 by Claude (partly: live settings)._
+
 Josh asked on 20 Dec 2026 (14:32 AWST) that agents be able to cancel Paperclip runs without his sign-in. He picked
 the narrow option: no new key, two powers only.
 

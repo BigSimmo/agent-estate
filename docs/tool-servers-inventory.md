@@ -1,5 +1,9 @@
 # Tool-Server Inventory and One-Repo Move Plan
 
+_Last updated: 2027-01-01 by Claude. Last checked: 2027-01-01 by Claude._
+
+> **Replaced.** This is a snapshot from 20 Dec 2026, kept as a record. The current list is `servers/README.md` in `BigSimmo/mcp-servers`.
+
 Snapshot date: 2026-12-20 AWST (read-only audit of live Cloudflare Workers, Cloudflare Access apps, local `cloudflared` ingress, Windows Scheduled Tasks, local TCP listeners, agent MCP configs, and git repositories).
 Scope: names, paths, and settings only — no token values, vault contents, or mail content.
 Context: B15-K8 under Paperclip `JOSA-1019` (`JOSA-1096`); Hub GO 00:12 AWST 20 Dec 2026 on `JOSA-1008`.

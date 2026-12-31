@@ -1,5 +1,7 @@
 # Browser Use Cloud (`josh-shared`)
 
+_Last updated: 2027-01-01 by Claude. Last checked: 2027-01-01 by Claude (partly: the PC copy)._
+
 ## Repository snapshot
 
 The live installation is `C:\Users\joshs\Tools\browser-use-shared`. The live copy remains the source of truth; deployment from this repository is not wired. This directory is a snapshot, not an installation mechanism.
@@ -33,7 +35,7 @@ Shared Browser Use Cloud CLI and MCP tooling for autonomous public/non-sensitive
 | **OpenClaw Local** | `bu-session` CLI on `PATH` (no `browser-use` MCP entry in `openclaw.json`) | `~/.openclaw-windows-browser/skills/browser-use-cloud/SKILL.md` | Uses `bu-session` CLI for `josh-shared` alongside its isolated `.openclaw-windows-browser` profile |
 | **Cloud Hermes / OpenClaw Cloud** | Browser Use Cloud API (`josh-shared` profile/account); Cloud Hermes can also run `bu-session` via tailnet SSH (`pc '...'`) | Managed in cloud workspace | Same `josh-shared` profile (`38acbc2e-fe4e-4e8a-8208-14789d43a39a`), ahead of Hostinger Chromium |
 | **Gemini CLI** | **Deprecated (Google free-tier blocked):** MCP configured via `bu_mcp_wrapper.py` + `agentvault` | Uses Antigravity skill root (`~/.gemini/config/skills/...`) | `~/.gemini/settings.json` passes `bu-session doctor`, but Google blocks `free-tier` auth (`IneligibleTierError` / `UNSUPPORTED_CLIENT`, redirecting to Antigravity) |
-| **ChatGPT / Dot** | **PC relay only:** No direct local MCP or CLI access | N/A (PC-relayed) | Reaches PC `bu-session` / `josh-shared` through its guarded PC relay (`dots-mode` / Codex Desktop link + optional Cloudflare Access service-token door, with Crosswalk `joshagentshq` fallback) |
+| **ChatGPT / Dot** | **PC relay only:** No direct local MCP or CLI access | N/A (PC-relayed) | Reaches PC `bu-session` / `josh-shared` through its guarded PC relay (`dots-mode` / Codex Desktop link + optional Cloudflare Access service-token door; the Crosswalk fallback was retired 15 Dec 2026) |
 
 ## Quick Command Reference (`bu-session`)
 

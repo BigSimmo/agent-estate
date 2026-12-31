@@ -1,5 +1,7 @@
 # Stale execution-lock release (sweeper)
 
+_Last updated: 2026-12-24 by Claude. Last checked: 2027-01-01 by Claude._
+
 A run that ends without releasing its issue leaves `checkoutRunId` / `executionRunId` set. The board then refuses close or cancel with HTTP 409 "an agent currently owns execution", even though the owner is idle. The sweeper (`vm/services/paperclip-sweeper.mjs`) now clears such locks, conservatively.
 
 ## When it releases

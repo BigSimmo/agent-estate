@@ -14,7 +14,8 @@
     "Patient transport of files",
     "Fix the patient transport of files in the bridge",
     "Restraint on log noise",
-    "Restraint on retries in the runner"
+    "Restraint on retries in the runner",
+    "Fix CI in the Medications repo and draw a flowchart for the release process in the gateway"
   ],
   "clinical": [
     "Check the dose of lithium",
@@ -39,6 +40,14 @@
     "Update the Medications repo",
     "Fix a typo in the Medications repo",
     "Release the Medications repo",
+    "Medications repo: flowchart for the release process",
+    "Flowchart of the merge steps in the Medications repo",
+    "Medications repo: flowchart for the release process in the gateway",
+    "Release the Medications repo and draw a flowchart for the release process in the gateway",
+    "Move files in the Medications repo and draw a flowchart for the release process in the gateway",
+    "Fix CI in the Medications repo and draw a flowchart for the release process",
+    "Draw a flowchart for the release process in the gateway and the Medications repo",
+    "Fix CI in the Medications repo and draw a flowchart for the release process in the gateway and repo",
     "Upload files to the Medications repo",
     "Move files in the Medications repo",
     "Commit files to the Medications repo",

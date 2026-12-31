@@ -12,23 +12,6 @@
    "watches": [
     "pipeline"
    ]
-  },
-  {
-   "repo": "cloud-docling-mcp",
-   "path": "README.md",
-   "kind": "guide",
-   "watches": [
-    "src"
-   ]
-  },
-  {
-   "repo": "zotero-local-mcp",
-   "path": "README.md",
-   "kind": "guide",
-   "watches": [
-    "zotero_mcp_http.py",
-    "zotero_search.py"
-   ]
   }
  ]
 }

@@ -52,6 +52,12 @@ export function redactAccessRules(rules) {
   });
 }
 
+// One-way mark of a rule list, taken before redaction, so a swapped key or person shows as a change without being named.
+export const ruleMark = (rules) => createHash("sha256").update(JSON.stringify(sortKeys(rules ?? []))).digest("hex").slice(0, 16);
+
+// Zone settings worth keeping: how visitors are met. Values are plain words such as "strict", never secrets.
+const ZONE_SETTINGS = ["always_use_https", "browser_check", "min_tls_version", "security_level", "ssl", "tls_1_3"];
+
 export function createClient({ fetch: fetchImpl = globalThis.fetch, token, timeoutMs = 30000 }) {
   if (!token) throw new Error("CLOUDFLARE_API_TOKEN is not set");
   async function request(method, p, params = {}) {
@@ -206,13 +212,29 @@ export async function runExport({ fetch, token, outDir = "registry/cloudflare", 
     extraPaths.add(key);
     extras[relative] = content;
   };
-  const dns = [], routesByScript = {}, access = [], workers = [], pages = [], r2 = [];
+  const dns = [], routesByScript = {}, access = [], workers = [], pages = [], r2 = [], protection = [];
+  // The export key may lack a permission for these newer lists. No fault here may lose the rest of the backup, so the
+  // file says "could not be read" instead: silence would look like "no rules".
+  const optional = async (label, read, none = false) => {
+    try { return { label, readable: true, data: await read() }; } catch (e) {
+      if (none && /HTTP 404:/.test(e.message)) return { label, readable: true, data: [] }; // no rules were ever made
+      return { label, readable: false, data: null };
+    }
+  };
   for (const z of zones) {
     for (const r of await c.list(`/zones/${z.id}/dns_records`)) {
       const rec = { zone: z.name, type: r.type, name: r.name, proxied: r.proxied ?? null, ttl: r.ttl ?? null };
       if (r.type !== "TXT") rec.content = r.content; // TXT content can carry tokens
       dns.push(rec);
     }
+    for (const [label, phase] of [["firewall rules", "http_request_firewall_custom"], ["visitor limits", "http_ratelimit"]]) {
+      protection.push({ where: z.name, ...await optional(label, async () =>
+        ((await c.request("GET", `/zones/${z.id}/rulesets/phases/${phase}/entrypoint`)).result?.rules || []).map((r) =>
+          ({ description: r.description ?? null, action: r.action, enabled: r.enabled ?? true, expression: r.expression, ratelimit: r.ratelimit ?? null, details: r.action_parameters ?? null })), true) });
+    }
+    protection.push({ where: z.name, ...await optional("security settings", async () =>
+      ((await c.request("GET", `/zones/${z.id}/settings`)).result || []).filter((x) => ZONE_SETTINGS.includes(x.id))
+        .map((x) => ({ id: x.id, setting: x.value })).sort(byKey("id"))) });
     for (const r of await c.list(`/zones/${z.id}/workers/routes`)) {
       if (r.script) (routesByScript[r.script] ||= []).push(r.pattern);
     }
@@ -223,13 +245,26 @@ export async function runExport({ fetch, token, outDir = "registry/cloudflare", 
     if (d1Schema) registerExtraOwner(path.join("d1", acctDir), a.id);
     for (const app of await c.list(`/accounts/${a.id}/access/apps`)) {
       const policies = (await c.list(`/accounts/${a.id}/access/apps/${app.id}/policies`)).map((p) =>
-        ({ name: p.name, decision: p.decision, include: redactAccessRules(p.include), exclude: redactAccessRules(p.exclude), require: redactAccessRules(p.require) })
+        ({ name: p.name, decision: p.decision, mark: ruleMark([p.include, p.exclude, p.require]), include: redactAccessRules(p.include), exclude: redactAccessRules(p.exclude), require: redactAccessRules(p.require) })
       ).sort(byKey("name"));
       access.push({ account: a.name, name: app.name, domain: app.domain, policies });
     }
     for (const s of await c.list(`/accounts/${a.id}/workers/scripts`)) {
       const name = s.id || s.name;
       workers.push({ account: a.name, name, routes: (routesByScript[name] || []).sort(), repo: githubTag(s.tags) });
+      const script = `/accounts/${encodeURIComponent(a.id)}/workers/scripts/${encodeURIComponent(name)}`;
+      // Two accounts can each hold a program of the same name; keep them apart when comparing.
+      const where = accounts.length > 1 ? `${name} (account ${a.name || a.id}, ${a.id.slice(0, 8)})` : name;
+      protection.push({ where, ...await optional("program settings", async () => {
+        const settings = (await c.request("GET", `${script}/settings`)).result;
+        const timers = (await c.request("GET", `${script}/schedules`)).result;
+        const open = (await c.request("GET", `${script}/subdomain`)).result;
+        return { // names and kinds only: the settings' contents can be private
+          bindings: (settings?.bindings || []).map((b) => `${b.type}: ${b.name}`).sort(),
+          timers: (timers?.schedules || []).map((t) => t.cron).sort(),
+          publicTestAddress: open?.enabled ?? null,
+        };
+      }) });
       if (workerSource) {
         const src = await c.requestRaw(`/accounts/${encodeURIComponent(a.id)}/workers/scripts/${encodeURIComponent(name)}/content/v2`);
         if (src && isMultipart(src.contentType)) {
@@ -243,6 +278,10 @@ export async function runExport({ fetch, token, outDir = "registry/cloudflare", 
         }
       }
     }
+    protection.push({ where: a.name, ...await optional("web addresses of programs", async () =>
+      ((await c.request("GET", `/accounts/${a.id}/workers/domains`)).result || []).map((d) => `${d.hostname} -> ${d.service}`).sort()) });
+    protection.push({ where: a.name, ...await optional("private links (tunnels)", async () =>
+      (await c.list(`/accounts/${a.id}/cfd_tunnel`, { is_deleted: false })).map((t) => ({ id: t.id, name: t.name })).sort(byKey("name"))) });
     if (d1Schema) {
       for (const db of await c.list(`/accounts/${a.id}/d1/database`)) {
         const rows = await c.d1Query(a.id, db.uuid || db.id, D1_SCHEMA_SQL);
@@ -267,6 +306,8 @@ export async function runExport({ fetch, token, outDir = "registry/cloudflare", 
     "r2.json": r2.sort(byKey("account", "name")),
   };
   for (const k of Object.keys(files)) if (k !== "access.json") files[k] = stripSecrets(files[k]); // access.json is redacted rule-by-rule
+
+  files["protection.json"] = protection.sort(byKey("where", "label")); // built from named fields above, nothing to strip
 
   const known = repos ? new Set(repos.map((r) => r.toLowerCase())) : null;
   const i71 = [];

@@ -1,5 +1,7 @@
 # Paperclip agent availability
 
+_Last updated: 2026-12-31 by Claude. Last checked: 2027-01-01 by Claude (partly: how the code applies it)._
+
 The sweeper publishes a per-agent allowance snapshot. Both PC and cloud workers check it at the central lease sidecar. This covers Paperclip routes through those services. Direct provider calls, self-polling agents and schedules outside Paperclip need their own integration. No agent pause, resume, billing change or new timer is involved.
 
 ## Rollout and undo
