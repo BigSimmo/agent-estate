@@ -480,6 +480,14 @@ function upstreamRequest(upstreamHost, upstreamPort, method, path, headers = {},
 
 const WS_EVENTS_PATH_RE = /^\/api\/companies\/[^/]+\/events\/ws$/;
 
+// Routes that change many tasks in one call, and the ids of the tasks such a call names.
+const BULK_ISSUES_RE = /^\/(?:api\/)?(?:companies\/[^/]+\/)?issues(?:\/(?:bulk|batch)[^/]*(?:\/[^/]+)?)?$/i;
+function bulkIssueIds(body) {
+  const lists = Array.isArray(body) ? [body] : ['ids', 'issueIds', 'taskIds', 'issues', 'tasks', 'updates', 'items', 'operations'].map((key) => body?.[key]);
+  return [...new Set(lists.flatMap((list) => (Array.isArray(list) ? list : []))
+    .map((item) => (isObject(item) ? item.id ?? item.issueId ?? item.taskId : item)).filter((id) => typeof id === 'string' && id))];
+}
+
 // Deleting or renaming a label takes its mark off every task, clinical ones included. Deleting a task or project ends it.
 function removesMarks(method, rawPath) {
   const kinds = method === 'DELETE' ? 'issues|projects|labels' : ['PATCH', 'PUT'].includes(method) ? 'labels' : null;
@@ -1393,9 +1401,34 @@ export function createGuardProxyServer(userOptions = {}) {
       message: 'This task is clinical or needs Josh, so only he closes it. Report needs_review with your proof instead.' } } : refusal;
   }
 
+  // Each named task gets the same check as a single close. Read a few at a time.
+  async function anyCloseRefusal(ids, caller, reqHeaders) {
+    const headers = lookupHeaders(caller, reqHeaders);
+    for (let at = 0; at < ids.length; at += 8) {
+      const refusals = await Promise.all(ids.slice(at, at + 8).map(async (id) => {
+        const { issue } = await fetchIssueContext(opts.upstreamHost, opts.upstreamPort, id, headers);
+        return ownerCloseRefusal(issue, caller, reqHeaders, 'cancelled', null, { allowSignedApproval: false });
+      }));
+      const refusal = refusals.find(Boolean);
+      if (refusal) return refusal;
+    }
+    return null;
+  }
+
+  // Cancelling a tree cancels every open task under it, however deep. Paperclip's own preview of the cancel names them
+  // all, including hidden ones the task list leaves out; without it the cancel is refused.
+  async function subtreeCancelRefusal(root, caller, reqHeaders) {
+    const body = JSON.stringify({ mode: 'cancel' });
+    const res = await upstreamRequest(opts.upstreamHost, opts.upstreamPort, 'POST', `/api/issues/${encodeURIComponent(root.id)}/tree-control/preview`, {
+      ...forwardAuthHeaders(lookupHeaders(caller, reqHeaders)), 'content-type': 'application/json', 'content-length': String(Buffer.byteLength(body)) }, body).catch(() => null);
+    const tree = res?.statusCode === 200 ? res.json?.issues : null;
+    if (!Array.isArray(tree) || !tree.every((it) => typeof it?.id === 'string' && it.id)) return LOOKUP_REFUSAL;
+    return anyCloseRefusal(tree.filter((it) => it.id !== root.id && it.skipped !== true).map((it) => it.id), caller, reqHeaders);
+  }
+
   // Closes, cancels and mark changes that do not go through the PATCH, approval and recovery checks below.
   async function inspectOwnerTask(method, pathname, body, caller, reqHeaders, known, pendingApprovals = null) {
-    const match = pathname.match(/^\/(?:api\/)?issues\/([^/]+)(|\/(?:comments|title|kv-labels|handoff|cancel|tree-holds|stalled-review-decision|claim\/(?:release|complete)))$/i);
+    const match = pathname.match(/^\/(?:api\/)?issues\/([^/]+)(|\/(?:comments|title|kv-labels|handoff|cancel|close|tree-holds|stalled-review-decision|claim\/(?:release|complete)))$/i);
     if (!match || ['GET', 'HEAD'].includes(method) || !actorNeedsOwnerGuard(caller)) return null;
     const tail = match[2].toLowerCase();
     if (tail === '/tree-holds') {
@@ -1403,12 +1436,14 @@ export function createGuardProxyServer(userOptions = {}) {
       if (!opts.allowAgentTaskOps) return OWNER_CLOSES_REFUSAL;
       const ctx = known ?? await fetchIssueContext(opts.upstreamHost, opts.upstreamPort, decodeURIComponent(match[1]), lookupHeaders(caller, reqHeaders));
       const fullIssue = await ensureProjectForTaskOps(ctx, caller, reqHeaders);
-      return await ownerCloseRefusal(fullIssue, caller, reqHeaders, 'cancelled', pendingApprovals);
+      return await ownerCloseRefusal(fullIssue, caller, reqHeaders, 'cancelled', pendingApprovals) ??
+        await subtreeCancelRefusal(fullIssue, caller, reqHeaders);
     }
     const request = ['body', 'text', 'comment'].map((key) => CLOSE_REQUEST_RE.exec(String(body[key] ?? ''))?.[1]).find(Boolean);
     const done = tail === '/claim/complete' || lower(request) === 'done' ||
       (tail === '/stalled-review-decision' && lower(body.action) === 'approve');
-    const closes = done || Boolean(request) || tail === '/cancel' || (tail === '' && ['done', 'cancelled'].includes(lower(body.status)));
+    // Hiding a task takes it off every list, so it counts as closing it.
+    const closes = done || Boolean(request) || ['/cancel', '/close'].includes(tail) || (tail === '' && Boolean(body.hiddenAt)) || (tail === '' && ['done', 'cancelled'].includes(lower(body.status)));
     if (!closes && !issueAfterChange(null, tail, body)) return null;
     const ctx = known ?? await fetchIssueContext(opts.upstreamHost, opts.upstreamPort, decodeURIComponent(match[1]), lookupHeaders(caller, reqHeaders));
     if (closes) {
@@ -1571,12 +1606,19 @@ export function createGuardProxyServer(userOptions = {}) {
       if (ownerRefusal) return ownerRefusal;
     }
 
-    // Renaming the private or a clinical project would unmark every task in it.
+    if (method !== 'GET' && method !== 'HEAD' && BULK_ISSUES_RE.test(pathname) && actorNeedsOwnerGuard(caller)) {
+      const refusal = await anyCloseRefusal(bulkIssueIds(bodyObj), caller, reqHeaders);
+      if (refusal) return refusal;
+    }
+
+    // Renaming the private or a clinical project, or taking its owner off, would unmark every task in it.
     const projectMatch = method === 'PATCH' && pathname.match(/^\/(?:api\/)?projects\/([^/]+)$/i);
-    if (projectMatch && actorNeedsOwnerGuard(caller) && Object.hasOwn(bodyObj ?? {}, 'name')) {
+    if (projectMatch && actorNeedsOwnerGuard(caller) && ['name', 'personalOwnerUserId'].some((key) => Object.hasOwn(bodyObj ?? {}, key))) {
       const res = await upstreamRequest(opts.upstreamHost, opts.upstreamPort, 'GET', `/api/projects/${projectMatch[1]}`, forwardAuthHeaders(readHeaders));
       if (res.statusCode !== 200 || !res.json?.name) return LOOKUP_REFUSAL;
-      if (ownerMarks({ project: res.json }).length && !ownerMarks({ project: { ...res.json, name: bodyObj.name } }).length) return MARK_REFUSAL;
+      const { name = res.json.name, personalOwnerUserId = res.json.personalOwnerUserId } = bodyObj;
+      if (res.json.personalOwnerUserId && personalOwnerUserId !== res.json.personalOwnerUserId) return MARK_REFUSAL;
+      if (ownerMarks({ project: res.json }).length && !ownerMarks({ project: { ...res.json, name } }).length) return MARK_REFUSAL;
     }
 
     const checkoutMatch = method === 'POST' && pathname.match(/^\/(?:api\/)?issues\/([^/]+)\/checkout$/i);

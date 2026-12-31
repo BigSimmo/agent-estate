@@ -2559,6 +2559,7 @@ test('default PAPERCLIP_GUARD_ALLOW_AGENT_TASK_OPS lets any authenticated caller
     assigneeUserId: 'josh-owner-id',
     assigneeAgentId: null,
   };
+  let tree = null;
   let clinicalIssue = {
     id: 'issue-clinical',
     companyId: 'company',
@@ -2610,6 +2611,21 @@ test('default PAPERCLIP_GUARD_ALLOW_AGENT_TASK_OPS lets any authenticated caller
       res.end(JSON.stringify(issue));
       return;
     }
+    if (url.pathname === '/api/issues/issue-1/tree-control/preview') {
+      res.writeHead(tree ? 200 : 500, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ mode: body.mode, issues: tree }));
+      return;
+    }
+    if (req.method === 'GET' && url.pathname === '/api/issues/issue-ordinary') {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ ...issue, id: 'issue-ordinary', title: 'Tidy notes', labels: [], kvLabels: { needs: 'josh' } }));
+      return;
+    }
+    if (req.method === 'GET' && url.pathname === '/api/projects/personal') {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ id: 'personal', name: 'Private', personalOwnerUserId: 'josh-owner-id' }));
+      return;
+    }
     if (req.method === 'PATCH' && url.pathname === '/api/issues/issue-clinical') {
       clinicalIssue = { ...clinicalIssue, ...body };
       res.writeHead(200, { 'content-type': 'application/json' });
@@ -2653,15 +2669,28 @@ test('default PAPERCLIP_GUARD_ALLOW_AGENT_TASK_OPS lets any authenticated caller
 
   // 5. An owner-marked admin task can be closed, reopened and unmarked. A clinical or private one can be edited, but
   //    only Josh closes it, and no agent can take off the mark that locks it.
-  const send = async (id, body, tail = '', method = 'PATCH') => {
-    const r = await fetch(`${base}/api/issues/${id}${tail}`, { method, headers: agentHeaders, body: JSON.stringify(body) });
+  const call = async (method, path, body) => {
+    const r = await fetch(`${base}${path}`, { method, headers: agentHeaders, body: JSON.stringify(body) });
     return (await r.json()).error || r.status;
   };
+  const send = (id, body, tail = '', method = 'PATCH') => call(method, `/api/issues/${id}${tail}`, body);
   const admin1 = { ...issue, labels: [{ id: 'l1', name: 'josh' }], kvLabels: { needs: 'josh', owner_only: 'true' }, needsJosh: true };
   issue = admin1;
   for (const change of [{ status: 'done' }, { status: 'todo' }, { labels: [], kvLabels: {}, needsJosh: false }]) {
     assert.equal(await send('issue-1', change), 200, JSON.stringify(change));
   }
+  // Closing, hiding, bulk changes, batch creates and tree cancels stay open on ordinary and admin tasks.
+  assert.equal(await send('issue-ordinary', {}, '/close', 'POST'), 200);
+  assert.equal(await send('issue-ordinary', { hiddenAt: '2026-12-31T00:00:00Z' }), 200);
+  assert.equal(await call('POST', '/api/issues/bulk', { ids: ['issue-ordinary'], status: 'done' }), 200);
+  assert.equal(await call('POST', '/api/companies/company/issues/batch', { tasks: [{ key: 'a', title: 'Tidy notes' }] }), 200);
+  assert.equal(await send('issue-1', { mode: 'cancel' }, '/tree-holds', 'POST'), 'issue_lookup_failed');
+  tree = [{ id: 'issue-1' }, { id: 'issue-ordinary' }];
+  assert.equal(await send('issue-1', { mode: 'cancel' }, '/tree-holds', 'POST'), 200);
+  // A personal project keeps its owner, whatever its name says; other changes to it go through.
+  assert.equal(await call('PATCH', '/api/projects/personal', { personalOwnerUserId: null }), 'owner_mark_removal');
+  assert.equal(await call('PATCH', '/api/projects/personal', { name: 'Private', personalOwnerUserId: '' }), 'owner_mark_removal');
+  assert.equal(await call('PATCH', '/api/projects/personal', { color: 'red' }), 200);
   const locked = { ...clinicalIssue, labels: [], kvLabels: {}, title: 'Tidy notes' };
   for (const [mark, unmark] of [
     [{ labels: [{ id: 'l1', name: 'Clinical' }] }, { labelIds: [] }],
@@ -2670,6 +2699,12 @@ test('default PAPERCLIP_GUARD_ALLOW_AGENT_TASK_OPS lets any authenticated caller
     [{ title: 'Clinical sign-off for the leaflet' }, { title: 'Tidy notes' }],
     [{ visibility: 'private' }, { visibility: 'company' }],
     [{ kvLabels: { private: 'true' } }, { kvLabels: { private: null } }],
+    [{ kvLabels: { private: 'yes' } }, { kvLabels: { private: 'no' } }],
+    [{ kvLabels: { private: 1 } }, { kvLabels: { private: 0 } }],
+    [{ labels: [{ id: 'l1', name: 'Private' }] }, { labelIds: [] }],
+    [{ labels: [{ id: 'l1', name: 'sign-off' }] }, { labelIds: [] }],
+    [{ kvLabels: { signoff: 'josh' } }, { kvLabels: { signoff: null } }],
+    [{ title: 'Sign-off: leaflet' }, { title: 'Tidy notes' }],
     [{ projectId: 'p', project: { id: 'p', name: 'Josh', personalOwnerUserId: 'josh' } }, { projectId: 'q' }],
   ]) {
     const fresh = { ...locked, ...mark };
@@ -2679,6 +2714,17 @@ test('default PAPERCLIP_GUARD_ALLOW_AGENT_TASK_OPS lets any authenticated caller
     assert.equal(await send('issue-clinical', { status: 'cancelled' }), 'owner_closes_only', where);
     assert.equal(await send('issue-clinical', { mode: 'cancel' }, '/tree-holds', 'POST'), 'owner_closes_only', where);
     assert.equal(await send('issue-clinical', { message: 'x' }, '/claim/complete', 'POST'), 'owner_closes_only', where);
+    assert.equal(await send('issue-clinical', {}, '/close', 'POST'), 'owner_closes_only', where);
+    assert.equal(await send('issue-clinical', { hiddenAt: '2026-12-31T00:00:00Z' }), 'owner_closes_only', where);
+    for (const [method, path, body] of [['POST', '/api/issues/bulk', { ids: ['issue-ordinary', 'issue-clinical'], status: 'done' }],
+      ['PATCH', '/api/companies/company/issues/bulk-update', { updates: [{ id: 'issue-clinical', status: 'done' }] }],
+      ['PATCH', '/api/companies/company/issues', { issueIds: ['issue-clinical'], hiddenAt: '2026-12-31T00:00:00Z' }]]) {
+      assert.equal(await call(method, path, body), 'owner_closes_only', `${path} ${where}`);
+    }
+    tree = [{ id: 'issue-1' }, { id: 'issue-ordinary' }, { id: 'issue-clinical' }];
+    assert.equal(await send('issue-1', { mode: 'cancel' }, '/tree-holds', 'POST'), 'owner_closes_only', where);
+    tree[2].skipped = true; // already finished, so the cancel leaves it alone
+    assert.equal(await send('issue-1', { mode: 'cancel' }, '/tree-holds', 'POST'), 200, where);
     assert.equal(await send('issue-clinical', { outcome: 'resolved' }, '/recovery-actions/resolve', 'POST'), 'owner_closes_only', where);
     assert.equal(await send('issue-clinical', unmark), 'owner_mark_removal', where);
     assert.equal(await send('issue-clinical', { priority: 'high' }), 200, where);

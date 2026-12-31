@@ -530,7 +530,7 @@ export function ownerMarks(issue) {
   const marks = (Array.isArray(issue?.labels) ? issue.labels : []).map((label) => markWords(label?.name ?? label))
     .filter((label) => OWNER_LABEL_RE.test(label)).map((label) => `label:${label}`);
   for (const [key, value] of Object.entries({ lane: issue?.metadata?.lane, ...kv })) {
-    if (['', 'false', '0', 'no', 'none', 'null'].includes(String(value ?? '').trim().toLowerCase())) continue;
+    if (NOT_SET.includes(String(value ?? '').trim().toLowerCase())) continue;
     if (OWNER_KV_RE.test(markWords(`${key}-${value}`))) marks.push(`kv:${key}`);
   }
   if (issue?.needsJosh === true) marks.push('needsJosh');
@@ -543,9 +543,12 @@ export function ownerMarks(issue) {
 }
 
 const CLINICAL_RE = /(^|-)clinical(-|$)/;
+const PRIVATE_RE = /(^|-)private(-|$)/;
+const SIGNOFF_RE = /(^|-)sign-?offs?(-|$)/;
+const NOT_SET = ['', 'false', '0', 'no', 'none', 'null'];
 /**
  * The marks no agent may close past or remove, whatever PAPERCLIP_GUARD_ALLOW_AGENT_TASK_OPS says: clinical (including
- * clinical sign-off) and private. The other owner marks (owner_only, needs josh, holds) are admin and follow the flag.
+ * any sign-off) and private. The other owner marks (owner_only, needs josh, holds) are admin and follow the flag.
  */
 export function clinicalOrPrivateMarks(issue) {
   // ownerMarks lets kvLabels.lane hide metadata.lane, so the lane in metadata is read on its own.
@@ -555,7 +558,14 @@ export function clinicalOrPrivateMarks(issue) {
     (mark.startsWith('label:') && CLINICAL_RE.test(mark.slice(6))) ||
     (mark.startsWith('kv:') && CLINICAL_RE.test(markWords(`${mark.slice(3)}-${kv[mark.slice(3)] ?? ''}`))));
   if (lane && !marks.includes('kv:lane')) marks.push('kv:lane');
-  if (issue?.visibility === 'private' || String(kv.private ?? '').trim().toLowerCase() === 'true') marks.push('private');
+  const labels = (Array.isArray(issue?.labels) ? issue.labels : []).map((label) => markWords(label?.name ?? label).replace(/\bnon-?private\b/g, ''));
+  const metadata = issue?.metadata && typeof issue.metadata === 'object' ? issue.metadata : {};
+  const pairs = [...Object.entries(kv), ...Object.entries(metadata).filter(([key]) => ['private', 'signoff', 'sign-off'].includes(markWords(key)))]
+    .filter(([, value]) => !NOT_SET.includes(String(value ?? '').trim().toLowerCase())).map(([key, value]) => [markWords(key), markWords(value)]);
+  if (issue?.visibility === 'private' || labels.some((label) => PRIVATE_RE.test(label)) ||
+    pairs.some(([key, value]) => key === 'private' || value === 'private')) marks.push('private');
+  if (labels.some((label) => SIGNOFF_RE.test(label)) || pairs.some(([key, value]) => SIGNOFF_RE.test(`${key}-${value}`))) marks.push('signoff');
+  if (!marks.includes('text') && SIGNOFF_RE.test(markWords(issue?.title))) marks.push('text');
   return marks;
 }
 
