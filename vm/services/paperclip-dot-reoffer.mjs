@@ -6,7 +6,8 @@
 // `[dot-reoffer exhausted]` note (status change + comment in one PATCH, as the sweeper's retry cap does, so Dot is not
 // offered it again). A stalled run on an exhausted issue is still cancelled.
 // A cancel that succeeded but whose re-offer comment failed is kept in a small pending file and retried next pass.
-// Skips: ESTOP active, issue done/cancelled/blocked/in_review, issue no longer assigned to Dot, Dot already queued/running on it.
+// A task Paperclip blocked only because the offer lapsed is put back to todo, unless Dot had already replied.
+// Skips: ESTOP active, issue done/cancelled/in_review or blocked for any other reason, issue no longer assigned to Dot, Dot already queued/running on it.
 // Logs ids, counts and decisions only (never comment bodies or task text). Unreadable run feed: change nothing, exit 0.
 import fs from 'node:fs';
 import http from 'node:http';
@@ -20,6 +21,9 @@ export const DEFAULT_STALL_MIN = 45;
 export const DEFAULT_MAX = 3;
 export const RUN_FEED_LIMIT = 200;
 export const MISSED_CODE = 'dot_offer_unaccepted';
+// Paperclip itself blocks a task when its Dot offer lapses, with this text (patch-dot-offer-expiry.mjs). That block is the
+// missed offer, not a person parking the task.
+const LAPSED_BLOCK = 'Dot did not accept this offer before it expired.';
 export const EXHAUSTED_MARKER = '[dot-reoffer exhausted]';
 const SKIP_STATUSES = new Set([...TERMINAL_ISSUE_STATUSES, 'in_review']);
 const MARKER_RE = /\[dot-reoffer (\d+)\/\d+\]/g;
@@ -182,7 +186,12 @@ export async function reofferOnce({ api, env = process.env, apply = false, nowMs
       const comments = cr?.statusCode === 200 ? asArray(cr.json, 'comments') : null;
       if (!comments) { report.errors++; skip('comments_unreadable'); continue; }
       const { count, exhausted, latestMarkerMs } = countMarkers(comments);
-      const parked = exhausted || status === 'blocked';
+      const lapsed = status === 'blocked' && m.length > 0 &&
+        String(pick(pick(issue, 'unblockDescriptor', 'unblock_descriptor'), 'action') ?? '').startsWith(LAPSED_BLOCK);
+      const parked = exhausted || (status === 'blocked' && !lapsed);
+      // Dot had the last word on this task: the lapsed offer was a repeat, so there is nothing to offer again.
+      const last = comments.reduce((a, c) => ((ms(pick(c, 'createdAt', 'created_at')) ?? 0) >= (ms(pick(a, 'createdAt', 'created_at')) ?? 0) ? c : a), {});
+      if (lapsed && pick(last, 'authorAgentId', 'author_agent_id') === cfg.dotAgentId) { dropPending(issueId); skip('dot_already_replied'); continue; }
 
       // Cancel stalled runs first, also on a parked issue (an extra run there must not hold the slot).
       for (const run of s) {
@@ -207,7 +216,10 @@ export async function reofferOnce({ api, env = process.env, apply = false, nowMs
       const n = count + 1;
       const wasStalled = (s.length > 0 || Boolean(pend)) && m.length === 0;
       if (!apply) { log(`issue ${issueId}: would re-offer ${n}/${cfg.max}${wasStalled ? ' (stalled)' : ''}`); continue; }
-      const p = await api('POST', `/api/issues/${encodeURIComponent(issueId)}/comments`, { body: reofferText(n, cfg.max, wasStalled) });
+      // A blocked task isn't offered on a comment alone, so a lapsed one goes back to todo with the note in the same write.
+      const note = reofferText(n, cfg.max, wasStalled);
+      const p = lapsed ? await api('PATCH', `/api/issues/${encodeURIComponent(issueId)}`, { status: 'todo', comment: note })
+        : await api('POST', `/api/issues/${encodeURIComponent(issueId)}/comments`, { body: note });
       if (p?.statusCode >= 200 && p.statusCode < 300) { dropPending(issueId); report.commented.push({ issueId, n }); log(`issue ${issueId}: re-offered ${n}/${cfg.max}`); }
       else { report.errors++; log(`issue ${issueId}: re-offer failed (${p?.statusCode}); kept pending`); }
     } catch (e) {

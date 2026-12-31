@@ -160,3 +160,26 @@ test('pending cleared without a second comment when the earlier comment did land
   assert.equal(rep.skipped[0].reason, 'recently_reoffered');
   assert.equal(state.load().i1, undefined);
 });
+
+test('a task Paperclip blocked because its Dot offer lapsed is offered again, up to the same limit', async () => {
+  const lapsed = () => openIssue({ status: 'blocked', unblockDescriptor: { owner: 'board', action: 'Dot did not accept this offer before it expired. Reassign the task to a suitable agent.' } });
+  let f = fake({ runs: [missed('r1', 'i1')], issues: { i1: lapsed() }, comments: { i1: [{ body: 'a person', createdAt: min(50) }] } });
+  await run(f);
+  assert.equal(f.writes.length, 1);
+  assert.equal(f.writes[0].method, 'PATCH');
+  assert.equal(f.writes[0].body.status, 'todo');
+  assert.match(f.writes[0].body.comment, /\[dot-reoffer 1\/3\]/);
+
+  f = fake({ runs: [missed('r1', 'i1')], issues: { i1: lapsed() }, comments: { i1: markers(3) } });
+  await run(f);
+  assert.equal(f.writes[0].body.status, 'blocked');
+  assert.match(f.writes[0].body.comment, /exhausted/);
+
+  // Dot had already answered, so the lapsed offer was only a repeat.
+  f = fake({ runs: [missed('r1', 'i1')], issues: { i1: lapsed() }, comments: { i1: [{ body: 'Done', authorAgentId: DOT, createdAt: min(40) }] } });
+  await run(f);
+  // Blocked by a person for another reason.
+  const g = fake({ runs: [missed('r1', 'i1')], issues: { i1: openIssue({ status: 'blocked', unblockDescriptor: { owner: 'board', action: 'Wait for the owner.' } }) } });
+  await run(g);
+  assert.equal(f.writes.length + g.writes.length, 0);
+});
