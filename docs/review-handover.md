@@ -27,7 +27,7 @@ Any other review task without these labels is only ever closed, never moved: whe
 | The old run restarts during the move | Stop it. If it won't stop, nobody is assigned; the next sweep carries on, and an hour's wait is reported once |
 | Run ended with no verdict | Same, after 10 minutes' grace |
 | Moved once already | Keep it where it is, label it `handover=stuck`, alert once |
-| Nobody on the usual reviewer list | Give it to the first other active non-author agent, A–Z by name, but never `claude-desktop`, which only works when Josh opens it. Known reviewers keep their route limits (`pc=ok`, `size=small`, Duet hours) |
+| Nobody on the usual reviewer list | Give it to the first other active non-author agent, A–Z by name, but never `claude-desktop`, `switchboard` or `summarizer`, which don't pick up jobs by themselves. Known reviewers keep their route limits (`pc=ok`, `size=small`, Duet hours) |
 | Approval from the replaced reviewer | Does not count |
 | A fault the replaced reviewer found in the same commit | Still counts, and is recorded even if the replacement never answers or nobody is free |
 | Agent list, run feed or worker leases unreadable | Change nothing |

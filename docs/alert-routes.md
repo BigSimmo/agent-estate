@@ -1,6 +1,6 @@
 # Alert routes watch
 
-_Last updated: 2026-12-31 by Claude. Last checked: 2027-01-01 by Claude (partly: live install and outside check timing)._
+_Last updated: 2027-01-01 by Claude. Last checked: 2027-01-01 by Claude (partly: live install and outside check timing)._
 
 A small job on the Paperclip VM that makes sure an alert can reach Josh, and tells him if it can't. Josh approved it on 22 Dec 2026.
 
@@ -33,7 +33,7 @@ If `EDGE_HUB_TOKEN_FILE` names a readable token file, each pass asks the hub's `
 
 ## Healthchecks.io
 
-Three checks, each with a 5-minute period and 15 minutes of grace. Keep the names neutral.
+Three checks. Hub and Alert routes each have a 5-minute period and 15 minutes of grace. Sweeper follows its own timer: 30 minutes, with 35 minutes of grace (`README.md`). Keep the names neutral.
 
 | Check | Alerts |
 | --- | --- |

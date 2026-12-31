@@ -19,7 +19,7 @@ files that can be edited without administrator rights.
 `heavy-tasks.json` lists the tasks. Left out on purpose:
 
 - Hermes jobs (`Hermes_Nightly_Backup`, `Hermes_Nightly_Encrypted_Backup`, `Estate_Hermes_StateDB_Compact`): add after the Switchboard trial.
-- `Estate monthly restore drill`: it must not be cut short, and its first real run is 1 January 2027.
+- `Estate monthly real restore drill`: it must not be cut short, and its first real run is 1 January 2027.
 - Small checks and watchdogs: they must run on time.
 
 ## Check with two made-up jobs

@@ -214,7 +214,7 @@ Notion pages can be listed with `"repo": "notion"`, the 32-character page id as 
 - **Default is a dry run.** `--apply` only prints the commands an operator would run (`gh api -X DELETE .../git/refs/heads/<branch>`, and a note for each task); the script never runs them.
 - **Weekly:** `registry-weekly.yml` fetches this repo's branches and PRs read-only with the default `GITHUB_TOKEN` (`pull-requests: read`), writes `archive_candidates.json` into the weekly artifact and posts the list as the job summary. It deletes nothing and adds no secrets. To switch it off, remove the "Archive candidates report" step.
 
-Tests: `python3 -B -m unittest registry/test_archive_candidates.py` (run from `registry/`).
+Tests: `python3 -B -m unittest test_archive_candidates` (run from `registry/`).
 
 ### Apply and undo an archive
 
@@ -242,7 +242,7 @@ Focused checks from `registry/`: `python3 -B -m unittest test_archive_candidates
 
 Findings: `conflict` (a non-owner file states a different value), `unpointed` (same value, but the file never names the owner), `owner-unresolved` (the owner file no longer states the fact; fix the config or the doc). It is report-only: exit code 0 unless `--strict` is passed. `weekly.sh` runs it and writes `fact_check.json`. Add a fact only after checking the owner file states it; change a value in the owner file, then fix every conflict it reports.
 
-Tests: `python3 -B -m unittest registry/test_fact_check.py` (synthetic docs, plus a check that this repo has no conflicts).
+Tests: `python3 -B -m unittest test_fact_check` (run from `registry/`; synthetic docs, plus a check that this repo has no conflicts).
 
 ## System ledger
 

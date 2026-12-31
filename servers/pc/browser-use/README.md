@@ -13,7 +13,7 @@ Shared Browser Use Cloud CLI and MCP tooling for autonomous public/non-sensitive
 - **Shared profile:** `josh-shared` (`38acbc2e-fe4e-4e8a-8208-14789d43a39a`) on Browser Use Cloud, persisting cookies across Josh's local and cloud agent fleet.
 - **Shared CLI (`bu-session` / `bu_session.py`):** Stdlib-only Python CLI (`bu-session.cmd` on `PATH`) with `bu_autonomy` (10 autonomous subcommands), `bu_v4_extras` (integration onboarding, cloud network-policy guardrails, workspaces, presigned uploads, and session queue/cost controls), and `bu_doctor` (read-only diagnostics) extensions.
 - **MCP server (`browser-use --cli-mcp`):** Configured across Antigravity, Codex, Claude Code, Grok / `grok-headless`, and Gemini CLI with `BROWSER_USE_NO_UPDATE_CHECK=1` and `BH_OPEN_LIVE_URL=0`.
-- **Cloud-only MCP wrapper (`bu_mcp_wrapper.py`):** Wraps `browser-use --cli-mcp` for Antigravity and Gemini CLI so `browser_exec` runs only on an explicitly started cloud session and never touches local Chrome; it never auto-provisions or recreates a session.
+- **Cloud-only MCP wrapper (`bu_mcp_wrapper.py`):** Wraps `browser-use --cli-mcp` for every client that has the `browser-use` MCP so `browser_exec` runs only on an explicitly started cloud session and never touches local Chrome; it never auto-provisions or recreates a session.
 - **Unattended Grok launcher:** `grok-headless.cmd` (`GROK_HOME=~/Tools/browser-use-shared/grok-headless`).
 - **Skill (`browser-use-cloud/SKILL.md`):** Synced byte-for-byte across 7 local client skill roots (Antigravity, Codex, Grok, Claude Code, Grok Headless, Hermes Local, OpenClaw Local), verified by `bu-session doctor`.
 
@@ -42,7 +42,7 @@ Shared Browser Use Cloud CLI and MCP tooling for autonomous public/non-sensitive
 | Command | Purpose |
 | --- | --- |
 | `bu-session preflight [--max-active 8] [--min-usd 0.50]` | Zero-spend multi-agent pre-flight check (`spend-hold.json`, balance, active concurrency cap); exits `1` if blocked |
-| `bu-session start [--minutes 30] [--url URL] [--proxy au\|us\|none] [--record] [--network-policy ID\|--no-network-policy] [--show-live]` | Start a `josh-shared` cloud browser session (auto-applies cached cloud blocklist `networkPolicyId`, Perth AU proxy default, fails closed on sensitive URLs) |
+| `bu-session start [--minutes 30] [--url URL] [--proxy au\|us\|none] [--record] [--network-policy ID\|--no-network-policy] [--show-live]` | Start a `josh-shared` cloud browser session (auto-applies cached cloud blocklist `networkPolicyId`, no proxy unless `--proxy` is given, fails closed on sensitive URLs) |
 | `bu-session start --phone [--minutes 15] [--url URL] [--width W] [--height H]` | Start in mobile viewport (`430x844` default) for phone takeover |
 | `bu-session snapshot <id> [--max-items 60]` | Single-call DOM/AX inspection (`needs_human`, headings, alerts, buttons, links, inputs) |
 | `bu-session act <id> <action> [flags]` | Autonomous actions: `goto`, `click`, `type`, `press`, `scroll`, `wait-for`, `dismiss-banners`, `back`, `reload` |
@@ -70,7 +70,7 @@ Shared Browser Use Cloud CLI and MCP tooling for autonomous public/non-sensitive
 | `bu-session session-queue <sid> --text TEXT` / `session-cost <sid>` / `session-cost-cap <sid> [--max-cost USD]` | Queue follow-up instructions into a warm V4 session (returns queue ID; verify via `session-cost`) or inspect/cap session spend |
 | `bu-session v4-handover <run_id> [--site TEXT] [--action TEXT] [--no-prep]` | Produce a mobile `phone_card` for a hosted V4 run |
 | `bu-session v4-status <run_id>` / `v4-stop <run_id>` | Inspect metadata or stop/cancel a V4 run |
-| `bu-session doctor [--json]` | Run read-only health checks across cloud, MCP, 6 configs (`BH_OPEN_LIVE_URL=0` and no `AGENTVAULT_AUTH=desktop` drift), 7 skill roots, `agentvault`, `network_policy`, and Rung 4 |
+| `bu-session doctor [--json]` | Run read-only health checks across cloud, MCP, 8 client configs (`BH_OPEN_LIVE_URL=0` and no `AGENTVAULT_AUTH=desktop` drift), 7 skill roots, `agentvault`, `network_policy`, and Rung 4 |
 | `bu-session stop <id>` | Stop **your own** session, save cookies back to `josh-shared`, and end billing |
 | `bu-session stop-mine [--owner OWNER] [--include-handover]` | Stop active browsers started on this PC (keeps handed-over sessions unless `--include-handover`) |
 | `bu-session list [--all]` / `watch <id> [--grace 75]` | Inspect active/recent sessions or run detached pre-timeout cookie saver |

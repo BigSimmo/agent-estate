@@ -42,7 +42,7 @@ No tokens, chat ids or bot names are listed here. Secrets live in Cloudflare Sec
 
 **8. Task capture.** `vm/services/paperclip-orphan-reconciler.mjs` turns Josh's `Task:` messages into Paperclip issues. It is a capture route only, not an approval route.
 
-**9. Health lights.** The hub pings an external Healthchecks.io check each 5-minute cycle (period 5 minutes, grace 15 minutes). The sweeper has a matching check with the same timings (`README.md`). Both alert through Josh's existing Telegram integration.
+**9. Health lights.** The hub pings an external Healthchecks.io check each 5-minute cycle (period 5 minutes, grace 15 minutes). The sweeper has a matching check with longer timings, set by its own timer (`README.md`). Both alert through Josh's existing Telegram integration.
 
 **10. Hermes gateway.** Agents set the Bot API base URL for Hermes at `platforms.telegram.extra.base_url` (`HUB.md`). Hermes has a Telegram platform and tool preset (`hermes-agent/cli-config.yaml.example`). The adapter code was not read for this doc.
 

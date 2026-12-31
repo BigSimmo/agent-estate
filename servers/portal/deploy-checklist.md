@@ -1,5 +1,7 @@
 # C115 Portal & A13 Workers — Sitting S3 $0 Deploy Checklist (Zero Deploy Executed)
 
+> **Superseded, kept as history.** The canonical source is now `BigSimmo/edge-platform/a13-c115/` (see [servers/README.md](../README.md)). Do not deploy from this checklist.
+
 - **Scope:** `L2-23` (A13 3 read-only Workers) + `L2-24` (C115 MCP Server Portal)
 - **Tooling baseline:** `cf v0.15.0`, `wrangler 4.164.0+` (each Worker uses `cloudflare.config.ts`, so use `cf`, not `wrangler`)
 - **Hard lines:**

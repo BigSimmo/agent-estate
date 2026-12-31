@@ -66,7 +66,7 @@ The Sunday review in the handbook also lists deferred items due, money against c
 | 13:00 | PC key-leak alarm (and at logon) | PC |
 | Monday 10:23 | Weekly backup integrity checks (02:23 UTC) | GitHub Actions |
 
-Cloud cron jobs for Hermes and OpenClaw are not recorded: the register says they cannot be listed from repos (`docs/automation-register.json`).
+Most cloud cron jobs for Hermes and OpenClaw are left out of this table. `registry/automations/` lists them as read on 19 Dec 2026, many with only an estimated time, and most are not checked for freshness.
 
 ## Capture inbox
 
