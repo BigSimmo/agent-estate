@@ -6,7 +6,7 @@ Pin SHA-256 of its accountId locally using --pin and provide the installed codex
 The default is a local check. With --publish only credits and observation time go to paperclip-vm
 over the existing signed-in operator SSH route. No new key, SSH grant or gateway access is needed.
 
-For a reviewed installation, verify ESTOP path and permissions, cutover and change window.
+For a reviewed installation, verify ESTOP path and permissions, cutover and any running backup.
 Install the receiver root-owned at /usr/local/lib/paperclip-direct-credit.py, test a receipt
 as paperclip-worker and confirm the expected balance without printing identifiers. Use the
 optional drop-in for paperclip-credit-balance.service only with an enabled producer and fresh

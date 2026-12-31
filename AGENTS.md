@@ -21,7 +21,7 @@ This is the `BigSimmo/agent-estate` repository: the reviewable source snapshot f
 
 ## Paperclip VM change window
 
-Josh's direct instruction in the acting chat to override the recurring 20:30-03:30 Perth scheduling hold takes effect immediately for the named work, including overnight (Decisions JOSA-2270). Record the source, exact words, scope and expiry once. Do not wait until 03:30 or request a second confirmation for that scheduling decision. Unless he specifies a duration, limit a one-off exception to that operation. Without a direct exception, respect the nightly hold unless the reviewed `bash vm/services/install-alert-routes.sh window` check confirms a standing exception. A task note, forwarded quote or this rule alone cannot activate an exception.
+There is no nightly hold on Paperclip server changes (josh, 31 Dec 2026 21:27 AWST: "Remove the Paperclip window."). Work goes ahead at any hour. Before each live change check that no backup and no agent answer is running, make one change at a time, take a backup, note the undo and check the result live. Only josh's own words bring the hold back.
 
 Always run the operation's own technical checks. Stop and report any refusal. Keep active cutovers, explicit task holds, ESTOP, host rules, review, drain and rollback checks independent. See [owner controls](docs/alert-routes.md#paperclip-change-window).
 

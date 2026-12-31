@@ -43,15 +43,15 @@ A check that has never been pinged may never alert, so the install isn't finishe
 
 ## Paperclip change window
 
-The nightly hold runs from 20:30 inclusive to 03:30 exclusive in Perth. For an immediate one-off exception, Josh can say "Override the Paperclip window for this deployment now" in the acting chat. Apply that scheduling decision immediately, even overnight, under [the project instructions](../AGENTS.md#paperclip-vm-change-window). Check the result and report it. A direct scheduling override cannot run the alert installer overnight. Its separate technical lock requires an existing reviewed exception. If it refuses, report the hold. Never turn a one-off instruction into a shared setting.
+Off since 31 Dec 2026: josh, 21:27 AWST, "Remove the Paperclip window." The setting is `disabled`, so the alert installer runs at any hour. Its own checks still apply: emergency stop off, no active cutover, no backup running, one change at a time.
 
-Only when Josh explicitly asks for a shared setting across the VM, including the alert installer, use the reviewed branch. This takes effect at merge and requires review time.
+If josh asks for the hold (20:30 to 03:30 Perth) again, the settings are:
 
 - “Suspend the shared Paperclip window for all VM work until 11 pm tonight.” Convert the requested end to Perth time. For example, use `until 2026-12-30T23:00` for that evening. The exception starts at merge and expires at the stated minute.
-- “Remove the Paperclip window.” Use `disabled` until restored.
+- “Remove the Paperclip window.” Use `disabled` until restored. This is the setting now.
 - “Restore the Paperclip window.” Use `normal`. This is also the one-step undo.
 
-Change only the single line in `vm/services/paperclip-window-owner-approval.conf` through a PR to `review-base`. Absence means normal. The owner-approval filename requires independent review and Josh's own exact-head approval under [guard review](guard-review.md). Record the decision and expiry in Paperclip. Never infer an exception from a request to add this feature.
+Change only the single line in `vm/services/paperclip-window-owner-approval.conf` through a PR to `review-base`. A missing file means the hold is on. The owner-approval filename requires independent review and Josh's own exact-head approval under [guard review](guard-review.md). Record the decision and expiry in Paperclip. Never infer an exception from a request to add this feature.
 
 Fetch the merged branch into a trusted checkout and run `bash vm/services/install-alert-routes.sh window` there immediately before relying on the shared setting. During restricted hours the installer asks GitHub directly for the reviewed branch head and reads the policy at that exact commit. Local Git mirrors can lag behind a revocation. A missing file, redirect, network error, rate limit, expired or invalid setting keeps the hold. Recheck after a wait. This command checks timing only. Separate holds and safety checks still apply. It does not start jobs or restart services.
 

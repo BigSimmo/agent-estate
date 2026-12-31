@@ -22,7 +22,7 @@ Undo: restore `heartbeat_runs` from the latest backup. The trim cannot be revers
 
 ## Query stats (`vm/scripts/paperclip-pg-stat-statements.mjs`)
 
-`pg_stat_statements` can be created with no restart only when `shared_preload_libraries` already includes it. Otherwise the tool exits and says a restart is required. It never edits Postgres config and never restarts Postgres. A restart belongs outside 20:30-03:30 AWST, and only when no Paperclip job is running.
+`pg_stat_statements` can be created with no restart only when `shared_preload_libraries` already includes it. Otherwise the tool exits and says a restart is required. It never edits Postgres config and never restarts Postgres. A restart belongs only when no Paperclip job or backup is running.
 
 ## Session polling
 
@@ -43,7 +43,7 @@ Proposed reduction, not in the guard code, not deployed, and off unless a flag i
 - Keep `get-session` for cookie sessions.
 - A longer cache TTL, or a short cache of failed lookups, is a later option. It is not the first change.
 
-Changing the guard proxy needs Josh's own typed words before it ships. This note does not change `paperclip-guard-proxy.mjs`. Do not deploy between 20:30 and 03:30 AWST.
+Changing the guard proxy needs Josh's own typed words before it ships. This note does not change `paperclip-guard-proxy.mjs`. Do not deploy while a backup or an agent answer is running.
 
 ## VM size
 
