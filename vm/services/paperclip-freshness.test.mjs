@@ -129,6 +129,14 @@ test('blocked again within 6 h of a PC resume escalates once instead of resuming
   assert.deepEqual(plan([pcBlock()], { state }), []);
 });
 
+test('with no health record, a fresh worker poll resumes PC work; an old or missing one only reports it', () => {
+  const resume = (lastSeenAt) => plan([pcBlock()], { pcHealth: null, state: { pcLife: { lastSeenAt } } })[0];
+  const back = resume(NOW - 60_000);
+  assert.deepEqual([back.kind, back.reportOnly], ['pc_resume', undefined]);
+  assert.match(back.patch.comment, /PC worker is asking for work again/);
+  for (const at of [undefined, NOW - 3600_000, NOW + 3600_000]) assert.equal(resume(at).reportOnly, 'no_pc_health_check');
+});
+
 test('blocked again because the PC went off again just waits; a quiet agent alone still escalates', () => {
   const state = () => ({ freshness: { i1: { pc_resume: NOW - 3600_000 } } });
   const quiet = AGENTS.map((a) => (a.name === 'hermes-local' ? { ...a, lastHeartbeatAt: ago(5) } : a));
@@ -147,6 +155,8 @@ test('pcIsOff needs a recent failed check and a silent agent and worker', () => 
   assert.equal(pcIsOff(silent, { ok: false, checkedAt: ago(48) }, NOW), false);
   assert.equal(pcIsOff(silent, { ok: true, checkedAt: ago(0.05) }, NOW), false);
   assert.equal(pcIsOff(silent, null, NOW), false);
+  assert.equal(pcIsOff(silent, { ok: false, checkedAt: ago(-24) }, NOW), false, 'a failure dated in the future proves nothing');
+  assert.equal(pcRouteState(AGENTS, { ok: true, checkedAt: ago(-24) }, NOW), 'down');
 });
 
 test('time with the PC off is remembered across sweeps, and only that time', () => {

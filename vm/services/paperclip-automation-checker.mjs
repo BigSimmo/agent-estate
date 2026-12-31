@@ -266,6 +266,11 @@ export function evaluateJobs(register, directory, nowMs, selfEvidence = {}, { ig
         results.push({ ...base, state: 'held', maxGapMinutes: gap, lastEvidenceAt: new Date(last).toISOString() });
         continue;
       }
+      // Time with the PC off, from one gap before the deadline, moves that deadline too. A stale or failed check still shows.
+      if (job.host === 'pc' && nowMs >= due && !Number.isFinite(last) && !evidence?.stale && !evidence?.failed && nowMs - pcOffMs(due - gap * 60000) < due) {
+        results.push({ ...base, state: 'held', maxGapMinutes: gap, lastEvidenceAt: null });
+        continue;
+      }
       const state = nowMs < due && !evidence?.stale ? 'awaiting-first-evidence'
         : Number.isFinite(due) || Number.isFinite(last) || Object.hasOwn(selfEvidence, job.id) ? 'stale' : 'never-reported';
       results.push({ ...base, state, maxGapMinutes: gap, ageMinutes: null,

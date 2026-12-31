@@ -130,6 +130,12 @@ export async function readHubPcOff({ tokenFile = process.env.EDGE_HUB_TOKEN_FILE
   }
 }
 
+/** A check dated in the future proves nothing; a minute covers clocks that differ slightly. */
+const checkedLately = (pcHealth, nowMs, limits) => {
+  const age = nowMs - ms(pcHealth?.checkedAt);
+  return age >= -60_000 && age <= limits.pcHealthFreshMs;
+};
+
 /**
  * PC route state: 'healthy' only with BOTH a fresh ok health check and a fresh hermes-local heartbeat;
  * 'unknown' when no health check exists (resumes are then report-only); otherwise 'down'.
@@ -140,15 +146,13 @@ export function pcRouteState(agents, pcHealth, nowMs, limits = FRESHNESS_LIMITS)
   const localOk = Boolean(local) && !['error', 'paused'].includes(local.status) && Number.isFinite(beat) &&
     nowMs - beat <= limits.pcHeartbeatFreshMs;
   if (!pcHealth) return 'unknown';
-  const checked = ms(pcHealth.checkedAt);
-  const healthOk = pcHealth.ok === true && Number.isFinite(checked) && nowMs - checked <= limits.pcHealthFreshMs;
+  const healthOk = pcHealth.ok === true && checkedLately(pcHealth, nowMs, limits);
   return healthOk && localOk ? 'healthy' : 'down';
 }
 
 /** The PC itself is off: a recent health check failed, and both its local agent and its worker are silent. Any one sign alone is not enough. */
 export function pcIsOff(agents, pcHealth, nowMs, workerSeenAt, limits = FRESHNESS_LIMITS) {
-  const checked = ms(pcHealth?.checkedAt);
-  if (pcHealth?.ok !== false || !Number.isFinite(checked) || nowMs - checked > limits.pcHealthFreshMs) return false;
+  if (pcHealth?.ok !== false || !checkedLately(pcHealth, nowMs, limits)) return false;
   const beat = ms(agents.find((a) => String(a?.name || '').toLowerCase() === 'hermes-local')?.lastHeartbeatAt);
   return ![beat, workerSeenAt].some((at) => Number.isFinite(at) && nowMs - at <= limits.pcHeartbeatFreshMs);
 }
@@ -308,6 +312,9 @@ export function planFreshness({ issues, agents, nowMs, state = {}, pcHealth = nu
   const recently = (id, kind, windowMs) => nowMs - lastAt(id, kind) < windowMs;
   const pcState = pcRouteState(agents, pcHealth, nowMs, limits);
   const pcOff = pcIsOff(agents, pcHealth, nowMs, state.pcLife?.lastSeenAt, limits);
+  // With no health record here, the PC's own worker asking for work within the last few minutes shows the PC is back.
+  const workerAge = nowMs - ms(state.pcLife?.lastSeenAt);
+  const workerBack = !pcHealth && workerAge >= -60_000 && workerAge <= limits.pcHeartbeatFreshMs;
   const actions = [];
   let pcResumes = 0;
 
@@ -408,8 +415,8 @@ export function planFreshness({ issues, agents, nowMs, state = {}, pcHealth = nu
         if (pcState !== 'down' && pcResumes < limits.maxPcResumesPerSweep && agentRunnable(owner, nowMs, limits)) {
           pcResumes += 1;
           push('pc_resume', { status: 'todo', unblockDescriptor: null,
-            comment: `Sweeper: PC health check ok and hermes-local heartbeating at ${new Date(nowMs).toISOString()}; resumed.` },
-          { verify: { depsClosed: deps }, ...(pcState === 'healthy' ? {} : { reportOnly: 'no_pc_health_check' }) });
+            comment: `Sweeper: ${workerBack ? 'the PC worker is asking for work again' : 'PC health check ok and hermes-local heartbeating'} at ${new Date(nowMs).toISOString()}; resumed.` },
+          { verify: { depsClosed: deps }, ...(pcState === 'healthy' || workerBack ? {} : { reportOnly: 'no_pc_health_check' }) });
           continue;
         }
         if (ownerIsBoard(issue) && !recently(id, 'pc_owner', 24 * HOUR_MS)) {
