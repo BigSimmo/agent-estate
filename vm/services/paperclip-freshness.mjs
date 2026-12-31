@@ -70,7 +70,7 @@ const NEEDS_REVIEWER = /needs a reviewer|review path/i;
 const PC_WAIT = /\bPC (?:is )?online\b|\bPC route\b|requires=pc|Josh's PC|PC worker/i;
 // The whole block is "the PC is off" and nothing else. Any other wording may be held for another reason, so it is only reported.
 const PC_WAS_OFF = new RegExp('^\\s*(?:' + [
-  "(?:waiting|wait|blocked) (?:on|for|until) (?:josh's |the )?pc (?:to (?:be|come) |is )?(?:back )?online(?: for [\\w-]{1,30} to (?:finish|continue|resume))?",
+  "(?:waiting|wait|blocked) (?:on|for|until) (?:josh's |the )?pc (?:to (?:be|come) |is )?(?:back )?online(?: for (?:hermes|codex|claude|openclaw|antigravity|grokbot|cursor)(?:[- ](?:local|cloud))? to (?:finish|continue|resume))?",
   'resume when the pc (?:route is healthy|is (?:back )?online)',
   "(?:josh's |the )?pc (?:is )?(?:off|offline|asleep|unavailable|unreachable)",
 ].join('|') + ')\\.?\\s*$', 'i');

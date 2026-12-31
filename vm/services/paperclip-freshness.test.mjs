@@ -137,7 +137,7 @@ test('with no health record, a fresh worker poll resumes PC work; an old or miss
   for (const at of [undefined, NOW - 3600_000, NOW + 3600_000]) assert.equal(resume(at).reportOnly, 'no_pc_health_check');
   const block = (action) => ({ kvLabels: { requires: 'pc' }, unblockDescriptor: { owner: 'board', action } });
   for (const other of ['Hold until the maintenance is finished.', 'PC is online, but hold until maintenance finishes.', 'PC was offline earlier; now hold for the licence renewal.',
-    "Waiting on Josh's PC online for maintenance to finish. Then ask Josh."]) assert.equal(resume(NOW - 60_000, block(other)).reportOnly, 'no_pc_health_check', other);
+    "Waiting on Josh's PC online for maintenance to finish.", 'Waiting for the PC online for approval to continue.', "Waiting on Josh's PC online. Then ask Josh."]) assert.equal(resume(NOW - 60_000, block(other)).reportOnly, 'no_pc_health_check', other);
   const [stopped] = planFreshness({ issues: [pcBlock()], agents: AGENTS, nowMs: NOW, state: { pcLife: { lastPollAt: NOW - 60_000 } }, pcHealth: null, estopActive: true });
   assert.equal(stopped.reportOnly, 'no_pc_health_check', 'nothing new is resumed under the emergency stop');
   assert.equal(resume(NOW - 60_000, block('Resume when the PC route is healthy.')).reportOnly, undefined);
