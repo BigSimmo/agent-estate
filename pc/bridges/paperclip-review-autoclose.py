@@ -243,7 +243,7 @@ def without_everyday_sayings(title: str) -> str:
     rest = EVERYDAY_RE.sub(" ", title).lower()
     if rest == title.lower() or re.search(r"[^\x20-\x7e]", title):
         return title
-    if re.search(r"\bmedications repo", title, re.I) and (REPO_RELEASE_RE.search(rest) or (REPO_EDIT_RE.search(rest) and not REPO_PLUMBING_RE.search(rest))):
+    if re.search(r"\bmedications repo", title, re.I) and (REPO_RELEASE_RE.search(title.lower()) or (REPO_EDIT_RE.search(rest) and not REPO_PLUMBING_RE.search(rest))):
         return title
     return rest if all(word in EVERYDAY_WORDS for word in re.findall(r"[a-z0-9]+", rest)) else title
 

@@ -533,7 +533,7 @@ const REPO_PLUMBING_RE = /\b(?:branch|builds?|ci|dependencies|github|lint|linter
 const withoutEverydaySayings = (title) => {
   const rest = title.replace(EVERYDAY_RE, ' ').toLowerCase();
   if (rest === title.toLowerCase() || /[^\x20-\x7e]/.test(title)) return title;
-  if (/\bmedications repo/i.test(title) && (REPO_RELEASE_RE.test(rest) || (REPO_EDIT_RE.test(rest) && !REPO_PLUMBING_RE.test(rest)))) return title;
+  if (/\bmedications repo/i.test(title) && (REPO_RELEASE_RE.test(title.toLowerCase()) || (REPO_EDIT_RE.test(rest) && !REPO_PLUMBING_RE.test(rest)))) return title;
   return (rest.match(/[a-z0-9]+/g) ?? []).every((word) => EVERYDAY_WORDS.has(word)) ? rest : title;
 };
 // Lower case, every run of spaces or punctuation one dash. "non-clinical" is not "clinical".
