@@ -525,29 +525,33 @@ def cap_reply_utf8(text, max_bytes=MAX_REPLY_BYTES):
 def emit_scrolled_out_reply(state, session_key, run_id, token, history, msgs):
     """The run's opening message is no longer in the history window: ask the gateway about the run by its ID.
 
-    Emits the finished reply or the run's failure. Otherwise returns True when the gateway knows the run
-    (it is still going), and False when it can't say.
+    Emits the finished reply or the run's failure. Otherwise returns "live" when the gateway says the run is
+    still going, "known" when it finished without a usable reply, and "" when it can't say.
     """
     if not state.get("agent_wait"):
-        return False
+        return ""
     result = call_read_with_retry(state, "agent.wait", {"runId": run_id, "timeoutMs": 0}, timeout_s=2.0, attempts=1)
     terminal = result.get("payload") if isinstance(result, dict) and result.get("ok") else None
     if not isinstance(terminal, dict) or terminal.get("runId") != run_id:
-        return False
+        return ""
     status = terminal.get("status")
+    info = history.get("sessionInfo")
+    active = isinstance(info, dict) and info.get("hasActiveRun") is True
     if status == "error" or (status == "timeout" and terminal.get("endedAt") is not None):
+        if active:
+            return "live"  # as in poll_for_final, don't report a failure while the chat is still working
         emit({"ok": False, "sessionKey": session_key, "runToken": token,
               "gatewayError": True, "status": "blocked", "error": f"gateway run ended with status {status}"},
              1, state["redact"])
     if status != "ok":
         # A timeout with no end time can also mean the gateway has never heard of the run.
-        return status == "pending"
-    info = history.get("sessionInfo")
+        return "live" if status == "pending" else ""
+    if terminal.get("yielded") is True or active:
+        return "live"
     snapshot = terminal.get("terminalReply")
     text = snapshot.get("text") if isinstance(snapshot, dict) and snapshot.get("disposition") == "visible" else None
-    if (terminal.get("yielded") is True or (isinstance(info, dict) and info.get("hasActiveRun") is True)
-            or not isinstance(text, str) or not text.strip()):
-        return True
+    if not isinstance(text, str) or not text.strip():
+        return "known"
     # The gateway caps this reply at 4,096 UTF-16 units; a shorter one ending in "…" is the agent's own text.
     cut = text.endswith("…") and len(text.encode("utf-16-le", "surrogatepass")) // 2 >= 4095
     reply, stop, model = text, "stop", None
@@ -585,6 +589,7 @@ def poll_for_final(state, session_key, select_new, wait_s, token, history_limit=
     last_window = []
     run_id = chat_run_id(session_key, token)
     seen = False
+    live = False  # the gateway's latest word, by exact run ID, that a run missing from the chat is going
 
     params = {"sessionKey": session_key, "limit": history_limit}
     while time.monotonic() < deadline:
@@ -597,10 +602,12 @@ def poll_for_final(state, session_key, select_new, wait_s, token, history_limit=
             continue
         msgs = unwrap_messages(poll)
         new_msgs = select_new(msgs)
+        live = False
         if new_msgs is not None or any(owns_run_message(m, token) for m in msgs if isinstance(m, dict)):
             seen = True
-        elif emit_scrolled_out_reply(state, session_key, run_id, token, history, msgs):
-            seen = True
+        else:
+            answer = emit_scrolled_out_reply(state, session_key, run_id, token, history, msgs)
+            seen, live = seen or bool(answer), answer == "live"
         if new_msgs is None:
             # Compaction may hide a live run. Keep polling without a stall
             # signature or a stale candidate that could trigger a resend.
@@ -737,8 +744,10 @@ def poll_for_final(state, session_key, select_new, wait_s, token, history_limit=
         if history_ok:
             session_info = history.get("sessionInfo")
             session_active = isinstance(session_info, dict) and session_info.get("hasActiveRun") is True
-            last = select_new(unwrap_messages(poll))
-            if last is None:
+            fresh = unwrap_messages(poll)
+            last = select_new(fresh)
+            live = live and last is None
+            if last is None and not live:
                 extra = {"tokenMissing": True, "hasActiveRun": session_active}
             # Never reuse a stale progress signature after losing the token.
             last_window = last or []
@@ -746,8 +755,14 @@ def poll_for_final(state, session_key, select_new, wait_s, token, history_limit=
         # Run run_looks_dead() even when select_new() returns None so a restart or inactive stale run is detected,
         # but preserve pending when fresh hasActiveRun=true contradicts the missing-history stale heuristic.
         reason = run_looks_dead(state, last, started_at) if history_ok else None
-        if reason == "stale" and last is None and session_active:
-            reason = None
+        if reason and last is None:
+            if live or (reason == "stale" and session_active):
+                reason = None
+            elif session_active:
+                # After a restart, an active chat counts only if something was written in it since.
+                boot = gateway_started_at(state)
+                if boot is not None and any((message_epoch(m) or 0) > boot for m in fresh if isinstance(m, dict)):
+                    reason = None
         if reason:
             emit({"ok": False, "lost": True, "reason": reason, "sessionKey": session_key, "runToken": token,
                   "error": f"run can no longer finish ({reason})"}, 1, state["redact"])
@@ -1069,7 +1084,7 @@ def main():
                 raise  # another process holds this dispatch and may be sending it
             except OSError as exc:
                 # Every earlier chat refused as archived, so nothing has gone out.
-                emit({"ok": False, "sessionKey": session_key, "notSent": True,
+                emit({"ok": False, "sessionKey": session_key, "notSent": True, "status": "blocked",
                       "error": f"could not record the dispatch before sending: {type(exc).__name__}"}, 1, state["redact"])
             first_pin = False
             if any(owns_run_message(msg, token) for msg in before_msgs):

@@ -406,6 +406,41 @@ class WaitModeTests(unittest.TestCase):
                 self.assertTrue(out["pending"])
                 self.assertNotIn("reply", out)
 
+    def test_long_run_the_gateway_says_is_going_is_never_called_lost(self):
+        now = 1_800_000_000.0
+        base = [{"role": "toolResult", "content": str(i)} for i in range(100)]
+        run_id = self.mod.chat_run_id("agent:main:peer-josa-1", "abc123")
+
+        def wait(age, **terminal):
+            FakeGW.history = base + [dict(assistant("Progress.", 102), timestamp=now - 60)]
+            FakeGW.wait_response = {"runId": run_id, "status": "ok", **terminal}
+            with mock.patch.object(self.mod.time, "time", lambda: now):
+                return run(self.mod, ["wait", "--session", "josa-1", "--token", "abc123", "--wait", "10",
+                                      "--started-at", str(int(now - age))])[1]
+
+        going = ({"status": "pending"}, {"yielded": True})
+        for uptime in (None, 300_000):  # never restarted; restarted 5m ago
+            FakeGW.uptime_ms = uptime
+            for terminal in going:
+                with self.subTest(uptime=uptime, terminal=terminal):
+                    out = wait(10_000, **terminal)
+                    self.assertTrue(out["pending"])
+                    self.assertNotIn("lost", out)
+                    self.assertNotIn("tokenMissing", out)
+            # Without the gateway's word the old checks still apply.
+            out = wait(10_000, status="timeout")
+            self.assertEqual(out["reason"], "stale" if uptime is None else "gateway_restarted")
+
+        # Restarted 5m ago, chat active and written to since: resumed, not lost. A failure waits for it too.
+        FakeGW.history_active = True
+        try:
+            for terminal in ({"status": "timeout"}, {"status": "error"}):
+                out = wait(600, **terminal)
+                self.assertTrue(out.get("pending"), out)
+                self.assertNotIn("lost", out)
+        finally:
+            FakeGW.history_active = False
+
     def test_retry_of_recorded_run_does_not_resend_after_chat_archives(self):
         FakeGW.archived = {"agent:main:peer-josa-1"}
         FakeGW.history = [user("[From x] [run:abc123] synthetic work", 1), assistant("Finished.", 1)]
