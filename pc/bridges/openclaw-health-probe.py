@@ -9,8 +9,8 @@ outstanding after two minutes is never a recovery: one is "slow" and changes not
 On a change of state it:
 - writes one alert file to the Hermes alert route (Telegram): RED when it starts failing,
   INFO when it recovers. No repeat while the state is unchanged.
-- keeps one Paperclip issue "[health] OpenClaw cannot answer" (backlog, assigned to Josh,
-  so no agent is woken) open while failing, and cancels it on recovery, so agents see it.
+- keeps one Paperclip issue "[health] OpenClaw cannot answer" (backlog, assigned to hermes-local,
+  so this probe can cancel its own alert on recovery without hitting 422 owner_closes_only) open while failing.
 
 Classifies the error (usage limit, exec allowlist, auth, gateway). Launched hourly by
 Paperclip_Cloud_Watch. Usage: python openclaw-health-probe.py [--dry-run] [--simulate-fail TEXT]
@@ -75,7 +75,9 @@ def readable(session: str | None) -> bool:
         return False
     try:
         d = helper("history", "--session", session, "--limit", "1")
-        return d.get("ok") is True and bool(d.get("messages"))
+        messages = d.get("messages") or []
+        return bool(d.get("ok") is True and messages and messages[-1].get("role") == "assistant"
+                    and str(messages[-1].get("text", "")).strip().upper() == "OK")
     except Exception:
         return False
 
@@ -86,9 +88,14 @@ def probe(simulate: str | None, session: str) -> tuple[bool | None, str]:
         return False, simulate
     try:
         d = helper("send", "Reply with the single word OK.", "--from", "health-probe", "--session", session, "--wait", "120")
+    except subprocess.TimeoutExpired:
+        # A stalled PC helper can outlive a successful hosted reply. Never resend here.
+        if readable(session):
+            return True, "verified OK in the original session after local timeout"
+        return None, "local helper timed out and the original reply is unconfirmed"
     except Exception as exc:
-        return False, f"probe could not run: {exc}"
-    if d.get("ok") and "ok" in str(d.get("reply") or "").lower():
+        return False, f"probe could not run: {type(exc).__name__}"
+    if d.get("ok") and str(d.get("reply") or "").strip().upper() == "OK":
         return True, "replied OK"
     if d.get("pending"):
         return None, "accepted the test question but gave no answer in 120 seconds"
@@ -120,7 +127,7 @@ def board_status(failing: bool, detail: str, dry: bool) -> str:
     if failing and not open_ones:
         r = sync.paperclip_request(u, k, "POST", f"/companies/{c}/issues", {
             "title": ISSUE_TITLE, "status": "backlog", "assigneeAgentId": OPS_AGENT_ID,
-            "description": f"Hosted OpenClaw is not answering prompts, so tasks for openclaw-cloud/openclaw-local will fail.\n\nCause: {detail}\n\nThis issue is opened and cancelled automatically by openclaw-health-probe.py (hourly; it asks a real question while this is open). Do not assign OpenClaw work until it clears."})
+            "description": f"The PC monitor could not verify a hosted answer. Check local transport and gateway health.\n\nCause: {detail}\n\nThis issue is opened and cancelled automatically by openclaw-health-probe.py (hourly; it asks a real question while this is open). Do not assign OpenClaw work until it clears."})
         return f"opened {r.get('identifier')}"
     if not failing and open_ones:
         for i in open_ones:
@@ -153,7 +160,7 @@ def main() -> int:
     if ok is None:
         ok = was_ok and slow < 2
         # A hang inside a known outage is the same outage, not a new alert.
-        cause = "" if ok else (not was_ok and prev.get("cause")) or "no answer to the test question"
+        cause = "" if ok else (not was_ok and prev.get("cause")) or detail
     else:
         cause = "" if ok else classify(detail)
     changed = (ok != was_ok) or (not ok and prev.get("cause") != cause)
@@ -162,7 +169,7 @@ def main() -> int:
         if ok:
             write_alert("INFO", "[PC] OpenClaw health - recovered: hosted OpenClaw answered the probe again.", a.dry_run)
         else:
-            write_alert("RED", f"[PC] OpenClaw health - OpenClaw cannot answer prompts.\n- Cause: {cause}\n- Detail: {detail[:300]}", a.dry_run)
+            write_alert("RED", f"[PC] OpenClaw health - OpenClaw reply check failed.\n- Cause: {cause}\n- Detail: {detail[:300]}", a.dry_run)
         actions.append("alert")
     try:
         actions.append(board_status(not ok, cause or detail, a.dry_run))

@@ -10,7 +10,7 @@ $ErrorActionPreference = 'Stop'
 $PaperclipHome = 'C:\Users\joshs\.paperclip'
 $LogsDir       = Join-Path $PaperclipHome 'instances\default\logs'
 $LogPath       = Join-Path $LogsDir 'claude-post-reset-test.log'
-$DefaultApi    = 'http://127.0.0.1:3100'
+$DefaultApi    = 'https://paperclip-mcp.joshsimpson.me'
 $TerminalRunStatuses = @('succeeded', 'failed', 'cancelled', 'timed_out')
 
 New-Item -ItemType Directory -Force -Path $LogsDir | Out-Null
