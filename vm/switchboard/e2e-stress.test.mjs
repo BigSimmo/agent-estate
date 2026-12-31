@@ -805,7 +805,7 @@ test('6b. owner-approval.mjs v1/v2 verification, single-use ledger, hard-line/he
 // ---------------------------------------------------------------------------
 // 7. Runtime-assembled filter-trigger fixtures (zero static SECRET_PATTERNS literals)
 // ---------------------------------------------------------------------------
-test('7. host.mjs and checkObjectCoreContent block runtime-assembled secret and UMRN+name fixtures, and pass card, bank and gov-ID numbers on their own', t => {
+test('7. host.mjs and checkObjectCoreContent block runtime-assembled secret, UMRN+name, card, bank and gov-ID fixtures', t => {
   const reports = []
   const host = createHost({
     agents: ['hermes-local'],
@@ -834,19 +834,13 @@ test('7. host.mjs and checkObjectCoreContent block runtime-assembled secret and 
     ['pem_block', ['-----BEG', 'IN ', 'RSA ', 'PRIV', 'ATE ', 'KEY-----\nMIIEowIBAAK\n-----E', 'ND ', 'RSA ', 'PRIV', 'ATE ', 'KEY-----'].join('')],
     ['umrn_name', ['Pat', 'ient ', 'Ochre Swift ', 'U', 'M', 'R', 'N: ', 'G', '7654321'].join('')],
     ['medicare_name', ['Pat', 'ient ', 'Ochre Swift ', 'Med', 'icare ', 'no: ', '2123', ' ', '45678', ' ', '1'].join('')],
-  ]
-  // Since ai-rules #991 (synced by agent-estate #584), card, bank, tax file, Medicare and passport numbers on their own
-  // pass with a notice: only content that identifies a patient, or a secret, is refused.
-  const passAlone = [
+    // Held on their own again since 31 Dec 2026.
     ['card_num', ['Card ', luhnParts].join('')],
     ['bank_bsb', ['B', 'S', 'B', ': ', '066', '-', '100'].join('')],
     ['tfn_num', ['T', 'F', 'N', ': ', '123', ' ', '456', ' ', '782'].join('')],
     ['medicare', ['Med', 'icare ', 'no: ', '2123', ' ', '45678', ' ', '1'].join('')],
     ['passport', ['Pass', 'port ', 'no: ', 'PA', '1234567'].join('')],
   ]
-  for (const [label, payload] of passAlone) {
-    assert.equal(checkObjectCoreContent({ text: payload }).blocked, false, `checkObjectCoreContent must pass ${label} on its own`)
-  }
 
   for (const [label, payload] of fixtures) {
     const verdict = checkObjectCoreContent({ text: payload })
