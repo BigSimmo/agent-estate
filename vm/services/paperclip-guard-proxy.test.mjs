@@ -2695,7 +2695,7 @@ test('default PAPERCLIP_GUARD_ALLOW_AGENT_TASK_OPS lets any authenticated caller
   const josh = { kvLabels: { needs: 'josh' } };
   for (const extra of [{ title: 'Fix sign-off gate' }, { title: 'Tidy signoff cards' }, { title: 'Sign off the release notes' },
     { description: 'Josh gives his sign-off later' }, { labels: [{ id: 'l1', name: 'sign-off-tools' }] },
-    { labels: [{ id: 'l1', name: 'sign-off-tools' }], ...josh }, { title: 'Fix sign-off gate', ...josh }, josh,
+    { labels: [{ id: 'l1', name: 'sign-off-tools' }], ...josh }, { labels: [{ id: 'l1', name: 'signoff-tooling' }] }, josh,
     { labels: [{ id: 'l1', name: 'private-api' }] }, { kvLabels: { network: 'private' } }, { kvLabels: { nonClinical: 'true' } }]) {
     clinicalIssue = { ...locked, ...extra };
     assert.equal(await send('issue-clinical', { status: 'done' }), 200, JSON.stringify(extra));
@@ -2709,6 +2709,12 @@ test('default PAPERCLIP_GUARD_ALLOW_AGENT_TASK_OPS lets any authenticated caller
     [{ title: 'Sign off the leaflet', ...josh }, { title: 'Tidy notes' }],
     [{ kvLabels: { clinicalSignoff: 'pending' } }, { kvLabels: { clinicalSignoff: null } }],
     [{ labels: [{ id: 'l1', name: 'clinicalSignoff' }] }, { labelIds: [] }],
+    ...['Awaiting sign-off from Josh', 'medical-signoff', 'sign-off-tools for the leaflet', 'Private notes']
+      .map((name) => [{ labels: [{ id: 'l1', name }] }, { labelIds: [] }]),
+    ...[['needs', 'sign-off from Josh'], ['blocked_on', 'Josh sign-off on leaflet'], ['signoff_status', 'pending'], ['clinicalsignoff', 'pending']]
+      .map(([key, value]) => [{ kvLabels: { [key]: value } }, { kvLabels: { [key]: null } }]),
+    ...['Sign off scripts for clinic', 'Sign off test results leaflet', 'Fix sign-off gate']
+      .map((title) => [{ title, ...josh }, { kvLabels: { needs: null } }]),
   ]) {
     clinicalIssue = { ...locked, ...mark };
     assert.equal(await send('issue-clinical', { status: 'done' }), 'owner_closes_only', JSON.stringify(mark));
