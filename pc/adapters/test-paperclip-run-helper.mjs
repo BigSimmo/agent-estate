@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import http from "node:http";
-import { setPaperclipFilters } from "./tests/fixtures/paperclip-filters.mjs";
+import { FILTER_SAMPLES, setPaperclipFilters } from "./tests/fixtures/paperclip-filters.mjs";
 import { taskDeadlineNote } from "./run-budget.mjs";
 import { computeRemainingRunTimeoutMs, deadlineNote, ensureRunComment, execChecked, hasExternalSensitiveContent, hasPaperclipSensitiveContent, hasSensitiveContent, paperclipFilterEnabled, PEER_TASK_RULE, postRunComment, reportRunResult, resolvePaperclipMcpBypass, resolvePaperclipTaskBrief } from "./paperclip-run-helper.mjs";
 import * as cloud from "./run-hermes-cloud.mjs";
@@ -727,12 +727,6 @@ test("hasExternalSensitiveContent allows WA Health text, mail-domain mentions an
   assert.equal(hasExternalSensitiveContent("Token " + "pcp" + "_example_secret_123456").blocked, true);
 });
 
-const FILTER_SAMPLES = [
-  ["secret", "Token " + "pcp" + "_example_secret_123456"],
-  ["secret", "ghp_" + "A1b2".repeat(9)],
-  ["privacy", "Medicare 2123 45678 1 expiry 09/28"],
-  ["privacy", "UMRN A1234567 for Jane Citizen"],
-];
 test("the Paperclip switches decide the run-adapter scan, each for its own kind, and never the external scan", (t) => {
   t.after(() => setPaperclipFilters({ secret: true, privacy: true }));
   for (const on of [{ secret: false, privacy: false }, { secret: true, privacy: false }, { secret: false, privacy: true }, { secret: true, privacy: true }]) {

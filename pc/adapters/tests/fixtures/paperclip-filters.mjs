@@ -15,3 +15,11 @@ export function setPaperclipFilters({ secret, privacy }) {
   process.env.JOSH_FILTER_SWITCHES_PATH = file;
 }
 setPaperclipFilters({ secret: true, privacy: true });
+
+// Made-up text of each kind the guards refuse, joined here so no scanner reads it as real.
+export const FILTER_SAMPLES = [
+  ["secret", "Token " + "pcp" + "_example_secret_123456"],
+  ["secret", "ghp_" + "A1b2".repeat(9)],
+  ["privacy", "Medicare 2123 45678 1 expiry 09/28"],
+  ["privacy", "UMRN A1234567 for Jane Citizen"],
+];

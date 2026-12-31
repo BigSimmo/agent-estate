@@ -1,5 +1,5 @@
 // End to end: a long OpenClaw run is parked by one Paperclip run and its answer is collected by the next one.
-import "./tests/fixtures/paperclip-filters.mjs";
+import { FILTER_SAMPLES, setPaperclipFilters } from "./tests/fixtures/paperclip-filters.mjs";
 import assert from "node:assert/strict";
 import test from "node:test";
 import http from "node:http";
@@ -346,4 +346,17 @@ test("refused wait blocks the original task without another send", opts, async (
   assert.deepEqual(s.calls().map(c => c.mode), ["send", "wait"], out);
   assert.equal(s.patches.at(-1)?.status, "blocked", out);
   assert.match(JSON.stringify([s.patches, s.posts]), /HTTP 403/);
+});
+
+test("with the Paperclip switches off, nothing private goes to the cloud gateway, first or as a follow-up", opts, async (t) => {
+  t.after(() => setPaperclipFilters({ secret: true, privacy: true }));
+  setPaperclipFilters({ secret: false, privacy: false });
+  await Promise.all(FILTER_SAMPLES.map(async ([, sample]) => {
+    const s = await setup(t);
+    assert.match(await s.wake("run-1", { change: (issue) => { issue.description = sample; } }), /Blocked dispatch due to sensitive marker/);
+    assert.equal(s.calls().length, 0);
+  }));
+  const s = await allowed(t);
+  await s.wake("run-1", { script: [`${EARLY} File for UMRN A1234567, Medicare 2123 45670 1.`, FINISHED] });
+  assert.equal(s.calls().length, 1);
 });
