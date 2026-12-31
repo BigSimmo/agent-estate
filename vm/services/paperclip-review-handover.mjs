@@ -84,6 +84,10 @@ export function moveLimit(issue) {
   return null;
 }
 
+/** Same, for a task just read again: a clinical, private or owner mark, or a project that can't be named, also keeps it in place. */
+const mustStay = (issue) => (ownerMarks(issue).length ? 'josh_or_clinical' : null) ??
+  (issue.projectId && !issue.project?.name ? 'project_unavailable' : null) ?? moveLimit(issue);
+
 /** Newest verdict by the assigned reviewer for this exact commit. */
 export function findVerdict(comments, { reviewerId, head, since = 0 }) {
   let best = null;
@@ -122,15 +126,22 @@ export function unlabelledReview(issue, reviewer, nowMs) {
 }
 
 const NOT_REVIEWERS = new Set(['switchboard', 'summarizer', 'claude-desktop']); // never pick up a job by themselves
-const ONE_AGENT = /\bsole(?:ly)? (?:assigned|reviewer)\b|\bonly (?:you|[\w-]+) may review\b|\bdo not (?:reassign|hand over)\b/i;
+const ONE_AGENT = /\bsole(?:ly)? (?:assigned|reviewer)\b|\[[^\]]*\bonly\]|\bonly (?:you|[\w-]+) (?:may|can|should|must|is to|to) (?:do |give )?(?:this |the )?review\b|\bonly reviewer\b|\b(?:by|for|to) [\w-]+ only\b|\b(?:do not|don't|never|must not) (?:be )?(?:reassign|hand (?:it |this )?over|move|moved|pass (?:it |this )?on)\b/i;
+// Enrolment is a guess from the text, so any mention of these words leaves the review where it is.
+const MAYBE_PRIVATE = /\bprivate\b|\bconfidential\b|\bPHI\b|\bpatients?\b|\bidentifiable\b|\bclinical(?:ly)?\b/i;
 
 /** Labels that let an unlabelled review move, or null unless the task itself plainly gives the commit and the author. */
 export function autoEnrolment(issue, reviewer, agentsByName, nowMs) {
   const kv = labelsOf(issue);
   if (kv.handover || !reviewer || !(nowMs - time(issue.createdAt) < ENROL_MAX_AGE_MS)) return null;
+  const text = `${issue.title ?? ''}\n${issue.description ?? ''}`;
   const { head, reason } = unlabelledReview(issue, reviewer, nowMs) ?? { reason: 'not_a_review' };
-  if (reason || ownerMarks(issue).length || moveLimit(issue) || ONE_AGENT.test(`${issue.title ?? ''}\n${issue.description ?? ''}`)) return null;
-  const named = new Set([...String(issue.description ?? '').matchAll(/\bAUTHOR-AGENT:\s*([\w-]+)/gi)].map((m) => lower(m[1])));
+  if (reason || ownerMarks(issue).length || moveLimit(issue) || ONE_AGENT.test(text) || MAYBE_PRIVATE.test(text)) return null;
+  if (issue.projectId && !issue.project?.name) return null; // it could be a clinical or private project
+  const authors = [...text.matchAll(/\bAUTHOR-AGENT:[ \t]*([\w-]+)(?=([^\n]{0,9}))/gi)];
+  // "claude-code, codex", "claude-code and codex", "claude-code (with codex)": more than one agent may have written it.
+  if (/\bco-?author/i.test(text) || authors.some((m) => /^\s*(?:[,/&+(]|and\b|with\b)/i.test(m[2]))) return null;
+  const named = new Set(authors.map((m) => lower(m[1])));
   if (kv.author) named.add(lower(kv.author));
   const [author] = named;
   if (named.size !== 1 || author === lower(reviewer.name)) return null;
@@ -273,6 +284,7 @@ export async function runReviewHandoverPass({ report, issues, call, readLeases, 
     if (fault) return record({ issue, route, head, verdict: fault, by: fault.by });
     const fresh = await read(route, 'issue');
     if (!sameJob(issue, fresh)) return 'changed';
+    if (mustStay(fresh)) return mustStay(fresh);
     if (locked(fresh)) return 'still_locked';
     const earlier = labelsOf(fresh).earlier_reviewer;
     const labels = { ...labelsOf(fresh) };
@@ -294,15 +306,19 @@ export async function runReviewHandoverPass({ report, issues, call, readLeases, 
 
   // Label plain reviews first, so the pass below can move them in this same sweep. Only the labels change here.
   for (const [n, issue] of open.entries()) {
-    const labels = autoEnrolment(issue, agentsById.get(issue.assigneeAgentId), agentsByName, nowMs);
-    if (!labels) continue;
     const id = issue.identifier ?? issue.id;
     const route = `/api/issues/${encodeURIComponent(issue.id)}`;
+    const enrol = (i) => autoEnrolment(i, agentsById.get(i.assigneeAgentId), agentsByName, nowMs);
+    // The list may leave out the project's name; the task itself is read again before anything is decided.
+    const unnamed = issue.projectId && !issue.project?.name;
+    if (!enrol(unnamed ? { ...issue, projectId: null } : issue)) continue;
     try {
+      const labels = enrol(unnamed ? await read(route, 'issue') : issue);
+      if (!labels) continue;
       if (write) {
         const fresh = await read(route, 'issue');
         if (fresh.assigneeAgentId !== issue.assigneeAgentId) continue;
-        const again = autoEnrolment(fresh, agentsById.get(fresh.assigneeAgentId), agentsByName, nowMs);
+        const again = enrol(fresh);
         if (!again || !OPEN.has(fresh.status)) continue;
         await send('PATCH', route, { kvLabels: again });
         open[n] = { ...fresh, kvLabels: again };
@@ -325,7 +341,7 @@ export async function runReviewHandoverPass({ report, issues, call, readLeases, 
       const problem = enrolmentProblem(issue, agentsByName);
       if (problem) { hold(problem); continue; }
       const head = lower(kv.head);
-      const limit = moveLimit(issue);
+      const limit = ownerMarks(issue).length ? 'josh_or_clinical' : moveLimit(issue);
 
       if (!issue.assigneeAgentId) {
         if (lower(kv.handover) !== 'auto') { hold('stuck'); continue; }
@@ -431,12 +447,15 @@ export async function runReviewHandoverPass({ report, issues, call, readLeases, 
 
       // 1. End the old run and prove it. 2. Look once more for a verdict. 3. Take the job off the old reviewer.
       // 4. With nobody assigned, check it all again, then assign. If step 4 can't finish, the next sweep carries on from there.
-      if (!sameJob(issue, await read(route, 'issue'))) { hold('changed'); continue; }
+      const before = await read(route, 'issue');
+      if (!sameJob(issue, before)) { hold('changed'); continue; }
+      if (mustStay(before)) { hold(mustStay(before)); continue; }
       const blocked = await clear(issue, route);
       if (blocked) { hold(blocked); continue; }
       if (findVerdict(await read(`${route}/comments`, 'comments'), mine)) { hold('verdict_arrived'); continue; } // recorded on the next sweep
       const fresh = await read(route, 'issue');
       if (!sameJob(issue, fresh)) { hold('changed'); continue; }
+      if (mustStay(fresh)) { hold(mustStay(fresh)); continue; }
       if (locked(fresh)) { hold('still_locked'); continue; }
       const labels = { ...labelsOf(fresh), handovers: String(used + 1), earlier_reviewer: reviewer.id };
       for (const key of ['for', 'reviewer']) if (labels[key]) labels[key] = lower(next.name);
