@@ -14,10 +14,10 @@ export function render(source) {
   const end = source.indexOf("        });\n        res.json(drain);", inside);
   if (!(before > 0 && turn > before && inside > turn && end > inside)) throw new Error("Route mismatch");
   const transaction = source.slice(inside, end)
+    .replace("heartbeat.applyTaskDrain(computed);", "heartbeat.applyTaskDrain(computed);\n            invalidateMaintenance();")
     .replaceAll('req.body.purpose === "idle"', 'idle')
     .replace('startedAt: computed.startedAt,', '...(approval ? { approval } : {}), startedAt: computed.startedAt,');
-  return `import { urlencoded } from "express";
-import { registerMaintenance } from "./maintenance-grant.mjs";
+  return `import { registerMaintenance } from "./maintenance-grant.mjs";
 ${source.slice(0, before)}
     // Called only within the native serialized transition. Preserve native audit-before-apply.
     async function startApprovedDrain(actor, companyIds, ttlMs, idle, approval) {
@@ -26,7 +26,6 @@ ${transaction}
     const invalidateMaintenance = registerMaintenance(router, {
         admin: assertCanManageInstanceSettings, transition: withTaskDrainTransition,
         status: () => heartbeat.getTaskDrainStatus(), forbidden, conflict,
-        parseForm: urlencoded({ extended: false, limit: "1kb", parameterLimit: 2 }),
         start: async (req, ttl, approval) => {
             const ids = await svc.listCompanyIds();
             if (!ids.includes(req.actor.companyId) || Date.now() >= approval.until)
@@ -34,10 +33,9 @@ ${transaction}
             return startApprovedDrain(getActorInfo(req), ids, ttl, false, approval);
         },
     });
-${source.slice(before, inside)}            invalidateMaintenance();
-            return startApprovedDrain(actor, companyIds, ttlMs, req.body.purpose === "idle");
-${source.slice(end).replace("const wasActive = await withTaskDrainTransition(async () => {",
-  "const wasActive = await withTaskDrainTransition(async () => {\n            invalidateMaintenance();")}`;
+${source.slice(before, inside)}            return startApprovedDrain(actor, companyIds, ttlMs, req.body.purpose === "idle");
+${source.slice(end).replace("heartbeat.stopTaskDrain();",
+  "heartbeat.stopTaskDrain();\n            invalidateMaintenance();")}`;
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {

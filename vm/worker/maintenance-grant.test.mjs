@@ -14,7 +14,7 @@ function fixture(config = env) {
   let time = 1000, queue = Promise.resolve(), html;
   const f = { starts: [], state: { draining: false, activeRuns: 2 } };
   const res = { set() { return this; }, type() { return this; }, send(s) { html = s; },
-    redirect(code) { assert.equal(code, 303); }, json(s) { return s; } };
+    status(code) { assert.equal(code, 204); return this; }, end() {}, json(s) { return s; } };
   const router = { get(path, handler) { f[path.endsWith("/status") ? "read" : "view"] = handler; },
     post(path, ...handlers) { f[path.endsWith("/activate") ? "use" : "decide"] = handlers.at(-1); } };
   f.invalidate = registerMaintenance(router, {
@@ -27,9 +27,11 @@ function fixture(config = env) {
       return { startedAt: time, expiresAt: time + ttl };
     },
   }, config, () => time);
+  f.html = () => html;
   f.form = (actor = owner) => {
     f.view({ actor }, res);
     assert.ok(html.includes(scope));
+    assert.match(html, /"Content-Type": "application\/json"/);
     return html.match(/name="nonce" value="([^"]+)"/)[1];
   };
   f.approve = (nonce = f.form(), action = "approve", origin = "https://paperclip.joshsimpson.me", actor = owner) =>
@@ -106,4 +108,30 @@ test("only the designated actor can monitor its own active hold", async () => {
   assert.throws(() => f.status({ ...agent, keyId: "other" }));
   f.state.startedAt++;
   assert.throws(() => f.status());
+});
+
+test("the approval button sends same-origin JSON accepted by the board handler", async () => {
+  const f = fixture();
+  const nonce = f.form();
+  const form = {};
+  let reload = false;
+  const script = f.html().match(/<script nonce="[^"]+">([\s\S]*?)<\/script>/)[1];
+  const send = async (url, options) => {
+    assert.equal(url, "/api/instance/maintenance-approval");
+    assert.equal(options.method, "POST");
+    assert.equal(options.headers["Content-Type"], "application/json");
+    assert.equal(options.mode, "same-origin");
+    assert.equal(options.redirect, "error");
+    const body = JSON.parse(options.body);
+    assert.deepEqual(body, { nonce, action: "approve" });
+    await f.approve(body.nonce, body.action);
+    return { status: 204 };
+  };
+  Function("document", "fetch", "location", script)({ querySelector: () => form }, send,
+    { reload() { reload = true; } });
+  await form.onsubmit({ preventDefault() {}, target: { elements: { nonce: { value: nonce } } },
+    submitter: { value: "approve" } });
+  assert.equal(reload, true);
+  await f.start();
+  assert.equal(f.starts.length, 1);
 });

@@ -8,7 +8,7 @@ const lifetime = 300_000;
 const duration = 1_800_000;
 const id = /^[a-zA-Z0-9_-]{1,100}$/;
 
-export function registerMaintenance(router, { admin, transition, status, start, forbidden, conflict, parseForm },
+export function registerMaintenance(router, { admin, transition, status, start, forbidden, conflict },
   env = process.env, now = Date.now) {
   const [owner, company, agent, key] = ["OWNER", "COMPANY", "AGENT", "KEY_ID"]
     .map(k => env["PAPERCLIP_DRAIN_" + k]);
@@ -30,25 +30,44 @@ export function registerMaintenance(router, { admin, transition, status, start, 
     const current = status();
     form = { session: req.actor.sessionId, nonce: randomUUID(), until: now() + lifetime };
     res.set("Cache-Control", "no-store");
-    res.set("Content-Security-Policy", "default-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'");
+    const scriptNonce = randomUUID();
+    res.set("Content-Security-Policy", `default-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'; connect-src 'self'; script-src 'nonce-${scriptNonce}'`);
     res.set("Referrer-Policy", "no-referrer");
+
     const pending = grant && grant.until > now();
     res.type("html").send(`<!doctype html><meta charset="utf-8"><title>Paperclip maintenance</title>
       <h1>Paperclip maintenance</h1><p>${scope}</p>
-      <p>Company ${company} Ã‚Â· agent ${agent}</p>
+      <p>Company ${company} Ãƒâ€šÃ‚Â· agent ${agent}</p>
       <p>Pause new work across the entire instance for 30 minutes. Running jobs continue.
       This does not install software or restart services.</p>
       <p>${current?.draining === true ? "Hold active" : current?.draining === false ? "No active hold" : "Status unavailable"}</p>
       <p>Active runs: ${Number.isSafeInteger(current?.activeRuns) ? current.activeRuns : 'unknown'}</p>
       <p>${pending ? "One approval pending until " + new Date(grant.until).toISOString() : "No pending approval"}</p>
-      <form method="post" action="/api${path}">
+      <form id="approval">
       <input type="hidden" name="nonce" value="${form.nonce}">
       ${pending ? '<button name="action" value="cancel">Cancel unused approval</button>' :
         current?.draining === false ? '<button name="action" value="approve">Approve one start within 5 minutes</button>' : ""}
-      </form>`);
+      </form><p role="status"></p>
+      <script nonce="${scriptNonce}">
+      document.querySelector("form").onsubmit = async event => {
+        event.preventDefault();
+        const button = event.submitter;
+        if (!button || button.disabled) return;
+        button.disabled = true;
+        try {
+          const result = await fetch("/api${path}", {
+            method: "POST", mode: "same-origin", redirect: "error",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ nonce: event.target.elements.nonce.value, action: button.value })
+          });
+          if (result.status === 204) { location.reload(); return; }
+        } catch {}
+        document.querySelector("[role=status]").textContent = "Decision unconfirmed. Reload to check before trying again.";
+      };
+      </script>`);
   });
 
-  router.post(path, parseForm, async (req, res) => {
+  router.post(path, async (req, res) => {
     board(req);
     if (req.get("origin") !== origin) throw forbidden("Owner origin required");
     await transition(async () => {
@@ -60,7 +79,7 @@ export function registerMaintenance(router, { admin, transition, status, start, 
       idle();
       grant = { id: randomUUID(), until: now() + lifetime, owner, scope, approvedAt: now() };
     });
-    res.redirect(303, "/api" + path);
+    res.status(204).end();
   });
 
   function designated(req) {
