@@ -77,9 +77,6 @@ test("unsafeEvidence blocks credential/auth forms and allows benign text and URL
     "password: synthetic-value",
     "passwd=synthetic",
     "api_key=synthetic",
-    "private_key=synthetic",
-    "private-key: synthetic",
-    "session_id: synthetic",
     "sessionid=synthetic",
     "https://user:pass@example.org/path",
     "https://user:pa:ss@example.org/path",
@@ -97,11 +94,7 @@ test("unsafeEvidence blocks credential/auth forms and allows benign text and URL
     "curl https://example.org \\\n-H 'X-Test: 1'",
     "curl https://example.org \\\r\n--user synthetic",
     "Authorization: x",
-    "Authorization=x",
     "Cookie: a=b",
-    "Cookie=a",
-    "x-auth=x",
-    '"x-auth": "x"',
   ];
   for (const sample of blocked) {
     assert.equal(unsafeEvidence(sample), true, `expected blocked: ${JSON.stringify(sample)}`);
@@ -119,6 +112,22 @@ test("unsafeEvidence blocks credential/auth forms and allows benign text and URL
   for (const sample of allowed) {
     assert.equal(unsafeEvidence(sample), false, `expected allowed: ${JSON.stringify(sample)}`);
   }
+});
+
+test("the looser credential names count only with a real-looking value", () => {
+  const value = "a1B2c3D4".repeat(4); // made up here, so no file holds a whole one
+  for (const name of ["private_key", "private-key", "session_id", "Authorization", "Cookie", "x-auth"]) {
+    for (const text of [`${name}=${value}`, `"${name}" = "${value}"`, `${name} = '${value}'`]) assert.equal(unsafeEvidence(text), true, text);
+    for (const harmless of ["synthetic", "x", "", "<your key here>", "$SECRET_NAME_2", "process.env.KEY_2", "/run/keys2/hermes-cloud.key",
+      "see section 3", "3f2504e0-4f89-11d3-9a0c-0305e82c3301", "example1234567890abcdef", "josa-2360-review-run-1", "none"]) {
+      const text = `${name}=${harmless}`;
+      assert.equal(unsafeEvidence(text), false, text);
+    }
+  }
+  for (const text of [`session_id: ${value}`, `Authorization=Bearer ${value}`, `Cookie = theme=dark; sid=${value}`, `private_key: -----BEGIN KEY`]) {
+    assert.equal(unsafeEvidence(text), true, text);
+  }
+  assert.equal(unsafeEvidence("private_key= is read from the vault; see commit 0123456789abcdef0123456789abcdef01234567"), false);
 });
 
 test("unsafeEvidence runs in linear time on repeated URL colons and curl tokens", () => {
@@ -161,5 +170,8 @@ test("unsafeEvidence runs in linear time on repeated URL colons and curl tokens"
   checkLinear("url-colons", (n) => "https://" + "a:".repeat(n));
   checkLinear("url-ats", (n) => "https://" + "a@".repeat(n));
   checkLinear("curl-lines", (n) => "curl x\n".repeat(n));
+  checkLinear("cookie-repeat", (n) => "cookie=".repeat(n));
+  checkLinear("cookie-parts", (n) => "cookie=a" + ";a".repeat(n));
+  checkLinear("digit-run", (n) => "cookie=" + "1".repeat(n));
   checkLinear("curl-repeat", (n) => "curl ".repeat(n));
 });
