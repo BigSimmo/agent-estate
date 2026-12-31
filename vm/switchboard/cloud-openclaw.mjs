@@ -14,6 +14,8 @@ import { pair } from './openclaw-pair.mjs';
 const MAX_BYTES = 4096;
 // The page often takes over 12 seconds. The Paperclip worker allows it 25 too. The limit covers both of its steps together.
 const PAGE_TIMEOUT_MS = 25_000;
+// The page turned this server away before anything was asked, so the PC may take the next questions (cloud-line.mjs).
+export const PAGE_REFUSED = 79;
 
 // Refuses a secret that another user could read.
 export function readSecret(file) {
@@ -43,7 +45,9 @@ async function pageCookie(origin, token, get) {
   const first = await get(`${origin}/?token=${encodeURIComponent(token)}`, options);
   const cookie = keep(first);
   await first.body?.cancel();
-  if (![200, 302, 303].includes(first.status) || !cookie) throw new Error('Gateway page refused');
+  if (![200, 302, 303].includes(first.status) || !cookie) {
+    throw Object.assign(new Error('Gateway page refused'), [401, 403, 429].includes(first.status) && { exitCode: PAGE_REFUSED });
+  }
   try {
     const second = await get(`${origin}/confirm-no-model-keys`, {
       ...options, method: 'POST', headers: { Cookie: cookie, Origin: origin }, body: new URLSearchParams({ next: '/' }),
@@ -154,6 +158,6 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   else await main(mode).catch(error => {
     // Pairing says why, by reason code only. Never the code, a key, a token or a message.
     if (mode === 'pair') process.stderr.write(`Not paired: ${error?.details?.code ?? error?.message ?? 'unknown'}\n`);
-    process.exitCode = [75, 77].includes(error?.exitCode) ? error.exitCode : 1;
+    process.exitCode = [75, 77, PAGE_REFUSED].includes(error?.exitCode) ? error.exitCode : 1;
   });
 }

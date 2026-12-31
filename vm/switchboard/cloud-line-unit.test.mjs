@@ -10,9 +10,10 @@ const UNIT_PATH = path.join(HERE, 'switchboard-cloud-line.service');
 test('switchboard-cloud-line.service uses optional secrets ReadOnlyPaths and start-gate backoff', () => {
   const unit = fs.readFileSync(UNIT_PATH, 'utf8');
   assert.match(unit, /^ReadOnlyPaths=-\/run\/switchboard-secrets -\/run\/paperclip-secrets -\/var\/lib\/paperclip-control$/m);
+  assert.ok(fs.readFileSync(path.join(HERE, 'cloud-line-files.txt'), 'utf8').split('\n').includes('vm/worker/start-gate.sh'));
   assert.match(unit, /^StartLimitIntervalSec=1h$/m);
   assert.match(unit, /^StartLimitBurst=6$/m);
-  assert.match(unit, /^ExecCondition=\+\/opt\/paperclip\/worker\/start-gate\.sh$/m);
+  assert.match(unit, /^ExecCondition=\+\/bin\/bash \/opt\/switchboard-line\/vm\/worker\/start-gate\.sh$/m);
   assert.match(unit, /^Environment=CLOUD_START_STATE=\/run\/switchboard-cloud-line\.starts$/m);
   assert.match(unit, /^Environment=CLOUD_START_MAX_FAILURES=5$/m);
   assert.match(unit, /^Environment=CLOUD_START_BASE_SEC=30$/m);
