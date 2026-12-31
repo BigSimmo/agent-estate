@@ -8,7 +8,7 @@ const FILES = [
  [
   "paperclip-availability.mjs",
   "7a03c34060db38e589804658e1494fff774b96ebec6d0f7ed6ce8ddbb70d0b63",
-  "a249741f96377fb9cb6cc8a5cf390c0d1c7dae6f148660a3d8559a6d02046ef0"
+  "16834badd3885d7032151f9e9a0e4f009a6fe55559b4a80fb81333fdaf25b33e"
  ],
  [
   "paperclip-fallback-chooser.mjs",
@@ -18,7 +18,7 @@ const FILES = [
  [
   "paperclip-sweeper.mjs",
   "d3bd10b61a7354b83a2737696efe8d94d8c07f2c6bfe082c53e22a5f7e68d01a",
-  "08ef83c474e7f22aa101c9d7bc923381c00b0cb7da18f243453c16ae3794a445"
+  "2e4ea4db9a0627a70fe7581df81eb639dff1ae4ad081f3693e38a0161d04cf7e"
  ],
  [
   "paperclip-remote-run.mjs",
