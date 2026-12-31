@@ -84,37 +84,20 @@ export function readServerLoad() {
   return { total, idle, cores: cores.length, free: freemem() };
 }
 
-// The Paperclip database on this server is often at 100% for up to half a minute, which isn't a full server, and
-// an answer here mostly waits for another service. So the processor share that counts here is the average of the last
-// 60 seconds, against the PC's own limit. Free memory is never averaged.
-export function averaged(read, samples = 60) {
-  let kept = [], total = 0, idle = 0;
-  return () => {
-    const next = read();
-    const last = kept.at(-1);
-    // An unreadable or restarted count goes through as it is, so it is refused, and the average begins again.
-    if (![next?.total, next?.idle].every(Number.isFinite) || next.cores !== (last ?? next).cores || last?.total >= next.total || last?.idle > next.idle) {
-      kept = [];
-      return null;
-    }
-    kept = [...kept, next].slice(-samples - 1);
-    const [first] = kept;
-    total += 1;
-    if (last) idle += (next.idle - first.idle) / (next.total - first.total);
-    return { ...next, total, idle };
-  };
-}
+// A busy processor is no reason to refuse here: an answer mostly waits for another service, and this server is often at
+// 100% for minutes. Too little free memory is, and so is a load that can't be read or was last read over 3 seconds ago.
+const FREE_MB = 1536;
+export const full = pressure => !(pressure.load()?.free_mb >= FREE_MB);
 
 export function startCloudLine({
   env = process.env, dial, stopped, onRefused = () => {}, onRecord, readLoad = readServerLoad, ...options
 }) {
   const pressure = createPressure();
-  const read = averaged(readLoad);
-  const sample = () => { try { pressure.sample(read()); } catch { pressure.sample(null); } };
+  const sample = () => { try { pressure.sample(readLoad()); } catch { pressure.sample(null); } };
   sample();
   const timer = setInterval(sample, 1000);
   const line = runLine({
-    ...createCloudRecipes(env), dial, stopped, agents: [...CLOUD_AGENTS], loaded: pressure.loaded, load: pressure.load, onRecord,
+    ...createCloudRecipes(env), dial, stopped, agents: [...CLOUD_AGENTS], loaded: () => full(pressure), load: pressure.load, onRecord,
     safe: text => text.isWellFormed(), // One for each slot above, so no agent or the board waits for another.
     maxRuns: 7, ...options,
     onRefused(reason) { clearInterval(timer); onRefused(reason); },

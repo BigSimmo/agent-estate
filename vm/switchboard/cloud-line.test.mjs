@@ -9,7 +9,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { BUILT_IN } from './claude-answer.mjs';
 import { hermesArgs, ask } from './cloud-hermes.mjs';
-import { CLOUD_AGENTS, averaged, cloudStop, createCloudRecipes, startCloudLine } from './cloud-line.mjs';
+import { CLOUD_AGENTS, cloudStop, createCloudRecipes, full, startCloudLine } from './cloud-line.mjs';
 import { hasPolicy } from './cloud-plans.mjs';
 import { cookieStore, gatewayOrigin, openGateway, readCloudDevice, readSecret } from './cloud-openclaw.mjs';
 import { REMOTE_COMMAND } from './hermes-cloud-ssh.mjs';
@@ -180,7 +180,7 @@ test('a stop refuses new questions, and cancels a running one within two seconds
   }
 });
 
-test('a busy or unreadable server refuses as full', { skip }, async t => {
+test("a server short of memory, or one that can't be read, refuses as full", { skip }, async t => {
   const { programs } = standIns(t);
   for (const readLoad of [() => null, () => ({ total: 1, idle: 1, cores: 2, free: 2 ** 29 })]) {
     const { ask } = line(t, { programs, readLoad });
@@ -189,30 +189,24 @@ test('a busy or unreadable server refuses as full', { skip }, async t => {
   }
 });
 
-test('a short burst on the server is not a full server, but a lasting one is, and so is low memory or an unreadable count', () => {
-  let time = 0, total = 0, idle = 0, now;
+test('a busy processor never refuses, but low memory and an unreadable or old load do', () => {
+  let time = 0, total = 0;
   const pressure = createPressure(() => time);
-  const read = averaged(() => now);
-  const run = (seconds, share, more = {}) => {
-    const seen = [];
-    for (let i = 0; i < seconds; i++) {
-      time += 1000; total += 200; idle += 200 * (1 - share); now = { total, idle, cores: 2, free: 4 * 2 ** 30, ...more };
-      pressure.sample(read());
-      seen.push(pressure.loaded());
-    }
-    return seen;
+  const after = (next = {}) => {
+    time += 1000; total += 200;
+    pressure.sample(next && { total, idle: 0, cores: 2, free: 4 * 2 ** 30, ...next });
+    return full(pressure);
   };
-  assert.equal(run(60, 0.4).at(-1), false);
-  assert.ok(run(40, 1).every(loaded => !loaded));
-  assert.equal(run(25, 1).at(-1), true);
-  assert.equal(run(20, 0.4).at(-1), false);
-  assert.equal(run(1, 0.4, { free: 2 ** 29 }).at(-1), true);
-  assert.equal(run(20, 0.4).at(-1), false);
-  now = null;
-  time += 1000;
-  pressure.sample(read());
-  assert.equal(pressure.loaded(), true);
-  assert.equal(run(5, 0.4).at(-1), false);
+  assert.equal(full(pressure), true);
+  assert.equal(after(), true); // Nothing to compare with yet.
+  for (let i = 0; i < 90; i++) assert.equal(after(), false);
+  assert.equal(after({ free: 2 ** 30 }), true);
+  assert.equal(after(), false);
+  assert.equal(after(null), true);
+  after();
+  assert.equal(after(), false);
+  time += 3001;
+  assert.equal(full(pressure), true);
 });
 
 test('the server emergency stop covers every agent here, and anything unclear means stopped', t => {
