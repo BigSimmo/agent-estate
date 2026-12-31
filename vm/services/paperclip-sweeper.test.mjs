@@ -4841,11 +4841,16 @@ test('a PC job is late while the PC worker polls, and waits only while the PC is
     const input = { ...options, dryRun: false, writerKey: 'synthetic-writer', automationHubIssueId: 'hub', automationDocKeys: ['schedule'],
       automationRegister: { ...register, jobs: register.jobs.filter((j) => j.id === 'pc-leak-alarm') }, automationCheckIntervalMs: 1 };
     let report;
-    for (let m = 0; m <= 120; m += 20) {
+    for (let m = 0; m <= 120; m += 30) { // the full sweep's own timer
       nowMs = start + m * 60_000;
       report = await sweepOnce({ ...input, nowMs, pcHealth: { ok: false, checkedAt: new Date(nowMs).toISOString() } });
     }
     assert.equal(report.automationCheck.results[0].state, expected, `worker polling: ${polling}`);
+    nowMs += 5 * 60_000;
+    await sweepOnce({ ...input, nowMs, fastPasses: true, pcHealth: { ok: false, checkedAt: new Date(nowMs).toISOString() } });
+    const saved = JSON.parse(readFileSync(input.stateFile, 'utf8'));
+    assert.equal(saved.pcOn, polling);
+    if (!polling) assert.equal(saved.pcOffSpells.at(-1)[1], nowMs, 'the fast sweep extends the spell');
   }
 });
 

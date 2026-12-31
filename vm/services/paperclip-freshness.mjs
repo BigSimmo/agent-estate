@@ -131,11 +131,11 @@ export function pcIsOff(agents, pcHealth, nowMs, workerSeenAt, limits = FRESHNES
 }
 
 const PC_OFF_KEEP_MS = 14 * 24 * HOUR_MS;
-/** Remember when the PC was off, as [from, to] pairs. Sweeps less than 30 minutes apart belong to one spell. */
+/** Remember when the PC was off, as [from, to] pairs. Sweeps up to 45 minutes apart belong to one spell, so the 30-minute full sweep is enough on its own. */
 export function notePcOff(state, off, nowMs) {
   const spells = (Array.isArray(state.pcOffSpells) ? state.pcOffSpells : []).filter(([, to]) => nowMs - to < PC_OFF_KEEP_MS);
   const last = spells.at(-1);
-  if (off && last && !state.pcOn && nowMs - last[1] < 30 * 60_000) last[1] = nowMs;
+  if (off && last && !state.pcOn && nowMs - last[1] <= 45 * 60_000) last[1] = nowMs;
   else if (off) spells.push([nowMs, nowMs]);
   state.pcOn = !off;
   state.pcOffSpells = spells;
