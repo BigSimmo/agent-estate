@@ -84,9 +84,10 @@ export function readServerLoad() {
   return { total, idle, cores: cores.length, free: freemem() };
 }
 
-// The Paperclip database on this server is often at 100% for a second or two, which isn't a full server. So the processor
-// share that counts here is the average of the last 20 seconds, against the PC's own limit. Free memory is never averaged.
-export function averaged(read, samples = 20) {
+// The Paperclip database on this server is often at 100% for up to half a minute, which isn't a full server, and
+// an answer here mostly waits for another service. So the processor share that counts here is the average of the last
+// 60 seconds, against the PC's own limit. Free memory is never averaged.
+export function averaged(read, samples = 60) {
   let kept = [], total = 0, idle = 0;
   return () => {
     const next = read();
