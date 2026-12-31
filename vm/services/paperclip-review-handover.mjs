@@ -61,13 +61,20 @@ export function humanReviewOnly(issue) {
       (st.participants || []).some((p) => p && (p.type !== 'agent' || !p.agentId)));
 }
 
+function recoveryPending(issue) {
+  const monitor = issue.executionState?.monitor;
+  return Boolean(issue.executionBlocker || issue.activeRecoveryAction || (monitor && !monitor.clearedAt));
+}
+
 function enrolmentProblem(issue, agentsByName) {
+  if (recoveryPending(issue)) return 'recovery_pending';
   const kv = labelsOf(issue);
   if (lower(kv.kind) !== 'review') return 'not_marked_review';
   if (!/^[a-f0-9]{40}$/.test(lower(kv.head))) return 'head_missing';
   if (!agentsByName.has(lower(kv.author)) && lower(kv.author) !== 'claude-code') return 'author_unknown';
   // The task text must name the commit it asks about, so a reviewer never works from an out-of-date request.
-  if (!String(issue.description ?? '').toLowerCase().includes(lower(kv.head))) return 'text_out_of_date';
+  const heads = lower(issue.description).match(/\b[a-f0-9]{40}\b/g) ?? [];
+  if (!heads.length || heads.some((head) => head !== lower(kv.head))) return 'text_out_of_date';
   if (!/^\d*$/.test(String(kv.handovers ?? '')) || !/^\d*$/.test(String(kv.round ?? ''))) return 'bad_counter';
   if (Number(kv.round || 1) > MAX_ROUNDS) return 'round_limit';
   if (issue.visibility === 'private' || issue.assigneeUserId || lower(kv.needs) === 'josh' || lower(kv.owner_only) === 'true' || humanReviewOnly(issue)) return 'owner_only';
@@ -109,6 +116,7 @@ export function unlabelledReview(issue, reviewer, nowMs) {
   const text = `${issue.title ?? ''}\n${issue.description ?? ''}`;
   const heads = new Set([...`${text}\n${kv.head ?? ''}`.toLowerCase().matchAll(/\b[a-f0-9]{40}\b/g)].map((m) => m[0]));
   if (!heads.size) return null;
+  if (recoveryPending(issue)) return { reason: 'recovery_pending' };
   const [head] = heads;
   const author = lower(kv.author || /^AUTHOR-AGENT:\s*([\w-]+)/im.exec(text)?.[1]);
   const reason = handsOff(issue, nowMs) ?? (humanReviewOnly(issue) ? 'owner_only' : null) ??
@@ -155,22 +163,7 @@ export function chooseReviewer({ issue, agentsByName, outOfUsage, liveRuns, nowM
     return agent && agent.id !== notId && name !== lower(kv.author) && !UNUSABLE.has(lower(agent.status)) && !outOfUsage(agent) &&
       (!r.needs || lower(kv[r.needs[0]]) === r.needs[1]) && (!r.hoursAwst || (hour >= r.hoursAwst[0] && hour < r.hoursAwst[1]));
   }).map(([name]) => agentsByName.get(name));
-  const picked = usable.find((a) => !liveRuns.get(a.id)) ?? usable.find((a) => liveRuns.get(a.id) < 2) ?? null;
-  if (picked) return picked;
-  // No rota reviewer is free: fall back to any other active non-author agent, A–Z by name.
-  // Known REVIEWERS keep their route limits (pc=ok, size=small, Duet hours).
-  const fallback = [...agentsByName.values()]
-    .filter((agent) => {
-      const name = lower(agent?.name);
-      const limits = REVIEWERS[name];
-      return agent?.id && agent.id !== notId && name !== lower(kv.author) &&
-        !UNUSABLE.has(lower(agent.status)) && !outOfUsage(agent) &&
-        !['switchboard', 'summarizer'].includes(name) &&
-        (!limits?.needs || lower(kv[limits.needs[0]]) === limits.needs[1]) &&
-        (!limits?.hoursAwst || (hour >= limits.hoursAwst[0] && hour < limits.hoursAwst[1]));
-    })
-    .sort((a, b) => lower(a.name).localeCompare(lower(b.name), 'en'));
-  return fallback.find((a) => !liveRuns.get(a.id)) ?? fallback[0] ?? null;
+  return usable.find((a) => !liveRuns.get(a.id)) ?? usable.find((a) => liveRuns.get(a.id) < 2) ?? null;
 }
 
 export async function runReviewHandoverPass({ report, issues, call, readLeases, dryRun, writerKey, estopFile, nowMs, state,
@@ -247,6 +240,7 @@ export async function runReviewHandoverPass({ report, issues, call, readLeases, 
   /** Give a job that nobody holds to `next`, after checking again that nothing of it is still running. */
   const assign = async ({ issue, route, head, next, entry, due }) => {
     const id = issue.identifier ?? issue.id;
+    if (!sameJob(issue, await read(route, 'issue'))) return 'changed';
     const blocked = await clear(issue, route);
     if (blocked) return blocked;
     const since = entry.from ?? entry.at;
@@ -262,10 +256,12 @@ export async function runReviewHandoverPass({ report, issues, call, readLeases, 
       ...(earlier && { comment: `Review moved from ${nameOf(earlier)} to ${next.name} (${due}; only move allowed). The earlier run was stopped ` +
         `and an approval from ${nameOf(earlier)} no longer counts. Review ${head} from the start.` }) });
     attempts[issue.id] = { agentId: next.id, head, at: nowMs, since: nowMs, from: since };
-    if ((await read(route, 'issue')).assigneeAgentId !== next.id) throw new Error('move_unconfirmed');
+    const assigned = await read(route, 'issue');
+    if (assigned.assigneeAgentId !== next.id) throw new Error('move_unconfirmed');
     if (earlier) out.moved.push({ id, from: nameOf(earlier), to: next.name, due });
     else out.assigned.push({ id, to: next.name });
     liveRuns.set(next.id, (liveRuns.get(next.id) ?? 0) + 1);
+    if (recoveryPending(assigned)) return 'recovery_pending';
     // Last look: a run of anyone else on this job is stopped at once.
     for (const r of await read(`${route}/runs`, 'runs')) {
       if (!ENDED.has(r.status) && r.agentId !== next.id) await send('POST', `/api/heartbeat-runs/${encodeURIComponent(runId(r))}/cancel`);
@@ -328,6 +324,8 @@ export async function runReviewHandoverPass({ report, issues, call, readLeases, 
       const [comments, runs] = [await read(`${route}/comments`, 'comments'), await read(`${route}/runs`, 'runs')];
       // A run of the replaced reviewer that could not be stopped before is tried again on every sweep.
       if (write && kv.earlier_reviewer && kv.earlier_reviewer !== reviewer.id) {
+        if (runs.some((r) => r.agentId === kv.earlier_reviewer && !ENDED.has(r.status)) &&
+            !sameJob(issue, await read(route, 'issue'))) { hold('changed'); continue; }
         for (const r of runs.filter((x) => x.agentId === kv.earlier_reviewer && !ENDED.has(x.status))) {
           try { await send('POST', `/api/heartbeat-runs/${encodeURIComponent(runId(r))}/cancel`); } catch (error) {
             if (error.message === 'estop_active') throw error;
@@ -436,6 +434,7 @@ export async function runReviewHandoverPass({ report, issues, call, readLeases, 
 
 /** The task still asks for the same review of the same commit by the same agent. */
 function sameJob(before, now) {
+  if (recoveryPending(now)) return false;
   const a = labelsOf(before);
   const b = labelsOf(now);
   return before.id === now.id && OPEN.has(now.status) && now.visibility !== 'private' && lower(b.needs) !== 'josh' && !now.assigneeUserId && !humanReviewOnly(now) &&

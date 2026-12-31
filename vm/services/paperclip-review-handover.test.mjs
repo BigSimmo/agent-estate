@@ -246,8 +246,9 @@ test('reviewer choice: author excluded, PC and small-only agents need a label, D
     outOfUsage: () => false, liveRuns: over.live ?? new Map(), nowMs: over.nowMs ?? T0, notId: over.notId })?.name ?? null;
   assert.equal(pick({ author: 'hermes-cloud' }), 'openclaw-cloud');
   assert.equal(pick({ author: 'hermes-cloud', size: '' }), 'claude-duet');
-  assert.equal(pick({ author: 'hermes-cloud', size: '' }, { nowMs: T0 + 12 * 60 * MIN }), 'claude-cli',
-    'usual list empty at night: first other active agent A–Z');
+  assert.equal(pick({ author: 'hermes-cloud', size: '' }, { nowMs: T0 + 12 * 60 * MIN }), null,
+    'no eligible reviewer at night, even with an idle unlisted agent');
+  assert.equal(pick({}, { live: new Map(allAgents().map(a => [a.id, 2])) }), null);
   assert.equal(pick({ author: 'hermes-cloud', size: '', pc: 'ok' }, { nowMs: T0 + 12 * 60 * MIN }), 'codex');
   assert.equal(chooseReviewer({
     issue: job({ author: 'hermes-cloud', size: '', pc: '' }),
@@ -255,6 +256,32 @@ test('reviewer choice: author excluded, PC and small-only agents need a label, D
     outOfUsage: () => false, liveRuns: new Map(), nowMs: T0 + 12 * 60 * MIN,
   }), null, 'fallback still needs pc=ok for Codex');
   assert.equal(pick({}, { live: new Map([['id-hermes-cloud', 1]]) }), 'openclaw-cloud');
+});
+
+test('hold a mixed template even with the correct commit in the instructions', async (t) => {
+  const b = board(t, { issue: job({}, { description: `Check ${HEAD}.\nREVIEW: APPROVE ${OLD}` }) });
+  assert.equal((await b.sweep(120)).held[0].reason, 'text_out_of_date');
+  assert.deepEqual(b.writes, []);
+});
+
+test('do not close unresolved recovery or monitored dispatches', async (t) => {
+  for (const state of [{ executionBlocker: { savedMessageCount: 1 } }, { activeRecoveryAction: { id: 'a' } },
+    { executionState: { monitor: { status: 'triggered', clearedAt: null, attemptCount: 19 } } }]) {
+    for (const labels of [{}, { handover: '' }]) {
+      const b = board(t, { issue: job(labels, state), comments: [note(`VERDICT ${HEAD}: APPROVE`)] });
+      assert.equal((await b.sweep(120)).held[0].reason, 'recovery_pending');
+      assert.deepEqual(b.writes, []);
+    }
+  }
+});
+
+test('a new recovery hold on an unassigned issue prevents cancellation before assignment', async (t) => {
+  const b = board(t, { issue: job({}, { assigneeAgentId: null }), runs: [run('running', 0)],
+    onCall(method, route, body, board) {
+      if (method === 'GET' && route.endsWith('/i1')) return { statusCode: 200, json: { ...board.issue, executionBlocker: {} } };
+    } });
+  assert.equal((await b.sweep(120)).held[0].reason, 'changed');
+  assert.deepEqual(b.writes, []);
 });
 
 test('report mode and dry runs change nothing', async (t) => {
