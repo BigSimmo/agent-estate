@@ -67,10 +67,13 @@ CACHE_DIRS = {
     "component_crx_cache", "extensions_crx_cache", "crashpad",
 }
 CACHE_AREA = re.compile(r"^(openclaw-windows-browser/(?!extensions/)|OpenClawTray)")
-INSTALLED_DIRS = {"node_modules", "__pycache__", ".pytest_cache"}  # rebuilt by an install; left out of Tools-OpenClaw only
+INSTALLED_DIRS = {"node_modules", ".venv", "__pycache__", ".pytest_cache"}  # rebuilt by an install; left out of Tools-OpenClaw only
 SKIP_PATHS = {  # exact, relative to the archive root
     "openclaw/tmp", "openclaw-windows-browser/tmp", "Tools-OpenClaw/BrowserNode/runtime",
+    "OpenClawTray-Roaming/models",  # a voice model the tray app downloads again
 }
+TRAY_APP = "OpenClawTray"  # the installed tray program: only its own records are kept, not the program
+TRAY_KEEP = (".json", ".jsonl", ".log", ".txt", ".db", ".sqlite")
 SKIP_PATH_RE = re.compile(r"^Tools-OpenClaw/BrowserNode-staging-[^/]+$")
 # An unreadable file is tolerated only inside a running browser's own profile.
 MAY_BE_LOCKED = re.compile(r"^openclaw-windows-browser/(browser/[^/]+/user-data|Default)/|/(LOCK|lockfile|[^/]*\.lock)$", re.I)
@@ -207,7 +210,7 @@ def sqlite_snapshot(path: str, wait: int = 20, limit: int = 300) -> bytes:
 
 
 def left_out(rel: str, name: str) -> bool:
-    return rel in SKIP_PATHS or bool(SKIP_PATH_RE.match(rel)) or \
+    return rel in SKIP_PATHS or (rel.startswith(TRAY_APP + "/") and name != "Logs") or bool(SKIP_PATH_RE.match(rel)) or \
         (name.lower() in CACHE_DIRS and bool(CACHE_AREA.match(rel))) or \
         (name in INSTALLED_DIRS and rel.startswith("Tools-OpenClaw/"))
 
@@ -239,6 +242,9 @@ def walk(root: Path, label: str, notes: dict):
                 keep.append(d)
         dirs[:] = keep
         for f in sorted(files):
+            if label == TRAY_APP and not f.lower().endswith(TRAY_KEEP):
+                notes["program_files"] += 1
+                continue
             yield os.path.join(cur, f), f"{rel_dir}/{f}"
 
 
@@ -275,7 +281,8 @@ def read_source(path: str, name: str, notes: dict) -> bytes | None:
 
 def build(out: Path, passphrase: bytes, sources, extra: dict[str, bytes], meta: dict) -> dict:
     """Stream everything into one encrypted tar.gz. MANIFEST.json is the last member."""
-    notes = {"left_out": [], "links": {}, "databases": [], "unreadable": [], "vanished": [], "not_present": []}
+    notes = {"left_out": [], "links": {}, "databases": [], "unreadable": [], "vanished": [], "not_present": [],
+             "program_files": 0}
     hashes: dict[str, str] = {}
     part = Path(f"{out}.part")
     with open(part, "wb") as raw:

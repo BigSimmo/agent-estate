@@ -186,3 +186,13 @@ def test_link_outside_the_backup_fails_and_wipe_is_proved(tmp_path, monkeypatch)
     monkeypatch.setattr(wpb.time, "sleep", lambda _: None)
     with pytest.raises(wpb.BackupError, match="could not be removed"):
         wpb.wipe(away)
+
+
+def test_tray_program_is_left_out_but_its_records_are_kept(tmp_path):
+    src = tmp_path / "t"
+    for n in ("app.dll", "last-chat-state.json", "Logs/d.jsonl", "Workers/w.json"):
+        (src / n).parent.mkdir(parents=True, exist_ok=True)
+        (src / n).write_bytes(b"x")
+    man = wpb.build(tmp_path / "o", KEY, [(src, wpb.TRAY_APP, False)], {}, {})
+    assert set(man["files"]) == {"OpenClawTray/last-chat-state.json", "OpenClawTray/Logs/d.jsonl"}
+    assert man["program_files"] == 1
