@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  agentRunnable, applyFreshness, backlogExempt, freshnessEnabled, pcRouteState, pickReviewer, planFreshness,
+  agentRunnable, applyFreshness, backlogExempt, freshnessEnabled, pcIsOff, pcRouteState, pickReviewer, planFreshness,
   pruneFreshnessState, reviewPolicyFor,
 } from './paperclip-freshness.mjs';
 
@@ -124,6 +124,21 @@ test('blocked again within 6 h of a PC resume escalates once instead of resuming
   assert.equal(a.escalate, 'pc_resume_did_not_hold');
   state.freshness.i1.pc_repeat = NOW - 3600_000;
   assert.deepEqual(plan([pcBlock()], { state }), []);
+});
+
+test('blocked again because the PC went off again just waits', () => {
+  const state = { freshness: { i1: { pc_resume: NOW - 3600_000 } } };
+  assert.deepEqual(plan([pcBlock()], { state, pcHealth: { ok: false, checkedAt: ago(0.05) } }), []);
+});
+
+test('pcIsOff needs a recent failed check and a silent local agent', () => {
+  const silent = [{ name: 'hermes-local', lastHeartbeatAt: ago(5) }];
+  const off = { ok: false, checkedAt: ago(0.05) };
+  assert.equal(pcIsOff(silent, off, NOW), true);
+  assert.equal(pcIsOff([{ name: 'hermes-local', lastHeartbeatAt: ago(0.01) }], off, NOW), false);
+  assert.equal(pcIsOff(silent, { ok: false, checkedAt: ago(48) }, NOW), false);
+  assert.equal(pcIsOff(silent, { ok: true, checkedAt: ago(0.05) }, NOW), false);
+  assert.equal(pcIsOff(silent, null, NOW), false);
 });
 
 test('dependency resume is planned only when blockers are out of the open view, and is verified', () => {

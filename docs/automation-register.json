@@ -527,8 +527,8 @@
       "purpose": "Saved alerts (task SearchEverywhere_SavedAlerts)",
       "maxGapMinutes": 1560,
       "evidence": "unknown",
-      "status": "active",
-      "undo": "Unregister-ScheduledTask SearchEverywhere_SavedAlerts",
+      "status": "retired",
+      "undo": "Enable-ScheduledTask SearchEverywhere_SavedAlerts and set status active",
       "source": "ai-rules mcp/search-everywhere/install-saved-alerts.ps1; installed state unverified"
     },
     {

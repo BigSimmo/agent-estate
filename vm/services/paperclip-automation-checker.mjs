@@ -241,7 +241,7 @@ export function directoryEvidence(job, directory, nowMs) {
  * so finding nothing is a fault. So is finding nothing after `firstEvidenceDueAt`.
  * `reported` maps job ids to the last evidence seen on earlier passes.
  */
-export function evaluateJobs(register, directory, nowMs, selfEvidence = {}, { ignoreDirectory = new Set(), failedRuns = new Map(), reported = {} } = {}) {
+export function evaluateJobs(register, directory, nowMs, selfEvidence = {}, { ignoreDirectory = new Set(), failedRuns = new Map(), reported = {}, pcPaused = false } = {}) {
   const results = [];
   for (const job of register.jobs) {
     const base = { id: job.id, owner: job.owner, host: job.host, status: job.status };
@@ -273,6 +273,11 @@ export function evaluateJobs(register, directory, nowMs, selfEvidence = {}, { ig
     const age = Math.max(0, Math.round((nowMs - last) / 60000));
     // A failed run is not a healthy one. Newer direct evidence of a success clears it.
     const runFailed = last === fromDirectory && jobLabels(job).some((k) => failedRuns.get(k) === last);
+    // A PC job that is only late because the PC is off is paused, not broken. Its own failure or stale check still shows.
+    if (pcPaused && job.host === 'pc' && age > gap && !evidence?.stale && !evidence?.failed && !runFailed) {
+      results.push({ ...base, state: 'held', maxGapMinutes: gap, lastEvidenceAt: new Date(last).toISOString() });
+      continue;
+    }
     results.push({ ...base, state: evidence?.stale || age > gap ? 'stale' : runFailed || evidence?.failed ? 'failed' : 'fresh', maxGapMinutes: gap,
       lastEvidenceAt: new Date(last).toISOString(), ageMinutes: age });
   }
@@ -381,7 +386,7 @@ export function formatOverview(results, nowMs, { hub = 'JOSA-770', registerCheck
  */
 export async function runAutomationCheck({ call, companyPath, issues, agentsById, register, hubIssueId, projectId,
   nowMs, dryRun, selfEvidence = {}, writerKey = true, request = fetch, docKeys = DEFAULT_DOC_KEYS,
-  registerCheck = null, unreadableSince = {}, reported = {}, directState = {}, workerStatus = null, listingPaths = {} }) {
+  registerCheck = null, unreadableSince = {}, reported = {}, directState = {}, workerStatus = null, listingPaths = {}, pcPaused = false }) {
   // `complete` is true only when every source was judged and every write landed. The outside watch depends on it.
   const report = { checked: 0, stale: [], failed: [], unreadable: [], attention: [], neverReported: [], paused: [], created: [], updated: [], closed: [], overviewWritten: false,
     failures: [], skipped: null, complete: false, registerCheck };
@@ -520,7 +525,7 @@ export async function runAutomationCheck({ call, companyPath, issues, agentsById
     ...selfEvidence, ...directRead.evidence, ...Object.assign({}, ...listings.map((l) => (l.listing ? listingEvidence(l.listing, register.jobs, l.spec) : {}))), [EDGE_INBOX_JOB]: edgeEvidence, [FLEET_REGISTER_JOB]: fleetEvidence,
     [LOCAL_CHATS_JOB]: localChatsEvidence, [AGENT_MERGE_JOB]: agentMergeEvidence,
     [CENSUS_JOB]: census?.readAt, [SIGNIN_JOB]: signins.tests?.readAt, ...Object.fromEntries(listings.map((l) => [l.job.id, l.listing?.readAt])),
-  }, { ignoreDirectory, failedRuns, reported: known });
+  }, { ignoreDirectory, failedRuns, reported: known, pcPaused });
   for (const [id, findings] of [[CENSUS_JOB, census ? censusFindings(census, new Set(direct.flatMap(jobLabels))) : []], [SIGNIN_JOB, signins.tests ? signinFindings(signins.tests) : []]]) {
     const entry = results.find((r) => r.id === id && r.state === 'fresh');
     if (entry && findings.length) Object.assign(entry, { state: 'attention', findings });

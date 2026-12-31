@@ -70,6 +70,15 @@ test('evaluateJobs classifies fresh, stale, never-seen, paused, retired and unmo
   assert.equal(evaluateJobs(register, new Map(), NOW, { never: NOW - 1000 }).find((r) => r.id === 'never').state, 'fresh');
 });
 
+test('a late PC job is held while the PC is off, but cloud jobs and real failures still show', () => {
+  const jobs = [{ ...job('late'), host: 'pc' }, { ...job('broken'), host: 'pc' }, { ...job('cloudy'), host: 'cloud' }];
+  const dir = new Map(jobs.map((j) => [j.id, NOW - 300 * 60000]));
+  const run = (pcPaused) => Object.fromEntries(evaluateJobs({ jobs }, dir, NOW, {},
+    { pcPaused, failedRuns: new Map([['broken', NOW - 300 * 60000]]) }).map((r) => [r.id, r.state]));
+  assert.deepEqual(run(true), { late: 'held', broken: 'stale', cloudy: 'stale' });
+  assert.deepEqual(run(false), { late: 'stale', broken: 'stale', cloudy: 'stale' });
+});
+
 function fakePaperclip({ directory, issues = [] }) {
   const calls = [];
   const call = async (method, route, body) => {

@@ -122,6 +122,14 @@ export function pcRouteState(agents, pcHealth, nowMs, limits = FRESHNESS_LIMITS)
   return healthOk && localOk ? 'healthy' : 'down';
 }
 
+/** The PC itself is off: a recent health check failed and its local agent is silent too. One sign alone is not enough. */
+export function pcIsOff(agents, pcHealth, nowMs, limits = FRESHNESS_LIMITS) {
+  const checked = ms(pcHealth?.checkedAt);
+  if (pcHealth?.ok !== false || !Number.isFinite(checked) || nowMs - checked > limits.pcHealthFreshMs) return false;
+  const beat = ms(agents.find((a) => String(a?.name || '').toLowerCase() === 'hermes-local')?.lastHeartbeatAt);
+  return !(Number.isFinite(beat) && nowMs - beat <= limits.pcHeartbeatFreshMs);
+}
+
 /** Pick the reviewer for work done by `authorName`; never the author, and skip agents that cannot run. */
 export function pickReviewer(authorName, agentsByName, nowMs, limits = FRESHNESS_LIMITS) {
   const author = String(authorName || '').toLowerCase();
@@ -350,6 +358,8 @@ export function planFreshness({ issues, agents, nowMs, state = {}, pcHealth = nu
       if (pcWait && owner && !ownerIsUser(issue)) {
         const resumedAt = lastAt(id, 'pc_resume');
         if (resumedAt && nowMs - resumedAt < limits.resumeEveryMs) {
+          // The PC went off again: that is a pause, not a fault. The task waits and resumes when it is back.
+          if (pcState === 'down') continue;
           // Blocked again soon after a resume: raise it once instead of looping.
           if (!recently(id, 'pc_repeat', 24 * HOUR_MS)) {
             push('pc_repeat', { kvLabels: { ...kv, needs: 'josh' } }, { escalate: 'pc_resume_did_not_hold' });
