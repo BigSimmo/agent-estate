@@ -3328,8 +3328,8 @@ export async function sweepOnce(options = {}) {
     pcHealth = await readHubPcOff({ tokenFile: options.edgeHubTokenFile, fetchImpl: options.hubFetch, now: options.hubClock });
   }
   // The hub's "off" is a pause, so it must not make the pass below move waiting PC tasks or tell josh about them.
-  // With no health record, a recent poll from the PC worker proves the PC is on. An idle agent's heartbeat is hours apart, so
-  // judging by that alone called the PC off and left tasks with an agent out of usage (JOSA-2512).
+  // With no health record, a recent poll from the PC worker proves the PC is on. Hermes Local alone doesn't: one failed job
+  // puts it in error, and that called the whole PC off and left a task with an agent out of usage (JOSA-2512).
   const pcState = !pcRecord && nowMs - pcLife.lastSeenAt <= FRESHNESS_LIMITS.pcHeartbeatFreshMs ? 'healthy'
     : pcRouteState([...agentsById.values()], pcRecord, nowMs);
   const latestRunByAgent = new Map();

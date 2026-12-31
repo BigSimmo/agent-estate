@@ -5611,11 +5611,11 @@ test('a task parked for lack of usage moves once, unless work was done, and goes
   const parked = { owner:{agentId:'ag-codex'}, action:'This agent has run out of usage. The task moves to another agent.' };
   const saved = {};
   t.after(() => { for (const [k,v] of Object.entries(saved)) if (v == null) delete process.env[k]; else process.env[k] = v; });
-  const setup = async ({ comments=[refusal], reason='no_credit', nextCheck=now+3600000, ran=60000, status='failed', errorCode, extra, laterLeases, beat, polled, pcHealth={ok:true,checkedAt:iso(0)} }={}) => {
+  const setup = async ({ comments=[refusal], reason='no_credit', nextCheck=now+3600000, ran=60000, status='failed', errorCode, extra, laterLeases, beat, polled, local, pcHealth={ok:true,checkedAt:iso(0)} }={}) => {
     const issue = { id:'parked-task', identifier:'JOSA-22222', title:'Read public notes', status:'blocked', projectId:'ops',
       assigneeAgentId:'ag-codex', startedAt:iso(-400000), updatedAt:iso(-280000), unblockDescriptor:parked, ...extra };
     const mock = await reassignSweep(t, { issues:[issue], runs:[],
-      ...(beat && { agents:LIVE_AGENTS.map(a => ({ ...a, lastHeartbeatAt:iso(beat), ...(a.name==='hermes-cloud' && { status:'paused' }) })) }),
+      ...(beat && { agents:LIVE_AGENTS.map(a => ({ ...a, lastHeartbeatAt:iso(beat), ...(a.name==='hermes-cloud' && { status:'paused' }), ...(a.name==='hermes-local' && local) })) }),
       ...(polled && { leases:{ activeLeases:[], lastPoll:{ pc:{ at:now+polled, workerId:'desk' } } } }) });
     const file = join(mock.estopDir,'availability.json');
     const blocked = reason !== 'available';
@@ -5642,9 +5642,10 @@ test('a task parked for lack of usage moves once, unless work was done, and goes
     assert.deepEqual(kept.report.stuckReassign.held.map(h => h.reason),['has_started_before']);
     assert.equal(kept.saved.status,'blocked');
   }
-  // JOSA-2512: with no health record and idle agents last heard from three hours ago, the PC worker's own poll shows the PC is on.
+  // JOSA-2512: with no health record, the PC worker's own poll shows the PC is on, whatever Hermes Local's last job did.
   const quietPc = { pcHealth:null, beat:-3*3600000 };
   assert.equal((await setup({ ...quietPc, polled:-60000 })).report.stuckReassign.reassigned.length,1);
+  assert.equal((await setup({ pcHealth:null, beat:-60000, local:{ status:'error' }, polled:-60000 })).report.stuckReassign.reassigned.length,1);
   assert.deepEqual((await setup({ ...quietPc, polled:-3600000 })).report.stuckReassign.refused.map(r => r.reason),['no_eligible_fallback_agent']);
   // JOSA-2501: a read-only job whose test run only timed out can safely start again elsewhere, but not once its agent answered.
   const readOnly = { status:'timed_out', ran:606000, extra:{ kvLabels:{ read_only:'true' } } };
