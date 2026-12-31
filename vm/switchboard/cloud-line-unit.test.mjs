@@ -27,8 +27,11 @@ test('switchboard-cloud-line.service uses optional secrets ReadOnlyPaths and sta
 test('every file that the install scripts run from the installed line is on its list', () => {
   const read = name => fs.readFileSync(path.join(HERE, name), 'utf8');
   const files = read('cloud-line-files.txt').split('\n');
-  const used = [...read('cloud-plans-install.sh').matchAll(/signin=(\S+\.mjs)/g)].map(([, name]) => name);
-  assert.equal(used.length, 2);
+  const used = [...read('cloud-plans-install.sh').matchAll(/signin="\$LINE\/([^"]+\.mjs)"/g)].map(([, name]) => name);
+  assert.deepEqual(used, ['agy-signin.mjs']);
+  // Claude's sign-in runs from the checkout, beside the script.
+  assert.match(read('cloud-plans-install.sh'), /signin="\$HERE\/claude-signin-quiet\.py"/);
+  assert.ok(read('claude-signin-quiet.py'));
   for (const name of [...used, 'claude-answer.mjs', 'agy-answer.mjs']) assert.ok(files.includes(`vm/switchboard/${name}`), name);
   // Everything a listed file loads is listed too.
   for (const file of files.filter(name => name.endsWith('.mjs'))) {
