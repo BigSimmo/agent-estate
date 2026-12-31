@@ -19,8 +19,15 @@ if (src.includes(MARKER)) { console.log("dot-accept-window: already applied"); p
 const count = src.split(OLD).length - 1;
 if (count !== 1) { console.error("dot-accept-window: anchor found " + count + " times; not patching"); process.exit(1); }
 const backupDir = "/root/audit-fix-backups/dot-accept-window";
-fs.mkdirSync(backupDir, { recursive: true });
-fs.writeFileSync(path.join(backupDir, "dot.js." + new Date().toISOString().replace(/[:.]/g, "-")), src, "utf8");
+// Paperclip also runs this at every start as its own user, which can't write there. A missing
+// backup must not stop Paperclip starting; the change is one line, 30 back to 10 without the marker.
+try {
+  fs.mkdirSync(backupDir, { recursive: true });
+  fs.writeFileSync(path.join(backupDir, "dot.js." + new Date().toISOString().replace(/[:.]/g, "-")), src, "utf8");
+} catch (e) {
+  if (process.getuid() === 0) throw e;
+  console.error("dot-accept-window: no backup saved (" + e.code + ")");
+}
 const out = src.replace(OLD, NEW);
 const tmp = target + ".accept-check.mjs";
 fs.writeFileSync(tmp, out, "utf8");
