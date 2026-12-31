@@ -1,6 +1,7 @@
 """Unit tests for paperclip-review-autoclose review and proof guards."""
 from __future__ import annotations
 
+import json
 import contextlib
 import importlib.util
 import io
@@ -292,6 +293,16 @@ class ReviewFixTests(unittest.TestCase):
                      "Review threads: none unresolved.", "Typo corrected and page reloaded fine."):
             self.closes(body + "\n" + PROOF)
         self.closes(issue={"labels": ["non-clinical", "docs"]}, project="Agent Ops")
+
+    def test_everyday_uses_of_clinical_words(self) -> None:
+        cases = json.loads((Path(__file__).resolve().parents[2] / "vm/services/fixtures/everyday-clinical-words.json").read_text("utf-8"))
+        for title in cases["everyday"]:
+            self.closes(issue={"title": title})
+            self.held(issue={"title": title, "labels": [{"name": "clinical"}]})
+            self.held(issue={"title": title, "description": "Start clozapine tonight."})
+        for title in cases["clinical"]:
+            self.held(issue={"title": title})
+        self.held(issue={"title": "Tidy the page", "description": "A dose of retries"})
 
 
 class FakeSync:
