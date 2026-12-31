@@ -295,10 +295,10 @@ const INFERRED_ROLE_BY_AGENT_NAME = {
   'claude-duet': 'general',
 };
 export const STALE_HOURS = {
-  rewakeAfter: 0.5, // todo/in_progress owned by a runnable agent, untouched this long -> re-wake
-  rewakeEvery: 1, // at most one re-wake per issue per hour
+  rewakeAfter: 1, // todo/in_progress owned by a runnable agent, untouched this long -> re-wake
+  rewakeEvery: 3, // at most one re-wake per issue per 3h
   maxRewakes: 3, // then escalate
-  ownerCannotRunReassign: 1, // owner paused/error/NO_REWAKE and task untouched this long -> reassign
+  ownerCannotRunReassign: 2, // owner paused/error/NO_REWAKE and task untouched this long -> reassign
   maxReassigns: 1, // one move per task, whoever makes it (paperclip-fallback-chooser.mjs), then escalate as today
   ownerCannotRun: 24, // agent paused/error/interactive and task untouched this long -> escalate
   todoUnowned: 4,
