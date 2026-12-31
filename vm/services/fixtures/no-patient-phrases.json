@@ -12,7 +12,9 @@
   "It contains no patient data.",
   "Tidy one page.\nNo patient details.\nRun the tests.",
   "Rename a page\n\nNo patient details.",
-  "- No patient details\n- Tests should pass"
+  "- No patient details\n- Tests should pass",
+  "No patient details. Review only.",
+  "No patient data, secrets or keys. Run the tests."
  ],
  "mention": [
   "No patient details yet",
@@ -39,6 +41,25 @@
   "No patient details,\nonly initials.",
   "No patient details,\n\nexcept initials.",
   "No patient details,\n- except initials.",
-  "Check there are\nno patient details."
+  "Check there are\nno patient details.",
+  "No patient data is used. Only initials.",
+  "No patient details, secrets or keys. Except initials.",
+  "**No patient details**: initials",
+  "No patient details\n- _except_ initials",
+  "No patient details. Except initials.",
+  "No patient details.\nExcept initials.",
+  "No patient details\n\nexcept initials.",
+  "No patient details, aside from initials.",
+  "No patient details, save for the surname.",
+  "No patient details, barring initials.",
+  "No patient details, bar initials.",
+  "No patient details, excepting initials.",
+  "No patient details, with the exception of initials.",
+  "No patient details; initials remain.",
+  "No patient details:\n- initials\n- date of birth",
+  "No patient details\n- initials",
+  "No patient details. Initials are shown.",
+  "No patient details (initials remain).",
+  "No patient details. Names and birth dates are in the file."
  ]
 }

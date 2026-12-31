@@ -31,7 +31,7 @@ export const REVIEWERS = Object.freeze({
   'hermes-cloud': { start: 10, finish: 45 },
   'openclaw-cloud': { start: 10, finish: 30, needs: ['size', 'small'] }, // long answers can be lost
   'claude-duet': { start: 75, finish: 45, polls: true, hoursAwst: [7, 21] }, // looks for work hourly, no runs
-  codex: { start: 30, finish: 90, needs: ['pc', 'ok'] }, // runs on the owner's PC
+  codex: { start: 10, finish: 90, needs: ['pc', 'ok'] }, // runs on the owner's PC
 });
 const DEFAULT_LIMITS = { start: 10, finish: 45 };
 const UNUSABLE = new Set(['paused', 'error', 'terminated', 'pending_approval']);
@@ -42,12 +42,21 @@ const SENSITIVE = /\bprivate (?:code|repo(?:sitory)?|source|branch)\b|\b(?:real|
 // "No patient details" says there are none, so it is not a mention of private material (josh, 31 Dec 2026, 9:41 pm).
 // Only a plain statement counts: a sentence with a doubt, a condition or an exception is read in full, and any other
 // mention in the text still counts. Mirrored in pc/bridges/paperclip-review-autoclose.py. The patient filter is separate.
-const NONE_HEDGED = /\b(?:not|never|isn|aren|wasn|weren|don|doesn|didn|can|cannot|if|whether|unless|until|yet|except|excluding|but|just|apart|other\s+than|besides|beyond|although|though|however|should|must|may|might|could|will|would|check|checks|checked|confirm|ensure|verify|make\s+sure|sure|assume|assuming|hopefully|probably|think|longer|more|later|some|claims?|says?|said|claimed)\b|['\u2019]t\b|\?|patient\b[^.!?]*\bonly\b/i;
-const NONE_PHRASE = /\b(?:no|without(?: any)?|zero)\s+(?:(?:secrets?|keys?|passwords?|tokens?|credentials?)(?:\s*,\s*|\s+or\s+|\s+and\s+)){0,3}(?:(?:real|identifiable|real or identifiable)\s+)?patient\s+(?:data|details?|information|records?|names?)(?=\s*(?:[.,;:)\]!]|$|(?:or|and)\s+(?:secrets?|keys?|passwords?|tokens?|credentials?)\b|(?:is|are|was|were)\s+(?:involved|used|included|present|touched|needed|read|shown)\b|(?:involved|used|included|present|touched|needed|here)\b))/gi;
+const NONE_HEDGED = /\b(?:not|never|isn|aren|wasn|weren|don|doesn|didn|can|cannot|if|whether|unless|until|yet|except\w*|exclud\w*|exception\w*|but|just|apart|aside|save|bar|barring|other\s+than|besides|beyond|although|though|however|still|remains?|should|must|may|might|could|will|would|check|checks|checked|confirm|ensure|verify|make\s+sure|sure|assume|assuming|hopefully|probably|think|longer|more|later|some|claims?|says?|said|claimed)\b|['\u2019]t\b|\?|patient\b[^.!?]*\bonly\b/i;
+const NONE_IDENTIFIER = /\b(?:initials?|surnames?|birth\w*|dob|umrn|mrn|address\w*|identif(?:y|ies|ied|iers?))\b|(?<!patient )\bnames?\b/i;
+// What follows can take it back too: "No patient details. Except initials."
+const NONE_NEXT = /^[\s\-*_`#>\u2022\d.)(]*(?:except\w*|exclud\w*|exception\w*|with|but|apart|aside|save|bar|barring|other|besides|beyond|although|though|however|only|just|unless|if|plus|and|or|also|still|some|yet|not)\b/i;
+const NONE_PHRASE = /\b(?:no|without(?: any)?|zero)\s+(?:(?:secrets?|keys?|passwords?|tokens?|credentials?)(?:\s*,\s*|\s+or\s+|\s+and\s+)){0,3}(?:(?:real|identifiable|real or identifiable)\s+)?patient\s+(?:data|details?|information|records?|names?)(?:,?(?:\s+(?:or|and))?\s+(?:secrets?|keys?|passwords?|tokens?|credentials?)){0,3}(?:\s+(?:(?:is|are|was|were)\s+)?(?:involved|used|included|present|touched|needed|here))?(?=\s*(?:[.)\]!]|$))/gi;
 // A wrapped line stays in its sentence, so "no patient details,\nexcept initials" keeps its exception. A blank line or list mark ends it, unless a comma or colon runs on.
 const NONE_SENTENCE = /(?:[,;:][ \t\r]*\n+|[^.!?\n]|\n(?![ \t\r]*\n|[ \t]*(?:[-*#>\u2022]|\d+[.)])))+[.!?]?/g;
-export const withoutNoPatientPhrases = (text) => String(text ?? '').replace(NONE_SENTENCE, (sentence) =>
-  NONE_HEDGED.test(sentence) ? sentence : sentence.replace(NONE_PHRASE, ' '));
+export const withoutNoPatientPhrases = (value) => {
+  const text = String(value ?? '');
+  return text.replace(NONE_SENTENCE, (sentence, at) => {
+    if (NONE_HEDGED.test(sentence) || NONE_IDENTIFIER.test(sentence)) return sentence;
+    const next = /^[\s\-*_`#>\u2022\d.)(]*[^.!?\n]*/.exec(text.slice(at + sentence.length, at + sentence.length + 400))[0];
+    return NONE_NEXT.test(next) || NONE_IDENTIFIER.test(next) ? sentence : sentence.replace(NONE_PHRASE, ' ');
+  });
+};
 
 const lower = (v) => String(v ?? '').trim().toLowerCase();
 const labelsOf = (issue) => (issue?.kvLabels && typeof issue.kvLabels === 'object' ? issue.kvLabels : {});

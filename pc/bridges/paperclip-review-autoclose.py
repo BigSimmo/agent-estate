@@ -222,14 +222,26 @@ def says_unfinished(text: str) -> bool:
 # "No patient details" says there are none, so it is not a mention of a patient (josh, 31 Dec 2026, 9:41 pm). Only a
 # plain statement counts: a sentence with a doubt, a condition or an exception is read in full, and any other mention in
 # the text still counts. Mirror of vm/services/paperclip-review-handover.mjs. The patient filter itself is separate.
-NONE_HEDGED = re.compile(r"\b(?:not|never|isn|aren|wasn|weren|don|doesn|didn|can|cannot|if|whether|unless|until|yet|except|excluding|but|just|apart|other\s+than|besides|beyond|although|though|however|should|must|may|might|could|will|would|check|checks|checked|confirm|ensure|verify|make\s+sure|sure|assume|assuming|hopefully|probably|think|longer|more|later|some|claims?|says?|said|claimed)\b|['’]t\b|\?|patient\b[^.!?]*\bonly\b", re.I | re.A)
-NONE_PHRASE = re.compile(r"\b(?:no|without(?: any)?|zero)\s+(?:(?:secrets?|keys?|passwords?|tokens?|credentials?)(?:\s*,\s*|\s+or\s+|\s+and\s+)){0,3}(?:(?:real|identifiable|real or identifiable)\s+)?patient\s+(?:data|details?|information|records?|names?)(?=\s*(?:[.,;:)\]!]|$|(?:or|and)\s+(?:secrets?|keys?|passwords?|tokens?|credentials?)\b|(?:is|are|was|were)\s+(?:involved|used|included|present|touched|needed|read|shown)\b|(?:involved|used|included|present|touched|needed|here)\b))", re.I | re.A)
+NONE_HEDGED = re.compile(r"\b(?:not|never|isn|aren|wasn|weren|don|doesn|didn|can|cannot|if|whether|unless|until|yet|except\w*|exclud\w*|exception\w*|but|just|apart|aside|save|bar|barring|other\s+than|besides|beyond|although|though|however|still|remains?|should|must|may|might|could|will|would|check|checks|checked|confirm|ensure|verify|make\s+sure|sure|assume|assuming|hopefully|probably|think|longer|more|later|some|claims?|says?|said|claimed)\b|['’]t\b|\?|patient\b[^.!?]*\bonly\b", re.I | re.A)
+NONE_IDENTIFIER = re.compile(r"\b(?:initials?|surnames?|birth\w*|dob|umrn|mrn|address\w*|identif(?:y|ies|ied|iers?))\b|(?<!patient )\bnames?\b", re.I | re.A)
+# What follows can take it back too: "No patient details. Except initials."
+NONE_NEXT = re.compile(r"^[\s\-*_`#>•\d.)(]*(?:except\w*|exclud\w*|exception\w*|with|but|apart|aside|save|bar|barring|other|besides|beyond|although|though|however|only|just|unless|if|plus|and|or|also|still|some|yet|not)\b", re.I | re.A)
+NONE_PHRASE = re.compile(r"\b(?:no|without(?: any)?|zero)\s+(?:(?:secrets?|keys?|passwords?|tokens?|credentials?)(?:\s*,\s*|\s+or\s+|\s+and\s+)){0,3}(?:(?:real|identifiable|real or identifiable)\s+)?patient\s+(?:data|details?|information|records?|names?)(?:,?(?:\s+(?:or|and))?\s+(?:secrets?|keys?|passwords?|tokens?|credentials?)){0,3}(?:\s+(?:(?:is|are|was|were)\s+)?(?:involved|used|included|present|touched|needed|here))?(?=\s*(?:[.)\]!]|\Z))", re.I | re.A)
 # A wrapped line stays in its sentence, so "no patient details,\nexcept initials" keeps its exception. A blank line or list mark ends it, unless a comma or colon runs on.
-NONE_SENTENCE = re.compile(r"(?:[,;:][ \t\r]*\n+|[^.!?\n]|\n(?![ \t\r]*\n|[ \t]*(?:[-*#>\u2022]|\d+[.)])))+[.!?]?", re.A)
+NONE_SENTENCE = re.compile(r"(?:[,;:][ \t\r]*\n+|[^.!?\n]|\n(?![ \t\r]*\n|[ \t]*(?:[-*#>•]|\d+[.)])))+[.!?]?", re.A)
+NONE_AFTER = re.compile(r"[\s\-*_`#>•\d.)(]*[^.!?\n]*", re.A)
 
 
 def without_no_patient_phrases(text: str) -> str:
-    return NONE_SENTENCE.sub(lambda m: m[0] if NONE_HEDGED.search(m[0]) else NONE_PHRASE.sub(" ", m[0]), text or "")
+    text = text or ""
+
+    def strip(m: re.Match) -> str:
+        if NONE_HEDGED.search(m[0]) or NONE_IDENTIFIER.search(m[0]):
+            return m[0]
+        after = NONE_AFTER.match(text[m.end():m.end() + 400])[0]
+        return m[0] if NONE_NEXT.search(after) or NONE_IDENTIFIER.search(after) else NONE_PHRASE.sub(" ", m[0])
+
+    return NONE_SENTENCE.sub(strip, text)
 
 
 def vital_reasons(text: str) -> list[str]:
