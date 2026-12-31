@@ -1,5 +1,5 @@
 // The always-on server's answering line. It answers for the cloud agents, for Codex, Hermes Local,
-// Claude and Antigravity, and for the Paperclip board,
+// Claude, Antigravity and Grok Bot, and for the Paperclip board,
 // so they reply with the PC busy, asleep or off.
 // host.mjs applies the same patient filter, limits and answer rules here as on the PC, which stays the backup.
 import { spawn } from 'node:child_process';
@@ -9,22 +9,19 @@ import { dirname } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { readEstop } from '../services/paperclip-ops-common.mjs';
 import { wakeRecipe } from './agents.mjs';
-import { hasChatgpt } from './cloud-chatgpt.mjs';
+import { hasLogin } from './cloud-chatgpt.mjs';
 import { PAGE_REFUSED, readSecret } from './cloud-openclaw.mjs';
 import { runLine } from './host.mjs';
 import { createDial, createPressure } from './pc-line.mjs';
 import { clearPlanRuns, signedIn } from './cloud-plans.mjs';
 
-export const CLOUD_AGENTS = Object.freeze(['antigravity', 'claude-cli', 'codex', 'hermes-cloud', 'hermes-local', 'openclaw-cloud', 'openclaw-local', 'paperclip']);
+export const CLOUD_AGENTS = Object.freeze(['antigravity', 'claude-cli', 'codex', 'grok-bot', 'hermes-cloud', 'hermes-local', 'openclaw-cloud', 'openclaw-local', 'paperclip']);
 const EXCHANGE = 'https://switchboard-test.joshsimpson.workers.dev';
-const PROGRAMS = { antigravity: 'cloud-plans.mjs', chatgpt: 'cloud-chatgpt.mjs', claude: 'cloud-plans.mjs', 'hermes-cloud': 'cloud-hermes.mjs', openclaw: 'cloud-openclaw.mjs', paperclip: 'cloud-paperclip.mjs' };
-// The PC gives Codex and Hermes Local the Hermes model on its own login. Here that same model and code
-// runs on this server's own login (cloud-chatgpt.mjs), or on Hermes Cloud's while this server has none.
-const VIA_HERMES_CLOUD = ['codex', 'hermes-local'];
+const PROGRAMS = { antigravity: 'cloud-plans.mjs', claude: 'cloud-plans.mjs', grok: 'cloud-chatgpt.mjs', hermes: 'cloud-chatgpt.mjs', 'hermes-cloud': 'cloud-hermes.mjs', openclaw: 'cloud-openclaw.mjs', paperclip: 'cloud-paperclip.mjs' };
 // These programs answer for more than one agent, so they are told which.
-const NAMED = ['antigravity', 'claude-cli', 'codex', 'hermes-local'];
+const NAMED = ['antigravity', 'claude-cli', 'codex', 'grok-bot', 'hermes-local'];
 // The board isn't an agent, so the PC's list of agents doesn't have it.
-const kindOf = agent => agent === 'paperclip' ? agent : VIA_HERMES_CLOUD.includes(agent) ? 'hermes-cloud' : wakeRecipe(agent);
+const kindOf = agent => agent === 'paperclip' ? agent : wakeRecipe(agent);
 // OpenClaw runs one answer at a time under both its names. Each Hermes answer is a run of its own, so one agent can't hold up another.
 const slotOf = agent => kindOf(agent) === 'openclaw' ? 'openclaw' : agent;
 const PASSED = /^(PATH|LANG|HOME|SWITCHBOARD_(STATE|RUN|PLANS|PAPERCLIP_KEY_FILE)|HERMES_CLOUD_SSH_\w+|OPENCLAW_(UPSTREAM_HOST|CLOUD_CONFIG|CLOUD_TOKEN_FILE))$/;
@@ -40,11 +37,11 @@ export function createCloudRecipes(source, launch = spawn, programs = PROGRAMS, 
   return {
     // One answer at a time for each real agent. A second one is refused before it starts, so the PC may take it.
     // So is every question for half an hour after the agent's own hosting page turned this server away. Then one tries again.
-    // So is every question for Claude or Antigravity until this server has its own login for that one.
+    // So is every question for an agent that needs its own login here, until this server has it.
     start(agent) {
-      const kind = CLOUD_AGENTS.includes(agent) && (VIA_HERMES_CLOUD.includes(agent) && hasChatgpt(env) ? 'chatgpt' : kindOf(agent));
+      const kind = CLOUD_AGENTS.includes(agent) && kindOf(agent);
       const slot = slotOf(agent);
-      if (!kind || busy.has(slot) || now() < refused.get(kind) || !signedIn(kind, env)) throw new Error('unavailable');
+      if (!kind || busy.has(slot) || now() < refused.get(kind) || !signedIn(kind, env) || !hasLogin(agent, env)) throw new Error('unavailable');
       const child = launch(process.execPath, [fileURLToPath(new URL(programs[kind], import.meta.url)), ...(NAMED.includes(agent) ? [agent] : [])], {
         env, shell: false, detached: true, stdio: ['pipe', 'pipe', 'ignore'],
       });
@@ -101,7 +98,7 @@ export function startCloudLine({
   const line = runLine({
     ...createCloudRecipes(env), dial, stopped, agents: [...CLOUD_AGENTS], loaded: () => full(pressure), load: pressure.load, onRecord,
     safe: text => text.isWellFormed(), // One for each slot above, so no agent or the board waits for another.
-    maxRuns: 7, ...options,
+    maxRuns: 8, ...options,
     onRefused(reason) { clearInterval(timer); onRefused(reason); },
   });
   return { close() { clearInterval(timer); line.close(); } };
