@@ -367,3 +367,26 @@ test("long commands retain their approval key", () => {
   assert.match(note.slice(0, 1000), /allow: cmd:[a-f0-9]{64}/);
   assert.match(note, /omitted/);
 });
+
+test("a typed yes with a condition waits for evidence that it was met", () => {
+  const met = { condition: "when green", how: "all 12 checks passed", at: "2026-12-13T10:50:00+08:00" };
+  for (const [words, condition] of [["yes, merge it when green", "when green"], ["yes, but only after review", "but only after review"]]) {
+    const cm = comment({ body: body({ words: `"${words}"` }) });
+    assert.match(checkComment(cm, opts).reason, /condition not met yet/, words);
+    assert.match(findCoveringApproval([cm], opts).reason, /condition not met yet/, words);
+    assert.match(checkComment(cm, { ...opts, conditionMet: { ...met, condition: "when red" } }).reason, /condition not met yet/, words);
+    assert.equal(findCoveringApproval([cm], { ...opts, conditionMet: { ...met, condition } }).ok, true, words);
+  }
+  for (const words of ["no, not when green", "should I when green?", "the build when green"]) {
+    assert.equal(checkComment(comment({ body: body({ words: `"${words}"` }) }), { ...opts, conditionMet: met }).ok, false, words);
+  }
+});
+
+test("a relayed comment needs who relayed it and his original message", () => {
+  const relay = { relayed_by: "claude", message: "cmsg_abcdefghij123" };
+  assert.equal(checkComment(comment({ body: body(relay) }), opts).ok, true);
+  for (const bad of [{ relayed_by: "claude" }, { message: relay.message }, { ...relay, message: "his chat" }]) {
+    assert.match(checkComment(comment({ body: body(bad) }), opts).reason, /relayed yes needs/);
+  }
+  assert.match(checkComment(comment({ authorAgentId: "a1", body: body(relay) }), opts).reason, /agent key/);
+});

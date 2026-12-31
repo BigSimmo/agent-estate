@@ -147,31 +147,8 @@ test("negated or blank card option is refused with card-not-affirmative; an affi
   for (const n of ["card_yes_restart", "card_ok", "card_go_ahead", "card_yes_accent"]) assert.equal(v(rec(n), PV.records[n].request).ok, true, n);
 });
 
-test("cardSaysYes mirrors approval_record.card_says_yes and v2Time/parseStrictIsoTimestampMs reject 2026-02-31", async () => {
-  const { cardSaysYes, parseStrictIsoTimestampMs } = await import("../owner-approval.mjs");
-  for (const bad of ["Yes, if CI passes", "Yes, except backups", "Yes, merge?", "Yes, cant do prod", "Yes, wouldn\u2019t run", "Yes, wait until Monday", "Yes, skip tests", "Yes, keep old"]) {
-    assert.equal(cardSaysYes(bad, "restart"), false, bad);
-  }
-  for (const plain of ["Yes", "Yes, merge it", "Approve now", "Yes, restart the bridge now", "Yes, close these 11", "Yes, keep the backup",
-    "Yes, restart and keep the backup", "Yes, retain all logs"]) {
-    assert.equal(cardSaysYes(plain, "restart"), true, plain);
-  }
-  for (const real of ["Yes, only with the pending approval", "Yes, subject to the pending review", "Yes, keep the backup and only then merge",
-    "Yes, as long as CI passes", "Yes, subject to review", "Yes, provided CI passes", "Yes, but only staging", "Yes, only then", "Yes, only when green",
-    "Yes, only after CI", "Yes, only once reviewed", "Yes, only with a backup", "Yes, merge the pending change", "Yes, once CI passes", "Yes, tell me when it's done",
-    "Yes, if the backup works", "Yes, keep the backup if tests pass", "Yes, if green keep the backup", "Yes, only after CI, keep the backup", "Yes, but not the backup",
-    "Yes, keep the backup but not the logs", "Yes, keep only the backup", "Yes, keep the backup and check first", "Yes, check with me first", "Yes, keep the backup branch",
-    "Yes, keep it paused", "Yes, keep it", "Yes, leave it", "Yes, preserve everything", "Yes, unless it fails", "Yes, before Friday", "Yes, everything other than prod",
-    "Yes, go on with this very long label that sets out many separate things to do", "Keep the backup"]) {
-    assert.equal(cardSaysYes(real, "restart"), false, real);
-  }
-  assert.equal(cardSaysYes("Yes, but only staging", "restart but only staging"), false);
-  assert.equal(cardSaysYes("Yes, keep the backup", "remove-backups"), false);
-  assert.equal(cardSaysYes("Yes, no need to ask me again", "restart"), true);
-  assert.equal(cardSaysYes("Yes, don\u2019t need to ask again", "restart"), true);
-  assert.equal(cardSaysYes("Please merge", "merge"), true);
-  assert.equal(cardSaysYes("I approve", "restart"), true);
-  assert.equal(cardSaysYes("Yes, except backups", "restart except backups"), true);
+test("impossible dates are refused", async () => {
+  const { parseStrictIsoTimestampMs } = await import("../owner-approval.mjs");
   assert.ok(Number.isNaN(parseStrictIsoTimestampMs("2026-02-31T10:00:00Z")));
   assert.ok(Number.isNaN(parseStrictIsoTimestampMs("2026-02-29T10:00:00+08:00")));
   assert.ok(Number.isFinite(parseStrictIsoTimestampMs("2024-02-29T10:00:00Z")));
@@ -458,4 +435,71 @@ test("run path: an unreadable or corrupt ledger refuses", () => {
   writeFileSync(ledger, "{not json\n");               // corrupt line
   assert.equal(findOwnerApprovalForRun([c(mk())], opts).reason, "ledger-unreadable");
   assert.equal(withOwnerApprovalLine("p", [c(mk())], opts).line, null);
+});
+
+// --- josh, 31 Dec 2026: taps of any length, a yes with a condition, a yes passed on ---
+const { cardSaysYes, readYes } = await import("../owner-approval.mjs");
+const iso = ms => new Date(ms).toISOString();
+const Q = "Restart it?";
+const OWNER = { ownerAccounts: ["owner-1"] };
+const check = (over, req = {}, o = {}) => verifyOwnerApprovalV2(mk(over), { target: "JOSA-1", step: RUN_STEP, question: Q, activity: [], ...req }, { publicKeys: genKeys, agent: "openclaw-cloud", now: NOW, ...o });
+const tap = (option, over = {}) => ({ kind: "card", words: undefined, card: { id: "card-1", question: Q, option }, ...over });
+const typed = (words, over = {}) => ({ kind: "typed", words, ...over });
+const MET = { condition: "when green", how: "all 12 checks on abc123 passed", at: iso(NOW) };
+
+test("his words are read the same way as in ai-rules (shared table)", () => {
+  const { cases } = JSON.parse(readFileSync(path.join(dir, "fixtures", "owner_yes_cases.json"), "utf8"));
+  for (const [text, step, reading, condition] of cases) assert.deepEqual(readYes(text, step), { reading, condition }, text);
+  assert.equal(cardSaysYes("Approve once"), true);
+  assert.equal(cardSaysYes("Yes, if checks pass"), false);
+});
+
+test("a tap counts whatever its length, once; a declining tap never does", () => {
+  for (const t of ["Approve once", `Yes, restart it and then ${"tidy up the logs and ".repeat(12)}say so`]) assert.equal(check(tap(t)).ok, true, t);
+  assert.equal(check(tap("Approve once"), {}, { acted: new Set([`g1|JOSA-1|${RUN_STEP}`]) }).reason, "already-used");
+  for (const t of ["No", "Not yet", "Don't", "Keep it off", "Yes, keep it off"]) {
+    assert.equal(check(tap(t), { condition_met: { ...MET, condition: t } }).reason, "card-not-affirmative", t);
+  }
+});
+
+test("a conditional yes authorises nothing until its own condition is shown to be met", () => {
+  for (const r of [tap("Yes, restart when green"), typed("yes, restart it when green"), typed("Restart it when green")]) {
+    assert.equal(check(r).reason, "condition-not-met-yet");
+    for (const bad of [true, "met", {}, { ...MET, condition: "when red" }, { ...MET, how: "" }, { ...MET, how: "checks have not finished" },
+      { ...MET, at: "" }, { ...MET, at: iso(NOW - 864e5) }, { ...MET, at: iso(NOW + 36e5) }]) {
+      assert.equal(check(r, { condition_met: bad }).reason, "condition-not-met-yet", JSON.stringify(bad));
+    }
+    assert.deepEqual(check(r, { condition_met: MET }).condition_met, MET);
+  }
+});
+
+test("a relayed yes counts only when traced to his own message", () => {
+  const relay = { message_id: "cmsg_abc123", place: "Claude chat", account: "owner-1", words: "yes, restart it", kind: "typed" };
+  const on = r => typed("Josh said yes", r === undefined ? {} : { relay: r });
+  assert.equal(check(on(relay), {}, OWNER).ok, true);
+  assert.equal(check(on({ ...relay, account: JOSH_USER_ID })).ok, true, "his Paperclip account is the default");
+  for (const bad of [undefined, {}, { ...relay, message_id: "" }, { ...relay, place: "" }, { ...relay, words: "" }, { ...relay, account: "someone-else" }, { ...relay, words: "Josh said yes" }]) {
+    assert.equal(check(on(bad), {}, OWNER).reason, "relay-not-traced", JSON.stringify(bad));
+  }
+  assert.equal(check(tap("Approves (relayed by Claude)"), {}, OWNER).reason, "relay-not-traced");
+  assert.equal(check(on({ ...relay, words: "no, leave it" }), {}, OWNER).reason, "relay-not-affirmative");
+  assert.equal(check(on({ ...relay, words: "yes, when green" }), {}, OWNER).reason, "condition-not-met-yet");
+});
+
+test("hard lines refuse a tap and a relayed tap", () => {
+  const relay = { message_id: "cmsg_abc123", place: "Claude chat", account: "owner-1", words: "yes, restart it", kind: "tap" };
+  const hard = { hard_line: "patient-data" };
+  for (const r of [tap("Yes"), tap("Yes", { risk: "hard_line" }), typed("yes, restart it", { risk: "hard_line", relay }), typed("yes, restart it (tapped)", { risk: "hard_line" })]) {
+    assert.equal(check(r, hard, OWNER).reason, "hard-line-needs-typed-words");
+  }
+  assert.equal(check(typed("Josh said yes", { risk: "hard_line", relay: { ...relay, kind: "typed" } }), hard, OWNER).ok, true);
+  for (const [target, step] of [["guard-proxy", "install"], ["patient-filter", "loosen"], ["backup-bucket", "delete"], ["api-key", "rotate"], ["claude", "top-up-billing"]]) {
+    assert.equal(check(tap("Yes", { scope: { targets: [target], steps: [step] } }), { target, step }).reason, "hard-line-needs-typed-words", target);
+  }
+});
+
+test("run path: a conditional record waits, then runs with the evidence", () => {
+  const find = o => findOwnerApprovalForRun([c(mk({ words: "yes, run it when green" }))], { issue: ISSUE, publicKeys: genKeys, now: NOW, activity: [], ...o });
+  assert.equal(find().reason, "condition-not-met-yet");
+  assert.equal(find({ conditionMet: MET }).ok, true);
 });

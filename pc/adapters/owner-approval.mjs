@@ -10,6 +10,8 @@
 //   words: "<Josh's exact words>"
 //   said_in: <app or agent, project, thread>
 //   said_at: 2026-12-13T10:23:21+08:00
+//   relayed_by: <agent>            <- only when an agent passes it on; it then also needs:
+//   message: <the id of, or link to, Josh's own message>
 //
 // (This file also holds the v2 signed owner approval record, below: one Ed25519-signed record, verified with the
 // public key only, relayed as a one-line comment. v2 is what run-openclaw uses. A v2 *card* record can never pass in
@@ -24,7 +26,9 @@ import path from "node:path";
 export const MARKER = "[JOSH-APPROVAL v1]";
 export const JOSH_USER_ID = "Bz13YzVIwy32v5jwK1R7dI8jqDj3b06q";
 const SKEW_MS = 5 * 60 * 1000;
-const FIELD_RE = /^(plan|allow|scope|words|said_in|said_at)\s*:\s*(.*)$/i;
+const FIELD_RE = /^(plan|allow|scope|words|said_in|said_at|relayed_by|message)\s*:\s*(.*)$/i;
+// A relayed yes names his original message: a Claude or Telegram message id, or a link to it.
+const MESSAGE_REF_RE = /^(?:cmsg_\w{10,200}|telegram:[1-9]\d{0,18}|https:\/\/(?:claude\.ai|chatgpt\.com)\/[\w\/.#?=&-]{10,300})$/;
 const ESTOP_RE = /\b(release|clear|lift)\b.{0,20}\bestop\b|\bestop\b.{0,20}\b(release|clear|lift)\b/i;
 const PAIR_RE = /^[a-z0-9_.-]{1,64}\/[a-z0-9_.-]{1,96}$/i;
 const COMMAND_RE = /^cmd:[a-f0-9]{64}$/i;
@@ -153,7 +157,7 @@ export function taskChangedSinceApproval(comment, { activity } = {}) {
 
 // Check one comment. Returns { ok: true, approval } or { ok: false, reason }.
 // An approval stays valid until it is used or the task changes materially, not because time passed.
-export function checkComment(comment, { issueId, issueIdentifier, now = Date.now(), issue, activity, approvedDigest } = {}) {
+export function checkComment(comment, { issueId, issueIdentifier, now = Date.now(), issue, activity, approvedDigest, conditionMet: met } = {}) {
   if (!comment || typeof comment !== "object") return { ok: false, reason: "no comment" };
   if (!String(comment.body || "").includes(MARKER)) return { ok: false, reason: "no approval block" };
   if (comment.authorAgentId) return { ok: false, reason: "written by an agent key" };
@@ -168,10 +172,14 @@ export function checkComment(comment, { issueId, issueIdentifier, now = Date.now
   if (ESTOP_RE.test(`${f.scope} ${f.words}`)) return { ok: false, reason: "an ESTOP release is Josh-only" };
   const created = parseTime(comment.createdAt);
   if (ownerOnlyV2([f.scope, f.words], f.allow)) return { ok: false, reason: "owner-only action" };
+  if ((f.relayed_by || f.message) && !(f.relayed_by && MESSAGE_REF_RE.test(f.message ?? ""))) {
+    return { ok: false, reason: "a relayed yes needs who relayed it and the id of or link to Josh's own message" };
+  }
+  const condition = typedCondition(f.words);
   const source = v2Norm(f.said_in);
   if (!/[a-z]/.test(source) || /^(?:agent|app|chat|unknown|none|n a|self|me)$/.test(source) ||
       /[<>]/.test(f.said_in) || V1_CARD_BAN_RE.test(v2Norm(comment.body)) ||
-      !typedOwnerYes(f.words) || f.words.includes("\uff1f")) {
+      !(typedOwnerYes(f.words) || condition) || f.words.includes("\uff1f")) {
     return { ok: false, reason: "need Josh's typed yes and the originating app or agent, never a decision card" };
   }
   const said = parseTime(f.said_at);
@@ -183,6 +191,7 @@ export function checkComment(comment, { issueId, issueIdentifier, now = Date.now
   if (taskChangedSinceApproval(comment, { activity })) {
     return { ok: false, reason: "task changed after approval" };
   }
+  if (condition && !conditionMet(condition, met, said, now)) return { ok: false, reason: `condition not met yet: ${condition}` };
   return { ok: true, approval: { commentId: String(comment.id), ...f } };
 }
 
@@ -218,7 +227,7 @@ export function approvalTarget(event) {
 }
 
 // Pick the newest valid approval covering the pending prompt, skipping pairs already used for that comment.
-export function findCoveringApproval(comments, { issueId, issueIdentifier, event, used = new Set(), now = Date.now(), issue, activity, approvedDigest } = {}) {
+export function findCoveringApproval(comments, { issueId, issueIdentifier, event, used = new Set(), now = Date.now(), issue, activity, approvedDigest, conditionMet: met } = {}) {
   const pair = approvalTarget(event);
   if (!pair) return { ok: false, reason: "prompt is not relayable" };
   const list = (Array.isArray(comments) ? comments : [])
@@ -226,7 +235,7 @@ export function findCoveringApproval(comments, { issueId, issueIdentifier, event
     .sort((a, b) => Date.parse(b?.createdAt || 0) - Date.parse(a?.createdAt || 0));
   let last = "no approval from Josh on this issue";
   for (const c of list) {
-    const r = checkComment(c, { issueId, issueIdentifier, now, issue, activity, approvedDigest });
+    const r = checkComment(c, { issueId, issueIdentifier, now, issue, activity, approvedDigest, conditionMet: met });
     if (!r.ok) { if (String(c?.body || "").includes(MARKER)) last = r.reason; continue; }
     if (!r.approval.allow.map(p => p.toLowerCase()).includes(pair)) { last = `approval does not cover ${pair}`; continue; }
     if (used.has(`${r.approval.commentId}|${pair}`)) { last = `approval already used for ${pair}`; continue; }
@@ -259,27 +268,84 @@ const V2_OWNER_ONLY_RE =
   /\be ?stops?\b|\bemergency ?stops?\b|\bkill ?switch|\bstop all agents\b|\bagents? ?paus|\bun ?paus|\bresum(e|es|ed|ing)\b|\bre ?enabl|\bunfreez|\breactivat|\bturn \w+(?: \w+)? back on\b|\bpaused? agents?\b|\b(clear|lift|end|remove|release|cancel|drop)\b(?: \w+){0,4} paus/;
 const OWNER_ONLY_FUSED = ["estop", "emergencystop", "killswitch", "stopallagents", "agentpause", "agentspause", "unpause", "resume",
   "reenabl", "unfreez", "reactivat", "pausedagent"];
+// >>> owner yes rules: identical in ai-rules scripts/admin-broker/owner-record.mjs and agent-estate pc/adapters/owner-approval.mjs,
+// >>> and a port of approval_record.py. Change all three together; owner_yes_cases.json is the shared test table.
+// Josh, 31 Dec 2026 22:04 AWST: "my tap on an approval button counts whatever its length, including "Approve once"; my yes with a
+// condition counts once that condition is met; and my yes passed on by an agent counts once it's traced to my original
+// message. Hard lines still need my typed words."
 const CARD_YES_RE = /^(?:(?:i )?approve[ds]?|i confirm|yes|yep|yeah|y|ok|okay|go|go ahead|do it|proceed|confirm|confirmed|sure|please do|please (?:merge|approve|go ahead|proceed))\b/;
-const CARD_SAFE_IDIOM_RE = /\bno need to ask(?: me)? again\b|\bdon t need to ask(?: me)? again\b/g;
+const CARD_SAFE_IDIOM_RE = /\bno longer (?:needed|used|required)\b|\bno need to ask(?: me)? again\b|\bdon t need to ask(?: me)? again\b/g;
 const CARD_NO_RE = /\b(no|nope|nah|not|dont|don t|wont|cant|\w+n t|do not|never|stop|wait|hold|cancel|decline|reject|later|maybe|unsure|undo)\b/;
-const CARD_COND_RE = /\b(if|once|when|unless|assuming|provided|pending|after|until|abort|nothing|none|neither|nor|cannot|refuse|avoid|skip|keep|leave|retain|preserve|except|without|instead|forget|ignore|disregard|scrap)\b/g;
-// Limits and conditions in other words. These refuse whatever the step is called.
-const CARD_LIMIT_RE = /\b(?:only|but|before|as long as|so long as|subject to|provided|providing|given|on condition|conditional|contingent|depending|in case|excluding|minus|apart from|other than|(?:ask|check|confirm|review|test)\b.* first)\b/;
-// The one phrase let past the lists above, only at the end of the label and never when the step is about that thing.
-const CARD_KEEP_RE = /\b(?:keep|retain) (?:the |a |my |our |all )?(?:old )?(backup|snapshot|log)s?$/;
-const CARD_MAX_WORDS = 12;
-// approval_record.card_says_yes(option, step), stricter on limits and length, and letting "keep the backup" through.
-export function cardSaysYes(option, step = "") {
-  const label = v2Norm(option).replace(CARD_SAFE_IDIOM_RE, " ").replace(/ +/g, " ").trim();
-  const stepWords = v2Norm(step).split(" ").filter(Boolean);
-  const rest = label.replace(CARD_KEEP_RE, (phrase, kept) => stepWords.some(w => w.includes(kept)) ? phrase : "");
-  return !String(option ?? "").includes("?") && CARD_YES_RE.test(label) && !CARD_NO_RE.test(label) && !CARD_LIMIT_RE.test(label)
-    && label.split(" ").length <= CARD_MAX_WORDS && (rest.match(CARD_COND_RE) || []).every(w => stepWords.includes(w));
+const COND_RE = /\b(?:if|when|whenever|unless|assuming|provided|providing|pending|after|until|before|as soon as|as long as|so long as|subject to|on condition|conditional|contingent|depending|depends|in case|given(?! to\b)(?= \w)|tomorrow|tonight|once(?! (?:only|and|now|more|please|for)\b)(?= \w)|except|excluding|minus|apart from|other than|instead|but only|only (?:if|when|then|with|after|once(?= \w))|(?:ask|check|confirm|review|test)\b.* first)\b/;
+const REFUSE_RE = /\b(?:abort|nothing|none|neither|nor|cannot|refuse|avoid|skip|forget|ignore|disregard|scrap)\b/g;
+const KEEP_RE = /\b(?:keep|leave|retain|preserve)\b((?: \w+)*)/g;
+const KEEP_AS_IS_RE = /^(?: (?:the|a|all|of|my|our))*(?:$| (?:it|this|that|them|these|those|things?|everything|as|off|on|out|alone|paused|stopped|disabled)\b|(?: (?:old|current|existing|same))+(?! (?:backup|snapshot|log|copy|copies)))/;
+const RELAY_RE = /\b(?:relayed|forwarded|fwd|on behalf|for josh|(?:josh|he|owner) (?:said|says|wrote|approved|tapped))\b/;
+const TAP_WORDS_RE = /\b(?:tapped|clicked|pressed)\b/;
+const TAP_NEVER_RE = /\bguard|\bhard ?stop|\b(?:patients?|umrn|phi|clinical|wa ?health|secrets?|passwords?|credentials?|api ?keys?|billing|spend(?:ing)?|purchase|purge|truncate|wipe)\b|\b(?:delete|drop)\b(?: \w+){0,6} (?:service|volume|database|bucket|project|repo|repository|backup)s?\b|\b(?:service|volume|database|bucket|project|repo|repository|backup)s?\b(?: \w+){0,6} (?:delete|drop)\b/;
+// { reading: "yes" | "conditional" | "no", condition }. The condition is given even beside a "no". `step` may also name the target.
+export function readYes(text, step = "") {
+  let raw = String(text ?? "");
+  for (const name of String(step ?? "").split(/\s+/)) { // a joined-up name such as restart-after-update is not a condition
+    if (/\w[-_/:.#]\w/.test(name)) raw = raw.replace(new RegExp(`(?<![\\w-])${name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?![\\w-])`, "gi"), " it ");
+  }
+  const label = v2Norm(raw).replace(CARD_SAFE_IDIOM_RE, " ").split(/\s+/).filter(Boolean).join(" ");
+  const steps = v2Norm(step).split(" ").filter(Boolean);
+  const found = COND_RE.exec(label);
+  const condition = found ? label.slice(found.index) : "";
+  const no = { reading: "no", condition };
+  if (raw.includes("?") || !CARD_YES_RE.test(label) || CARD_NO_RE.test(label)) return no;
+  if ((label.match(REFUSE_RE) || []).some(w => !steps.includes(w))) return no;
+  const stem = w => w.replace(/s+$/, "");
+  for (const [, rest] of label.matchAll(KEEP_RE)) { // "keep it off" is a no; "keep the backup" is a yes unless the step is about the backup
+    if (KEEP_AS_IS_RE.test(rest) || rest.split(" ").some(w => w.length > 3 && steps.map(stem).includes(stem(w)))) return no;
+  }
+  return { reading: condition ? "conditional" : "yes", condition };
 }
+// met = {condition, how, at}: his condition word for word, how it was seen to be met, and when. Anything less is "not yet".
+export function conditionMet(condition, met, saidMs, nowMs) {
+  if (!met || typeof met !== "object" || v2Norm(met.condition) !== condition || typeof met.how !== "string") return false;
+  const how = v2Norm(met.how);
+  if (how.length < 8 || how === condition || /\b(?:not|no|never|pending|unknown|unverified)\b|n t\b/.test(how)) return false;
+  let at;
+  try { at = v2Time(met.at, "condition_met.at"); } catch { return false; }
+  return saidMs <= at && at <= nowMs + V2_SKEW_MS;
+}
+// His exact words from a traced relay, or null when the record is not a relay.
+// `relay` (inside the signature) = {message_id, place, account, words, kind: "typed" | "tap"}.
+function relayWords(rec, ownerAccounts) {
+  const said = rec.kind === "typed" ? rec.words : rec.card?.option;
+  if (!hasOwn(rec, "relay") && !RELAY_RE.test(v2Norm(said))) return null;
+  const r = rec.relay;
+  if (!r || typeof r !== "object" || !["message_id", "place", "account", "words"].every(k => typeof r[k] === "string" && r[k].trim())
+    || !["typed", "tap"].includes(r.kind) || ![...(ownerAccounts ?? [])].includes(r.account)
+    || RELAY_RE.test(v2Norm(r.words)) || r.message_id.trim().length < 4) {
+    throw new V2Refused("relay-not-traced", "needs his message id, its place, his verified account and his exact words");
+  }
+  return r.words;
+}
+// Steps of verify() that read his words. tapGuard runs with the hard-line checks, wordsGuard after the scope check.
+function tapGuard(rec, request, hard) {
+  const tapped = rec.kind === "card" || (rec.relay && typeof rec.relay === "object" && rec.relay.kind !== "typed");
+  if ((tapped && (hard || rec.risk === "hard_line" || TAP_NEVER_RE.test(v2Norm(`${request.target} ${request.step}`))))
+    || (hard && TAP_WORDS_RE.test(v2Norm(rec.words)))) throw new V2Refused("hard-line-needs-typed-words");
+}
+function wordsGuard(rec, request, { said, now, ownerAccounts }) {
+  const original = relayWords(rec, ownerAccounts);
+  const his = original ?? (rec.kind === "typed" ? rec.words : rec.card.option);
+  const { reading, condition } = readYes(his, `${request.step} ${request.target}`);
+  if (reading === "no" && (rec.kind === "card" || original !== null)) throw new V2Refused(rec.kind === "card" ? "card-not-affirmative" : "relay-not-affirmative");
+  if (rec.kind === "card" && request.question !== rec.card.question) throw new V2Refused("card-question-mismatch");
+  if (condition && !conditionMet(condition, request.condition_met, said, now)) throw new V2Refused("condition-not-met-yet", condition);
+  return condition ? { condition_met: { ...request.condition_met } } : {};
+}
+// <<< owner yes rules
+// Mirror of approval_record.card_says_yes.
+export const cardSaysYes = (option, step = "") => readYes(option, step).reading === "yes" && !RELAY_RE.test(v2Norm(option));
 // Typed permission from Josh's own chat. The wording need not be
 // exactly "yes" or "approve"; the block still names the task and the allowed step. The words must be an affirmative
 // grant, not a mention of permission. Questions, refusals, conditions, cards and relayed/agent-written text fail.
-const TYPED_FULL_RE = /^(?:(?:yes|yep|yeah|ok|okay)(?: (?:please )?(?:post(?: it)?|do it|go ahead|proceed|run [a-z0-9]+(?: [a-z0-9]+)?))?|please (?:do|proceed|post(?: it)?)|(?:i )?(?:give|grant) (?:you )?(?:(?:explicit|full) )?permission(?: to (?:post|proceed|run [a-z0-9]+(?: [a-z0-9]+)?))?|you have my(?: (?:explicit|full))? permission(?: to (?:post|proceed|run [a-z0-9]+(?: [a-z0-9]+)?))?|permission granted(?: to (?:post|proceed))?|(?:i )?approve(?: posting| post)?|(?:i )?approved|go ahead(?: and post)?|i confirm|confirm(?:ed)?|proceed|do it|merge)$/;
+const TYPED_FULL_RE = /^(?:(?:yes|yep|yeah|ok|okay)(?: (?:please )?(?:post(?: it)?|merge(?: it)?|do it|go ahead|proceed|run [a-z0-9]+(?: [a-z0-9]+)?))?|please (?:do|proceed|post(?: it)?)|(?:i )?(?:give|grant) (?:you )?(?:(?:explicit|full) )?permission(?: to (?:post|proceed|run [a-z0-9]+(?: [a-z0-9]+)?))?|you have my(?: (?:explicit|full))? permission(?: to (?:post|proceed|run [a-z0-9]+(?: [a-z0-9]+)?))?|permission granted(?: to (?:post|proceed))?|(?:i )?approve(?: posting| post)?|(?:i )?approved|go ahead(?: and post)?|i confirm|confirm(?:ed)?|proceed|do it|merge)$/;
 // Whole-sentence matching above already refuses "tomorrow", "pending review" and the like. A script may be called "revert"
 // or "pause", so those words alone are no refusal, and the wider card list above is not used here.
 const TYPED_NO_RE = /\b(no|not|dont|don t|never|stop|wait|hold|cancel|decline|reject|later|maybe|undo)\b/;
@@ -293,6 +359,13 @@ export function typedOwnerYes(rawWords) {
   if (!words || TYPED_NO_RE.test(words) || TYPED_RELAY_RE.test(words) || TYPED_LIMIT_RE.test(words)) return false;
   if (TYPED_RELAY_RE.test(raw.toLowerCase())) return false;
   return TYPED_FULL_RE.test(words);
+}
+// "yes merge it when green": the yes before the condition must stand by itself. Returns the condition, or "" when this is not one.
+export function typedCondition(rawWords) {
+  const raw = String(rawWords ?? "");
+  const words = v2Norm(raw), found = COND_RE.exec(words);
+  if (!found || raw.includes("?") || TYPED_QUOTE_RE.test(raw) || TYPED_NO_RE.test(words) || TYPED_RELAY_RE.test(words)) return "";
+  return typedOwnerYes(words.slice(0, found.index).replace(/ (?:but|and|only)\s*$/, "").trim()) ? words.slice(found.index) : "";
 }
 const V2_HARD_LINES = new Set(["clinical-signoff", "wa-health-send", "patient-data", "secrets", "new-spend", "unrecoverable-delete"]);
 const V2_CARD_ID_RE = /^[\w.:-]{3,128}$/;
@@ -396,10 +469,10 @@ function v2Shape(rec) {
   if (rec.risk !== "low" && rec.risk !== "hard_line") throw new V2Refused("bad-risk");
 }
 
-// Mirror of approval_record.verify(). request = {target, step, hard_line?, question?}; the agent's own classifier
+// Mirror of approval_record.verify(). request = {target, step, hard_line?, question?, condition_met?}; the agent's own classifier
 // supplies hard_line. opts: publicKeys (Map from loadOwnerPublicKeys), agent, now (ms), acted (Set of "id|target|step").
 // Returns { ok: true, record, reason: null, code: null } or { ok: false, reason, record: null }.
-export function verifyOwnerApprovalV2(rec, request = {}, { publicKeys, agent, now = Date.now(), acted = null } = {}) {
+export function verifyOwnerApprovalV2(rec, request = {}, { publicKeys, agent, now = Date.now(), acted = null, ownerAccounts = [JOSH_USER_ID] } = {}) {
   try {
     if (!V2_AGENTS.has(agent)) throw new V2Refused("unknown-agent", String(agent));
     v2Shape(rec);
@@ -429,14 +502,13 @@ export function verifyOwnerApprovalV2(rec, request = {}, { publicKeys, agent, no
       || ownerOnlyV2([text, request.question, rec.question], [...rec.scope.steps, ...rec.scope.targets, request.target, request.step])) throw new V2Refused("estop-josh-only");
     const hard = request.hard_line ?? null;
     if (hard !== null && !V2_HARD_LINES.has(hard)) throw new V2Refused("unknown-hard-line", String(hard));
-    if ((hard || rec.risk === "hard_line") && rec.kind !== "typed") throw new V2Refused("hard-line-needs-typed-words");
+    tapGuard(rec, request, hard);
     // A record signed as low risk never covers a request the agent classes as a hard line (mirror of approval_record).
     if (hard && rec.risk !== "hard_line") throw new V2Refused("hard-line-needs-hard-line-record");
     if (!rec.scope.targets.includes(request.target) || !rec.scope.steps.includes(request.step)) throw new V2Refused("scope-mismatch");
-    if (rec.kind === "card" && !cardSaysYes(rec.card.option, request.step)) throw new V2Refused("card-not-affirmative");
-    if (rec.kind === "card" && request.question !== rec.card.question) throw new V2Refused("card-question-mismatch");
+    const met = wordsGuard(rec, request, { said, now, ownerAccounts });
     if (acted && acted.has(`${rec.id}|${request.target}|${request.step}`)) throw new V2Refused("already-used");
-    return { ok: true, reason: null, record: rec };
+    return { ok: true, reason: null, record: rec, ...met };
   } catch (e) {
     if (e instanceof V2Refused) return { ok: false, reason: e.code, detail: e.message, record: null };
     throw e;
@@ -626,13 +698,13 @@ export const detectHeldCommandReason = text => holdReason(text);
 export const detectHardLine = text => (irreversibleReason(text) ? IRREVERSIBLE_HARD_LINE : null);
 
 // Refusals in verifyOwnerApprovalV2 that run AFTER the hard-line-needs-typed-words check.
-const POST_TYPED_REFUSALS = new Set(["scope-mismatch", "card-not-affirmative", "card-question-mismatch", "already-used"]);
+const POST_TYPED_REFUSALS = new Set(["scope-mismatch", "card-not-affirmative", "card-question-mismatch", "condition-not-met-yet", "relay-not-traced", "relay-not-affirmative", "already-used"]);
 
 // Held commands rule (Option B, Josh 22 Dec 2026): mirrors ai-rules/scripts/admin-broker/admin-core.mjs:271-276.
 // V2_HARD_LINES stays a closed 6-item allowlist matching approval_record.py; held commands (exact 7 AUTO_HOLD rules)
 // are checked separately so card taps are refused with hard-line-needs-typed-words while typed approvals still pass.
-export function findOwnerApprovalForRun(comments, { issue, target = "cloud", publicKeys, now = Date.now(), hard_line = null, heldCommandReason = null, question, onRefusal, ledgerPath = defaultRunLedgerPath(), activity, approvedDigest } = {}) {
-  const request = { target: issue?.identifier, step: RUN_STEP, issue, activity, approvedDigest };
+export function findOwnerApprovalForRun(comments, { issue, target = "cloud", publicKeys, now = Date.now(), hard_line = null, heldCommandReason = null, question, onRefusal, ledgerPath = defaultRunLedgerPath(), activity, approvedDigest, conditionMet: met } = {}) {
+  const request = { target: issue?.identifier, step: RUN_STEP, issue, activity, approvedDigest, ...(met ? { condition_met: met } : {}) };
   if (hard_line) request.hard_line = hard_line;
   if (question) request.question = question;
   const heldReason = heldCommandReason ? String(heldCommandReason) : null;
