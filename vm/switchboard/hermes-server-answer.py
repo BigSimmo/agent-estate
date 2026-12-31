@@ -1,6 +1,7 @@
 """hermes-answer.py on the always-on server: the same code and checks, with this server's own copy of Hermes and own login.
 
-usage: hermes-server-answer.py <folder with app and packages>. LOCALAPPDATA names the folder that holds hermes/auth.json.
+usage: hermes-server-answer.py <folder with app and packages> [grok]. LOCALAPPDATA names the folder that holds
+hermes/auth.json, or hermes-grok/auth.json for Grok.
 """
 
 import importlib.util
@@ -14,11 +15,12 @@ spec.loader.exec_module(base)
 
 
 def main(argv, stdin, stdout):
-    if len(argv) != 1:
+    root, *which = argv
+    if which not in ([], ["grok"]):
         return 1
-    root = Path(argv[0]).resolve()
+    root = Path(root).resolve()
     os.environ["HERMES_HOME"] = str((Path(os.environ["LOCALAPPDATA"]) / "hermes").resolve())
-    return base.main([], stdin, stdout, answer=lambda prompt: base.installed_answer(prompt, root))
+    return base.main(which, stdin, stdout, answer=lambda prompt, grok=False: base.installed_answer(prompt, root, grok))
 
 
 if __name__ == "__main__":
