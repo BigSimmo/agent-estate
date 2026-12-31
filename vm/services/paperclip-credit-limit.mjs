@@ -92,9 +92,9 @@ export async function runOnce({ env = process.env, fetcher = fetch, nowMs = Date
   }
   // Saved before anything is changed, so a crash later in the pass never loses the day's use.
   saveState(stateFile, state);
-  // With no reading today, yesterday's total can't be used: nothing is paused on it, and nothing is resumed either.
-  const today = state.day === perthDay(nowMs);
-  Object.assign(out, { day: state.day, used: state.used, balance: state.balance });
+  // Keep the last sample for accounting only. Even a same-day sample cannot drive a failed pass.
+  const today = state.unreadSince == null && state.day === perthDay(nowMs);
+  if (today) Object.assign(out, { day: state.day, used: state.used, balance: state.balance });
 
   const depleted = today && Number.isFinite(state.balance) && state.balance <= 0;
   const wantPause = cfg.mode !== 'release' && today && (state.used >= cfg.pauseAt || depleted);

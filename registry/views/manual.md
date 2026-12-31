@@ -92,7 +92,7 @@ Credentials and renewals are shown as counts only.
 | Claude scheduled task rhv3mr | - | 2026-12-22 |
 | Claude scheduled task uyou97 | - | 2026-12-22 |
 | 90-day rule reference scan and single private ai-rules PR proposal; no automatic publication | - | not checked |
-| Daily cloud census of scheduled jobs | - | not checked |
+| Daily cloud census of scheduled jobs | claude | not checked |
 | 10-minute review in the private Agent Ops Daily brief for Claude retrieval | - | not checked |
 | openclaw-crosswalk-relay (retired: no longer on Cloudflare) | claude | 2026-12-22 |
 | josh-edge-hub worker timers | - | 2026-12-22 |

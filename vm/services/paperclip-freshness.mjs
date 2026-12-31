@@ -107,6 +107,29 @@ export function readPcHealth(file = process.env.PAPERCLIP_PC_HEALTH_FILE || DEFA
   }
 }
 
+const HUB_HEALTH_URL = 'https://edge.joshsimpson.me/api/health';
+/**
+ * The hub's own checks say nothing on the PC answers: an independent "off" sign when no health record is written here.
+ * Only ever says off. Any doubt (no key, an error, an old or odd answer, or the PC answering) gives null, as if unknown.
+ */
+export async function readHubPcOff({ tokenFile = process.env.EDGE_HUB_TOKEN_FILE, fetchImpl = globalThis.fetch, now = Date.now } = {}) {
+  if (!tokenFile) return null;
+  try {
+    const token = fs.readFileSync(tokenFile, 'utf8').trim();
+    if (!token) return null;
+    // Fixed address and no redirects: the hub's key goes nowhere else.
+    const res = await fetchImpl(HUB_HEALTH_URL, { method: 'GET', redirect: 'manual', credentials: 'omit',
+      headers: { accept: 'application/json', authorization: `Bearer ${token}` }, signal: AbortSignal.timeout(10_000) });
+    if (res.status !== 200) return null;
+    const report = await res.json();
+    const age = now() - ms(report?.generatedAt);
+    // pc.status is "down" only on a recent check; pcOff alone could be an old one if the hub's checks have stopped.
+    return report?.pcOff === true && report.pc?.status === 'down' && Math.abs(age) <= 5 * 60_000 ? { ok: false, checkedAt: report.generatedAt } : null;
+  } catch {
+    return null;
+  }
+}
+
 /**
  * PC route state: 'healthy' only with BOTH a fresh ok health check and a fresh hermes-local heartbeat;
  * 'unknown' when no health check exists (resumes are then report-only); otherwise 'down'.
@@ -121,6 +144,29 @@ export function pcRouteState(agents, pcHealth, nowMs, limits = FRESHNESS_LIMITS)
   const healthOk = pcHealth.ok === true && Number.isFinite(checked) && nowMs - checked <= limits.pcHealthFreshMs;
   return healthOk && localOk ? 'healthy' : 'down';
 }
+
+/** The PC itself is off: a recent health check failed, and both its local agent and its worker are silent. Any one sign alone is not enough. */
+export function pcIsOff(agents, pcHealth, nowMs, workerSeenAt, limits = FRESHNESS_LIMITS) {
+  const checked = ms(pcHealth?.checkedAt);
+  if (pcHealth?.ok !== false || !Number.isFinite(checked) || nowMs - checked > limits.pcHealthFreshMs) return false;
+  const beat = ms(agents.find((a) => String(a?.name || '').toLowerCase() === 'hermes-local')?.lastHeartbeatAt);
+  return ![beat, workerSeenAt].some((at) => Number.isFinite(at) && nowMs - at <= limits.pcHeartbeatFreshMs);
+}
+
+const PC_OFF_KEEP_MS = 14 * 24 * HOUR_MS;
+/** Remember when the PC was off, as [from, to] pairs. Sweeps up to 45 minutes apart belong to one spell, so the 30-minute full sweep is enough on its own. */
+export function notePcOff(state, off, nowMs) {
+  const spells = (Array.isArray(state.pcOffSpells) ? state.pcOffSpells : []).filter(([, to]) => nowMs - to < PC_OFF_KEEP_MS);
+  const last = spells.at(-1);
+  if (off && last && !state.pcOn && nowMs - last[1] <= 45 * 60_000) last[1] = nowMs;
+  else if (off) spells.push([nowMs, nowMs]);
+  state.pcOn = !off;
+  state.pcOffSpells = spells;
+}
+
+/** How long the PC was off between two times. */
+export const pcOffMsBetween = (spells, from, to) =>
+  (spells ?? []).reduce((sum, [a, b]) => sum + Math.max(0, Math.min(b, to) - Math.max(a, from)), 0);
 
 /** Pick the reviewer for work done by `authorName`; never the author, and skip agents that cannot run. */
 export function pickReviewer(authorName, agentsByName, nowMs, limits = FRESHNESS_LIMITS) {
@@ -261,6 +307,7 @@ export function planFreshness({ issues, agents, nowMs, state = {}, pcHealth = nu
   const lastAt = (id, kind) => memory[id]?.[kind] || 0;
   const recently = (id, kind, windowMs) => nowMs - lastAt(id, kind) < windowMs;
   const pcState = pcRouteState(agents, pcHealth, nowMs, limits);
+  const pcOff = pcIsOff(agents, pcHealth, nowMs, state.pcLife?.lastSeenAt, limits);
   const actions = [];
   let pcResumes = 0;
 
@@ -350,6 +397,8 @@ export function planFreshness({ issues, agents, nowMs, state = {}, pcHealth = nu
       if (pcWait && owner && !ownerIsUser(issue)) {
         const resumedAt = lastAt(id, 'pc_resume');
         if (resumedAt && nowMs - resumedAt < limits.resumeEveryMs) {
+          // The PC went off again: that is a pause, not a fault. The task waits and resumes when it is back.
+          if (pcOff) continue;
           // Blocked again soon after a resume: raise it once instead of looping.
           if (!recently(id, 'pc_repeat', 24 * HOUR_MS)) {
             push('pc_repeat', { kvLabels: { ...kv, needs: 'josh' } }, { escalate: 'pc_resume_did_not_hold' });

@@ -11,7 +11,7 @@ import { assertLoopbackUrl, runOrphanDrain } from './orphan-run-drain.mjs';
 
 const sha = (v) => createHash('sha256').update(v).digest('hex');
 
-async function withMockSidecar({ activeLeases = [], orphans = [], remainDirty = false }, fn) {
+async function withMockSidecar({ activeLeases = [], orphans = [], remainDirty = false, readiness = {} }, fn) {
   const token = 'worker-token-test-canary';
   const remaining = new Set(orphans);
   const posts = [];
@@ -33,6 +33,11 @@ async function withMockSidecar({ activeLeases = [], orphans = [], remainDirty = 
         activeLeases: activeLeases.length,
         queued: 0,
         running: activeLeases.length,
+        terminalUncollected: 0,
+        unadoptableRuns: 0,
+        inFlightAdmissions: 0,
+        bootReconciliationPending: false,
+        ...readiness,
       }));
       return;
     }
@@ -170,5 +175,29 @@ test('inspects SQLite ledger read-only, skipping active and adoptable rows and f
     });
   } finally {
     rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('uncollected results explain a blocked restart without settling anything', async () => {
+  await withMockSidecar({ readiness: { sidecarIdle: false, terminalUncollected: 1 } }, async ({ url, token, posts }) => {
+    const report = await runOrphanDrain({ sidecarUrl: url, token });
+    assert.equal(report.ok, false);
+    assert.equal(report.before.terminalUncollected, 1);
+    assert.equal(report.after.terminalUncollected, 1);
+    assert.match(report.nextStep, /preview the exact run/);
+    assert.deepEqual(posts, []);
+  });
+});
+
+test('incomplete or contradictory idle reports stop apply before any write', async () => {
+  for (const readiness of [{ terminalUncollected: 1 }, { terminalUncollected: undefined },
+    { inFlightAdmissions: 1 }, { bootReconciliationPending: true }, { unadoptableRuns: 1 },
+    { running: '0' }, { queued: -1 }, { activeLeases: 1 }]) {
+    await withMockSidecar({ readiness }, async ({ url, token, posts }) => {
+      const report = await runOrphanDrain({ sidecarUrl: url, token, apply: true, runIds: ['example'] });
+      assert.equal(report.ok, false);
+      assert.equal(report.error, 'inconsistent_drain_readiness');
+      assert.deepEqual(posts, []);
+    });
   }
 });

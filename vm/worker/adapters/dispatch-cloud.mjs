@@ -430,7 +430,9 @@ export function sshRun(payload, { timeoutSec, env = process.env, spawnFn = spawn
       }
     });
     child.stderr.on("data", (c) => { stderr += c.toString("utf8"); });
-    child.on("error", (err) => finish({ rc: null, error: err }));
+    child.on("error", (err) => finish({ rc: null, error: err,
+      spawnFailed: child.pid == null && ["ENOENT", "EACCES", "EPERM"].includes(err.code),
+    }));
     child.on("close", (code) => {
       const tail = buf.trim();
       if (tail && !tail.startsWith("RUN_ACCEPTED:")) lines.push(tail);
@@ -551,6 +553,11 @@ export async function dispatch(args, {
   });
   const accepted = run.accepted;
   const remote = lastJson(run.lines);
+  if (payload.mode === "run" && run.spawnFailed && !accepted && !remote && !run.timedOut) {
+    // Only this local launcher writes the pre-send marker. Remote JSON is never copied into this file.
+    atomicWrite(args.receiptfile, { local_failure: "ssh_spawn_failed", plan_id: args.planid });
+    return finish({ ok: false, transport: "ssh-api-8642", error: "Local SSH process could not start" }, 1);
+  }
   const transportErr = run.timedOut ? `TimeoutExpired: ssh timed out after ${sshTimeout}s` : run.error ? `${run.error.name}: ${run.error.message}` : null;
 
   if (transportErr && accepted) {

@@ -23,7 +23,13 @@ import {
 import { checkCoreContent, checkObjectCoreContent } from '../../pc/worker/vendor/patient-filter.mjs'
 import { connectorAskOrCancel, parseCliArgs, summarizePass } from '../../pc/scripts/switchboard-e2e-verify.mjs'
 
-const ENGINE_PATH = 'D:\\Worktrees\\codex-cloud-switchboard-1227\\servers\\switchboard\\engine.mjs'
+// The engine lives in BigSimmo/mcp-servers. Point SWITCHBOARD_ENGINE at its engine.mjs to run tests 1b and 2
+// anywhere; otherwise a sibling mcp-servers checkout, then Josh's PC worktree, is used, and the tests skip if none exists.
+const ENGINE_PATH = [
+  process.env.SWITCHBOARD_ENGINE,
+  fileURLToPath(new URL('../../../mcp-servers/servers/switchboard/engine.mjs', import.meta.url)),
+  'D:\\Worktrees\\codex-cloud-switchboard-1227\\servers\\switchboard\\engine.mjs',
+].find((candidate) => candidate && existsSync(candidate)) ?? 'D:\\Worktrees\\codex-cloud-switchboard-1227\\servers\\switchboard\\engine.mjs'
 const HAS_ENGINE = existsSync(ENGINE_PATH)
 
 const PC_ENV = {
