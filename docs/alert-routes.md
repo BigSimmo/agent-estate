@@ -43,23 +43,13 @@ A check that has never been pinged may never alert, so the install isn't finishe
 
 ## Paperclip change window
 
-The nightly hold runs from 20:30 inclusive to 03:30 exclusive in Perth. For an immediate one-off exception, Josh can say "Override the Paperclip window for this deployment now" in the acting chat. Apply that scheduling decision immediately, even overnight, under [the project instructions](../AGENTS.md#paperclip-vm-change-window). Check the result and report it. A direct scheduling override cannot run the alert installer overnight. Its separate technical lock requires an existing reviewed exception. If it refuses, report the hold. Never turn a one-off instruction into a shared setting.
-
-Only when Josh explicitly asks for a shared setting across the VM, including the alert installer, use the reviewed branch. This takes effect at merge and requires review time.
-
-- “Suspend the shared Paperclip window for all VM work until 11 pm tonight.” Convert the requested end to Perth time. For example, use `until 2026-12-30T23:00` for that evening. The exception starts at merge and expires at the stated minute.
-- “Remove the Paperclip window.” Use `disabled` until restored.
-- “Restore the Paperclip window.” Use `normal`. This is also the one-step undo.
-
-Change only the single line in `vm/services/paperclip-window-owner-approval.conf` through a PR to `review-base`. Absence means normal. The owner-approval filename requires independent review and Josh's own exact-head approval under [guard review](guard-review.md). Record the decision and expiry in Paperclip. Never infer an exception from a request to add this feature.
-
-Fetch the merged branch into a trusted checkout and run `bash vm/services/install-alert-routes.sh window` there immediately before relying on the shared setting. During restricted hours the installer asks GitHub directly for the reviewed branch head and reads the policy at that exact commit. Local Git mirrors can lag behind a revocation. A missing file, redirect, network error, rate limit, expired or invalid setting keeps the hold. Recheck after a wait. This command checks timing only. Separate holds and safety checks still apply. It does not start jobs or restart services.
+Removed on 31 Dec 2026: josh, 21:27 AWST, "Remove the Paperclip window." Paperclip server work, the alert installer included, runs at any hour. The other checks still apply: emergency stop off, no active cutover, no backup or agent answer running, one change at a time.
 
 ## Install
 
-`vm/services/install-alert-routes.sh` does the install, and undoes it if any step fails. It takes each file from a fixed commit, checks its hash, respects the Paperclip change window and refuses to install while the emergency stop is on, and never replaces a file that is already there and different.
+`vm/services/install-alert-routes.sh` does the install, and undoes it if any step fails. It takes each file from a fixed commit, checks its hash and refuses to install while the emergency stop is on, and never replaces a file that is already there and different.
 
-1. Check there is no change hold on the server.
+1. Check no cutover or backup is running on the server.
 2. Optional: create `/etc/paperclip/alert-routes.env`, owned by root, mode 0600, with `PUSHOVER_APP_TOKEN` and `PUSHOVER_USER_KEY` (both or neither), `HEALTHCHECKS_ALERT_ROUTES_PING_URL`, or all three. It can be added later; the next run picks it up. Take the values from 1Password. Never print them, and never put them on a command line. The Telegram settings are already in `/etc/paperclip/notify.env`, which the sweeper uses too.
 3. As root, run the script with `check`, then with `install`. It adds the job, `quiet-hours.mjs` and `quiet-hours.json`, previews the job without sending anything, then turns on the timer. `quiet-hours.mjs` was not on the server on 22 Dec 2026. The server's older `paperclip-ops-common.mjs` works with this job, so it is left alone.
 4. It ends with `INSTALLED` only after a real run saved its state, reached every route that is set up and, if set up, pinged the outside watcher. If not, it undoes itself. Run it with `verify` at any time to check the last 10 minutes.
