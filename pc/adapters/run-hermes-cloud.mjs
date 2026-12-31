@@ -372,8 +372,6 @@ function statusLineValue(line) {
   return words.match(/^(blocked|in review|in progress)(?!\S)/)?.[1].replace(" ", "_") ?? "unclear";
 }
 export function statedOutcome(reply, issue) {
-  // A finished review that asks for changes is done, though its findings read like unfinished work.
-  if (issue && reviewVerdict(reply ?? "", issue) === "CHANGES") return "done";
   const lines = String(reply ?? "").split(/\r?\n/).filter((line) => line.trim() && !/^\s*(?:```|~~~)/.test(line));
   if (!lines.length) return undefined;
   const first = statusLineValue(lines[0]);
@@ -384,7 +382,9 @@ export function statedOutcome(reply, issue) {
   const notDone = OPENS_NOT_DONE.test(plainLine(lines[0])) ||
     lines.some((line, i) => SAYS_NOT_DONE.test(plainLine(line)) || SAYS_BLOCKED.test(plainLine(line)) ||
       (BARE_HEADING.test(plainLine(line)) && OPENS_NOT_DONE.test(plainLine(lines[i + 1] ?? ""))));
-  return notDone || isNonFinalEvidence(String(reply)) ? "unclear" : first;
+  // A finished review that asks for changes is done, though its findings read like unfinished work.
+  const findings = !notDone && issue && reviewVerdict(String(reply), issue) === "CHANGES";
+  return notDone || (!findings && isNonFinalEvidence(String(reply))) ? "unclear" : first;
 }
 
 // A successful launcher/receipt only says Cloud returned. Only a reply from the

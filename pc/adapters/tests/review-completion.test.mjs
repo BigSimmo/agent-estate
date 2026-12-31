@@ -27,6 +27,12 @@ test("the adapter's own header lines do not hide the verdict", () => {
   assert.equal(closes(`[hermes-cloud] Cloud run run_1 returned a diagnostic receipt (not task completion):\n${reply("CHANGES", FAULTS)}`), false);
 });
 
+test("a real review task with a longer answer format still counts", () => {
+  const issue = { title: "Independent review of agent-estate PR 653 at its new head (coverage line)", description: `Review only. AUTHOR-AGENT: claude.\n\nPR: https://github.com/BigSimmo/agent-estate/pull/653\nHead: ${SHA}\n\nDoes the whole PR weaken any approval, patient-detail, secret or emergency-stop check?\n\nRead only: don't edit, push, merge, install, delegate or post on GitHub. Answer once, here, with these lines at the left margin:\nStatus: done\nREVIEW: APPROVE ${SHA} (or REVIEW: CHANGES with the same head, then the must-fix points)\nREVIEWER: claude-cli\nCOVERAGE: complete (this line only if you read everything asked for)` };
+  assert.equal(reviewVerdict(reply("CHANGES", FAULTS), issue), "CHANGES");
+  assert.equal(statedOutcome(reply("CHANGES", FAULTS), issue), "done");
+});
+
 test("a proof line is still needed", () => {
   assert.equal(assignmentCompletionEvidence(reply("CHANGES", FAULTS), ONE_CHECK), undefined);
   assert.equal(Boolean(assignmentCompletionEvidence(`${reply("CHANGES", FAULTS)}\n[PROOF] command="node --test x" exit_code=1 scope=assignment`, ONE_CHECK)), false);
@@ -50,6 +56,10 @@ test("missing, doubled or contradicting lines stay open", () => {
     hedgedCoverage: good.replace("COVERAGE: complete", "COVERAGE: complete except the Windows tests"),
     twoCoverages: `${good}\nCOVERAGE: partial`,
     otherCommit: good.replace(SHA, "a".repeat(40)),
+    finalStatus: `${good}\nFinal status: blocked`,
+    outcome: `${good}\nOutcome: blocked`,
+    template: `I am still reading the diff. When finished I will post:\n\`\`\`\n${good}\n\`\`\``,
+    linesAtTheEnd: `${FAULTS}\n${good}`,
   })) assert.equal(closes(text), false, name);
 });
 
@@ -61,9 +71,21 @@ test("only a review-only assignment about one change gets this", () => {
     noReviewOnly: { description: ONE_CHECK.description.replace("Review only.", "Review it, then merge.") },
     twoPrs: { description: `${ONE_CHECK.description}\nAlso PR 634.` },
     clinical: { title: "Review of clinical dose table PR 633" },
+    clinicalInBrackets: { title: "Independent review of agent-estate PR 633 (clinical content)" },
+    clinicalInText: { description: `${ONE_CHECK.description}\nIt changes the lithium 400 mg table.` },
+    prList: { description: `${ONE_CHECK.description}\nAlso check PR 633 and 634.` },
+    prsPlural: { description: `${ONE_CHECK.description}\nAlso PRs 634 and 635.` },
+    prColon: { description: `${ONE_CHECK.description}\nPR: 634` },
+    prDash: { description: `${ONE_CHECK.description}\nAlso PR-634.` },
+    pullRequest: { description: `${ONE_CHECK.description}\nAlso pull request 634.` },
+    baseCommit: { description: ONE_CHECK.description.replace("Head: ", `Head: ${"b".repeat(40)}\nBase: `) },
+    twoHeads: { description: `${ONE_CHECK.description}\nHead: ${"b".repeat(40)}` },
+    ownerStep: { description: `${ONE_CHECK.description}\nJosh must close this himself.` },
+    laterJob: { description: `${ONE_CHECK.description}\nAfter the review, fix the faults and push.` },
   })) {
     assert.equal(reviewVerdict(good, { ...ONE_CHECK, ...change }), undefined, name);
     assert.equal(closes(good, { ...ONE_CHECK, ...change }), false, name);
+    assert.equal(statedOutcome(good, { ...ONE_CHECK, ...change }), "unclear", name);
   }
 });
 

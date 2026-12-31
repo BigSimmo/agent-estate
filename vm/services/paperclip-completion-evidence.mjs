@@ -138,26 +138,34 @@ export const isNonFinalEvidence = text => isNonFinalResult(text) || saysUnfinish
 // exact line, "COVERAGE: complete": everything asked for was read and every check asked for was run. Without the line the
 // ordinary rules apply. This covers only a review-only assignment that names the exact commit, and never waives [PROOF].
 const REVIEW_TITLE = /\b(?:re-?)?review\b/i;
-const OTHER_WORK = /\b(?:fix(?:es)?|merge|deploy|install|implement|build|write|update|resolve|release|reconcile|apply|add|remove|migrate|clinical|dos(?:e|es|ing))\b/i;
+const OTHER_WORK = /\b(?:fix(?:es)?|merge|deploy|install|implement|build|write|update|resolve|release|reconcile|apply|add|remove|migrate)\b/i;
 const REVIEW_ONLY = /^\W*(?:this is )?(?:a )?(?:review[- ]only|read[- ]only (?:\w+ )?review)\b/im;
+// Clinical work, a step kept for the owner, or a job that follows the review: the ordinary rules decide those.
+const NOT_FOR_A_VERDICT = new RegExp([
+  "\\b(?:clinical|dos(?:e|es|age|ing)|medicines?|medications?|prescrib\\w*|guidelines?|sign(?:s|ed)?[- ]?off)\\b", "\\d ?(?:mg|mcg|microg|mmol)\\b",
+  "\\b(?:josh|the owner) (?:must|needs?|has to|should|will|to)\\b",
+  "\\b(?:after|afterwards|then|once|when|next)\\b[^.;\\n]{0,60}(?<![-\\w])(?:fix|push|merge|deploy|install|commit|correct|repair)\\b",
+].join("|"), "i");
+const PULL_REQUESTS = /(?:\bPRs?|\bpull requests?|\/pull\/|#)[\s:#-]*(\d+(?:\s*(?:,\s*and|,|and|&|\+|or|to|-)\s*#?\d+)*)/gi;
+const HEAD_COMMIT = /\bhead\b\W{0,3}(?:commit\W{0,3})?([0-9a-f]{40})\b/gi;
 
 /** "APPROVE" or "CHANGES" when this reply is the finished verdict on this review-only assignment. */
 export function reviewVerdict(text, issue) {
   const title = String(issue?.title ?? '');
-  const description = String(issue?.description ?? '');
-  if (!REVIEW_TITLE.test(title) || OTHER_WORK.test(title.replace(/\([^()]*\)/g, '')) || !REVIEW_ONLY.test(description)) return;
-  const lines = String(text).split(/\r?\n/).map((line) => line.trim());
-  // Adapters put their own header lines first, so the status line may follow them.
-  const statuses = lines.filter((line) => /^\W*status\W*:/i.test(line));
-  if (statuses.length !== 1 || !/^status: done$/i.test(statuses[0])) return;
-  const verdicts = lines.filter((line) => /^\W*REVIEW\W*:/i.test(line));
-  const verdict = verdicts.length === 1 && verdicts[0].match(/^REVIEW: (APPROVE|CHANGES) ([0-9a-f]{40})$/);
-  if (!verdict || lines.filter((line) => /^REVIEWER: [\w-]+$/.test(line)).length !== 1) return;
-  const coverage = lines.filter((line) => /^\W*COVERAGE\W*:/i.test(line));
-  if (coverage.length !== 1 || coverage[0] !== 'COVERAGE: complete') return;
-  // The task must ask about this commit and only one pull request, so one verdict covers all of it.
-  if (!`${title}\n${description}`.includes(verdict[2])) return;
-  if (new Set([...`${title}\n${description}`.matchAll(/(?:\bPR ?#?|\/pull\/|#)(\d+)\b/gi)].map((match) => match[1])).size !== 1) return;
+  const task = `${title}\n${String(issue?.description ?? '')}`;
+  if (!REVIEW_TITLE.test(title) || OTHER_WORK.test(title.replace(/\([^()]*\)/g, '')) || !REVIEW_ONLY.test(String(issue?.description ?? ''))) return;
+  if (NOT_FOR_A_VERDICT.test(task)) return;
+  const lines = String(text).split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
+  // The four lines open the reply, below only an adapter's own "[name] ..." lines, so a quoted template never counts.
+  const [status, review, reviewer, coverage] = lines.slice(lines.findIndex((line) => !/^\[[\w -]+\]/.test(line)));
+  const verdict = review?.match(/^REVIEW: (APPROVE|CHANGES) ([0-9a-f]{40})$/);
+  if (!verdict || !/^status: done$/i.test(status) || !/^REVIEWER: [\w-]+$/.test(reviewer) || coverage !== 'COVERAGE: complete') return;
+  // One of each, and no other status or outcome further down.
+  if (lines.filter((line) => /^\W*(?:\w+\W+)?(?:status|outcome|review|reviewer|coverage)\W*:/i.test(line)).length !== 4) return;
+  // The task names one head commit and one pull request, so one verdict covers all of it.
+  const heads = new Set([...task.matchAll(HEAD_COMMIT)].map((match) => match[1].toLowerCase()));
+  if (heads.size !== 1 || !heads.has(verdict[2])) return;
+  if (new Set([...task.matchAll(PULL_REQUESTS)].flatMap((match) => match[1].match(/\d+/g))).size !== 1) return;
   if (isNonFinalResult(text)) return;
   return verdict[1];
 }
