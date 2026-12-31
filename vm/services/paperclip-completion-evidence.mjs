@@ -141,13 +141,16 @@ const REVIEW_TITLE = /\b(?:re-?)?review\b/i;
 const OTHER_WORK = /\b(?:fix(?:es)?|merge|deploy|install|implement|build|write|update|resolve|release|reconcile|apply|add|remove|migrate|clinical|dos(?:e|es|ing))\b/i;
 const REVIEW_ONLY = /^\W*(?:this is )?(?:a )?(?:review[- ]only|read[- ]only (?:\w+ )?review)\b/im;
 const REVIEW_CUT_SHORT = /\b(?:cannot|can not|can't|could not|couldn't|did not|didn't|have not|haven't|unable to|not yet)\b[^.\n]{0,40}\breview(?:ed)?\b|\breview\b[^.\n]{0,30}\b(?:incomplete|unfinished|partial|in progress|not (?:finished|complete))\b|\b(?:partial|unfinished|incomplete|interim|provisional) (?:review|verdict)\b|\bcannot-review\b/i;
-// Work the reviewer says they did not do. A fault in the change worded this way also keeps the task open, which is the safe side.
-const REVIEWER_WORK = "(?:re-?)?(?:run|ran|execut\\w*|test\\w*|check\\w*|verif\\w*|inspect\\w*|review\\w*|assess\\w*|examin\\w*|look\\w*|read|confirm\\w*|complet\\w*|finish\\w*|done|start\\w*|attempt\\w*|cover\\w*)";
+// Work the reviewer says they did not do: "I could not run", "the tests were never run". The subject matters, because
+// "the adapter does not check the hash" is a finding about the change, not a gap in the review.
+const REVIEW_WORK = "(?:re-?)?(?:run|execute|test|check|verify|inspect|review|assess|examine|look|read|confirm|complete|finish|do|start|attempt|cover)";
+const TESTS = "(?:tests?|test (?:files?|runs?|suites?)|suites?|checks|(?:required|requested|listed|remaining) check|CI)";
 const REVIEWER_UNDONE = new RegExp([
-  `\\b(?:not|never|unable|without|failed to|yet to|still (?:need|have|must)\\w*|remains? to be|left to)\\b[^.;\\n]{0,40}\\b${REVIEWER_WORK}\\b`,
-  `\\b${REVIEWER_WORK}\\b[^.;\\n]{0,40}\\b(?:pending|outstanding|remain(?:s|ing)?|blocked|impossible|unavailable|timed out|incomplete|unfinished)\\b`,
-  "\\b(?<!\\b(?:0|no|zero|none) )skipped\\b", "\\b(?:untested|unverified|unchecked|to follow|more to come|still (?:running|testing|checking|reviewing))\\b",
-].join("|"), "i");
+  `\\b(?:I|we)(?: (?:also|still|have|had|could|can|did|do|was|were|am|are|will))* (?:not|never|unable to|failed to|(?:need|have|want) to)(?: (?:yet|been|able to|fully|get to))* ${REVIEW_WORK}\\b(?! (?:any |the |a )?live\\b)`,
+  `(?:^|[.;:!?]\\s+|\\n\\W*)(?:(?:could|can|did|have|has|was|were) )?(?:not|never|unable to|yet to|still (?:need|have) to)(?: (?:yet|been|able to))* (?:${REVIEW_WORK}|ran|tested|checked|reviewed|verified)\\b(?! (?:any |the |a )?live\\b)`,
+  `\\b${TESTS}\\b(?: \\w+){0,3} (?:(?:has|have|was|were|did|could)(?: (?:not|never))(?: be(?:en)?)? (?:run|start|finish|complete|execute|do)\\w*|(?:was|were|got) skipped|(?:(?:is|are|was|were|remains?|still) )+(?:pending|outstanding|blocked|unavailable|incomplete|unfinished|running|to be)|timed out|to follow)\\b`,
+  "\\bskipped (?:the |one |two |some |\\d+ )?(?:\\w+ )?tests?\\b", "\\bmore to come\\b",
+].join("|"), "im");
 
 /** "APPROVE" or "CHANGES" when this reply is the finished verdict on this review-only assignment. */
 export function reviewVerdict(text, issue) {
