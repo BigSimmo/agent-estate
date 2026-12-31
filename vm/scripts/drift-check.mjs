@@ -19,26 +19,56 @@ export const DEFAULT_CHECKIN_KEY_FILE = '/run/paperclip-secrets/edge-hub-checkin
 const HUB_TIMEOUT_MS = 5000;
 const DEFAULT_INTERVAL_MIN = 1440;
 
+const LIVE_UNIT_DIR = 'etc/systemd/system';
+const UNIT_RE = /^[^/]+\.(?:service|timer|socket)$/;
+const DROPIN_RE = /^[^/]+\.(?:service|timer|socket)\.d\/[^/]+\.conf$/;
+// Live units and drop-ins to watch. A bare service.d/ applies to every service. A whole *.d can be a symlink.
+const LIVE_UNIT_RE = /^(?:paperclip[^/]*\.(?:service|timer|socket)|cloudflared\.service)(?:\.d(?:\/[^/]+\.conf)?)?$/;
+const LIVE_TYPE_DROPIN_RE = /^(?:service|timer|socket)\.d(?:\/[^/]+\.conf)?$/;
+const PATIENT_FILTER_FILES = ['patient-filter.mjs', 'sensitive-patterns.json'];
+
+const isProgram = (name) => /^[^/]+\.mjs$/.test(name) && !name.endsWith('.test.mjs');
+const isUnit = (name) => UNIT_RE.test(name) || DROPIN_RE.test(name);
+const never = () => false;
+
+// `copy` scopes are second or vendored copies that deploy-and-record.sh does not install. They are listed
+// apart from `entries`, which it does read.
 const SCOPES = [
-  {
-    repoDir: 'vm/services',
-    liveDir: 'opt/paperclip/services',
-    include: (name) => name.endsWith('.mjs') && !name.endsWith('.test.mjs'),
-  },
-  {
-    repoDir: 'vm/worker',
-    liveDir: 'opt/paperclip/worker',
-    include: (name) => name.endsWith('.mjs') && !name.endsWith('.test.mjs'),
-  },
+  { repoDir: 'vm/services', liveDir: 'opt/paperclip/services', include: isProgram },
+  { repoDir: 'vm/worker', liveDir: 'opt/paperclip/worker', include: isProgram },
   {
     repoDir: 'vm/systemd',
-    liveDir: 'etc/systemd/system',
+    liveDir: LIVE_UNIT_DIR,
     includeRepo: () => true,
-    includeLive: (name) =>
-      name === 'cloudflared.service' ||
-      (name.startsWith('paperclip') && (name.endsWith('.service') || name.endsWith('.timer'))),
+    includeLive: (name) => LIVE_UNIT_RE.test(name) || LIVE_TYPE_DROPIN_RE.test(name),
+  },
+  { repoDir: 'vm/services', liveDir: LIVE_UNIT_DIR, includeRepo: isUnit, includeLive: never },
+  { repoDir: 'vm/worker/systemd', liveDir: LIVE_UNIT_DIR, includeRepo: isUnit, includeLive: never },
+  { repoDir: 'vm/scripts', liveDir: LIVE_UNIT_DIR, includeRepo: isUnit, includeLive: never },
+  {
+    repoDir: 'pc/worker/vendor',
+    liveDir: 'opt/paperclip/services/vendor',
+    include: (name) => PATIENT_FILTER_FILES.includes(name),
+    copy: true,
+  },
+  {
+    repoDir: 'vm/services',
+    liveDir: 'opt/paperclip/worker',
+    includeRepo: (name) => name === 'paperclip-lease-client.mjs',
+    includeLive: never,
+    copy: true,
   },
 ];
+
+/** Sorted names in a directory, with the files inside each *.d drop-in directory as `name.d/file`. */
+function listNames(absDir) {
+  return fs.readdirSync(absDir)
+    .flatMap((name) => {
+      const abs = path.join(absDir, name);
+      return name.endsWith('.d') && isRegularDir(abs) ? fs.readdirSync(abs).map((child) => `${name}/${child}`) : [name];
+    })
+    .sort();
+}
 
 function sha256File(filePath) {
   return crypto.createHash('sha256').update(fs.readFileSync(filePath)).digest('hex');
@@ -58,22 +88,23 @@ function isRegularDir(dirPath) {
   return Boolean(st && st.isDirectory());
 }
 
-/** Generate a deterministic, sorted SHA-256 manifest of vm/services/*.mjs, vm/worker/*.mjs, and vm/systemd/*. */
+/** Generate a deterministic, sorted SHA-256 manifest of the VM programs, units, drop-ins and patient filter. */
 export function generateManifest(repoRoot) {
   const root = path.resolve(repoRoot);
   const entries = [];
+  const copies = [];
 
   for (const scope of SCOPES) {
     const absDir = path.join(root, ...scope.repoDir.split('/'));
     if (!isRegularDir(absDir)) continue;
     const matcher = scope.includeRepo ?? scope.include;
-    const names = fs.readdirSync(absDir).sort();
+    const names = listNames(absDir);
     for (const name of names) {
       if (!matcher(name)) continue;
       const absFile = path.join(absDir, name);
       const st = lstatOrNull(absFile);
       if (!st || !st.isFile()) continue;
-      entries.push({
+      (scope.copy ? copies : entries).push({
         repoPath: path.posix.join(scope.repoDir, name),
         livePath: path.posix.join(scope.liveDir, name),
         sha256: sha256File(absFile),
@@ -81,11 +112,12 @@ export function generateManifest(repoRoot) {
     }
   }
 
-  entries.sort((a, b) => (a.repoPath < b.repoPath ? -1 : a.repoPath > b.repoPath ? 1 : 0));
+  for (const list of [entries, copies]) list.sort((a, b) => (a.repoPath < b.repoPath ? -1 : a.repoPath > b.repoPath ? 1 : 0));
   return {
     schema: MANIFEST_SCHEMA,
     excludes: ['*.test.mjs'],
     entries,
+    copies,
   };
 }
 
@@ -105,11 +137,14 @@ export function checkDrift({ manifest, liveRoot }) {
   if (!manifest || !Array.isArray(manifest.entries)) {
     throw new Error('Manifest is missing an entries array');
   }
+  if (manifest.entries.length === 0) {
+    throw new Error('Manifest is empty, so nothing would be checked');
+  }
   const root = path.resolve(liveRoot);
   const knownLivePaths = new Set();
   const items = [];
 
-  for (const entry of manifest.entries) {
+  for (const entry of [...manifest.entries, ...(manifest.copies ?? [])]) {
     const liveParts = assertSafeRelPath(entry.livePath);
     if (typeof entry.sha256 !== 'string' || !/^[0-9a-f]{64}$/.test(entry.sha256)) {
       throw new Error(`Invalid sha256 for ${entry.livePath}`);
@@ -152,20 +187,21 @@ export function checkDrift({ manifest, liveRoot }) {
     const absLiveDir = path.join(root, ...scope.liveDir.split('/'));
     if (!isRegularDir(absLiveDir)) continue;
     const matcher = scope.includeLive ?? scope.include;
-    const names = fs.readdirSync(absLiveDir).sort();
+    const names = listNames(absLiveDir);
     for (const name of names) {
       if (!matcher(name)) continue;
       const livePath = path.posix.join(scope.liveDir, name);
       if (knownLivePaths.has(livePath)) continue;
       const absLive = path.join(absLiveDir, name);
       const st = lstatOrNull(absLive);
-      if (!st || !st.isFile()) continue;
+      if (!st || st.isDirectory()) continue;
       items.push({
         status: 'live_only',
         repoPath: null,
         livePath,
         expectedSha256: null,
-        actualSha256: sha256File(absLive),
+        actualSha256: st.isFile() ? sha256File(absLive) : null,
+        ...(st.isFile() ? {} : { reason: st.isSymbolicLink() ? 'symlink' : 'not_regular_file' }),
       });
     }
   }
@@ -342,6 +378,10 @@ async function main() {
 
   if (opts.generateManifest) {
     const manifest = generateManifest(opts.root);
+    if (manifest.entries.length === 0) {
+      console.error(`STOP: no estate files found under ${opts.root}; refusing to write an empty manifest`);
+      process.exit(2);
+    }
     const json = `${JSON.stringify(manifest, null, 2)}\n`;
     if (opts.out) {
       fs.mkdirSync(path.dirname(path.resolve(opts.out)), { recursive: true });

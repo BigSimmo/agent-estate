@@ -20,7 +20,8 @@ EnvironmentFile=/etc/paperclip/paperclip.env
 # NEEDS-LIVE-CONFIRMATION: confirm whether a dedicated paperclip-sweeper.env file exists live.
 EnvironmentFile=-/etc/paperclip/paperclip-sweeper.env
 # NEEDS-LIVE-CONFIRMATION: confirm live ExecStart action flag (--apply vs --dry-run vs --daemon); unflagged previews only.
-ExecStart=/usr/bin/node /opt/paperclip/services/paperclip-sweeper.mjs --apply
+# Shares its lock with paperclip-sweeper-fast.service so the two never overlap (docs/estate-dispatch.md).
+ExecStart=/usr/bin/flock -n /var/lib/paperclip-control/paperclip-sweeper.lock /usr/bin/node /opt/paperclip/services/paperclip-sweeper.mjs --apply
 # NEEDS-LIVE-CONFIRMATION: confirm live TimeoutStartSec (sweeper open-issues retry window is 60s + retry-cap budget 45s).
 TimeoutStartSec=5min
 

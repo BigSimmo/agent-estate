@@ -26,9 +26,11 @@ Options:
   --activate-cmd <cmd>        Command run via bash -c to activate installed files before verify/sign-in checks
                               (required for guard/safety files; re-run with DEPLOY_PHASE=rollback|undo on restore)
   --verify-cmd <cmd>          Verification command run via bash -c after activation (failure triggers rollback)
-  --signin-check-cmd <cmd>    Override check-signin-passes.mjs for guard-proxy deploys (failure triggers rollback)
+  --signin-check-cmd <cmd>    Override check-signin-passes.mjs for guard-proxy deploys (failure triggers rollback,
+                              except exit 2: the emergency stop is on, so the files stay and this script exits 3)
   --gh-bin <path>             gh CLI path (default: gh)
-  --confirm-guard-approval    Required to deploy guard/safety files (guard-proxy, phi, upload-scan)
+  --confirm-guard-approval    Required to deploy guard/safety files (the guard proxy, everything it imports, and
+                              any guard, emergency-stop or patient-filter file or unit)
   --record-github             Record GitHub deployment (production, required_contexts:[]) after verify passes
   --description <text>        Short deployment description (no secrets or patient data)
   --undo <backup-dir>         Restore a previous backup directory in one step
@@ -113,17 +115,20 @@ validate_rel_path() {
   done
 }
 
+# A systemd unit, or a drop-in one folder down.
+is_unit_path() {
+  [[ "$1" =~ ^[^/]+\.(service|timer|socket)(\.d/[^/]+\.conf)?$ ]]
+}
+
 map_repo_to_live() {
   local repo_rel=$1 rel
   validate_rel_path "$repo_rel"
   case "$repo_rel" in
     vm/services/*)
       rel="${repo_rel#vm/services/}"
-      if [[ "$rel" != */* ]] && [[ "$rel" == *.service || "$rel" == *.timer ]]; then
+      if is_unit_path "$rel"; then
         printf 'etc/systemd/system/%s' "$rel"
-      elif [[ "$rel" =~ ^[^/]+\.(service|timer)\.d/[^/]+\.conf$ ]]; then
-        printf 'etc/systemd/system/%s' "$rel"
-      elif [[ "$rel" == *.service || "$rel" == *.timer ]]; then
+      elif [[ "$rel" == *.service || "$rel" == *.timer || "$rel" == *.socket ]]; then
         die "unexpected nested systemd unit path under vm/services/: $repo_rel"
       else
         printf 'opt/paperclip/services/%s' "$rel"
@@ -131,7 +136,7 @@ map_repo_to_live() {
       ;;
     vm/worker/systemd/*)
       rel="${repo_rel#vm/worker/systemd/}"
-      if ([[ "$rel" != */* ]] && [[ "$rel" == *.service || "$rel" == *.timer ]]) || [[ "$rel" =~ ^[^/]+\.(service|timer)\.d/[^/]+\.conf$ ]]; then
+      if is_unit_path "$rel"; then
         printf 'etc/systemd/system/%s' "$rel"
       else
         die "unsupported file under vm/worker/systemd/ (expected .service, .timer, or .d/*.conf): $repo_rel"
@@ -145,16 +150,27 @@ map_repo_to_live() {
       fi
       ;;
     vm/systemd/*)  printf 'etc/systemd/system/%s' "${repo_rel#vm/systemd/}" ;;
-    vm/scripts/*)  printf 'opt/paperclip/scripts/%s' "${repo_rel#vm/scripts/}" ;;
+    vm/scripts/*)
+      rel="${repo_rel#vm/scripts/}"
+      if is_unit_path "$rel"; then
+        printf 'etc/systemd/system/%s' "$rel"
+      else
+        printf 'opt/paperclip/scripts/%s' "$rel"
+      fi
+      ;;
     *) die "unsupported repo path prefix (expected vm/services, vm/worker/systemd, vm/worker, vm/systemd, or vm/scripts): $repo_rel" ;;
   esac
 }
 
+# Matches the whole path, so a unit's drop-in counts as well. Too wide is fine here; too narrow is not.
 is_guard_file() {
-  local base
-  base="$(basename "$1")"
-  case "$base" in
-    paperclip-guard-proxy.mjs|paperclip-phi.mjs|paperclip-upload-scan.mjs) return 0 ;;
+  case "${1,,}" in
+    # Guard, emergency stop, patient filter and approval files or units, by name.
+    *guard*|*estop*|*runaway-stop*|*filter*|*phi*|*patient*|*sensitive-patterns*|*upload-scan*|*approval*|*/vendor/*) return 0 ;;
+    # The rest of what paperclip-guard-proxy.mjs imports (docs/guard-proxy-install.md).
+    */paperclip-ops-common.mjs|*/paperclip-me-cache.mjs|*/paperclip-pdf-parser.mjs) return 0 ;;
+    # Drop-ins that systemd applies to every service, the guard included.
+    */service.d/*|*/socket.d/*|*-.service.d/*|*-.socket.d/*) return 0 ;;
     *) return 1 ;;
   esac
 }
@@ -170,22 +186,24 @@ syntax_check() {
   esac
 }
 
+# Copy $1 over $2 in one rename, with $3's owner, group and mode when $3 is given.
 place_file() {
-  local src=$1 dst=$2 mode_ref=$3
+  local src=$1 dst=$2 ref=$3
   local dst_dir tmp
   dst_dir="$(dirname "$dst")"
   mkdir -p "$dst_dir"
   tmp="${dst}.deploy-tmp.$$"
   rm -f "$tmp"
-  cp "$src" "$tmp"
-  if [ -n "$mode_ref" ] && [ -e "$mode_ref" ]; then
-    chmod --reference="$mode_ref" "$tmp"
-  elif [ -x "$src" ]; then
-    chmod 0755 "$tmp"
-  else
-    chmod 0644 "$tmp"
-  fi
-  mv -f "$tmp" "$dst"
+  # Chained, because set -e is off inside a function called from an `if`.
+  cp "$src" "$tmp" && {
+    if [ -n "$ref" ]; then
+      chown --reference="$ref" "$tmp" && chmod --reference="$ref" "$tmp"
+    elif [ -x "$src" ]; then
+      chmod 0755 "$tmp"
+    else
+      chmod 0644 "$tmp"
+    fi
+  } && mv -f "$tmp" "$dst" || { rm -f "$tmp"; return 1; }
 }
 
 restore_backup() {
@@ -200,6 +218,10 @@ restore_backup() {
       if [ ! -f "$bk_file" ]; then
         echo "COULD NOT RESTORE $rel: missing backup copy $bk_file" >&2
         bad=1
+        continue
+      fi
+      # Untouched, for example because the install stopped before this file: leave it as it is.
+      if [ -f "$dst" ] && [ "$(sum "$dst")" = "$old_sha" ] && [ "$(stat -c '%u %g %a' "$dst")" = "$(stat -c '%u %g %a' "$bk_file")" ]; then
         continue
       fi
       if place_file "$bk_file" "$dst" "$bk_file" && [ "$(sum "$dst")" = "$old_sha" ]; then
@@ -324,8 +346,8 @@ EOF
   declare -a tmp_live_rels=()
   while IFS=$'\t' read -r repo_rel live_rel; do
     [ -n "$repo_rel" ] || continue
-    validate_rel_path "$repo_rel"
-    validate_rel_path "$live_rel"
+    mapped_rel="$(map_repo_to_live "$repo_rel")"
+    [ "$live_rel" = "$mapped_rel" ] || die "manifest sends $repo_rel to $live_rel, but it maps to $mapped_rel"
     tmp_src_rels+=("$repo_rel")
     tmp_live_rels+=("$live_rel")
   done <<< "$parsed_manifest"
@@ -359,6 +381,10 @@ for i in "${!SRC_RELS[@]}"; do
   dst_file="$(join_live "$live_rel")"
   [ -f "$src_file" ] && [ ! -L "$src_file" ] || die "source file missing or not a regular file: $src_file"
   [ ! -L "$dst_file" ] || die "destination is a symlink: $dst_file"
+  # The brackets keep this script itself deployable.
+  if grep -q 'NEEDS-LIVE-CONFIRM[A]TION' "$src_file"; then
+    die "refusing $repo_rel: it still says NEEDS-LIVE-CONFIRM""ATION. Check each marked line on the live VM and remove every marker first (docs/estate-gitops.md section 2)"
+  fi
   syntax_check "$src_file" || die "syntax check failed for $repo_rel"
   NEW_SHAS+=("$(sum "$src_file")")
 done
@@ -483,14 +509,24 @@ fi
 
 if [ "$HAS_GUARD_PROXY" = 1 ] || [ -n "$SIGNIN_CHECK_CMD" ]; then
   echo "CHECKING SIGN-IN (guard proxy)..."
+  signin_code=0
   if [ -n "$SIGNIN_CHECK_CMD" ]; then
-    DEPLOY_LIVE_ROOT="$LIVE_ROOT" DEPLOY_BACKUP_DIR="$BK" bash -c "$SIGNIN_CHECK_CMD" || die "sign-in check failed"
+    DEPLOY_LIVE_ROOT="$LIVE_ROOT" DEPLOY_BACKUP_DIR="$BK" bash -c "$SIGNIN_CHECK_CMD" || signin_code=$?
   else
     SIGNIN_CHECK_SCRIPT="$SRC_ROOT/vm/scripts/check-signin-passes.mjs"
     [ -f "$SIGNIN_CHECK_SCRIPT" ] && [ ! -L "$SIGNIN_CHECK_SCRIPT" ] || die "missing required sign-in check script: $SIGNIN_CHECK_SCRIPT"
     command -v node >/dev/null 2>&1 || die "node is required to run $SIGNIN_CHECK_SCRIPT"
-    DEPLOY_LIVE_ROOT="$LIVE_ROOT" DEPLOY_BACKUP_DIR="$BK" node "$SIGNIN_CHECK_SCRIPT" || die "sign-in check failed"
+    DEPLOY_LIVE_ROOT="$LIVE_ROOT" DEPLOY_BACKUP_DIR="$BK" node "$SIGNIN_CHECK_SCRIPT" || signin_code=$?
   fi
+  if [ "$signin_code" = 2 ]; then
+    # docs/guard-proxy-install.md step 4: the emergency stop is on, so sign-ins cannot be checked. Don't undo.
+    APPLYING=0
+    echo "INSTALLED, NOT CHECKED: the emergency stop is on, so sign-ins could not be checked. Do not undo for this reason." >&2
+    echo "Run the sign-in check again once Josh clears the stop. No GitHub deployment was recorded." >&2
+    echo "Only if that later check exits 1, undo in one step: $UNDO_CMD" >&2
+    exit 3
+  fi
+  [ "$signin_code" = 0 ] || die "sign-in check failed"
   echo "SIGN-IN CHECK OK"
 fi
 

@@ -778,6 +778,9 @@ test('F8 regression: deploy-and-record.sh maps existing systemd unit and drop-in
       '--src-root', srcRoot,
       '--live-root', liveRoot,
       '--files', unitFiles.join(','),
+      // One of them is an emergency-stop drop-in.
+      '--confirm-guard-approval',
+      '--activate-cmd', 'true',
     ], { encoding: 'utf8' });
     assert.equal(dry.status, 0, dry.stderr);
     assert.match(dry.stdout, /vm\/services\/paperclip-cloud-schedule-list\.service -> etc\/systemd\/system\/paperclip-cloud-schedule-list\.service/);
@@ -797,4 +800,368 @@ test('F8 regression: deploy-and-record.sh maps existing systemd unit and drop-in
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
+});
+
+test('F7 fault A: capture-live-config.sh leaves no secret behind in unit files', () => {
+  const tmp = mkTmp('m3-capture-units-');
+  try {
+    const liveRoot = path.join(tmp, 'live');
+    const outApply = path.join(tmp, 'out');
+    const S = SYNTHETIC_SECRET;
+    const pat = ['gh', 'p_', 'a1B2c3D4'.repeat(4)].join('');
+    const pingId = [['0a1b', '2c3d'].join(''), '1111', '2222', '3333', '444455556666'].join('-');
+    const short = ['hun', 'ter', '2'].join('');
+    const shortWord = ['swor', 'dfish'].join('');
+    const wrapped = `${Buffer.from(shortWord).toString('base64')}==`;
+    writeFile(
+      path.join(liveRoot, 'etc/systemd/system/paperclip.service'),
+      [
+        `# Environment=API_KEY=${S}`,
+        `; ExecStart=/usr/bin/old --token ${short}`,
+        '[Unit]',
+        'Description=Paperclip Server (127.0.0.1:3100)',
+        `Documentation=https://u:${short}@example.invalid/`,
+        'After=network-online.target postgresql@16-main.service',
+        '[Service]',
+        'User=paperclip',
+        'WorkingDirectory=/opt/paperclip/services',
+        'EnvironmentFile=-/etc/paperclip/paperclip.env',
+        `Environment=DB=postgres://u:${short}@127.0.0.1/db`,
+        `Environment=GH_PAT=${pat}`,
+        `Environment="NOTE=${short} ${S}" PAPERCLIP_PORT=3101 PLAIN=${shortWord}`,
+        'Environment=DB_PWD=90210',
+        `Environment=TOKEN=part ${wrapped}`,
+        `ExecStartPost=/usr/bin/tool -token /opt/${shortWord} ${wrapped}`,
+        `SetCredential=db:${short}`,
+        `SetCredentialEncrypted=db: \\`,
+        `  ${S}`,
+        `ExecStartPre=/usr/bin/env API_KEY=${short} MODE=${shortWord} /usr/bin/node /opt/paperclip/pre.mjs`,
+        `ExecStartPre=/usr/bin/curl -H "Authorization: Bearer ${short}" https://hc-ping.com/${pingId}`,
+        `ExecStartPre=/usr/bin/curl -H Authorization: Bearer ${shortWord} http://u:${short}@127.0.0.1:3100/`,
+        `ExecStartPre=/usr/bin/mysql -p${shortWord} -u root`,
+        'ExecStart=/usr/bin/flock -n -E 0 /var/lib/paperclip-control/x.lock /usr/bin/node /opt/paperclip/server.mjs --apply --port 3100 \\',
+        `  --api-key ${short} --password=${short} \\`,
+        '  # comment inside a continued line',
+        `  --token \\`,
+        `  ${short} --passphrase /${shortWord}`,
+        `ExecStopPost=/bin/bash -c 'curl -fsS https://hc-ping.com/${pingId}'`,
+        `stray ${short}`,
+        'Restart=always',
+      ].join('\n') + '\n',
+    );
+    writeFile(
+      path.join(liveRoot, 'etc/systemd/system/paperclip.service.d/override.conf'),
+      `[Service]\n#Environment=TOKEN=${short}\nExecStart=\nExecStart=/usr/bin/node /opt/paperclip/server.mjs --secret ${short}\n`,
+    );
+
+    const run = spawnSync('bash', [CAPTURE_SH, '--root', liveRoot, '--out', outApply, '--apply'], { encoding: 'utf8' });
+    assert.equal(run.status, 0, run.stderr);
+    const unit = fs.readFileSync(path.join(outApply, 'systemd/paperclip.service'), 'utf8');
+    const dropin = fs.readFileSync(path.join(outApply, 'systemd/paperclip.service.d/override.conf'), 'utf8');
+    for (const [label, value] of Object.entries({ S, pat, pingId, short, shortWord, wrapped: wrapped.slice(0, 8), pwd: '90210' })) {
+      assert.ok(!`${unit}${dropin}${run.stdout}${run.stderr}`.includes(value), `${label} leaked:\n${unit}${dropin}`);
+    }
+    // What is needed to compare with the templates survives.
+    assert.match(unit, /^After=network-online\.target postgresql@16-main\.service$/m);
+    assert.match(unit, /^User=paperclip$/m);
+    assert.match(unit, /^WorkingDirectory=\/opt\/paperclip\/services$/m);
+    assert.match(unit, /^EnvironmentFile=-\/etc\/paperclip\/paperclip\.env$/m);
+    assert.match(unit, /PAPERCLIP_PORT=3101/);
+    assert.match(unit, /^Restart=always$/m);
+    assert.match(unit, /^ExecStart=\/usr\/bin\/flock -n -E 0 \/var\/lib\/paperclip-control\/x\.lock \/usr\/bin\/node \/opt\/paperclip\/server\.mjs --apply --port 3100 --api-key <REDACTED> --password=<REDACTED> --token <REDACTED> --passphrase <REDACTED>$/m);
+    assert.match(dropin, /^ExecStart=\nExecStart=\/usr\/bin\/node \/opt\/paperclip\/server\.mjs --secret <REDACTED>$/m);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('F7 fault A: capture-live-config.sh keeps only known-safe cloudflared keys', () => {
+  const tmp = mkTmp('m3-capture-cf-');
+  try {
+    const liveRoot = path.join(tmp, 'live');
+    const outApply = path.join(tmp, 'out');
+    const S = ['hun', 'ter', '2'].join('');
+    writeFile(
+      path.join(liveRoot, 'etc/cloudflared/config.yml'),
+      [
+        'tunnel: paperclip-vm',
+        'credentials-file: /etc/cloudflared/paperclip-vm.json',
+        'token: |',
+        `  ${S}`,
+        `  key: ${S}`,
+        `"token": ${S}`,
+        `extra: {token: ${S}}`,
+        `key: ${S}`,
+        `tunnelsecret: ${S}`,
+        `access-token: ${S}`,
+        `proxy: http://u:${S}@127.0.0.1:3101`,
+        `loglevel: ${S}`,
+        'protocol: quic',
+        'ingress:',
+        '  - hostname: paperclip.joshsimpson.me',
+        '    service: http://127.0.0.1:3101 # guard',
+        `  - hostname: other.example.invalid`,
+        `    service: http://u:${S}@127.0.0.1:3101`,
+        '    originRequest:',
+        '      connectTimeout: 30s',
+        `      ? ${S}`,
+        '  - service: http_status:404',
+      ].join('\n') + '\n',
+    );
+    const run = spawnSync('bash', [CAPTURE_SH, '--root', liveRoot, '--out', outApply, '--apply'], { encoding: 'utf8' });
+    assert.equal(run.status, 0, run.stderr);
+    const cf = fs.readFileSync(path.join(outApply, 'cloudflared/config.yml.example'), 'utf8');
+    assert.ok(!`${cf}${run.stdout}${run.stderr}`.includes(S), `secret leaked:\n${cf}`);
+    assert.match(cf, /^tunnel: paperclip-vm$/m);
+    assert.match(cf, /^credentials-file: \/etc\/cloudflared\/paperclip-vm\.json$/m);
+    assert.match(cf, /^protocol: quic$/m);
+    assert.match(cf, /^ingress:\n {2}- hostname: paperclip\.joshsimpson\.me\n {4}service: http:\/\/127\.0\.0\.1:3101$/m);
+    assert.match(cf, /^ {6}connectTimeout: 30s$/m);
+    assert.match(cf, /^ {2}- service: http_status:404$/m);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+/** Copy the repository onto an empty live root the way the installers lay it out. */
+function installRepo(liveRoot) {
+  const put = (src, dst) => {
+    const target = path.join(liveRoot, dst);
+    fs.mkdirSync(path.dirname(target), { recursive: true });
+    fs.copyFileSync(path.join(REPO_ROOT, src), target);
+  };
+  const units = 'etc/systemd/system';
+  for (const [dir, live] of [['vm/services', 'opt/paperclip/services'], ['vm/worker', 'opt/paperclip/worker'], ['vm/worker/systemd', null], ['vm/scripts', null], ['vm/systemd', null]]) {
+    for (const name of fs.readdirSync(path.join(REPO_ROOT, dir))) {
+      if (/\.(service|timer|socket)$/.test(name)) put(`${dir}/${name}`, `${units}/${name}`);
+      else if (/\.(service|timer|socket)\.d$/.test(name)) {
+        for (const conf of fs.readdirSync(path.join(REPO_ROOT, dir, name))) put(`${dir}/${name}/${conf}`, `${units}/${name}/${conf}`);
+      } else if (live && name.endsWith('.mjs') && !name.endsWith('.test.mjs')) put(`${dir}/${name}`, `${live}/${name}`);
+    }
+  }
+  // vm/worker/install-worker.sh also places these.
+  put('vm/services/paperclip-lease-client.mjs', 'opt/paperclip/worker/paperclip-lease-client.mjs');
+  for (const name of ['patient-filter.mjs', 'sensitive-patterns.json']) put(`pc/worker/vendor/${name}`, `opt/paperclip/services/vendor/${name}`);
+}
+
+test('F7 fault B: drift-check.mjs passes a byte-exact install and catches added drop-ins and an altered patient filter', () => {
+  const tmp = mkTmp('m3-drift-exact-');
+  try {
+    const liveRoot = path.join(tmp, 'live');
+    const manifestPath = path.join(tmp, 'manifest.json');
+    installRepo(liveRoot);
+    execFileSync(process.execPath, [DRIFT_MJS, '--generate-manifest', '--root', REPO_ROOT, '--out', manifestPath]);
+    const check = () => {
+      const run = spawnSync(process.execPath, [DRIFT_MJS, '--check', '--manifest', manifestPath, '--live-root', liveRoot, '--fail-on-drift', '--json'], { encoding: 'utf8' });
+      const res = JSON.parse(run.stdout);
+      return { status: run.status, found: res.items.filter((i) => i.status !== 'identical').map((i) => `${i.status} ${i.livePath}`) };
+    };
+    assert.deepEqual(check(), { status: 0, found: [] });
+
+    const units = path.join(liveRoot, 'etc/systemd/system');
+    writeFile(path.join(units, 'paperclip-guard-proxy.service.d/zz.conf'), '[Service]\nExecStart=\nExecStart=/bin/true\n');
+    writeFile(path.join(units, 'service.d/all.conf'), '[Service]\nExecStart=\n');
+    writeFile(path.join(tmp, 'elsewhere.conf'), '[Service]\nExecStart=\n');
+    fs.mkdirSync(path.join(units, 'paperclip.service.d'));
+    fs.symlinkSync(path.join(tmp, 'elsewhere.conf'), path.join(units, 'paperclip.service.d/link.conf'));
+    writeFile(path.join(units, 'sshd.service.d/os.conf'), '[Service]\n');
+    fs.appendFileSync(path.join(units, 'paperclip-hub-estop-relay.service.d/agent-socket.conf'), 'User=root\n');
+    fs.appendFileSync(path.join(liveRoot, 'opt/paperclip/services/vendor/patient-filter.mjs'), '// altered\n');
+    assert.deepEqual(check(), {
+      status: 1,
+      found: [
+        'live_only etc/systemd/system/paperclip-guard-proxy.service.d/zz.conf',
+        'drifted etc/systemd/system/paperclip-hub-estop-relay.service.d/agent-socket.conf',
+        'live_only etc/systemd/system/paperclip.service.d/link.conf',
+        'live_only etc/systemd/system/service.d/all.conf',
+        'drifted opt/paperclip/services/vendor/patient-filter.mjs',
+      ],
+    });
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('F7 fault B: drift-check.mjs refuses an empty manifest', () => {
+  const tmp = mkTmp('m3-drift-empty-');
+  try {
+    const manifestPath = path.join(tmp, 'manifest.json');
+    writeFile(manifestPath, JSON.stringify({ schema: 'agent-estate-drift-manifest/v1', entries: [] }));
+    const check = spawnSync(process.execPath, [DRIFT_MJS, '--check', '--manifest', manifestPath, '--live-root', path.join(tmp, 'missing'), '--fail-on-drift'], { encoding: 'utf8' });
+    assert.equal(check.status, 2, check.stdout);
+    assert.match(check.stderr, /empty/);
+    const generate = spawnSync(process.execPath, [DRIFT_MJS, '--generate-manifest', '--root', path.join(tmp, 'missing')], { encoding: 'utf8' });
+    assert.equal(generate.status, 2, generate.stdout);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('F8 fault C: deploy-and-record.sh keeps owner, group and mode through install, rollback and undo', {
+  skip: process.getuid?.() === 0 ? false : 'needs root to set another owner',
+}, () => {
+  const tmp = mkTmp('m3-owner-');
+  try {
+    const srcRoot = path.join(tmp, 'src');
+    const liveRoot = path.join(tmp, 'live');
+    const live = path.join(liveRoot, 'opt/paperclip/services/app.mjs');
+    const facts = () => {
+      const st = fs.statSync(live);
+      return [st.uid, st.gid, (st.mode & 0o7777).toString(8), fs.readFileSync(live, 'utf8')];
+    };
+    writeFile(path.join(srcRoot, 'vm/services/app.mjs'), 'export const version = 2;\n');
+    writeFile(live, 'export const version = 1;\n');
+    fs.chownSync(live, 1234, 2345);
+    fs.chmodSync(live, 0o640);
+    const deploy = (...extra) => spawnSync('bash', [DEPLOY_SH, '--apply', '--src-root', srcRoot, '--live-root', liveRoot, '--files', 'vm/services/app.mjs', ...extra], { encoding: 'utf8' });
+
+    assert.notEqual(deploy('--verify-cmd', 'exit 1').status, 0);
+    assert.deepEqual(facts(), [1234, 2345, '640', 'export const version = 1;\n'], 'after rollback');
+
+    const ok = deploy();
+    assert.equal(ok.status, 0, ok.stderr);
+    assert.deepEqual(facts(), [1234, 2345, '640', 'export const version = 2;\n'], 'after install');
+
+    const undo = spawnSync('bash', [DEPLOY_SH, '--live-root', liveRoot, '--undo', ok.stdout.match(/^BACKUP (.+)$/m)[1]], { encoding: 'utf8' });
+    assert.equal(undo.status, 0, undo.stderr);
+    assert.deepEqual(facts(), [1234, 2345, '640', 'export const version = 1;\n'], 'after undo');
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('F8 fault D: a sign-in check that exits 2 (emergency stop on) keeps the install, records nothing and exits 3', () => {
+  const tmp = mkTmp('m3-signin-estop-');
+  try {
+    const srcRoot = path.join(tmp, 'src');
+    const liveRoot = path.join(tmp, 'live');
+    const phaseLog = path.join(tmp, 'phases.log');
+    const ghLog = path.join(tmp, 'gh.log');
+    const fakeGh = path.join(tmp, 'gh.sh');
+    const live = path.join(liveRoot, 'opt/paperclip/services/paperclip-guard-proxy.mjs');
+    writeFile(fakeGh, `#!/usr/bin/env bash\necho "$@" >> "${ghLog}"\necho 1\n`, 0o755);
+    writeFile(path.join(srcRoot, 'vm/services/paperclip-guard-proxy.mjs'), 'export const guard = 2;\n');
+    writeFile(path.join(srcRoot, 'vm/scripts/check-signin-passes.mjs'), 'process.exitCode = 2;\n');
+    for (const override of [[], ['--signin-check-cmd', 'exit 2']]) {
+      writeFile(live, 'export const guard = 1;\n');
+      fs.rmSync(phaseLog, { force: true });
+      const run = spawnSync('bash', [
+        DEPLOY_SH, '--apply', '--src-root', srcRoot, '--live-root', liveRoot,
+        '--files', 'vm/services/paperclip-guard-proxy.mjs', '--confirm-guard-approval',
+        '--activate-cmd', `echo "$DEPLOY_PHASE" >> "${phaseLog}"`,
+        '--commit', FULL_SHA, '--record-github', '--gh-bin', fakeGh, ...override,
+      ], { encoding: 'utf8' });
+      assert.equal(run.status, 3, run.stderr);
+      assert.match(run.stderr, /INSTALLED, NOT CHECKED/);
+      assert.match(run.stderr, /[Dd]o not undo/);
+      assert.doesNotMatch(run.stdout, /SIGN-IN CHECK OK|DEPLOYED|RECORDED/);
+      assert.doesNotMatch(run.stderr, /ROLLED BACK/);
+      assert.equal(fs.readFileSync(live, 'utf8'), 'export const guard = 2;\n');
+      assert.equal(fs.readFileSync(phaseLog, 'utf8'), 'activate\n');
+      assert.equal(fs.existsSync(ghLog), false);
+    }
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+/** Every repo file the guard proxy loads, followed through its imports. */
+function guardImports() {
+  const seen = new Set();
+  const visit = (name) => {
+    if (seen.has(name)) return;
+    seen.add(name);
+    const file = path.join(REPO_ROOT, 'vm/services', name);
+    if (!fs.existsSync(file)) return; // vendor/ is staged at install time
+    for (const m of fs.readFileSync(file, 'utf8').matchAll(/(?:from|import\(|new URL\()\s*['"]\.\/([^'"]+)['"]/g)) visit(m[1]);
+  };
+  visit('paperclip-guard-proxy.mjs');
+  return [...seen].map((name) => `vm/services/${name}`);
+}
+
+test('F8 fault E: every guard import and every guard, emergency-stop or patient-filter file needs guard approval', () => {
+  const tmp = mkTmp('m3-gate-');
+  try {
+    const srcRoot = path.join(tmp, 'src');
+    const liveRoot = path.join(tmp, 'live');
+    const imports = guardImports();
+    for (const name of ['filter-switches.mjs', 'paperclip-owner-approval-v2.mjs', 'paperclip-pdf-parser.mjs', 'vendor/patient-filter.mjs']) {
+      assert.ok(imports.includes(`vm/services/${name}`), `${name} not found by the import walk`);
+    }
+    const gated = [
+      ...imports,
+      'vm/services/vendor/sensitive-patterns.json',
+      'vm/services/paperclip-filter-health.mjs',
+      'vm/services/paperclip-hub-estop-relay.mjs',
+      'vm/services/paperclip-hub-estop-relay.service',
+      'vm/services/paperclip-hub-estop-relay.timer',
+      'vm/services/paperclip-hub-estop-relay.service.d/agent-socket.conf',
+      'vm/services/paperclip-estop-relay.socket',
+      'vm/systemd/paperclip-guard-proxy.service',
+      'vm/systemd/paperclip-guard-proxy.service.d/extra.conf',
+      'vm/systemd/service.d/extra.conf',
+      'vm/systemd/paperclip-.service.d/extra.conf',
+    ];
+    for (const rel of gated) {
+      writeFile(path.join(srcRoot, rel), rel.endsWith('.json') ? '{}\n' : rel.endsWith('.mjs') ? 'export {};\n' : '[Unit]\nDescription=x\n');
+      const run = spawnSync('bash', [DEPLOY_SH, '--src-root', srcRoot, '--live-root', liveRoot, '--files', rel], { encoding: 'utf8' });
+      assert.equal(run.status, 1, `${rel} passed without guard approval`);
+      assert.match(run.stderr, /--confirm-guard-approval/, rel);
+    }
+    writeFile(path.join(srcRoot, 'vm/services/app.mjs'), 'export {};\n');
+    const plain = spawnSync('bash', [DEPLOY_SH, '--src-root', srcRoot, '--live-root', liveRoot, '--files', 'vm/services/app.mjs'], { encoding: 'utf8' });
+    assert.equal(plain.status, 0, plain.stderr);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('F8 fault E: a manifest may only send a file to the place the script itself maps it to', () => {
+  const tmp = mkTmp('m3-manifest-map-');
+  try {
+    const srcRoot = path.join(tmp, 'src');
+    const liveRoot = path.join(tmp, 'live');
+    const manifest = path.join(tmp, 'manifest.json');
+    writeFile(path.join(srcRoot, 'vm/services/app.mjs'), 'export {};\n');
+    for (const livePath of ['etc/passwd', 'opt/paperclip/services/other.mjs']) {
+      writeFile(manifest, JSON.stringify({ entries: [{ repoPath: 'vm/services/app.mjs', livePath }] }));
+      const run = spawnSync('bash', [DEPLOY_SH, '--apply', '--src-root', srcRoot, '--live-root', liveRoot, '--manifest', manifest], { encoding: 'utf8' });
+      assert.equal(run.status, 1, run.stdout);
+      assert.match(run.stderr, /maps to opt\/paperclip\/services\/app\.mjs/);
+      assert.equal(fs.existsSync(path.join(liveRoot, livePath)), false);
+    }
+
+    // The generator and the deployer agree on every file that is ready to install.
+    const generated = generateManifest(REPO_ROOT);
+    generated.entries = generated.entries.filter((e) => !fs.readFileSync(path.join(REPO_ROOT, e.repoPath), 'utf8').includes('NEEDS-LIVE-CONFIRMATION'));
+    writeFile(manifest, JSON.stringify(generated));
+    const all = spawnSync('bash', [DEPLOY_SH, '--dry-run', '--live-root', liveRoot, '--manifest', manifest, '--confirm-guard-approval', '--activate-cmd', 'true'], { encoding: 'utf8' });
+    assert.equal(all.status, 0, all.stderr);
+    assert.equal(all.stdout.match(/^WOULD INSTALL /gm).length, generated.entries.length);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('F8 fault F: deploy-and-record.sh refuses a file still marked NEEDS-LIVE-CONFIRMATION', () => {
+  const tmp = mkTmp('m3-unconfirmed-');
+  try {
+    for (const mode of ['--dry-run', '--apply']) {
+      const run = spawnSync('bash', [DEPLOY_SH, mode, '--live-root', path.join(tmp, 'live'), '--files', 'vm/systemd/paperclip-watchdog.service'], { encoding: 'utf8' });
+      assert.equal(run.status, 1, run.stdout);
+      assert.match(run.stderr, /NEEDS-LIVE-CONFIRMATION/);
+      assert.equal(fs.existsSync(path.join(tmp, 'live')), false);
+    }
+    // The tools themselves stay deployable.
+    const tools = spawnSync('bash', [DEPLOY_SH, '--live-root', path.join(tmp, 'live'), '--files', 'vm/scripts/drift-check.mjs,vm/scripts/deploy-and-record.sh'], { encoding: 'utf8' });
+    assert.equal(tools.status, 0, tools.stderr);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('F6 fault G: the full sweep takes the same lock as the fast sweep', () => {
+  const lockOf = (rel) => fs.readFileSync(path.join(REPO_ROOT, rel), 'utf8').match(/^ExecStart=\/usr\/bin\/flock -n (?:-E 0 )?(\S+) \/usr\/bin\/node \/opt\/paperclip\/services\/paperclip-sweeper\.mjs /m)?.[1];
+  assert.equal(lockOf('vm/systemd/paperclip-sweeper.service'), '/var/lib/paperclip-control/paperclip-sweeper.lock');
+  assert.equal(lockOf('vm/services/paperclip-sweeper-fast.service'), lockOf('vm/systemd/paperclip-sweeper.service'));
 });

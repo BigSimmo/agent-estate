@@ -54,19 +54,65 @@ const root = path.resolve(rawRoot);
 const out = path.resolve(rawOut);
 const apply = mode === 'apply';
 
+const REDACTED = '<REDACTED>';
 const SECRET_NAME_RE =
-  /(TOKEN|KEY|SECRET|PASSWORD|PASS|AUTH|CREDENTIAL|URL|DSN|WEBHOOK|CLIENT_ID|COOKIE|PRIVATE|CERT|BEARER|SIGNATURE|SALT|PEPPER)/i;
+  /TOKEN|KEY|SECRET|PASS|PWD|AUTH|CREDENTIAL|URL|DSN|WEBHOOK|CLIENT[_-]ID|COOKIE|PRIVATE|CERT|BEARER|SIGNATURE|SALT|PEPPER|(?:^|[_-])(?:PAT|PIN|OTP|PSK)(?:$|[_-])/i;
 const SAFE_NUMERIC_RE = /^[0-9]+$/;
-const SAFE_MODE_RE = /^(true|false|on|off|yes|no|report|apply|dry-run|auto|release|pause|disabled)$/i;
+const SAFE_MODE_RE = /^(true|false|on|off|yes|no|ok|report|apply|dry-run|auto|release|pause|disabled|debug|info|warn|error)$/i;
 const SAFE_HOST_RE = /^(127\.0\.0\.1|localhost|::1)$/;
 const SAFE_LOCAL_PATH_RE = /^\/(?:var\/lib|opt|etc|run)\/paperclip[A-Za-z0-9._/-]*$/;
+const SAFE_LOOPBACK_URL_RE = /^https?:\/\/(?:127\.0\.0\.1|localhost|\[::1\])(?::\d{1,5})?\/?$/;
+const SAFE_EXEC_PATH_RE = /^[@:+!|-]*\/(?:usr|bin|sbin|opt|etc|var|run|home|root|srv|tmp)\/[A-Za-z0-9._/@%+-]+$/;
 
-const CLOUDFLARED_SECRET_KEY_RE =
-  /^(?:tunnel-token|token|secret|password|client-secret|clientsecret|service-token|credentials-secret|credentials-contents|tunnel-credentials|account-tag|private-key|audtag|api-key)$/i;
-const JWT_LIKE_RE = /eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}(?:\.[A-Za-z0-9_-]*)?/g;
+// Systemd settings that hold names, paths, times, limits or switches. Anything not listed is removed.
+const SAFE_EXEC_DIRECTIVE_RE = /^Exec(?:Condition|Start|StartPre|StartPost|Reload|Stop|StopPost)$/;
+const SAFE_DIRECTIVE_RE = new RegExp(
+  `^(?:${[
+    'Description|After|Before|Wants|Requires|Requisite|BindsTo|PartOf|Upholds|Conflicts|OnFailure|OnSuccess|RequiresMountsFor',
+    'WantedBy|RequiredBy|Also|Alias|Unit|StartLimit\\w+|Condition(?:Path|File|Directory)\\w*|Assert(?:Path|File|Directory)\\w*',
+    'Type|User|Group|SupplementaryGroups|DynamicUser|WorkingDirectory|EnvironmentFile|UMask|PIDFile|RemainAfterExit',
+    'Restart|Restart\\w+|SuccessExitStatus|Timeout\\w+|WatchdogSec|Kill\\w+|OOM\\w+|Memory\\w+|CPU\\w+|IO\\w+|Tasks\\w+|Limit\\w+|Nice',
+    'On[A-Z]\\w+Sec|OnCalendar|AccuracySec|RandomizedDelaySec|Persistent|WakeSystem',
+    'NoNewPrivileges|Protect\\w+|Private\\w+|Restrict\\w+|LockPersonality|CapabilityBoundingSet|AmbientCapabilities|SystemCall\\w+',
+    'ReadWritePaths|ReadOnlyPaths|InaccessiblePaths|(?:State|Runtime|Cache|Logs|Configuration)Directory\\w*',
+    'StandardInput|StandardOutput|StandardError|SyslogIdentifier|Listen\\w+|Socket(?:User|Group|Mode)|FileDescriptorName|Service|RemoveOnStop|Accept',
+  ].join('|')})$`,
+);
+const SAFE_DIRECTIVE_VALUE_RE = /^[A-Za-z0-9 ._@%:+,~*()|!/>-]*$/;
+
 const JWT_TEST_RE = /eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}(?:\.[A-Za-z0-9_-]*)?/;
-const LONG_TOKEN_RE = /^[A-Za-z0-9+/=_-]{41,}$/;
-const SAFE_TUNNEL_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,39}$/;
+const SECRET_PREFIX_RE = /(?:^|[^A-Za-z0-9])(?:gh[a-z]_|github_pat_|glpat-|sk-|xox[a-z]-|AKIA|AIza)/;
+const UUID_RE = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-/i;
+const TUNNEL_ID_RE = /\b[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\b/; // the tunnel's public name, not its secret
+const SAFE_SWITCH_RE = /^(?:true|false)$/;
+const SAFE_DURATION_RE = /^\d{1,5}(?:ms|s|m|h)?$/;
+
+// The only cloudflared keys whose values are kept, each with the values it may hold. SECTION keys hold no value.
+const SECTION = { test: () => false };
+const CLOUDFLARED_SAFE_KEYS = {
+  tunnel: /^(?=.{1,40}$)[A-Za-z0-9][A-Za-z0-9._-]*$/,
+  'credentials-file': /^\/[A-Za-z0-9._/-]+\.json$/,
+  ingress: SECTION,
+  originRequest: SECTION,
+  'warp-routing': SECTION,
+  hostname: /^(?:\*\.)?[a-z0-9-]+(?:\.[a-z0-9-]+)+$/,
+  service: /^(?:http_status:\d{3}|hello_world|https?:\/\/(?:127\.0\.0\.1|localhost|\[::1\])(?::\d{1,5})?\/?)$/,
+  enabled: SAFE_SWITCH_RE,
+  'no-autoupdate': SAFE_SWITCH_RE,
+  noTLSVerify: SAFE_SWITCH_RE,
+  http2Origin: SAFE_SWITCH_RE,
+  disableChunkedEncoding: SAFE_SWITCH_RE,
+  protocol: /^(?:auto|http2|quic)$/,
+  loglevel: /^(?:debug|info|warn|error|fatal)$/,
+  metrics: /^(?:127\.0\.0\.1|localhost):\d{1,5}$/,
+  retries: SAFE_DURATION_RE,
+  'grace-period': SAFE_DURATION_RE,
+  connectTimeout: SAFE_DURATION_RE,
+  tlsTimeout: SAFE_DURATION_RE,
+  tcpKeepAlive: SAFE_DURATION_RE,
+  keepAliveTimeout: SAFE_DURATION_RE,
+  keepAliveConnections: SAFE_DURATION_RE,
+};
 
 function isMatchingUnit(name) {
   return (
@@ -98,171 +144,139 @@ function isDirNoFollow(dirPath) {
   }
 }
 
-function redactSystemdEnvBody(body) {
+/** True for text that looks like a credential even where a path or plain word is expected. */
+function looksSecret(text) {
+  return (
+    JWT_TEST_RE.test(text) ||
+    SECRET_PREFIX_RE.test(text) ||
+    UUID_RE.test(text) ||
+    text.split(/[\s/:@.,%-]+/).some((part) => part.length >= 20 && /[0-9]/.test(part) && /[A-Za-z]/.test(part))
+  );
+}
+
+/** Allowlist shared by env files and systemd Environment= values. */
+function isSafeEnvValue(val) {
+  return (
+    SAFE_NUMERIC_RE.test(val) ||
+    SAFE_MODE_RE.test(val) ||
+    SAFE_HOST_RE.test(val) ||
+    (SAFE_LOCAL_PATH_RE.test(val) && !looksSecret(val))
+  );
+}
+
+/** False for the tail of a wrapped secret, such as `c2VjcmV0==`, that only looks like NAME=value. */
+function isEnvAssignment(name, val) {
+  return /^[A-Z_][A-Z0-9_]*$/.test(name) && !/^=+$/.test(val) && !looksSecret(name.replaceAll('_', '-'));
+}
+
+/** Split like systemd does. Quoted text stays in one word, and an unclosed quote runs to the end. */
+function splitWords(text) {
+  return text.match(/(?:\\[^]|"(?:\\[^]|[^"\\])*(?:"|$)|'(?:\\[^]|[^'\\])*(?:'|$)|[^\s"'\\]|\\$)+/g) ?? [];
+}
+
+/** Return [quote, inner] for a word that is wholly quoted (or was opened and never closed), else ['', word]. */
+function unquoteWord(word) {
+  const quote = word[0];
+  if (quote !== '"' && quote !== "'") return ['', word];
+  const inner = word.length > 1 && word.endsWith(quote) ? word.slice(1, -1) : word.slice(1);
+  return [quote, inner];
+}
+
+function redactEnvironmentValue(body) {
   let redacted = 0;
-  let i = 0;
-  let out = '';
-
-  const redactNonSecretValue = (val) => {
-    let safe = val.replace(/(--token(?:=|\s+))(?:"[^"]*"|'[^']*'|[^\s"']+)/gi, (_, prefix) => {
-      redacted += 1;
-      return `${prefix}<REDACTED>`;
-    });
-    safe = safe.replace(/(\bTUNNEL_TOKEN=)(?:"[^"]*"|'[^']*'|[^\s"']+)/gi, (_, prefix) => {
-      redacted += 1;
-      return `${prefix}<REDACTED>`;
-    });
-    safe = safe.replace(JWT_LIKE_RE, () => {
-      redacted += 1;
-      return '<REDACTED>';
-    });
-    return safe;
-  };
-
-  let lastWasSecret = false;
-  let pendingWs = '';
-
-  while (i < body.length) {
-    if (/\s/.test(body[i])) {
-      pendingWs = lastWasSecret ? ' ' : pendingWs + body[i];
-      i += 1;
+  const kept = [];
+  for (const word of splitWords(body)) {
+    const [quote, inner] = unquoteWord(word);
+    const match = inner.match(/^([A-Za-z_][A-Za-z0-9_]*)=([^]*)$/);
+    if (!match || !isEnvAssignment(match[1], match[2])) {
+      redacted += 1; // perhaps the tail of a secret
       continue;
     }
-    if (body[i] === '\\' && body.slice(i + 1).trim() === '') {
-      out += pendingWs + body.slice(i);
-      pendingWs = '';
-      break;
-    }
-
-    let j = i;
-    let leadingQuote = '';
-    let firstQuoteClose = -1;
-    if (body[j] === '"' || body[j] === "'") {
-      leadingQuote = body[j];
-      j += 1;
-      while (j < body.length) {
-        if (body[j] === '\\' && j + 1 < body.length) {
-          j += 2;
-          continue;
-        }
-        if (body[j] === leadingQuote) {
-          firstQuoteClose = j;
-          j += 1;
-          break;
-        }
-        j += 1;
-      }
-    }
-    while (j < body.length && !/\s/.test(body[j])) {
-      if (body[j] === '"' || body[j] === "'") {
-        const q = body[j];
-        j += 1;
-        while (j < body.length) {
-          if (body[j] === '\\' && j + 1 < body.length) {
-            j += 2;
-            continue;
-          }
-          j += 1;
-          if (body[j - 1] === q) break;
-        }
-        continue;
-      }
-      if (body[j] === '\\' && j + 1 < body.length) {
-        j += 2;
-        continue;
-      }
-      j += 1;
-    }
-
-    const rawTok = body.slice(i, j);
-    const closedAtEnd = leadingQuote !== '' && firstQuoteClose === j - 1;
-    const inner = leadingQuote
-      ? (closedAtEnd ? body.slice(i + 1, j - 1) : body.slice(i + 1, j))
-      : rawTok;
-    const eq = inner.indexOf('=');
-    if (eq > 0) {
-      const name = inner.slice(0, eq).trim();
-      const val = inner.slice(eq + 1);
-      if (SECRET_NAME_RE.test(name)) {
-        lastWasSecret = true;
-        if (val !== '') {
-          redacted += 1;
-        }
-        out += pendingWs;
-        pendingWs = '';
-        if (leadingQuote) {
-          out += firstQuoteClose !== -1 ? `${leadingQuote}${name}=${leadingQuote}` : `${leadingQuote}${name}=`;
-        } else {
-          out += `${name}=`;
-        }
-        i = j;
-        continue;
-      }
-      lastWasSecret = false;
-      out += pendingWs + redactNonSecretValue(rawTok);
-      pendingWs = '';
-      i = j;
-      continue;
-    }
-
-    if (lastWasSecret) {
-      redacted += 1;
-      pendingWs = pendingWs ? ' ' : '';
-      i = j;
-      continue;
-    }
-    out += pendingWs + redactNonSecretValue(rawTok);
-    pendingWs = '';
-    i = j;
+    const [, name, val] = match;
+    let shown = val;
+    if (SECRET_NAME_RE.test(name)) shown = '';
+    else if (val !== '' && !isSafeEnvValue(val)) shown = REDACTED;
+    if (shown !== val) redacted += 1;
+    kept.push(`${quote}${name}=${shown}${quote}`);
   }
+  return { value: kept.join(' '), redacted };
+}
 
-  return { body: out, redacted };
+function isSafeExecWord(word) {
+  return (
+    !looksSecret(word) &&
+    (/^(?:-[A-Za-z]|--[a-z][a-z0-9-]*|\d{1,5}|\$MAINPID|tunnel|run|\/)$/.test(word) ||
+      SAFE_MODE_RE.test(word) ||
+      SAFE_HOST_RE.test(word) ||
+      SAFE_LOOPBACK_URL_RE.test(word) ||
+      SAFE_EXEC_PATH_RE.test(word))
+  );
+}
+
+/** Keep programs, paths, flags and small numbers. Anything else in a command line is redacted. */
+function redactExecValue(body) {
+  let redacted = 0;
+  let afterSecretName = false;
+  const hide = () => {
+    redacted += 1;
+    return REDACTED;
+  };
+  const words = splitWords(body).map((word) => {
+    const [quote, inner] = unquoteWord(word);
+    const isSecretValue = afterSecretName && !/^--[a-z]/.test(inner);
+    // Covers `--api-key X`, `-token X` and `Authorization: Bearer X`.
+    afterSecretName = SECRET_NAME_RE.test(inner) && !/[=/]/.test(inner);
+    if (isSecretValue) return hide();
+    const assign = inner.match(/^(--[a-z][a-z0-9-]*|[A-Z_][A-Z0-9_]*)=([^]*)$/);
+    if (assign && (assign[1].startsWith('--') || isEnvAssignment(assign[1], assign[2]))) {
+      const [, name, val] = assign;
+      const safe = val === '' || (!SECRET_NAME_RE.test(name) && isSafeExecWord(val));
+      return `${quote}${name}=${safe ? val : hide()}${quote}`;
+    }
+    return isSafeExecWord(inner) ? word : hide();
+  });
+  return { value: words.join(' '), redacted };
 }
 
 function redactSystemdContent(text) {
   let redacted = 0;
   const rawLines = text.replace(/\r\n?/g, '\n').split('\n');
-  const outLines = [];
+  const outLines = ['# Captured and redacted by capture-live-config.sh (comments dropped; only known-safe settings and values kept).'];
+  const isComment = (line) => /^\s*[#;]/.test(line);
 
   for (let idx = 0; idx < rawLines.length; idx += 1) {
-    const line = rawLines[idx];
-    const envMatch = line.match(/^(\s*Environment\s*=)(.*)$/);
-    if (envMatch) {
-      let logicalBody = envMatch[2];
-      while (/\\\s*$/.test(logicalBody)) {
-        logicalBody = logicalBody.replace(/[ \t]*\\\s*$/, '');
-        idx += 1;
-        while (idx < rawLines.length) {
-          const trimmed = rawLines[idx].trim();
-          if (!trimmed.startsWith('#') && !trimmed.startsWith(';')) break;
-          idx += 1;
-        }
-        if (idx >= rawLines.length) break;
-        logicalBody += ' ' + rawLines[idx].trimStart();
-      }
-      const res = redactSystemdEnvBody(logicalBody);
-      redacted += res.redacted;
-      outLines.push(`${envMatch[1]}${res.body}`);
+    const lineNo = idx + 1;
+    if (isComment(rawLines[idx])) continue;
+    // Join continued lines first, for every directive, so a value on the next line is judged with its name.
+    let line = rawLines[idx];
+    while (/\\\s*$/.test(line)) {
+      line = line.replace(/\s*\\\s*$/, '');
+      do idx += 1; while (idx < rawLines.length && isComment(rawLines[idx]));
+      if (idx >= rawLines.length) break;
+      line += ` ${rawLines[idx].trimStart()}`;
+    }
+    line = line.trim();
+    if (!line || /^\[(?:Unit|Service|Timer|Socket|Install)\]$/.test(line)) {
+      outLines.push(line);
       continue;
     }
-
-    let outLine = line;
-    // Strip --token <value> or --token=<value> (common in cloudflared.service).
-    outLine = outLine.replace(/(--token(?:=|\s+))(?:"[^"]*"|'[^']*'|[^\s"']+)/gi, (_, prefix) => {
+    const match = line.match(/^([A-Za-z]+)\s*=\s*(.*)$/);
+    const [, name, val] = match ?? [];
+    let res;
+    if (name === 'Environment') {
+      res = redactEnvironmentValue(val);
+    } else if (match && SAFE_EXEC_DIRECTIVE_RE.test(name)) {
+      res = redactExecValue(val);
+    } else if (match && SAFE_DIRECTIVE_RE.test(name)) {
+      const safe = SAFE_DIRECTIVE_VALUE_RE.test(val) && !looksSecret(val) && !(name === 'Description' && SECRET_NAME_RE.test(val));
+      res = safe ? { value: val, redacted: 0 } : { value: REDACTED, redacted: 1 };
+    } else {
       redacted += 1;
-      return `${prefix}<REDACTED>`;
-    });
-    // Strip inline TUNNEL_TOKEN=<value>.
-    outLine = outLine.replace(/(\bTUNNEL_TOKEN=)(?:"[^"]*"|'[^']*'|[^\s"']+)/gi, (_, prefix) => {
-      redacted += 1;
-      return `${prefix}<REDACTED>`;
-    });
-    // Strip JWT-like tokens anywhere on the line.
-    outLine = outLine.replace(JWT_LIKE_RE, () => {
-      redacted += 1;
-      return '<REDACTED>';
-    });
-    outLines.push(outLine);
+      outLines.push(`# line ${lineNo} removed: setting not on the safe list`);
+      continue;
+    }
+    redacted += res.redacted;
+    outLines.push(`${name}=${res.value}`);
   }
   return { content: outLines.join('\n'), redacted };
 }
@@ -289,6 +303,7 @@ function redactEnvContent(text) {
     if (!match) continue;
     const name = match[1];
     let rawVal = match[2];
+    if (!isEnvAssignment(name, rawVal)) continue;
 
     // Consume multiline quoted values completely so trailing lines cannot leak.
     const first = rawVal.trimStart()[0];
@@ -325,10 +340,7 @@ function redactEnvContent(text) {
       redacted += 1;
       continue;
     }
-    if (
-      !val.includes('\n') &&
-      (SAFE_NUMERIC_RE.test(val) || SAFE_MODE_RE.test(val) || SAFE_HOST_RE.test(val) || SAFE_LOCAL_PATH_RE.test(val))
-    ) {
+    if (isSafeEnvValue(val)) {
       outLines.push(`${name}=${val}`);
       kept += 1;
       continue;
@@ -342,56 +354,31 @@ function redactEnvContent(text) {
 
 function redactCloudflaredContent(text) {
   const rawLines = text.replace(/\r\n?/g, '\n').split('\n');
-  const outLines = ['# Captured and redacted by capture-live-config.sh (credentials-file path only; tokens stripped).'];
+  const outLines = ['# Captured and redacted by capture-live-config.sh (only known-safe keys and values kept).'];
   let redacted = 0;
 
-  for (const line of rawLines) {
+  for (const [idx, line] of rawLines.entries()) {
     const trimmed = line.trim();
     if (!trimmed || trimmed.startsWith('#')) continue;
 
-    // Preserve credentials-file path only (never inline JSON or tokens).
-    const credMatch = line.match(/^(\s*credentials-file\s*:\s*)(.+)$/i);
-    if (credMatch) {
-      const cleanPath = credMatch[2].replace(/\s+#.*$/, '').trim().replace(/^['"]|['"]$/g, '');
-      if (/^\/[A-Za-z0-9._/-]+\.json$/.test(cleanPath)) {
-        outLines.push(`${credMatch[1]}${cleanPath}`);
-      } else {
-        outLines.push(`${credMatch[1]}<REDACTED_PATH>`);
-        redacted += 1;
-      }
+    // Quoted keys, flow maps, block text and any key without a rule never match, so they are removed.
+    const match = line.match(/^(\s*(?:-\s+)?)([A-Za-z][A-Za-z0-9-]*)\s*:(?:\s+(.*))?$/);
+    const rule = match && Object.hasOwn(CLOUDFLARED_SAFE_KEYS, match[2]) ? CLOUDFLARED_SAFE_KEYS[match[2]] : null;
+    if (!rule) {
+      redacted += 1;
+      outLines.push(`# line ${idx + 1} removed: not on the safe list`);
       continue;
     }
-
-    // Strip any secret YAML key values.
-    const kvMatch = line.match(/^(\s*(?:-\s*)?)([A-Za-z0-9_-]+)(\s*:\s*)(.*)$/);
-    if (kvMatch) {
-      const [, lead, key, sep, rawVal] = kvMatch;
-      const val = rawVal.replace(/\s+#.*$/, '').trim().replace(/^['"]|['"]$/g, '');
-      if (CLOUDFLARED_SECRET_KEY_RE.test(key)) {
-        if (val) redacted += 1;
-        outLines.push(`${lead}${key}${sep}<REDACTED>`);
-        continue;
-      }
-      if (key.toLowerCase() === 'tunnel') {
-        if (val && (LONG_TOKEN_RE.test(val) || JWT_TEST_RE.test(val) || !SAFE_TUNNEL_ID_RE.test(val))) {
-          redacted += 1;
-          outLines.push(`${lead}${key}${sep}<REDACTED>`);
-        } else {
-          outLines.push(`${lead}${key}${sep}${val}`);
-        }
-        continue;
-      }
+    const [, lead, key] = match;
+    const val = (match[3] ?? '').replace(/(?:^|\s+)#.*$/, '').trim().replace(/^(['"])(.*)\1$/, '$2');
+    if (val === '') {
+      outLines.push(`${lead}${key}:`);
+    } else if (rule.test(val) && !looksSecret(val.replace(TUNNEL_ID_RE, ''))) {
+      outLines.push(`${lead}${key}: ${val}`);
+    } else {
+      redacted += 1;
+      outLines.push(`${lead}${key}: ${REDACTED}`);
     }
-
-    let safeLine = line.replace(/(--token(?:=|\s+))(?:"[^"]*"|'[^']*'|\S+)/gi, (_, prefix) => {
-      redacted += 1;
-      return `${prefix}<REDACTED>`;
-    });
-    safeLine = safeLine.replace(JWT_LIKE_RE, () => {
-      redacted += 1;
-      return '<REDACTED>';
-    });
-    outLines.push(safeLine);
   }
 
   return { content: `${outLines.join('\n')}\n`, redacted };
