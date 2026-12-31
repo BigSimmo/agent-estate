@@ -21,7 +21,7 @@ const OLD = named(Date.now() - 27 * 3600_000);
 const drive = (name, body = BODY, more = {}) => ({ id: 'x', name, size: String(body.length), parents: [FOLDER],
   md5Checksum: createHash('md5').update(body).digest('hex'), ...more });
 
-async function setup(t, { names = [FRESH], body = BODY, files = [], upload, find, hub = 200, sse = false, config } = {}) {
+async function setup(t, { names = [FRESH], body = BODY, files = [], upload, find, hub = 200, composio = true } = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'drive-copy-'));
   const state = { files: [...files], calls: [], checkins: [], auth: [] };
   const server = http.createServer(async (req, res) => {
@@ -33,22 +33,14 @@ async function setup(t, { names = [FRESH], body = BODY, files = [], upload, find
       state.auth.push(req.headers.authorization);
       return res.writeHead(hub).end('{}');
     }
-    state.key = req.headers['x-consumer-api-key'];
-    if (json.method === 'notifications/initialized') return res.writeHead(202).end();
-    let result = {};
-    if (json.method === 'tools/call') {
-      const [{ tool_slug: slug, arguments: args }] = json.params.arguments.tools;
-      state.calls.push({ slug, args });
-      let data;
-      let error;
-      if (slug === 'GOOGLEDRIVE_FIND_FILE') data = find ? find(state) : { files: state.files };
-      else if (upload) error = upload(state, args);
-      else state.files.push(drive(args.name));
-      result = { content: [{ type: 'text', text: JSON.stringify({ data: { results: [error ? { error } : { response: { successful: true, data: data ?? {} } }] } }) }] };
-    }
-    const reply = JSON.stringify({ jsonrpc: '2.0', id: json.id, result });
-    res.writeHead(200, { 'content-type': sse ? 'text/event-stream' : 'application/json', 'mcp-session-id': 's1' });
-    return res.end(sse ? `event: message\ndata: ${reply}\n\n` : reply);
+    const slug = req.url.slice(1);
+    state.calls.push({ slug, args: json });
+    let data = {};
+    let error = null;
+    if (slug === 'GOOGLEDRIVE_LIST_FILES') data = find ? find(state) : { files: state.files };
+    else if (upload) error = upload(state, json) ?? null;
+    else state.files.push(drive(json.name));
+    return res.end(JSON.stringify({ successful: !error, data, error }));
   });
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
   t.after(() => { server.close(); server.closeAllConnections(); fs.rmSync(dir, { recursive: true }); });
@@ -56,14 +48,13 @@ async function setup(t, { names = [FRESH], body = BODY, files = [], upload, find
   const file = (name, text, mode) => fs.writeFileSync(path.join(dir, name), text, { mode });
   file('list', `${names.join('\n')}\n${names[0]}.sha256\n`);
   file('body', body);
-  file('config.yaml', config ?? JSON.stringify({ mcp_servers: { other: { command: 'x' },
-    composio: { url: `${base}mcp`, headers: { 'x-consumer-api-key': '${COMPOSIO_KEY}' } } } }));
-  file('.env', 'COMPOSIO_KEY="KEYSECRET"\n');
   file('hub.key', 'HUBSECRET\n');
-  // CI's Python has no PyYAML. The test configs are JSON, which is also YAML, so json can stand in for it.
-  file('yaml-shim', 'import json, sys, types\nsys.modules["yaml"] = types.SimpleNamespace(safe_load=json.load)\n');
+  if (composio) file('composio', `#!/bin/sh
+echo "composio $*" >> ${dir}/argv
+exec curl -s --data-binary @- "${base}$2"
+`, 0o755);
   file('rclone', `#!/bin/sh\necho "rclone $*" >> ${dir}/argv\ncase $1 in lsf) cat ${dir}/list;; cat) cat ${dir}/body;; link) echo '${LINK}';; esac\n`, 0o755);
-  file('ssh', `#!/bin/sh\necho "ssh $*" >> ${dir}/argv\necho banner\n{ cat ${dir}/yaml-shim; sed -e "s#^HOME = .*#HOME = '${dir}'#" -e "s#^COMPOSIO = .*#COMPOSIO = '${base}'#" -e 's/^LOOKS, WAIT = .*/LOOKS, WAIT = 2, 0/'; } | python3 -I -B -\n`, 0o755);
+  file('ssh', `#!/bin/sh\necho "ssh $*" >> ${dir}/argv\necho banner\nsed -e "s#^HOME = .*#HOME = '${dir}'#" -e "s#^COMPOSIO = .*#COMPOSIO = '${dir}/composio'#" -e 's/^LOOKS, WAIT = .*/LOOKS, WAIT = 2, 0/' | python3 -I -B -\n`, 0o755);
   const env = { PATH: `${dir}:${process.env.PATH}`, DRIVE_COPY_LOCK: path.join(dir, 'lock'), EDGE_HUB_CHECKIN_URL: `${base}checkin`,
     EDGE_HUB_CHECKIN_KEY_FILE: path.join(dir, 'hub.key') };
   const go = (...args) => new Promise((resolve) => {
@@ -81,17 +72,16 @@ async function setup(t, { names = [FRESH], body = BODY, files = [], upload, find
 }
 const uploads = (state) => state.calls.filter((c) => c.slug === 'GOOGLEDRIVE_UPLOAD_FROM_URL');
 
-for (const sse of [false, true]) {
-  test(`copies the newest backup, checks it and reports ok (${sse ? 'event stream' : 'json'})`, async (t) => {
-    const { state, go } = await setup(t, { names: [OLD, FRESH], sse });
-    const { code, out, argv } = await go();
-    assert.equal(code, 0, out);
-    assert.deepEqual(uploads(state).map((c) => c.args), [{ name: FRESH, source_url: LINK, parent_folder_id: FOLDER, mime_type: 'application/octet-stream' }]);
-    assert.deepEqual(state.checkins, [{ agent: 'backup-paperclip-drive', kind: 'service', host: 'paperclip-cloud', status: 'ok', interval_min: 1440, note: 'Drive copy checked' }]);
-    assert.deepEqual([state.auth[0], state.key], ['Bearer HUBSECRET', 'KEYSECRET']);
-    assert.match(argv, /rclone link --expire 1h r2:paperclip-backups\/daily\//);
-  });
-}
+test('copies the newest backup, checks it and reports ok', async (t) => {
+  const { state, go } = await setup(t, { names: [OLD, FRESH] });
+  const { code, out, argv } = await go();
+  assert.equal(code, 0, out);
+  assert.deepEqual(uploads(state).map((c) => c.args), [{ name: FRESH, source_url: LINK, parent_folder_id: FOLDER, mime_type: 'application/octet-stream' }]);
+  assert.deepEqual(state.checkins, [{ agent: 'backup-paperclip-drive', kind: 'service', host: 'paperclip-cloud', status: 'ok', interval_min: 1440, note: 'Drive copy checked' }]);
+  assert.equal(state.auth[0], 'Bearer HUBSECRET');
+  assert.match(argv, /composio execute GOOGLEDRIVE_UPLOAD_FROM_URL --account \S+ --data - /);
+  assert.match(argv, /rclone link --expire 1h r2:paperclip-backups\/daily\//);
+});
 
 test('the same file already in Drive is a success with no upload', async (t) => {
   const { state, go } = await setup(t, { files: [drive(FRESH)] });
@@ -114,7 +104,7 @@ const failures = {
   'an empty file': [{ body: '' }, 'backup is not age-encrypted', 0],
   'an old backup': [{ names: [OLD] }, 'newest backup is over 24 hours old', 0],
   'no backup': [{ names: ['notes.txt'] }, 'no backup found in R2', 0],
-  'no Composio setup': [{ config: '{"mcp_servers": {}}' }, 'Composio connection not found on Hermes Cloud', 0],
+  'no Composio program': [{ composio: false }, 'Composio program not found on Hermes Cloud', 0],
 };
 for (const [title, [options, note, sent]] of Object.entries(failures)) {
   test(`${title} fails and says so`, async (t) => {
@@ -177,4 +167,13 @@ test('units: 03:45 Perth, catch-up, locked down, alert on failure', () => {
   assert.match(read('timer'), /^OnCalendar=\*-\*-\* 03:45:00 Australia\/Perth\nPersistent=true$/m);
   for (const line of ['OnFailure=paperclip-alert@%n.service', 'Environment=RCLONE_CONFIG=/root/.config/rclone/rclone.conf', 'TimeoutStartSec=45min', 'NoNewPrivileges=true',
     'ProtectSystem=strict', 'StateDirectory=paperclip-drive-copy']) assert.ok(read('service').split('\n').includes(line), line);
+});
+
+test('with no Hub key the copy still succeeds and says the Hub was not told', async (t) => {
+  const { state, go, env } = await setup(t);
+  fs.rmSync(env.EDGE_HUB_CHECKIN_KEY_FILE);
+  const { code, out } = await go();
+  assert.equal(code, 0, out);
+  assert.match(out, /the Hub was not told/);
+  assert.deepEqual([uploads(state).length, state.checkins.length], [1, 0]);
 });

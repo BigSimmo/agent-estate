@@ -7,7 +7,7 @@
 //   node paperclip-drive-copy.mjs [--dry-run] [--backfill NAME]
 //
 // Exit codes: 0 copied (or already there) and checked; 1 failed; 2 wrong arguments; 3 copied and checked but the Hub
-// check-in did not arrive; 75 another copy is running.
+// check-in did not arrive (with no check-in key on this server it is skipped, and says so); 75 another copy is running.
 import { spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
@@ -33,7 +33,7 @@ const REASONS = {
   not_age: 'backup is not age-encrypted',
   link_failed: 'could not make the download link',
   hermes_failed: 'Hermes Cloud did not finish the copy',
-  composio_not_configured: 'Composio connection not found on Hermes Cloud',
+  composio_not_configured: 'Composio program not found on Hermes Cloud',
   composio_failed: 'Composio did not answer properly',
   lookup_failed: 'could not check the Drive folder',
   conflict: 'Drive has a different file with the same name',
@@ -165,7 +165,7 @@ export async function copyBackup({ dryRun = false, backfill = null, env = proces
 export async function checkIn(status, note, { env = process.env, fetchFn = fetch, waitMs = 5000 } = {}) {
   let key = env.EDGE_HUB_CHECKIN_KEY?.trim();
   try { key ||= readFileSync(env.EDGE_HUB_CHECKIN_KEY_FILE || '/run/paperclip-secrets/edge-hub-checkin.key', 'utf8').trim(); } catch { /* no key */ }
-  if (!key) return false;
+  if (!key) return null; // No key on this server: nothing to report with, and not a failure of the copy.
   for (let attempt = 0; attempt < 3; attempt += 1) {
     if (attempt) await sleep(waitMs);
     try {
@@ -194,9 +194,13 @@ export async function main(options, { env = process.env, ...rest } = {}) {
     if (reports && !await checkIn('fail', reasonOf(error), { env, ...rest })) console.error('Hub check-in did not arrive');
     return 1;
   }
-  if (reports && !await checkIn('ok', 'Drive copy checked', { env, ...rest })) {
-    console.error('Hub check-in did not arrive');
-    return 3;
+  if (reports) {
+    const arrived = await checkIn('ok', 'Drive copy checked', { env, ...rest });
+    if (arrived === null) console.log('no Hub key on this server, so the Hub was not told');
+    if (arrived === false) {
+      console.error('Hub check-in did not arrive');
+      return 3;
+    }
   }
   return 0;
 }
