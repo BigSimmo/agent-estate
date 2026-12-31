@@ -1,7 +1,7 @@
 // JOSA-306 follow-up: the plan-key run lookup and the wait budget of run-hermes-cloud.mjs.
 import test from "node:test";
 import assert from "node:assert/strict";
-import { admittedCloudRunFromComments, cloudWaitBudget, confirmUnsentBlock, localDispatchFailure, readIssueActivity } from "../run-hermes-cloud.mjs";
+import { admittedCloudRunFromComments, cloudWaitBudget, confirmFreshDispatch, confirmUnsentBlock, localDispatchFailure, readIssueActivity } from "../run-hermes-cloud.mjs";
 import { completeProofList } from "../paperclip-run-helper.mjs";
 
 const RUN = "run_" + "a".repeat(32);
@@ -45,6 +45,42 @@ test("only a confirmed board block settles a locally unsent dispatch", async () 
     assert.equal(await confirmUnsentBlock({ ...args, request: async () => ({ ok: true, body: current(overrides) }) }), false);
   }
   assert.equal(await confirmUnsentBlock({ ...args, report: async () => false, request: async () => assert.fail("unexpected read") }), false);
+});
+
+test("a delayed wake cannot send after another wake confirms an unsent block", async (t) => {
+  const env = { PAPERCLIP_AGENT_ID: ME, PAPERCLIP_RUN_ID: "board-run", PAPERCLIP_COMPANY_ID: "company" };
+  const previous = Object.fromEntries(Object.keys(env).map(key => [key, process.env[key]]));
+  Object.assign(process.env, env);
+  t.after(() => {
+    for (const [key, value] of Object.entries(previous)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  });
+
+  const original = { id: "issue", companyId: "company", assigneeAgentId: ME, status: "in_progress",
+    statusVersion: 7, executionRunId: "board-run", checkoutRunId: "board-run" };
+  let current = original;
+  const request = async (path) => {
+    assert.equal(path, "/issues/issue");
+    return { ok: true, body: current };
+  };
+  assert.equal(await confirmFreshDispatch(original, request), true);
+
+  assert.equal(await confirmUnsentBlock({
+    issue: original, planId: PLAN, reason: "ssh_spawn_failed", request,
+    report: async (_issue, _note, status, { unblockAction }) => {
+      current = { ...original, status, statusVersion: 8,
+        unblockDescriptor: { owner: { agentId: ME }, action: unblockAction } };
+      return true;
+    },
+  }), true);
+  assert.equal(await confirmFreshDispatch(original, request), false);
+  current = { ...original, statusVersion: 9 };
+  assert.equal(await confirmFreshDispatch(original, request), false, "a resumed issue requires a fresh wake");
+  current = { ...original, executionRunId: "other", checkoutRunId: "other" };
+  assert.equal(await confirmFreshDispatch(original, request), false, "a different run owns the issue");
+  assert.equal(await confirmFreshDispatch(original, async () => ({ ok: false })), false);
 });
 // This branch's pending marker: the plan is on the dispatch line under the header.
 const marker = (run, plan) => `[hermes-cloud] Cloud run ${run} is still running on Hermes Cloud.\n` +

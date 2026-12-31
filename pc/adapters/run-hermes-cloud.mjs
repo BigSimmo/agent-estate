@@ -536,6 +536,13 @@ export function localDispatchFailure({ res, receipt, localReceipt, planId, isWin
   return null;
 }
 
+export async function confirmFreshDispatch(issue, request = paperclipFetch) {
+  if (!issue?.id || !Number.isSafeInteger(issue.statusVersion)) return false;
+  const current = await request(`/issues/${encodeURIComponent(issue.id)}`).catch(() => null);
+  return Boolean(current?.ok && current.body?.id === issue.id &&
+    current.body.statusVersion === issue.statusVersion && ownsActiveIssue(current.body));
+}
+
 export async function confirmUnsentBlock({ issue, wakeReason, planId, reason, runStartedAtMs,
   report = reportRunResult, request = paperclipFetch,
 }) {
@@ -945,6 +952,12 @@ export async function runHermesCloud() {
         if (!currentHistory || findPendingCloudDispatch(currentHistory, () => true)) {
           releaseReservation(); // This wake has not attempted submission.
           process.stderr.write("[run-hermes-cloud] Cloud dispatch parked; check prior Cloud work on the next wake.\n");
+          process.exit(1);
+        }
+        if (transport !== "evidence" && !isMentionWakeReason(brief.wakeReason) &&
+            !(await confirmFreshDispatch(brief.issue))) {
+          releaseReservation();
+          process.stderr.write("[run-hermes-cloud] Cloud dispatch parked; this wake no longer owns the current issue state.\n");
           process.exit(1);
         }
       }
