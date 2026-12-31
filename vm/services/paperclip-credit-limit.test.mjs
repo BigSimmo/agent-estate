@@ -353,3 +353,30 @@ test('same-day refusal cannot retry an automatic resume', async () => {
   await b.pass(13800, NEXT_DAY + 1200000);
   assert.equal(b.writes.filter(p => p.endsWith('/resume')).length, 2);
 });
+
+test('credit refusal preserves only recognised status codes and never replays the request', () => {
+  const file = fileURLToPath(new URL('../worker/adapters/openclaw-credit-balance.py', import.meta.url));
+  const py = process.platform === 'win32' ? 'python' : 'python3';
+  execFileSync(py, ['-B', '-c', `import runpy, sys, types
+reader = runpy.run_path(sys.argv[1])
+class Refused(ValueError):
+    pass
+class Gateway:
+    def connect(self, deadline):
+        calls.append("connect")
+        raise failure
+    def close(self):
+        calls.append("close")
+sys.modules["watchdog_gw"] = types.SimpleNamespace(GW=Gateway, UpstreamRefused=Refused)
+for code in ["401", "403", "429", "503", "200", "403 private", None]:
+    calls = []
+    failure = Refused("private")
+    failure.status = code
+    result = reader["read"]()
+    expected = "UpstreamRefused HTTP " + code if code in ("401","403","429","503") else "UpstreamRefused"
+    assert result == {"error":expected}, result
+    assert calls == ["connect","close"]
+failure = ValueError("private")
+assert reader["read"]() == {"error":"ValueError"}
+`, file]);
+});
