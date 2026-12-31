@@ -8,7 +8,7 @@ import { dirname } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { readEstop } from '../services/paperclip-ops-common.mjs';
 import { wakeRecipe } from './agents.mjs';
-import { readSecret } from './cloud-openclaw.mjs';
+import { PAGE_REFUSED, readSecret } from './cloud-openclaw.mjs';
 import { runLine } from './host.mjs';
 import { createDial, createPressure } from './pc-line.mjs';
 
@@ -19,22 +19,26 @@ const PROGRAMS = { 'hermes-cloud': 'cloud-hermes.mjs', openclaw: 'cloud-openclaw
 const kindOf = agent => agent === 'paperclip' ? agent : wakeRecipe(agent);
 const PASSED = /^(PATH|LANG|HOME|SWITCHBOARD_(STATE|RUN|PAPERCLIP_KEY_FILE)|HERMES_CLOUD_SSH_\w+|OPENCLAW_(UPSTREAM_HOST|CLOUD_CONFIG|CLOUD_TOKEN_FILE))$/;
 const CANCEL_MS = 1500;
+const REFUSED_MS = 30 * 60_000;
 
-export function createCloudRecipes(source, launch = spawn, programs = PROGRAMS) {
+export function createCloudRecipes(source, launch = spawn, programs = PROGRAMS, now = Date.now) {
   const env = Object.fromEntries(Object.entries(source).filter(([name]) => PASSED.test(name)));
   const busy = new Map();
+  const refused = new Map();
   const endGroup = child => { try { process.kill(-child.pid, 'SIGKILL'); } catch {} };
   return {
     // One answer at a time for each real agent. A second one is refused before it starts, so the PC may take it.
+    // So is every question for half an hour after the agent's own hosting page turned this server away. Then one tries again.
     start(agent) {
       const kind = CLOUD_AGENTS.includes(agent) && kindOf(agent);
-      if (!kind || busy.has(kind)) throw new Error('unavailable');
+      if (!kind || busy.has(kind) || now() < refused.get(kind)) throw new Error('unavailable');
       const child = launch(process.execPath, [fileURLToPath(new URL(programs[kind], import.meta.url))], {
         env, shell: false, detached: true, stdio: ['pipe', 'pipe', 'ignore'],
       });
       busy.set(kind, child);
       const free = () => { if (busy.get(kind) === child) busy.delete(kind); };
       child.once('close', free);
+      child.once('close', code => { if (code === PAGE_REFUSED) refused.set(kind, now() + REFUSED_MS); });
       child.once('error', () => { if (!child.pid) free(); });
       return child;
     },

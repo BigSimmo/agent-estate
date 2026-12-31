@@ -218,7 +218,7 @@ test('Hermes Cloud is asked over the server\'s own pinned login, with no text on
 });
 
 // The real programs, with a made-up gateway in place of the internet address.
-async function realOpenClaw(t, answer) {
+async function realOpenClaw(t, answer, { page = 302, now } = {}) {
   const dir = folder(t);
   const gateway = await startGateway((method, params) => ({
     'config.get': { payload: { config: { agents: { defaults: { model: { primary: 'openai/gpt-6.2-sol' } } } } } },
@@ -232,14 +232,14 @@ async function realOpenClaw(t, answer) {
   }), { mode: 0o600 });
   writeFileSync(join(dir, 'page.token'), 'page\n', { mode: 0o600 });
   writeFileSync(join(dir, 'internet.mjs'), `
-    globalThis.fetch = async () => new Response(null, { status: 302, headers: { 'set-cookie': 'a=1' } })
+    globalThis.fetch = async () => new Response(null, { status: ${page}, headers: ${page === 302} ? { 'set-cookie': 'a=1' } : {} })
     const Real = WebSocket
     globalThis.WebSocket = class extends Real { constructor(url, options) { super(url === 'wss://claw.example.net' ? '${gateway.url}' : 'ws://0.0.0.0:1', options) } }`);
   const env = {
     PATH: process.env.PATH, SWITCHBOARD_STATE: dir, OPENCLAW_UPSTREAM_HOST: 'claw.example.net', OPENCLAW_CLOUD_TOKEN_FILE: join(dir, 'page.token'),
   };
   const launch = (file, args, options) => spawn(file, ['--import', pathToFileURL(join(dir, 'internet.mjs')).href, ...args], options);
-  return { ...createCloudRecipes(env, launch), held: () => existsSync(join(dir, 'switchboard', 'openclaw-run.json')) };
+  return { ...createCloudRecipes(env, launch, undefined, now), held: () => existsSync(join(dir, 'switchboard', 'openclaw-run.json')) };
 }
 const answered = text => ({ payload: { status: 'ok', result: {
   payloads: [{ text }], meta: { systemPromptReport: { tools: { entries: [] } }, agentMeta: { provider: 'openai', model: 'gpt-6.2-sol' } },
@@ -251,6 +251,21 @@ test('the real OpenClaw program answers, and leaves no record behind', { skip },
   await ready();
   assert.equal((await ask('openclaw-cloud').end()).text, 'from OpenClaw Cloud');
   assert.equal(held(), false);
+});
+
+test('a hosting page that turns the server away leaves OpenClaw to the PC for half an hour, then is tried again', { skip }, async t => {
+  for (const [page, next] of [[403, 'did not start'], [503, 'host unavailable']]) {
+    let time = 0;
+    const { held, ...recipes } = await realOpenClaw(t, () => assert.fail('nothing may be asked'), { page, now: () => time });
+    const { ask } = line(t, { recipes });
+    await ready();
+    assert.equal((await ask('openclaw-cloud').end()).reason, 'host unavailable');
+    assert.equal(held(), false);
+    // The exchange hands only 'did not start' to the PC.
+    for (const agent of ['openclaw-cloud', 'openclaw-local']) assert.equal((await ask(agent).end()).reason, next);
+    time = 30 * 60_000;
+    assert.equal((await ask('openclaw-cloud').end()).reason, 'host unavailable');
+  }
 });
 
 test('a stop cancels OpenClaw\'s run on its own server, and an unconfirmed one blocks the next until it has ended', { skip }, async t => {
