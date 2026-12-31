@@ -52,6 +52,17 @@ function refusal(run, at) {
   return null;
 }
 
+// The Grok CLI spreads its refusal over several lines: "Error: Internal error: {", then JSON.
+// Accept only that exact shape with nothing after it, a numeric 402, and a message that says the same.
+function structuredRefusal(lines) {
+  if (lines[0] !== 'Error: Internal error: {') return null;
+  try {
+    const { http_status: status, message } = JSON.parse('{' + lines.slice(1).join('\n'));
+    return status === 402 && typeof message === 'string' && /^API error \(status 402 Payment Required\)/.test(message)
+      ? '402 Payment Required' : null;
+  } catch { return null; }
+}
+
 // Some PC adapters record only adapter_failed on the run. Accept only the adapter's
 // first diagnostic line, attributed to that exact failed run and agent on its issue.
 export function adapterRefusal(run, agent, comments) {
@@ -62,12 +73,12 @@ export function adapterRefusal(run, agent, comments) {
     if (!c || c.deletedAt || c.issueId !== issueId || c.authorType !== 'agent' ||
         c.authorAgentId !== agent.id || c.createdByRunId !== run.id || typeof c.body !== 'string') continue;
     // PC adapters may prepend exactly one formatRouteEnvelope line.
-    const lines = c.body.split(/\r?\n/, 3);
+    const lines = c.body.split(/\r?\n/);
     if (/^\[HERMES_ROUTE cid=[A-Za-z0-9._:-]{1,128} hops=\d+ visited=[a-z0-9_.,:-]* mode=(?:dispatch|result_return)\]$/.test(lines[0])) lines.shift();
     const [header, diagnostic] = lines;
     const m = /^\[([a-z0-9-]+)\] Run exited ([1-9]\d*):$/.exec(header);
     if (!m || m[1] !== lower(agent.name) || (run.exitCode != null && Number(m[2]) !== run.exitCode)) continue;
-    const event = { ...run, errorMessage: diagnostic };
+    const event = { ...run, errorMessage: structuredRefusal(lines.slice(1)) ?? diagnostic };
     if (refusal(event, Date.parse(run.finishedAt))) return event;
   }
   return null;
