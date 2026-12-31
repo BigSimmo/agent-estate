@@ -370,25 +370,50 @@ export const refusalWord = (words) => {
   const text = withoutPoliteEnd(words);
   return REFUSAL_RE.exec(OPENS_WITH_YES_RE.test(text) ? text.replace(NAMED_THING_RE, '$1 it') : text)?.[0] || '';
 };
-// On these files his words may be any plain sentence, so every condition in them is found and read by itself. One about the checks or
-// the review counts as met when this run has just seen it (`seen`), with no extra line. A backup before installing is about the
-// install, which a merge never does. Any other condition can't be seen here, so it is not met. Returns that condition, or ''.
-const CONDITION_START_RE = /\b(?:(?:but |and )?only (?=(?:when|once|if|after|with)\b)|when(?:ever)?\b|once(?= \w)(?! (?:only|now|please)\b)|if\b|unless\b|until\b|before\b|after\b|as (?:soon|long) as\b|provided\b|providing\b|assuming\b|subject to\b|pending\b|depending\b|on condition\b|on (?=(?:green|approval)\b)|following (?=(?:\w+ ){0,3}(?:reviews?|checks?|tests?|approval|merge)\b)|the (?:moment|minute) (?=\w)|(?:tomorrow|tonight|later)\b|next (?:week|month|time)\b|(?:on )?(?:mon|tues|wednes|thurs|fri|satur|sun)day\b|at \d{1,2}(?::\d\d)? ?(?:am|pm)\b)/gi;
-const NEW_STEP_RE = /^(?:then |also )?(?:i approve|approv(?:e|ing)|merg(?:e|ing)|install(?:ing)?|deploy(?:ing)?|updat(?:e|ing)|push(?:ing)?)\b(?!.*\b(?:is|are|has|have)\b)/i;
+// On these files his words are read by an allow-list. PLAIN_GRANT_RE is the plain yes itself: approve, merge, install or override, the
+// repos and PRs or "it", and the other jobs he lists beside them. Whatever is left over is attached to that yes, so it means "not met
+// yet", unless it is wholly a condition about the checks or the review that this run has just seen met (`seen`). A backup before
+// installing is about the install, which a merge never does. Returns the leftover words that hold it, or ''.
+const PLAIN_GRANT_RE = (() => {
+  const repo = '(?:bigsimmo/)?(?:ai-rules|agent-estate|hermes-agent|josh-mcp-gateway|mcp-servers|edge-platform|psychsift|ward-flow|caring-contacts|communication|yarn|medications)';
+  const pr = String.raw`(?:${repo} )?(?:(?:pull requests?|prs?) ?#?|#)\d+`;
+  const sep = '(?:, and |, | and | & )';
+  const thing = String.raw`(?:${pr}(?:${sep}(?:${pr}|\d+))*(?: (?:in|on) ${repo})?|(?:it|them|both|this|these|(?:this|the|these) (?:prs?|pull requests?|changes?))(?= |[,;.!]|$))`;
+  const verb = String.raw`(?:approved?|approving|merg(?:e|ing)|install(?:ing)?|deploy(?:ing)?|(?:override|overriding)(?: (?:the )?(?:(?:agent|guard|outside|independent) )?(?:reviews?|checks?|blockers?))?(?: (?:on|for|of))?)`;
+  const step = String.raw`(?:(?:approved? )?${verb}(?:(?:, | and |, and )${verb})*(?: the following(?: prs?)?:?)?(?: ${thing}| \d+(?:${sep}\d+)*)?(?: without (?:install|deploy)ing (?:it|them))?|put(?:ting)? ${thing} live`
+    + String.raw`|updating the saved copies of (?:the )?(?:(?:one|two|three|four|five|six|seven|eight|nine|ten|live|safety|guard) )*files?(?: to match what's running)?)`;
+  const permission = String.raw`(?:(?:i )?(?:give|grant) (?:you )?(?:(?:my|explicit|full) )*permission|you have my (?:(?:explicit|full) )?permission|(?:explicit )?permission(?: granted)?)(?: (?:to|for)(?= ))?`;
+  const lead = String.raw`(?:(?:yes|yep|yeah|ok|okay|approved|please|go ahead(?: (?:with|and))?|${permission})(?:,? |$|(?=[.!,]))|i (?=approve|merge|override))`;
+  const named = String.raw`(?:,? including the emergency stop(?: changes?)?| so the held (?:commands?|messages?|requests?|files?) are listed)`;
+  return new RegExp(String.raw`^${lead}*(?:(?:${step}|${thing})(?:(?:, and |, | and | then |, then )(?:i (?=approve|merge))?${step})*)?${named}?(?:,? (?:now|please|too|as soon as possible|once(?=$)))*(?=$|[ ,;]|[.!](?: |$))`, 'i');
+})();
+const CONDITION_START = '(?:when|once|after|if|as soon as|as long as|provided(?: that)?|assuming|subject to|pending|on|following|the moment|the minute)';
+const CONDITION_RE = new RegExp(String.raw`^(?:(?:but|and) )?(?:only )?(${CONDITION_START}) (.+)$`, 'i');
+const NEXT_CONDITION_RE = new RegExp(String.raw`[,;] |(?<!\b(?:but|and|only)) (?=(?:(?:but|and) )?(?:only )?${CONDITION_START} )`, 'i');
+function unmetLeftover(rest, seen, installs) {
+  for (const phrase of rest.replace(/^[,;]? /, '').split(NEXT_CONDITION_RE).filter(Boolean)) {
+    const m = CONDITION_RE.exec(phrase.trim());
+    // "after review and merging PR 9" waits for both: a step after "and" belongs to the condition, and this can't see it.
+    const met = (x) => (CHECKS_COND_RE.test(x) ? seen.checks === true : REVIEW_COND_RE.test(x) ? seen.review === true
+      : installs && /^(?:after|once|following)$/i.test(m[1]) && /^(?:(?:a|the|fresh|full|verified|checked|new) )*backups?$/i.test(x));
+    if (!m || !m[2].split(/ and /i).every(met)) return phrase.trim();
+  }
+  return '';
+}
 export function unmetCondition(words, seen = {}) {
-  const text = withoutPoliteEnd(String(words || '')).replace(/\s+/g, ' ');
-  const starts = [...text.matchAll(CONDITION_START_RE)].filter((m, i, all) => !i || m.index >= all[i - 1].index + all[i - 1][0].length);
-  for (const [i, m] of starts.entries()) {
-    const phrase = text.slice(m.index, starts[i + 1]?.index).split(/[,;:()]|[.!](?:\s|$)/)[0].trim().replace(/ (?:and|but|or)$/i, '');
-    if (/^(?:(?:but |and )?only)$/i.test(phrase)) continue; // "only" belongs to the condition that follows it
-    const body = phrase.slice(m[0].trim().length).trim();
-    const word = m[0].trim().toLowerCase();
-    if (/^as soon as$/.test(word) && /^(?:possible|you can)$/i.test(body)) continue;
-    const parts = body.split(/ and (?:(?:when|once|after|if) )?/i).filter((x, n) => !n || !NEW_STEP_RE.test(x));
-    const backup = (x) => /^(?:after|once|following)$/.test(word) && /\binstall/i.test(text) && /^(?:(?:a|the|fresh|full|verified|checked|new) )*backups?$/i.test(x);
-    const kinds = parts.filter((x) => !backup(x)).map((x) => (CHECKS_COND_RE.test(x) ? 'checks' : REVIEW_COND_RE.test(x) ? 'review' : ''));
-    const canBeSeen = /^(?:when|once|if|after|as soon as|as long as|provided|providing|assuming|subject to|pending|on|following|the (?:moment|minute))$/.test(word);
-    if (!canBeSeen || !kinds.every((k) => seen[k] === true)) return phrase || m[0].trim();
+  const text = withoutPoliteEnd(String(words || '')).replace(/\s+/g, ' ').trim();
+  const installs = /\binstall/i.test(text);
+  for (const sentence of text.split(/(?<=[.!]) /)) {
+    let body = sentence.replace(/[.!]+$/, '');
+    // "When green, merge PR 7" and "Yes, once reviewed, merge it": a condition said first, up to its comma.
+    const first = /^((?:yes|ok|okay), )?([^,;]+), (?=(?:please )?(?:i approve|approve|merge|install|go ahead)\b)/i.exec(body);
+    if (first && CONDITION_RE.test(first[2])) {
+      const waits = unmetLeftover(first[2], seen, installs);
+      if (waits) return waits;
+      body = body.slice(first[0].length);
+    }
+    const waits = unmetLeftover(body.slice(PLAIN_GRANT_RE.exec(body)?.[0].length || 0), seen, installs);
+    if (waits) return waits;
   }
   return '';
 }

@@ -51,7 +51,7 @@ PRs touching ESTOP, patient filter/PHI, secret scanner, or approval rules (`owne
 - the script sees for itself that it is met at the current head: every other check has passed, or another agent has approved. The line below is never taken on trust;
 - that note, or a later comment from the same login, has the column-0 line `CONDITION-MET: <his exact condition> | <how it was met> | <full 40-character head sha>`.
 
-On the protected files that need Josh's own `JOSH-WORDS`, the same conditions are read, and one the script has just seen met (checks passed, another agent approved) counts with no extra line. "After a backup" beside an install is about the install, not the merge.
+On the protected files that need Josh's own `JOSH-WORDS`, his words must be a plain yes to named PRs, "it" or "them". Anything else attached to it ("in an hour", "where safe", "except the filter file") holds it. A condition the script has just seen met (checks passed, another agent approved) counts as met with no extra line. "After a backup" beside an install is about the install, not the merge.
 
 Until then the status says "condition not met yet". Any other condition ("tomorrow", "when PR 9 lands") stays held: ask him again. A note recorded by the agents' App still needs a plain yes.
 

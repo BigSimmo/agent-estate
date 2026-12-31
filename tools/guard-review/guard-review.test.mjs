@@ -1557,16 +1557,18 @@ test("a condition in Josh's words on a protected file holds until this run has s
   const go = (t, more = {}) => run({ files, comments: [ok, owner(t)], checksPassed: true, ...more });
   const real = "I approve merging and installing ai-rules PR 1002, agent-estate PRs 647, 622 and 538, hermes-agent PR 39 and josh-mcp-gateway PR 91, merging mcp-servers PR 71 without installing it, and updating the saved copies of the five live safety files to match what's running.";
   for (const t of [real, 'I approve merging and installing PRs 647 and 622, once an independent reviewer approves each one, after a backup',
-    'I approve merging PR 7 after a fresh backup and installing it once an independent reviewer approves each one', 'I approve merging the following PRs: 7 and 9', 'merge PR 7 as soon as possible']) {
+    'I approve merging edge-platform PR 293, agent-estate PR 678 and ai-rules PRs 1016 and 1019, and putting them live, once an independent reviewer approves each one.', 'I approve merging PR 7', 'I approve merging the following PRs: 7 and 9', 'merge PR 7 as soon as possible']) {
     assert.equal(go(t, { checksPassed: false }).state, 'success', t);
   }
-  for (const t of ['merge PR 7 when green', 'merge PR 7 the moment CI passes', 'merge PR 7 but only when green']) {
+  for (const t of ['merge PR 7 when green', 'merge PR 7 the moment CI passes', 'merge PR 7 but only when green', 'When green, merge PR 7', 'merge PR 7 when green and reviewed']) {
     assert.equal(go(t).state, 'success', t);
     assert.match(go(t, { checksPassed: false }).description, /condition not met yet/, t);
     assert.equal(go(t, { checksPassed: undefined }).state, 'failure', t);
   }
   for (const t of ['merge PR 7 once PR 9 is merged', 'merge PR 7 tomorrow', 'merge PR 7 unless green', 'merge PR 7 at 5pm', 'merge PR 7 when green and PR 9 is merged',
-    'merge PR 7 after a backup', 'merge PR 7 when green, once PR 9 lands', 'merge PR 7 before review', 'merge PR 7 if I say so', 'merge PR 7 once Sam approves', 'merge PR 7 when I approve']) {
+    'merge PR 7 in an hour', 'merge PR 7 at 17:00', 'merge PR 7, 17:00', 'merge PR 7 where safe', 'merge PR 7 except the filter file', 'merge PR 7 when green and I approve it', 'merge PR 7 after review and merging PR 9',
+    'after review and merging PR 9, merge PR 7', 'merge PR 7 and 8 hours later install it', 'merge PR 7 with care for the filter', 'merge PR 7. This excludes the filter.', 'I approve merging PR 7, and updating the saved copies of the files where safe',
+    'merge PR 7 now or tomorrow', 'merge PR 7 for testing', 'merge most of PR 7', 'I approve guard fixes', 'merge PR 7 after a backup', 'merge PR 7 when green, once PR 9 lands', 'merge PR 7 before review', 'merge PR 7 if I say so', 'merge PR 7 once Sam approves', 'merge PR 7 when I approve']) {
     assert.equal(go(t).state, 'failure', t);
     assert.match(go(t).description, /condition not met yet/, t);
   }
