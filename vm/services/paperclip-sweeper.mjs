@@ -3269,7 +3269,7 @@ export async function sweepOnce(options = {}) {
     [issue.id, proofEndpoints.map((_, j) => proofReadResults[i * proofEndpoints.length + j])]));
 
   // Kept whether or not the worker is a registered job, and for a worker of any name: a poll proves the PC is on.
-  const pcLife = { lastSeenAt: state.pcLife?.lastSeenAt };
+  const pcLife = { lastSeenAt: state.pcLife?.lastSeenAt, workerId: state.pcLife?.workerId ?? state.automationDirect?.pc?.workerId };
   notePcLife(pcLife, workerStatus, nowMs);
   const pcRecord = Object.hasOwn(options, 'pcHealth') ? options.pcHealth : readPcHealth();
   let pcHealth = pcRecord;
@@ -3668,7 +3668,7 @@ export async function sweepOnce(options = {}) {
 
   if (!dryRun) {
     // In every sweep, fast ones too, so a spell with the PC off has no gaps, and the freshness pass below sees this sweep's poll.
-    state.pcLife = { lastSeenAt: pcLife.lastSeenAt, lastPollAt: pcLife.lastPollAt };
+    state.pcLife = { lastSeenAt: pcLife.lastSeenAt, lastPollAt: pcLife.lastPollAt, workerId: pcLife.workerId };
     notePcOff(state, pcIsOff([...agentsById.values()], pcHealth, nowMs, pcLife.lastSeenAt), nowMs);
   }
 
