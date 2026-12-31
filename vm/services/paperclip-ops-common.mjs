@@ -530,10 +530,12 @@ const EVERYDAY_WORDS = new Set('a add an and api backoff bad board branch bridge
 const REPO_RELEASE_RE = /\b(?:deploy|deployment|merge|release)\b/;
 const REPO_EDIT_RE = /\b(?:add|commit|commits|cut|draw|fix|increase|install|lower|make|move|raise|reduce|refactor|remove|rename|switch|sync|tune|typo|upgrade|upload|uploads)\b/;
 const REPO_PLUMBING_RE = /\b(?:branch|builds?|ci|dependencies|github|lint|linter|lockfile|npm|pnpm|readme|runner|workflows?)\b/;
+// A closing "and a flowchart of the release steps in the gateway" is about that system, not the repo, so the release check skips it.
+const OTHER_RELEASE_RE = /\band (?:(?:add|draw|make) )?(?:a |the )?flowcharts? (?:for|of) (?:the |our )?(?:release|deploy|deployment|build|merge) (?:process|pipeline|steps) (?:for|in|of) (?:the |our )?(?:bridge|dashboard|gateway|helper|hermes|hub|notion|paperclip|proxy|telegram)$/;
 const withoutEverydaySayings = (title) => {
   const rest = title.replace(EVERYDAY_RE, ' ').toLowerCase();
   if (rest === title.toLowerCase() || /[^\x20-\x7e]/.test(title)) return title;
-  if (/\bmedications repo/i.test(title) && (REPO_RELEASE_RE.test(rest) || (REPO_EDIT_RE.test(rest) && !REPO_PLUMBING_RE.test(rest)))) return title;
+  if (/\bmedications repo/i.test(title) && (REPO_RELEASE_RE.test(title.toLowerCase().replace(OTHER_RELEASE_RE, ' ')) || (REPO_EDIT_RE.test(rest) && !REPO_PLUMBING_RE.test(rest)))) return title;
   return (rest.match(/[a-z0-9]+/g) ?? []).every((word) => EVERYDAY_WORDS.has(word)) ? rest : title;
 };
 // Lower case, every run of spaces or punctuation one dash. "non-clinical" is not "clinical".
