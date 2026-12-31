@@ -14,17 +14,19 @@ const { assignmentCompletionEvidence, assignmentEvidencePlan, isNonFinalEvidence
   existsSync(localEvidence) ? localEvidence.href : new URL("../../vm/services/paperclip-completion-evidence.mjs", import.meta.url).href
 );
 const SWITCHES_CANDIDATES = [
-  new URL("../worker/filter-switches.mjs", import.meta.url),
-  new URL("../pc-worker/filter-switches.mjs", import.meta.url),
-  new URL("./filter-switches.mjs", import.meta.url),
+  { url: new URL("../worker/filter-switches.mjs", import.meta.url) },
+  { url: new URL("../pc-worker/filter-switches.mjs", import.meta.url) },
+  { url: new URL("./filter-switches.mjs", import.meta.url) },
+  // The Linux server keeps the reader in /opt/paperclip/services and its settings in /etc (as paperclip-phi.mjs reads them).
+  { url: new URL("../../services/filter-switches.mjs", import.meta.url), settings: "/etc/paperclip/filter-switches.json" },
 ];
 let paperclipFilterEnabledImpl = (name) => name === "outbound_secret_filter" || name === "mail_wa_health_draft_only";
-for (const candidateUrl of SWITCHES_CANDIDATES) {
-  if (!existsSync(candidateUrl)) continue;
+for (const { url, settings } of SWITCHES_CANDIDATES) {
+  if (!existsSync(url)) continue;
   try {
-    const mod = await import(candidateUrl.href);
+    const mod = await import(url.href);
     if (typeof mod.isFilterEnabled === "function") {
-      paperclipFilterEnabledImpl = mod.isFilterEnabled;
+      paperclipFilterEnabledImpl = (name) => mod.isFilterEnabled(name, settings);
       break;
     }
   } catch {
