@@ -14,7 +14,7 @@ import {
 } from './paperclip-owner-approval-v2.mjs';
 import {
   readEstop, estopFile, isWeakSecret, requireStrongSecret, textHasValidProof, findStoredAssigneeProof, commentsSinceCheckout, completeProofList, hasStalledClosure,
-  allowAgentTaskOps, clinicalOrPrivateMarks, onlyPrivateLabel, storedAssigneeProofRefusal, isCompletionProof, terminalStatusRefusal, latestHumanStatusChange, TERMINAL_ISSUE_STATUSES, ownerClosesOnly, ownerMarks, takenFromOwner,
+  allowAgentTaskOps, clinicalOrPrivateMarks, doubtMarks, hasPrivateLabel, onlyPrivateLabel, storedAssigneeProofRefusal, isCompletionProof, terminalStatusRefusal, latestHumanStatusChange, TERMINAL_ISSUE_STATUSES, ownerClosesOnly, ownerMarks, takenFromOwner,
 } from './paperclip-ops-common.mjs';
 let redactObjectPatientData;
 try {
@@ -188,6 +188,26 @@ function keepsMarks(issue, tail, body, marksOf = ownerMarks) {
   // A sign-off in the wording locks only with a needs-Josh mark, so those marks are also tested against short wording.
   if (marksOf(issue).includes('signoff-text') && !survives({ ...wordless, title: 'Sign off' }, [...MARK_FIELDS, 'needsJosh'])) return false;
   return survives(issue, TEXT_FIELDS) && survives(wordless, MARK_FIELDS) && survives(wordless, ['needsJosh']) && survives(wordless, ['visibility']) && survives(wordless, ['projectId']);
+}
+
+/**
+ * True when a change leaves every doubtful mark on a private-labelled task as it was, so an agent cannot clear one and
+ * then close the task as if the private label were its only mark. Each field is tried alone.
+ */
+function keepsDoubtMarks(issue, tail, body) {
+  const marks = doubtMarks(issue);
+  if (!marks.length) return true;
+  if (tail === '') {
+    if (marks.includes('in_review') && Object.hasOwn(body, 'status') && lower(body.status) !== 'in_review') return false;
+    if (issue.assigneeUserId && ((Object.hasOwn(body, 'assigneeUserId') && body.assigneeUserId !== issue.assigneeUserId) || body.assigneeAgentId)) return false;
+    if (marks.includes('unblockDescriptor') && (Object.hasOwn(body, 'unblockDescriptor') || (Object.hasOwn(body, 'status') && lower(body.status) !== lower(issue.status)))) return false;
+  }
+  return Object.entries(body).every(([key, value]) => {
+    const after = issueAfterChange(issue, tail, { [key]: value });
+    if (!after) return true;
+    const left = doubtMarks(after);
+    return marks.every((mark) => left.includes(mark));
+  });
 }
 
 // Operator door (josh, 20 Dec 2026): named agents may cancel a heartbeat run or pause an agent, nothing else.
@@ -1485,6 +1505,7 @@ export function createGuardProxyServer(userOptions = {}) {
     }
     // A move out of a project that cannot be read could be a move out of the private one.
     if (!ctx.issue || (Object.hasOwn(body, 'projectId') && ctx.issue.projectId && !ctx.issue.project?.name && body.projectId !== ctx.issue.projectId)) return LOOKUP_REFUSAL;
+    if (hasPrivateLabel(ctx.issue) && !keepsDoubtMarks(ctx.issue, tail, body)) return MARK_REFUSAL;
     // With task ops open to this caller in this project an agent may drop an admin mark, but never the clinical or
     // private one that locks the task.
     const scoped = await ensureProjectForTaskOps(ctx, caller, reqHeaders);
@@ -1505,6 +1526,9 @@ export function createGuardProxyServer(userOptions = {}) {
 
       const ownerRefusal = await inspectOwnerTask(method, pathname, bodyObj, caller, reqHeaders, ctx, pendingApprovals);
       if (ownerRefusal) return ownerRefusal;
+
+      // Status and assignee changes carry no mark of their own, so the check above skips them.
+      if (actorNeedsOwnerGuard(caller) && hasPrivateLabel(ctx.issue) && !keepsDoubtMarks(ctx.issue, '', bodyObj)) return MARK_REFUSAL;
 
       const fullIssue = await ensureProjectForTaskOps(ctx, caller, reqHeaders);
       // With agent task ops allowed (the default) no proof or open-children gate applies to an open task;
@@ -1628,6 +1652,14 @@ export function createGuardProxyServer(userOptions = {}) {
     if (!patchIssueMatch) {
       const ownerRefusal = await inspectOwnerTask(method, pathname, bodyObj ?? {}, caller, reqHeaders, undefined, pendingApprovals);
       if (ownerRefusal) return ownerRefusal;
+    }
+
+    // These move a task off a person or out of review without a PATCH, which would clear that doubt on a private one.
+    const moveMatch = method === 'POST' && pathname.match(/^\/(?:api\/)?issues\/([^/]+)\/(assign|handoff|reopen|checkout|release|claim\/(?:release|fail)|(?:admin\/)?force-release)$/i);
+    if (moveMatch && actorNeedsOwnerGuard(caller)) {
+      const { issue } = await fetchIssueContext(opts.upstreamHost, opts.upstreamPort, decodeURIComponent(moveMatch[1]), readHeaders);
+      if (hasPrivateLabel(issue) && doubtMarks(issue).some((mark) => mark === 'in_review' || mark === 'unblockDescriptor' ||
+        (mark.startsWith('assigneeUserId=') && lower(moveMatch[2]) !== 'reopen'))) return MARK_REFUSAL;
     }
 
     if (method !== 'GET' && method !== 'HEAD' && BULK_ISSUES_RE.test(pathname) && actorNeedsOwnerGuard(caller)) {

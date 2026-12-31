@@ -2709,7 +2709,6 @@ test('default PAPERCLIP_GUARD_ALLOW_AGENT_TASK_OPS lets any authenticated caller
     const close = async (extra, body = { status: 'done', comment: proof }, tail, method) => { set(extra); return send('issue-clinical', body, tail, method); };
     assert.equal(await close(), 200, where);
     assert.equal(await close({}, { message: proof }, '/claim/complete', 'POST'), 200, where);
-    assert.equal(await close({ status: 'in_review' }, { body: `## Review: APPROVED\n${proof}` }, '/comments', 'POST'), 200, where);
     assert.equal(await close({}, { outcome: 'resolved', proof }, '/recovery-actions/resolve', 'POST'), 200, where);
     for (const [body, tail, method] of [[{ status: 'done' }], [{ status: 'done', comment: '[PROOF] command=verify exit_code=1' }],
       [{ status: 'cancelled', comment: proof }], [{ hiddenAt: '2026-12-31T00:00:00Z', comment: proof }],
@@ -2723,8 +2722,37 @@ test('default PAPERCLIP_GUARD_ALLOW_AGENT_TASK_OPS lets any authenticated caller
     children = [];
     for (const extra of [{ labels: [{ id: 'l2', name: 'sign-off' }] }, { kvLabels: { signoff: 'josh' } }, { title: 'Sign off the leaflet', ...josh },
       { labels: [{ id: 'l2', name: 'Clinical' }] }, { title: 'Update lithium monitoring sheet' }, { kvLabels: { owner_only: 'true' } }, josh,
-      { visibility: 'private' }, { projectId: 'p', project: { id: 'p', name: 'Private' } }]) {
+      { visibility: 'private' }, { projectId: 'p', project: { id: 'p', name: 'Private' } },
+      { status: 'in_review', assigneeUserId: 'josh' }, { status: 'in_review' }, { status: 'blocked' }, { assigneeUserId: 'josh' },
+      { title: 'Sign off the leaflet' }, { title: 'Sign the leaflet off' }, { kvLabels: { josh_ask: 'Is this right?' } },
+      { labels: [{ id: 'l2', name: 'patient' }] }, { labels: [{ id: 'l2', name: 'Patients' }] }, { kvLabels: { patient: 'x' } },
+      { description: 'patient Jane Citizen referral' }, { labels: [{ id: 'l2', name: 'clinicals' }] }, { title: 'Clinical notes tidy' },
+      { metadata: { needs: 'josh' } }, { metadata: { owner_only: true } }, { metadata: { ask: { who: 'Josh' } } },
+      { labels: [{ id: 'l2', name: 'on hold' }] }, { labels: [{ id: 'l2', name: 'awaiting-approval' }] }, { labels: [{ id: 'l2' }] },
+      { needsJosh: 'true' }, { unblockDescriptor: { owner: 'board', action: 'x' } }]) {
       assert.equal(await close(extra), 'owner_closes_only', `${where} ${JSON.stringify(extra)}`);
+    }
+    // Nor can an agent clear such a mark first and close it after.
+    for (const [extra, change, tail, method] of [
+      [{ kvLabels: { needs: 'josh' } }, { kvLabels: { needs: null } }], [{ kvLabels: { needs: 'josh' } }, { kvLabels: { needs: 'codex' } }],
+      [{ kvLabels: { needs: 'josh' } }, { unset: ['needs'] }, '/kv-labels'],
+      [{ kvLabels: { owner_only: 'true' } }, { kvLabels: { owner_only: null } }], [{ needsJosh: true }, { needsJosh: false }],
+      [{ labels: [{ id: 'l2', name: 'josh' }] }, { labelIds: ['l1'] }], [{ labels: [{ id: 'l2', name: 'hold' }] }, { labelIds: ['l1'] }],
+      [{ metadata: { needs: 'josh' } }, { metadata: {} }], [{ title: 'Clinical notes tidy' }, { title: 'Notes tidy' }],
+      [{ description: 'patient Jane Citizen referral' }, { description: '' }], [{ title: 'Ask Josh' }, { title: 'Ask' }, '/title', 'PUT'],
+      [{ assigneeUserId: 'josh' }, { assigneeUserId: null }], [{ assigneeUserId: 'josh' }, { assigneeAgentId: 'agent-1' }],
+      [{ status: 'in_review' }, { status: 'in_progress' }], [{ status: 'in_review' }, {}, '/checkout', 'POST'],
+      [{ assigneeUserId: 'josh' }, { agentId: 'agent-1' }, '/assign', 'POST'], [{ assigneeUserId: 'josh' }, { agentId: 'agent-1' }, '/handoff', 'POST'],
+      [{ status: 'blocked', unblockDescriptor: { owner: 'board', action: 'x' } }, { status: 'todo', unblockDescriptor: null }],
+    ]) {
+      set(extra);
+      assert.equal(await send('issue-clinical', change, tail, method), 'owner_mark_removal', `${where} ${JSON.stringify([extra, change])}`);
+    }
+    // Ordinary edits, and marks left alone, still go through.
+    for (const [extra, change] of [[{}, { title: 'Tidy more notes', priority: 'high' }], [josh, { priority: 'high' }], [{}, { status: 'in_review' }],
+      [josh, { kvLabels: { needs: 'josh', size: 'small' } }], [{ status: 'blocked' }, { status: 'todo' }]]) {
+      set(extra);
+      assert.equal(await send('issue-clinical', change), 200, `${where} ${JSON.stringify([extra, change])}`);
     }
     set();
     assert.equal(await send('issue-clinical', { labelIds: [], kvLabels: { private: null } }), 'owner_mark_removal', where);

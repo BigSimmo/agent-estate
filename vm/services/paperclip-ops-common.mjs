@@ -584,14 +584,54 @@ export function clinicalOrPrivateMarks(issue) {
   return marks;
 }
 
+// Words that could mean a patient, clinical work, a sign-off, an approval, a hold or Josh. Read as stems on purpose, so
+// plurals and joined-up spellings count. They matter only on a task with a private label.
+const DOUBT_RE = /patient|clinic|medic|doctor|referral|diagnos|prescri|josh|owner|approv|signature|consent|sign(s|ed|ing)?-?off|(^|-)sign(s|ed|ing)?-([a-z0-9]+-){1,5}off(-|$)|(^|-)(on)?(holds?|holding|held)(-|$)/g;
+const WAIT_KEY_RE = /(^|-)(needs?|waiting|awaiting|pending|blocked|reviewer)(-|$)/;
+const doubtWords = (value) => String(value ?? '').normalize('NFKC').replace(/\p{Cf}/gu, '')
+  .replace(/([a-z0-9])([A-Z])/g, '$1-$2').toLowerCase().replace(/[^a-z0-9]+/g, '-');
+
 /**
- * True when a private label or key is the only thing that locks the task: not clinical, a sign-off, private by its own
- * setting or project, or marked for Josh. josh, 31 Dec 2026: "a "private" label alone doesn't stop an agent closing a
- * finished task, but my sign-off tasks stay locked".
+ * Everything beside the private label that could mean the task is Josh's, clinical or about a patient, one entry each.
+ * An entry holds the whole label or key and value, so changing one counts as removing it.
+ */
+export function doubtMarks(issue) {
+  const marks = [...ownerMarks(issue), ...clinicalOrPrivateMarks(issue)].filter((mark) => mark !== 'private-label');
+  const labels = Array.isArray(issue?.labels) ? issue.labels : issue?.labels ? [issue.labels] : [];
+  for (const label of labels) {
+    const words = doubtWords(typeof label === 'string' ? label : label?.name);
+    if (words.search(DOUBT_RE) >= 0 || /^-?$/.test(words)) marks.push(`label=${words}`);
+  }
+  for (const field of ['kvLabels', 'metadata']) {
+    const set = issue?.[field];
+    if (set && (typeof set !== 'object' || Array.isArray(set))) { marks.push(`${field}=${JSON.stringify(set)}`); continue; }
+    for (const [key, value] of Object.entries(set ?? {})) {
+      const text = value && typeof value === 'object' ? JSON.stringify(value) : String(value ?? '');
+      if (NOT_SET.includes(text.trim().toLowerCase())) continue;
+      const words = doubtWords(`${key}: ${text}`);
+      if (words.search(DOUBT_RE) >= 0 || WAIT_KEY_RE.test(doubtWords(key))) marks.push(`${field}=${words}`);
+    }
+  }
+  for (const field of ['title', 'description']) {
+    for (const [word] of doubtWords(issue?.[field]).matchAll(DOUBT_RE)) marks.push(`${field}=${word}`);
+  }
+  if (!NOT_SET.includes(String(issue?.needsJosh ?? '').trim().toLowerCase())) marks.push('needsJosh');
+  if (issue?.assigneeUserId) marks.push(`assigneeUserId=${issue.assigneeUserId}`);
+  if (String(issue?.status ?? '').toLowerCase() === 'in_review') marks.push('in_review');
+  if (issue?.unblockDescriptor?.owner && !issue.unblockDescriptor.owner.agentId) marks.push('unblockDescriptor');
+  return [...new Set(marks)];
+}
+
+export const hasPrivateLabel = (issue) => clinicalOrPrivateMarks(issue).includes('private-label');
+
+/**
+ * True when a private label or key is the only thing that locks the task and it is open work with nothing else in
+ * doubt. josh, 31 Dec 2026: "a "private" label alone doesn't stop an agent closing a finished task, but my sign-off
+ * tasks stay locked".
  */
 export function onlyPrivateLabel(issue) {
-  const marks = clinicalOrPrivateMarks(issue);
-  return marks.length > 0 && marks.every((mark) => mark === 'private-label') && ownerMarks(issue).length === 0;
+  return hasPrivateLabel(issue) && ['backlog', 'todo', 'in_progress'].includes(String(issue?.status ?? '').toLowerCase()) &&
+    doubtMarks(issue).length === 0;
 }
 
 /**
