@@ -25,7 +25,7 @@ import { assignmentCompletionEvidence, assignmentEvidencePlan } from './papercli
 import { isPaidTask, paidAgentNames, autoHandoffNote, checkHandoff, evaluateRepair, handoffBySkillEnabled, handoffNoteMode, loungeEnabled, LOUNGE_DESCRIPTION, LOUNGE_PREFIX, nightShiftEnabled, nightShiftGate, nightWindow, onPlan, pickAgentBySkill, planHoldEnabled, planLounge, planSelfAssign, recordRepair, repairGraceMs, repairSelfcheckEnabled, selfAssignEnabled, selfAssignExclusion, selfAssignMax, skillReasonLine, unprovenRepairComment } from './paperclip-discipline.mjs';
 import { FRESHNESS_LIMITS, applyFreshness, backlogExempt, freshnessEnabled, notePcOff, pcIsOff, pcOffMsBetween, pcRouteState, planFreshness, pruneFreshnessState, readHubPcOff, readPcHealth } from './paperclip-freshness.mjs';
 import { humanReviewOnly, runReviewHandoverPass, usesReviewHandover } from './paperclip-review-handover.mjs';
-import { adapterRefusal, availabilityMode, availabilityBlocked, trialAgents, refreshAvailability, limited, low, usageParked } from './paperclip-availability.mjs';
+import { adapterRefusal, availabilityMode, availabilityBlocked, trialAgents, refreshAvailability, refusal, limited, low, usageParked } from './paperclip-availability.mjs';
 import { availabilityAlerts, deliverAllowanceNotices, publishAllowanceStatus } from './paperclip-availability-alerts.mjs';
 import { requiredSkills } from './paperclip-discipline.mjs';
 import { agentsOutOfCredits } from './paperclip-agent-credits.mjs';
@@ -424,7 +424,7 @@ export function agentDriftChanges(agents, prev = {}, nowMs = Date.now(), outOfCr
   return { changes, next };
 }
 
-const USAGE_RUNS_READ = 6;
+const USAGE_RUNS_READ = 12;
 const USAGE_LIMIT_ERROR = /\b(?:usage|rate|quota)[_\s-]+limit(?:s|ed)?(?=\W|_|$)|\b(?:insufficient|exceeded|exhausted)[_\s-]+quota\b|\bquota\b.{0,40}\b(?:exceeded|exhausted|reached)\b|\btoo many requests\b|\bhit your limit\b|\b(?:http|status(?: code)?)\s*[:=]?\s*(?:429\b|402 payment required\b)|\busage balance (?:is )?exhausted\b/i;
 const TIMEOUT = /(?:^|[^a-z0-9])(?:time[_\s-]*out|timed[_\s-]*out|etimedout|deadline[_\s-]*exceeded)(?![a-z0-9])/i;
 
@@ -3215,8 +3215,8 @@ export async function sweepOnce(options = {}) {
   if (availability !== 'off' && agentsById.size) {
     const feed = Array.isArray(companyRuns) ? companyRuns : [];
     const runs = [...feed];
-    // List responses sometimes omit the typed error. Read the newest few failures per agent: Paperclip restarts a refused
-    // job several times, and the later attempts end without the provider's message.
+    // List responses sometimes omit the typed error. Read back to each agent's newest refusal: Paperclip restarts
+    // a refused job about six times, and those attempts end without the provider's message.
     const recent = new Map();
     for (const run of feed) {
       if (!run?.agentId || !agentsById.has(run.agentId) || !run.id || run.status !== 'failed' ||
@@ -3224,21 +3224,28 @@ export async function sweepOnce(options = {}) {
       const at = Date.parse(run.finishedAt);
       if (at <= nowMs && nowMs - at <= 24 * HOUR_MS) recent.set(run.agentId, [...(recent.get(run.agentId) ?? []), run]);
     }
-    const missing = [...recent.values()].flatMap((list) =>
-      list.sort((a, b) => Date.parse(b.finishedAt) - Date.parse(a.finishedAt)).slice(0, USAGE_RUNS_READ));
-    await mapLimit(missing, READ_CONCURRENCY, async r => {
-      const issueId = r.issueId || r.contextSnapshot?.issueId;
-      if (r.errorCode === 'adapter_failed' && issueId) {
-        const response = await call('GET', '/api/issues/' + encodeURIComponent(issueId) + '/comments').catch(() => null);
-        if (response?.statusCode === 200) {
-          const event = adapterRefusal(r, agentsById.get(r.agentId), response.json?.comments ?? response.json);
-          if (event) runs.push(event);
+    const issueComments = new Map(); // restarted attempts share one task, so read its comments once
+    const commentsOf = (id) => {
+      if (!issueComments.has(id)) issueComments.set(id, call('GET', '/api/issues/' + encodeURIComponent(id) + '/comments').catch(() => null));
+      return issueComments.get(id);
+    };
+    await mapLimit([...recent.values()], READ_CONCURRENCY, async list => {
+      list.sort((a, b) => Date.parse(b.finishedAt) - Date.parse(a.finishedAt));
+      for (const r of list.slice(0, USAGE_RUNS_READ)) {
+        const issueId = r.issueId || r.contextSnapshot?.issueId;
+        if (r.errorCode === 'adapter_failed' && issueId) {
+          const response = await commentsOf(issueId);
+          const event = response?.statusCode === 200
+            ? adapterRefusal(r, agentsById.get(r.agentId), response.json?.comments ?? response.json) : null;
+          if (event) { runs.push(event); return; }
+          continue;
         }
-        return;
+        const res = await paperclip('GET', '/api/heartbeat-runs/' + encodeURIComponent(r.id), authHeaders).catch(() => null);
+        if (res?.statusCode === 200 && res.json?.id === r.id && res.json.agentId === r.agentId && res.json.status === 'failed') {
+          runs.push({ ...res.json, finishedAt: r.finishedAt });
+          if (refusal(res.json, Date.parse(r.finishedAt))) return;
+        }
       }
-      const res = await paperclip('GET', '/api/heartbeat-runs/' + encodeURIComponent(r.id), authHeaders).catch(() => null);
-      if (res?.statusCode === 200 && res.json?.id === r.id && res.json.agentId === r.agentId && res.json.status === 'failed')
-        runs.push({ ...res.json, finishedAt: r.finishedAt });
     });
     try {
       const rows = refreshAvailability({ agents: [...agentsById.values()], runs, nowMs, dryRun });

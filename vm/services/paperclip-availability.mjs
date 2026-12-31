@@ -36,7 +36,7 @@ function save(path, data) {
 }
 
 // Never interpret a task transcript or a quoted example as an instruction to stop routing.
-function refusal(run, at) {
+export function refusal(run, at) {
   const message = [run.resultJson?.errorMessage, run.errorMessage, run.error]
     .find(v => typeof v === 'string' && v.trim())?.trim().split(/\r?\n/)[0] || '';
   const until = parseReset(message, at) ?? parseReset('resets at ' + (run.retryNotBefore || run.resultJson?.retryNotBefore || ''), at);

@@ -5465,7 +5465,8 @@ test('cancelled retry cannot mask an earlier routed adapter credit refusal on fi
   const now = at('06:00:00');
   const runs = [
     {id:'retry',agentId:'ag-codex',status:'cancelled',finishedAt:new Date(now-1000).toISOString()},
-    {id:'restart',agentId:'ag-codex',status:'failed',finishedAt:new Date(now-2000).toISOString()},
+    ...[1,2,3,4,5,6].map(n => ({id:'restart'+n,issueId:'old-job',agentId:'ag-codex',status:'failed',errorCode:'adapter_failed',
+      finishedAt:new Date(now-1000-n*1000).toISOString()})),
     {id:'refused',issueId:'old-job',agentId:'ag-codex',status:'failed',errorCode:'adapter_failed',
       finishedAt:new Date(now-7200000).toISOString()},
   ];
