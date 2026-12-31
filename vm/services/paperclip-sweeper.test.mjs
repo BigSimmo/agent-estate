@@ -4840,6 +4840,22 @@ test('the sweeper passes worker status to the PC check and saves signs of life b
   assert.equal(JSON.parse(readFileSync(input.stateFile, 'utf8')).automationDirect.pc.lastSeenAt, polledAt);
 });
 
+test('a poll from another worker never counts as the PC being back, sweep after sweep', async (t) => {
+  let nowMs = at('05:20:00');
+  let worker = 'desk';
+  const { options } = await mockSweep(t, { '/worker-leases/status': () => ({ activeLeases: [], lastPoll: { pc: { at: nowMs - 60_000, workerId: worker } } }) });
+  const life = async () => { await sweepOnce({ ...options, dryRun: false, writerKey: 'synthetic-writer', nowMs }); return JSON.parse(readFileSync(options.stateFile, 'utf8')).pcLife; };
+  const known = await life();
+  assert.deepEqual([known.workerId, known.lastPollAt], ['desk', nowMs - 60_000]);
+  worker = 'stranger';
+  for (let i = 0; i < 2; i += 1) {
+    nowMs += 60 * 60_000;
+    const after = await life();
+    assert.equal(after.workerId, 'desk');
+    assert.notEqual(after.lastPollAt, nowMs - 60_000);
+  }
+});
+
 test('a PC job is late while the PC worker polls, and waits only while the PC is really off, with the real register', async (t) => {
   const register = JSON.parse(readFileSync(new URL('../../docs/automation-register.json', import.meta.url), 'utf8'));
   const start = at('05:20:00');

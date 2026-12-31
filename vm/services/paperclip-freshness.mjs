@@ -68,6 +68,12 @@ export const HANDOFF_FALLBACK = {
 
 const NEEDS_REVIEWER = /needs a reviewer|review path/i;
 const PC_WAIT = /\bPC (?:is )?online\b|\bPC route\b|requires=pc|Josh's PC|PC worker/i;
+// The whole block is "the PC is off" and nothing else. Any other wording may be held for another reason, so it is only reported.
+const PC_WAS_OFF = new RegExp('^\\s*(?:' + [
+  "(?:waiting|wait|blocked) (?:on|for|until) (?:josh's |the )?pc (?:to (?:be|come) |is )?(?:back )?online(?: for (?:hermes|codex|claude|openclaw|antigravity|grokbot|cursor)(?:[- ](?:local|cloud))? to (?:finish|continue|resume))?",
+  'resume when the pc is (?:back )?online',
+  "(?:josh's |the )?pc (?:is )?(?:off|offline|asleep|unavailable|unreachable)",
+].join('|') + ')\\.?\\s*$', 'i');
 const CLOSED = new Set(['done', 'cancelled']);
 const OPEN = new Set(['todo', 'in_progress', 'in_review', 'blocked']);
 
@@ -130,6 +136,12 @@ export async function readHubPcOff({ tokenFile = process.env.EDGE_HUB_TOKEN_FILE
   }
 }
 
+/** A check dated in the future proves nothing; a minute covers clocks that differ slightly. */
+const checkedLately = (pcHealth, nowMs, limits) => {
+  const age = nowMs - ms(pcHealth?.checkedAt);
+  return age >= -60_000 && age <= limits.pcHealthFreshMs;
+};
+
 /**
  * PC route state: 'healthy' only with BOTH a fresh ok health check and a fresh hermes-local heartbeat;
  * 'unknown' when no health check exists (resumes are then report-only); otherwise 'down'.
@@ -140,15 +152,13 @@ export function pcRouteState(agents, pcHealth, nowMs, limits = FRESHNESS_LIMITS)
   const localOk = Boolean(local) && !['error', 'paused'].includes(local.status) && Number.isFinite(beat) &&
     nowMs - beat <= limits.pcHeartbeatFreshMs;
   if (!pcHealth) return 'unknown';
-  const checked = ms(pcHealth.checkedAt);
-  const healthOk = pcHealth.ok === true && Number.isFinite(checked) && nowMs - checked <= limits.pcHealthFreshMs;
+  const healthOk = pcHealth.ok === true && checkedLately(pcHealth, nowMs, limits);
   return healthOk && localOk ? 'healthy' : 'down';
 }
 
 /** The PC itself is off: a recent health check failed, and both its local agent and its worker are silent. Any one sign alone is not enough. */
 export function pcIsOff(agents, pcHealth, nowMs, workerSeenAt, limits = FRESHNESS_LIMITS) {
-  const checked = ms(pcHealth?.checkedAt);
-  if (pcHealth?.ok !== false || !Number.isFinite(checked) || nowMs - checked > limits.pcHealthFreshMs) return false;
+  if (pcHealth?.ok !== false || !checkedLately(pcHealth, nowMs, limits)) return false;
   const beat = ms(agents.find((a) => String(a?.name || '').toLowerCase() === 'hermes-local')?.lastHeartbeatAt);
   return ![beat, workerSeenAt].some((at) => Number.isFinite(at) && nowMs - at <= limits.pcHeartbeatFreshMs);
 }
@@ -308,8 +318,12 @@ export function planFreshness({ issues, agents, nowMs, state = {}, pcHealth = nu
   const recently = (id, kind, windowMs) => nowMs - lastAt(id, kind) < windowMs;
   const pcState = pcRouteState(agents, pcHealth, nowMs, limits);
   const pcOff = pcIsOff(agents, pcHealth, nowMs, state.pcLife?.lastSeenAt, limits);
+  // With no health record here, the PC's own worker asking for work within the last few minutes shows the PC is back.
+  // It lifts only a block that says the PC was off.
+  const workerAge = nowMs - ms(state.pcLife?.lastPollAt);
+  const workerBack = !pcHealth && workerAge >= -60_000 && workerAge <= limits.pcHeartbeatFreshMs;
   const actions = [];
-  let pcResumes = 0;
+  let pcResumes = 0, pcReports = 0;
 
   for (const issue of issues) {
     if (!OPEN.has(issue.status) || isHeld(issue) || parkedUntilLater(issue, nowMs) || isLocked(issue)) continue;
@@ -405,18 +419,23 @@ export function planFreshness({ issues, agents, nowMs, state = {}, pcHealth = nu
           }
           continue;
         }
-        if (pcState !== 'down' && pcResumes < limits.maxPcResumesPerSweep && agentRunnable(owner, nowMs, limits)) {
-          pcResumes += 1;
+        const byWorker = pcState === 'unknown' && workerBack && !estopActive && PC_WAS_OFF.test(text);
+        const resumes = pcState === 'healthy' || byWorker;
+        // Tasks that are only reported have a count of their own, so they can't use up the places of tasks that can resume.
+        if (pcState !== 'down' && (resumes ? pcResumes : pcReports) < limits.maxPcResumesPerSweep && agentRunnable(owner, nowMs, limits)) {
+          if (resumes) pcResumes += 1; else pcReports += 1;
           push('pc_resume', { status: 'todo', unblockDescriptor: null,
-            comment: `Sweeper: PC health check ok and hermes-local heartbeating at ${new Date(nowMs).toISOString()}; resumed.` },
-          { verify: { depsClosed: deps }, ...(pcState === 'healthy' ? {} : { reportOnly: 'no_pc_health_check' }) });
+            comment: `Sweeper: ${byWorker ? 'the PC worker is asking for work again' : 'PC health check ok and hermes-local heartbeating'} at ${new Date(nowMs).toISOString()}; resumed.` },
+          { verify: { depsClosed: deps }, ...(byWorker ? { byWorker } : {}), ...(resumes ? {} : { reportOnly: 'no_pc_health_check' }) });
           continue;
         }
         if (ownerIsBoard(issue) && !recently(id, 'pc_owner', 24 * HOUR_MS)) {
           const local = agentsByName.get('hermes-local');
           if (local) {
             push('pc_owner', { kvLabels: { ...kv, requires: 'pc' },
-              unblockDescriptor: { owner: { agentId: local.id }, action: 'Resume when the PC route is healthy.' } });
+              unblockDescriptor: { owner: { agentId: local.id }, action: PC_WAS_OFF.test(text) ? 'Resume when the PC is online.'
+                // The first reason is kept: without it the task would look as if it waited only for the PC.
+                : `Resume when the PC route is healthy. First reason: ${text.trim().slice(0, 300) || 'none given'}` } });
             continue;
           }
         }
@@ -551,8 +570,9 @@ export async function applyFreshness({ actions, call, nowMs, state, dryRun, repl
         const acked = commentsOf(c).some((m) => m?.authorAgentId === todo.verify.noAckFrom && /\bACK\b/.test(String(m.body || '')));
         if (acked) { report.skipped.push(`${action.identifier}:${action.kind}:acked`); continue; }
       }
-      // ESTOP can be set while the issue was being re-read: check it again right before a review write.
-      if (REVIEW_KINDS.has(todo.kind) && typeof estopNow === 'function' && estopNow()) {
+      // ESTOP can be set while the issue was being re-read: check it again right before a review write
+      // or a resume that rests only on the PC worker's poll.
+      if ((REVIEW_KINDS.has(todo.kind) || todo.byWorker) && typeof estopNow === 'function' && estopNow()) {
         report.skipped.push(`${action.identifier}:${action.kind}:estop_active`); continue;
       }
       let result;

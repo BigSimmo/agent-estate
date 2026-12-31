@@ -58,6 +58,15 @@ test('without active records nothing is requested, judged or written differently
   assert.equal(notePcLife(saved, polls(1), NOW), null);
 });
 
+test('a poll and a lease heartbeat are kept apart: only a poll shows the worker is asking for work', () => {
+  const lease = { workerProfile: 'pc', kind: 'run', lastHeartbeatAt: NOW - 1000 };
+  const saved = {};
+  notePcLife(saved, { statusCode: 200, json: { lastPoll: {}, activeLeases: [lease] } }, NOW);
+  assert.deepEqual([saved.lastSeenAt, saved.lastPollAt], [NOW - 1000, undefined]);
+  notePcLife(saved, { statusCode: 200, json: { lastPoll: { pc: { at: NOW - 5000, workerId: 'w' } }, activeLeases: [lease] } }, NOW);
+  assert.deepEqual([saved.lastSeenAt, saved.lastPollAt], [NOW - 1000, NOW - 5000]);
+});
+
 test('all five are fresh from their own sources, and a directory row is ignored', async () => {
   const good = await check();
   for (const j of ALL) assert.equal(good.state(j.id), 'fresh', j.id);
