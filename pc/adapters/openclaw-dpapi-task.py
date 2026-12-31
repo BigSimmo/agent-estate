@@ -285,6 +285,11 @@ def connect_with_retry(attempts=3, connect_timeout_s=25.0, backoff_s=1.5, deadli
                 return g, conn, last_redact
             last_err = f"connect failed: {conn}"
         except Exception as exc:
+            refusal = getattr(watchdog_gw, "UpstreamRefused", None)
+            if isinstance(refusal, type) and isinstance(exc, refusal) and str(exc.status) in ("401", "403", "429"):
+                safe_close(g)
+                return None, {"ok": False, "error": f"upstream refused (HTTP {exc.status})",
+                              "upstreamStatus": int(exc.status)}, last_redact
             last_err = f"{type(exc).__name__}: {exc}"
         safe_close(g)
         if attempt < attempts:
@@ -297,6 +302,10 @@ def connect_with_retry(attempts=3, connect_timeout_s=25.0, backoff_s=1.5, deadli
             if wait > 0:
                 time.sleep(wait)
     return None, {"ok": False, "error": last_err}, last_redact
+
+
+class ReconnectRefused(Exception):
+    """Keep a rejected reconnect out of the normal pending/poll path."""
 
 
 def call_read_with_retry(state, method, params, timeout_s=25.0, attempts=2, deadline=None, reconnect_attempts=2):
@@ -339,6 +348,8 @@ def call_read_with_retry(state, method, params, timeout_s=25.0, attempts=2, dead
             if redact is not None:
                 state["redact"] = redact
             if g is None:
+                if "upstreamStatus" in conn:
+                    raise ReconnectRefused(conn)
                 return conn
             state["g"] = g
             state["boot_at"] = hello_boot_at(conn)
@@ -826,6 +837,7 @@ def main():
                     "ok": False,
                     "sessionKey": session_key,
                     **({"notSent": True} if mode == "send" else {}),
+                    **({"upstreamStatus": conn["upstreamStatus"]} if "upstreamStatus" in conn else {}),
                     "error": f"gateway connect failed: {conn.get('error')}",
                 },
                 1,
@@ -937,6 +949,11 @@ def main():
                        wait_s, token)
     except SystemExit:
         raise
+    except ReconnectRefused as exc:
+        payload = {**exc.args[0], "sessionKey": session_key}
+        if mode == "send" and not send_succeeded:
+            payload["notSent"] = True
+        emit(payload, 1, state["redact"])
     except Exception as exc:
         payload = {"ok": False, "sessionKey": session_key, "error": str(exc)[:300]}
         if send_succeeded or mode == "wait":
