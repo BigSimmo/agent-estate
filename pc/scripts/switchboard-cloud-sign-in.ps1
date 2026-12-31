@@ -1,6 +1,6 @@
 # Signs the Paperclip server in to the owner's Claude or Antigravity plan for the Switchboard line. Run as the owner, in a normal window.
 # It opens the sign-in page in the owner's browser and sends the short code the owner copies there straight to the server.
-# The code goes from the clipboard to the server only: it is never shown, saved or logged, and is cleared from the clipboard after.
+# The code goes from the clipboard to the server only: it is never shown, saved or logged, and the clipboard is cleared after. Clipboard history can keep it, but it works once.
 param([Parameter(Mandatory)][ValidateSet('claude','antigravity')][string]$Agent,
     [string]$Server='paperclip-cloud',
     [Parameter(Mandatory)][ValidatePattern('\A/[A-Za-z0-9._/-]+/cloud-plans-install\.sh\z')][string]$Installer,
@@ -17,16 +17,17 @@ $site=if ($Agent -eq 'claude') { '\Ahttps://claude\.(ai|com)/\S+\z' } else { '\A
 function Send-Code($Process) {
     while ($true) {
         $null=& $Ask 'On the page, sign in, approve, and press Copy next to the code. Then come back here and press Enter'
-        $code="$(& $Clip)".Trim()
+        $code=try { "$(& $Clip)".Trim() } catch { '' } # Another program can hold the clipboard for a moment.
         if ($code -cmatch $shape -and $code -cnotmatch '\Ahttps?://') { break }
         Write-Host 'The copied text is not the code yet. Press Copy on the page, then try again.' -ForegroundColor Yellow
     }
     $Process.StandardInput.Write("$code`n")
     $Process.StandardInput.Flush()
-    & $Wipe
+    try { & $Wipe } catch { Write-Host 'Could not clear the clipboard. Please copy something else afterwards.' -ForegroundColor Yellow }
     Write-Host 'Code sent. Checking...'
 }
 
+try { [Console]::InputEncoding=[Text.Encoding]::ASCII } catch { } # A UTF-8 console would put a mark in front of the code.
 $start=[Diagnostics.ProcessStartInfo]::new($Ssh,"-T -o BatchMode=yes $Server `"sudo -n bash $Installer sign-in $Agent`"")
 $start.UseShellExecute=$false
 $start.RedirectStandardInput=$true
