@@ -674,6 +674,8 @@ def poll_for_final(state, session_key, select_new, wait_s, token, history_limit=
                 extra = {"tokenMissing": True, "hasActiveRun": session_active}
             # Never reuse a stale progress signature after losing the token.
             last_window = last or []
+        # Tells the wrapper whether this wait really saw the run, or only failed to read it.
+        extra["historyRead"] = history_ok or bool(last_window)
         # Only judge the run from a successful, fresh read; on a failed read stay pending.
         # Run run_looks_dead() even when select_new() returns None so a restart or inactive stale run is detected,
         # but preserve pending when fresh hasActiveRun=true contradicts the missing-history stale heuristic.

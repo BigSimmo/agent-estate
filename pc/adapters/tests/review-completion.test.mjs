@@ -13,10 +13,10 @@ const ISSUE = {
 };
 const reply = (verdict, body, extra = "") => `Status: done\nREVIEW: ${verdict} ${SHA}\nREVIEWER: hermes-cloud\n${extra}\n${body}`;
 const FAULTS = "The PR fixes dangling links, but still reports no stop when a parent is a dangling link. A minimal export initially failed one test on each revision. Josh’s exact typed approval is still required before merge.";
-const closes = (text, issue = ISSUE) => Boolean(assignmentCompletionEvidence(`${text}\n${PROOF}`, issue));
+const ONE_CHECK = { ...ISSUE, description: ISSUE.description.replace(/\n\nPlease check:[\s\S]*$/, "") };
+const closes = (text, issue = ONE_CHECK) => Boolean(assignmentCompletionEvidence(`${text}\n${PROOF}`, issue));
 
-test("a finished review closes whatever its verdict, with one check for the whole list", () => {
-  assert.equal(assignmentEvidencePlan(ISSUE).criteria.length, 4);
+test("a finished review closes whatever its verdict", () => {
   assert.equal(closes(reply("CHANGES", FAULTS)), true);
   assert.equal(closes(reply("APPROVE", "All 9 tests passed.")), true);
   assert.equal(statedOutcome(reply("CHANGES", FAULTS), ISSUE), "done");
@@ -28,8 +28,8 @@ test("the adapter's own header lines do not hide the verdict", () => {
 });
 
 test("a proof line is still needed", () => {
-  assert.equal(assignmentCompletionEvidence(reply("CHANGES", FAULTS), ISSUE), undefined);
-  assert.equal(Boolean(assignmentCompletionEvidence(`${reply("CHANGES", FAULTS)}\n[PROOF] command="node --test x" exit_code=1 scope=assignment`, ISSUE)), false);
+  assert.equal(assignmentCompletionEvidence(reply("CHANGES", FAULTS), ONE_CHECK), undefined);
+  assert.equal(Boolean(assignmentCompletionEvidence(`${reply("CHANGES", FAULTS)}\n[PROOF] command="node --test x" exit_code=1 scope=assignment`, ONE_CHECK)), false);
 });
 
 test("an approval that reads as unfinished stays open", () => {
@@ -60,11 +60,29 @@ test("only a review-only assignment about one change gets this", () => {
   for (const [name, change] of Object.entries({
     alsoFix: { title: "Review and fix agent-estate PR 633" },
     notReview: { title: "Check agent-estate PR 633" },
-    noReviewOnly: { description: ISSUE.description.replace("Review only.", "Review it, then merge.") },
-    twoPrs: { description: `${ISSUE.description}\nAlso PR 634.` },
+    noReviewOnly: { description: ONE_CHECK.description.replace("Review only.", "Review it, then merge.") },
+    twoPrs: { description: `${ONE_CHECK.description}\nAlso PR 634.` },
     clinical: { title: "Review of clinical dose table PR 633" },
   })) {
-    assert.equal(reviewVerdict(good, { ...ISSUE, ...change }), undefined, name);
-    assert.equal(closes(good, { ...ISSUE, ...change }), false, name);
+    assert.equal(reviewVerdict(good, { ...ONE_CHECK, ...change }), undefined, name);
+    assert.equal(closes(good, { ...ONE_CHECK, ...change }), false, name);
   }
+});
+
+test("a review with checks still to do stays open", () => {
+  for (const body of ["A required test has not run.", "I couldn't run the second test.", "The Windows tests were never run.", "One test was skipped.",
+    "The sweeper is untested.", "I still need to check the installer.", "Tests are pending.", "Test run timed out."]) {
+    assert.equal(closes(reply("CHANGES", `${FAULTS} ${body}`)), false, body);
+    assert.equal(reviewVerdict(reply("CHANGES", body), ONE_CHECK), undefined, body);
+  }
+  assert.equal(closes(reply("CHANGES", `${FAULTS} 9 passed, 0 skipped.`)), true);
+});
+
+test("a task with several listed checks still needs a proof line for each", () => {
+  const good = reply("CHANGES", FAULTS);
+  const { criteria, digest } = assignmentEvidencePlan(ISSUE);
+  assert.equal(criteria.length, 4);
+  assert.equal(closes(good, ISSUE), false);
+  const each = criteria.map((_, i) => `[PROOF] command="node --test check-${i + 1}.mjs" exit_code=0 assignment_sha256=${digest} criterion=${i + 1} scope=assignment`).join("\n");
+  assert.equal(Boolean(assignmentCompletionEvidence(`${good}\n${each}`, ISSUE)), true);
 });

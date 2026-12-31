@@ -762,10 +762,18 @@ export function assessPendingProgress(record, waitOut, now = Date.now()) {
 export const MISSED_CHECKS_LIMIT = 6;
 export const MISSED_CHECKS_MIN_MS = 60 * 60 * 1000;
 
-/** Count checks in a row that learned nothing about the original run, so an unreachable gateway is handed over rather than re-checked for two days. */
-export function assessMissedChecks(record, kind, now = Date.now()) {
+/** What one check learned about the original run: "seen", "unreachable", or "unknown" (a local timeout or an older helper). */
+export function checkObservation(res) {
+  const out = parseLastJsonLine(res?.stdout);
+  if (out?.pending === true) return out.historyRead === true ? "seen" : out.historyRead === false ? "unreachable" : "unknown";
+  return res?.timedOut ? "unknown" : "unreachable";
+}
+
+/** Count checks in a row that could not reach the run, so a dead gateway is handed over rather than re-checked for two days. */
+export function assessMissedChecks(record, observation, now = Date.now()) {
   const before = Number(record?.missedChecks) > 0 ? Number(record.missedChecks) : 0;
-  if (kind !== "retry_later") return { giveUp: false, fields: before ? { missedChecks: 0, missedSince: null } : {} };
+  if (observation === "seen") return { giveUp: false, fields: before ? { missedChecks: 0, missedSince: null } : {} };
+  if (observation !== "unreachable") return { giveUp: false, fields: {} };
   const missedSince = before && Number(record.missedSince) > 0 ? Number(record.missedSince) : now;
   const missedChecks = before + 1;
   return { giveUp: missedChecks >= MISSED_CHECKS_LIMIT && now - missedSince >= MISSED_CHECKS_MIN_MS, fields: { missedChecks, missedSince } };
@@ -1332,8 +1340,7 @@ if (pendingRun) {
       process.exit(waitRes.exitCode || (reported ? 0 : 1));
     }
     recordTelemetry(waitRes, `openclaw-${target}`, { outcome: `rewait_${kind}` });
-    // A check that had no time left to run says nothing about the gateway.
-    const missed = ocBudget.preExpired ? { giveUp: false, fields: {} } : assessMissedChecks(pendingRun, kind);
+    const missed = assessMissedChecks(pendingRun, checkObservation(waitRes));
     // Handing it over starts the count again, so a later retry gets its own fair run of checks.
     if (Object.keys(missed.fields).length) {
       writePendingRun(runTarget, issueId, Object.assign(pendingRun, missed.giveUp ? { missedChecks: 0, missedSince: null } : missed.fields));

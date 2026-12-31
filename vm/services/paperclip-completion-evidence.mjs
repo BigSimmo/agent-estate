@@ -141,6 +141,13 @@ const REVIEW_TITLE = /\b(?:re-?)?review\b/i;
 const OTHER_WORK = /\b(?:fix(?:es)?|merge|deploy|install|implement|build|write|update|resolve|release|reconcile|apply|add|remove|migrate|clinical|dos(?:e|es|ing))\b/i;
 const REVIEW_ONLY = /^\W*(?:this is )?(?:a )?(?:review[- ]only|read[- ]only (?:\w+ )?review)\b/im;
 const REVIEW_CUT_SHORT = /\b(?:cannot|can not|can't|could not|couldn't|did not|didn't|have not|haven't|unable to|not yet)\b[^.\n]{0,40}\breview(?:ed)?\b|\breview\b[^.\n]{0,30}\b(?:incomplete|unfinished|partial|in progress|not (?:finished|complete))\b|\b(?:partial|unfinished|incomplete|interim|provisional) (?:review|verdict)\b|\bcannot-review\b/i;
+// Work the reviewer says they did not do. A fault in the change worded this way also keeps the task open, which is the safe side.
+const REVIEWER_WORK = "(?:re-?)?(?:run|ran|execut\\w*|test\\w*|check\\w*|verif\\w*|inspect\\w*|review\\w*|assess\\w*|examin\\w*|look\\w*|read|confirm\\w*|complet\\w*|finish\\w*|done|start\\w*|attempt\\w*|cover\\w*)";
+const REVIEWER_UNDONE = new RegExp([
+  `\\b(?:not|never|unable|without|failed to|yet to|still (?:need|have|must)\\w*|remains? to be|left to)\\b[^.;\\n]{0,40}\\b${REVIEWER_WORK}\\b`,
+  `\\b${REVIEWER_WORK}\\b[^.;\\n]{0,40}\\b(?:pending|outstanding|remain(?:s|ing)?|blocked|impossible|unavailable|timed out|incomplete|unfinished)\\b`,
+  "\\b(?<!\\b(?:0|no|zero|none) )skipped\\b", "\\b(?:untested|unverified|unchecked|to follow|more to come|still (?:running|testing|checking|reviewing))\\b",
+].join("|"), "i");
 
 /** "APPROVE" or "CHANGES" when this reply is the finished verdict on this review-only assignment. */
 export function reviewVerdict(text, issue) {
@@ -157,7 +164,7 @@ export function reviewVerdict(text, issue) {
   // The task must ask about this commit and only one pull request, so one verdict covers all of it.
   if (!`${title}\n${description}`.includes(verdict[2])) return;
   if (new Set([...`${title}\n${description}`.matchAll(/(?:\bPR ?#?|\/pull\/|#)(\d+)\b/gi)].map((match) => match[1])).size !== 1) return;
-  if (REVIEW_CUT_SHORT.test(text) || isNonFinalResult(text)) return;
+  if (REVIEW_CUT_SHORT.test(text) || REVIEWER_UNDONE.test(plainWords(String(text))) || isNonFinalResult(text)) return;
   return verdict[1];
 }
 const TRANSPORT = /^(?:verify-adapter-completion|read-prior-adapter-result|openclaw-gateway|hermes-cloud-bridge|dispatch-cloud(?:\.ps1)?|ask-cloud(?:\.ps1)?)$/i;
@@ -284,6 +291,9 @@ export function assignmentCompletionEvidence(text, issue, checkoutAt = Date.pars
   if (typeof text !== 'string' || !text) return;
   const verdict = issue && reviewVerdict(text, issue);
   if (verdict !== 'CHANGES' && isNonFinalEvidence(text)) return;
+  // A reply that gives a verdict but calls its own review partial is not finished.
+  if (/^\W*REVIEW\W*:/im.test(text) && REVIEW_CUT_SHORT.test(text)) return;
+  if (!verdict && /^\W*REVIEW\W*:\W*CHANGES\b/im.test(text) && REVIEWER_UNDONE.test(plainWords(text))) return;
   let fence;
   const lines = [];
   for (const line of text.split(/\r?\n/)) {
@@ -302,8 +312,6 @@ export function assignmentCompletionEvidence(text, issue, checkoutAt = Date.pars
   // The transport can preflight the receipt shape without issue context; the
   // authoritative wrapper and sweeper always validate against the board snapshot.
   if (!issue) return bundle;
-  // A numbered list in a review is what to look at, not separate jobs: one check and one verdict finish it.
-  if (verdict && lines.length === 1 && !lines[0].digest) return bundle;
   const { criteria, ambiguous, digest } = assignmentEvidencePlan(issue, runId);
   if (ambiguous) return;
   if (criteria.length < 2 && lines.every(receipt => !receipt.digest)) return lines.length === 1 ? bundle : undefined;
