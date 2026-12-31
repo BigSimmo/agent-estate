@@ -56,11 +56,14 @@ async function setup(t, { names = [FRESH], body = BODY, files = [], upload, find
   const file = (name, text, mode) => fs.writeFileSync(path.join(dir, name), text, { mode });
   file('list', `${names.join('\n')}\n${names[0]}.sha256\n`);
   file('body', body);
-  file('config.yaml', config ?? `mcp_servers:\n  other: {command: x}\n  composio:\n    url: ${base}mcp\n    headers: {x-consumer-api-key: "\${COMPOSIO_KEY}"}\n`);
+  file('config.yaml', config ?? JSON.stringify({ mcp_servers: { other: { command: 'x' },
+    composio: { url: `${base}mcp`, headers: { 'x-consumer-api-key': '${COMPOSIO_KEY}' } } } }));
   file('.env', 'COMPOSIO_KEY="KEYSECRET"\n');
   file('hub.key', 'HUBSECRET\n');
+  // CI's Python has no PyYAML. The test configs are JSON, which is also YAML, so json can stand in for it.
+  file('yaml-shim', 'import json, sys, types\nsys.modules["yaml"] = types.SimpleNamespace(safe_load=json.load)\n');
   file('rclone', `#!/bin/sh\necho "rclone $*" >> ${dir}/argv\ncase $1 in lsf) cat ${dir}/list;; cat) cat ${dir}/body;; link) echo '${LINK}';; esac\n`, 0o755);
-  file('ssh', `#!/bin/sh\necho "ssh $*" >> ${dir}/argv\necho banner\nsed -e "s#^HOME = .*#HOME = '${dir}'#" -e "s#^COMPOSIO = .*#COMPOSIO = '${base}'#" -e 's/^LOOKS, WAIT = .*/LOOKS, WAIT = 2, 0/' | python3 -I -B -\n`, 0o755);
+  file('ssh', `#!/bin/sh\necho "ssh $*" >> ${dir}/argv\necho banner\n{ cat ${dir}/yaml-shim; sed -e "s#^HOME = .*#HOME = '${dir}'#" -e "s#^COMPOSIO = .*#COMPOSIO = '${base}'#" -e 's/^LOOKS, WAIT = .*/LOOKS, WAIT = 2, 0/'; } | python3 -I -B -\n`, 0o755);
   const env = { PATH: `${dir}:${process.env.PATH}`, DRIVE_COPY_LOCK: path.join(dir, 'lock'), EDGE_HUB_CHECKIN_URL: `${base}checkin`,
     EDGE_HUB_CHECKIN_KEY_FILE: path.join(dir, 'hub.key') };
   const go = (...args) => new Promise((resolve) => {
@@ -111,7 +114,7 @@ const failures = {
   'an empty file': [{ body: '' }, 'backup is not age-encrypted', 0],
   'an old backup': [{ names: [OLD] }, 'newest backup is over 24 hours old', 0],
   'no backup': [{ names: ['notes.txt'] }, 'no backup found in R2', 0],
-  'no Composio setup': [{ config: 'mcp_servers: {}\n' }, 'Composio connection not found on Hermes Cloud', 0],
+  'no Composio setup': [{ config: '{"mcp_servers": {}}' }, 'Composio connection not found on Hermes Cloud', 0],
 };
 for (const [title, [options, note, sent]] of Object.entries(failures)) {
   test(`${title} fails and says so`, async (t) => {
