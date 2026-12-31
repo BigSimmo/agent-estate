@@ -14,10 +14,16 @@ const EDITS = {
     ['      effectiveExitCode === 0 && !res.timedOut ? "done" : undefined,', '      outOfUsage ? "blocked" : effectiveExitCode === 0 && !res.timedOut ? "done" : undefined,'],
     ["{ wakeReason: brief.wakeReason, needsStatedDone: true }", '{ wakeReason: brief.wakeReason, needsStatedDone: true,\n        ...(outOfUsage ? { unblockAction: "Grok has run out of usage. Move the task back to todo when its usage returns, or give it to another agent." } : {}) }']],
 }[name];
+// The PC runs an older run-grok (20 Dec), without run-budget: same behaviour, different anchors.
+const OLD_GROK = [
+  ['import { switchboardModel } from "./model-switchboard.mjs";', 'import { switchboardModel } from "./model-switchboard.mjs";\nimport { grokOutOfUsage } from "./grok-usage.mjs";'],
+  ["  let reported = true;", "  const outOfUsage = grokOutOfUsage(res);\n  let reported = true;"],
+  ['      effectiveExitCode === 0 && !res.timedOut ? "done" : undefined,\n      { wakeReason: brief.wakeReason },', '      outOfUsage ? "blocked" : effectiveExitCode === 0 && !res.timedOut ? "done" : undefined,\n      { wakeReason: brief.wakeReason,\n        ...(outOfUsage ? { unblockAction: "Grok has run out of usage. Move the task back to todo when its usage returns, or give it to another agent." } : {}) },'],
+];
 if (!EDITS) throw new Error(`no edits for ${name}`);
 const sha = (s) => createHash("sha256").update(s).digest("hex");
 const raw = fs.readFileSync(file, "utf8"); const crlf = raw.includes("\r\n"); let text = raw.replace(/\r\n/g, "\n");
-for (const [from, to] of EDITS) {
+for (const [from, to] of name === "run-grok.mjs" && !text.includes("./run-budget.mjs") ? OLD_GROK : EDITS) {
   const n = text.split(from).length - 1; if (n !== 1) { console.error(`REFUSED: anchor found ${n} times: ${from.slice(0, 70)}`); process.exit(2); }
   text = text.replace(from, () => to);
 }
