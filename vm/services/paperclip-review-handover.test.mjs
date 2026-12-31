@@ -461,11 +461,23 @@ test('a verdict never closes a task an agent took from Josh, or one whose projec
   }
 });
 
-test('default allowAgentTaskOps holds clinical tasks while closing non-clinical Josh-assigned review handovers', async (t) => {
-  const clinical = board(t, { issue: job({}, { title: 'Review the clinical wording', labels: ['clinical'] }), comments: [note(`REVIEW: APPROVE ${HEAD}`)] });
-  const clinOut = await clinical.sweep(10);
-  assert.deepEqual(clinOut.held.map((h) => h.reason), ['josh_or_clinical']);
-  assert.notEqual(clinical.issue.status, 'done');
+test('a clinical or private review is held for Josh in both modes; an owner-marked admin one closes on its verdict by default', async (t) => {
+  const clinicalIssue = () => job({}, { title: 'Review the clinical wording', labels: ['clinical'] });
+  const personal = { projectId: 'p', project: { name: 'Personal', personalOwnerUserId: 'josh' } };
+  for (const issue of [clinicalIssue(), job({}, personal)]) {
+    const held = board(t, { issue, comments: [note(`REVIEW: APPROVE ${HEAD}`)] });
+    assert.deepEqual((await held.sweep(10)).held.map((h) => h.reason), ['josh_or_clinical']);
+    assert.notEqual(held.issue.status, 'done');
+  }
+  const admin = board(t, { issue: job({}, { labels: ['owner'] }), comments: [note(`REVIEW: APPROVE ${HEAD}`)] });
+  assert.deepEqual((await admin.sweep(10)).held, []);
+  assert.equal(admin.issue.status, 'done');
+
+  // PAPERCLIP_GUARD_ALLOW_AGENT_TASK_OPS=0 restores the legacy hold.
+  const strict = board(t, { issue: clinicalIssue(), comments: [note(`REVIEW: APPROVE ${HEAD}`)] });
+  const strictOut = await strict.sweep(10, { reviewHandover: 'on', allowAgentTaskOps: false });
+  assert.deepEqual(strictOut.held.map((h) => h.reason), ['josh_or_clinical']);
+  assert.notEqual(strict.issue.status, 'done');
 
   const routine = board(t, { issue: job({}, { title: 'Review non-clinical ops docs', createdByUserId: 'josh', createdByAgentId: null }), comments: [note(`REVIEW: APPROVE ${HEAD}`)] });
   const routOut = await routine.sweep(10);

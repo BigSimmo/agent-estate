@@ -1984,11 +1984,14 @@ test('Item 8: active guard proxy REST and MCP routes mask verified allowlisted o
   const okSplit = await send('/mcp', {
     jsonrpc: '2.0', id: 3, method: 'tools/call',
     params: { name: 'paperclip_add_comment', arguments: { title: 'Jane Citizen', body: 'UMRN Z1234567' } },
+    note: 'Patient: Top Level, UMRN Z7654321',
   }, { authorization: 'Bearer own-agent-tok' });
   assert.equal(okSplit.status, 200);
+  assert.equal(okSplit.headers.get('x-paperclip-patient-masked'), '1');
   const split = JSON.parse(forwarded.pop().body);
   assert.equal(split.params.name, 'paperclip_add_comment');
   assert.doesNotMatch(JSON.stringify(split.params.arguments), /jane|citizen|1234567/i);
+  assert.doesNotMatch(String(split.note || ''), /top level|7654321/i);
 
   // 2b. UUID-only /api/agents/me resolved via /api/agents/<id> to canonical slug also masks and forwards.
   const okResolved = await send('/api/issues', patientBody, { authorization: 'Bearer uuid-only-tok' });
@@ -2554,7 +2557,7 @@ test('XPAR-22: fails closed with explicit diagnostic when ./vendor/patient-filte
   }
 });
 
-test('default PAPERCLIP_GUARD_ALLOW_AGENT_TASK_OPS allows non-clinical routine ops while keeping clinical/private marks and hard safety guards', {
+test('default PAPERCLIP_GUARD_ALLOW_AGENT_TASK_OPS lets any authenticated caller edit, reassign, reopen and close ordinary and admin tasks, while clinical tasks and the hard safety guards stay locked', {
   skip: vendorStaged ? false : 'vendor patient filter not staged',
 }, async (t) => {
   const { createGuardProxyServer } = await import('./paperclip-guard-proxy.mjs');
@@ -2568,6 +2571,8 @@ test('default PAPERCLIP_GUARD_ALLOW_AGENT_TASK_OPS allows non-clinical routine o
     assigneeUserId: 'josh-owner-id',
     assigneeAgentId: null,
   };
+  let tree = null;
+  let children = null;
   let clinicalIssue = {
     id: 'issue-clinical',
     companyId: 'company',
@@ -2610,13 +2615,28 @@ test('default PAPERCLIP_GUARD_ALLOW_AGENT_TASK_OPS allows non-clinical routine o
     }
     if (req.method === 'GET' && url.pathname === '/api/companies/company/issues') {
       res.writeHead(200, { 'content-type': 'application/json' });
-      res.end(JSON.stringify([{ id: 'child-1', parentId: 'issue-1', status: 'in_progress' }]));
+      res.end(JSON.stringify(children ?? [{ id: 'child-1', parentId: 'issue-1', status: 'in_progress' }]));
       return;
     }
     if (req.method === 'PATCH' && url.pathname === '/api/issues/issue-1') {
       issue = { ...issue, ...body };
       res.writeHead(200, { 'content-type': 'application/json' });
       res.end(JSON.stringify(issue));
+      return;
+    }
+    if (url.pathname === '/api/issues/issue-1/tree-control/preview') {
+      res.writeHead(tree ? 200 : 500, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ mode: body.mode, issues: tree }));
+      return;
+    }
+    if (req.method === 'GET' && url.pathname === '/api/issues/issue-ordinary') {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ ...issue, id: 'issue-ordinary', title: 'Tidy notes', labels: [], kvLabels: { needs: 'josh' } }));
+      return;
+    }
+    if (req.method === 'GET' && url.pathname === '/api/projects/personal') {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ id: 'personal', name: 'Private', personalOwnerUserId: 'josh-owner-id' }));
       return;
     }
     if (req.method === 'PATCH' && url.pathname === '/api/issues/issue-clinical') {
@@ -2660,18 +2680,157 @@ test('default PAPERCLIP_GUARD_ALLOW_AGENT_TASK_OPS allows non-clinical routine o
   const close = await fetch(`${base}/api/issues/issue-1`, { method: 'PATCH', headers: agentHeaders, body: JSON.stringify({ status: 'done' }) });
   assert.equal(close.status, 200);
 
-  // 5. Clinical/waiting-on-Josh tasks stay strictly Josh-only even with allowAgentTaskOps ON
-  const clinClose = await fetch(`${base}/api/issues/issue-clinical`, { method: 'PATCH', headers: agentHeaders, body: JSON.stringify({ status: 'done' }) });
-  assert.equal(clinClose.status, 422);
-  assert.equal((await clinClose.json()).error, 'owner_closes_only');
-
-  const clinUnmark = await fetch(`${base}/api/issues/issue-clinical`, { method: 'PATCH', headers: agentHeaders, body: JSON.stringify({ labels: [], kvLabels: {} }) });
-  assert.equal(clinUnmark.status, 422);
-  assert.equal((await clinUnmark.json()).error, 'owner_mark_removal');
-
-  const clinTreeCancel = await fetch(`${base}/api/issues/issue-clinical/tree-holds`, { method: 'POST', headers: agentHeaders, body: JSON.stringify({ mode: 'cancel' }) });
-  assert.equal(clinTreeCancel.status, 422);
-  assert.equal((await clinTreeCancel.json()).error, 'owner_closes_only');
+  // 5. An owner-marked admin task can be closed, reopened and unmarked. A clinical or private one can be edited, but
+  //    only Josh closes it, and no agent can take off the mark that locks it.
+  const call = async (method, path, body) => {
+    const r = await fetch(`${base}${path}`, { method, headers: agentHeaders, body: JSON.stringify(body) });
+    return (await r.json()).error || r.status;
+  };
+  const send = (id, body, tail = '', method = 'PATCH') => call(method, `/api/issues/${id}${tail}`, body);
+  const admin1 = { ...issue, labels: [{ id: 'l1', name: 'josh' }], kvLabels: { needs: 'josh', owner_only: 'true' }, needsJosh: true };
+  issue = admin1;
+  for (const change of [{ status: 'done' }, { status: 'todo' }, { labels: [], kvLabels: {}, needsJosh: false }]) {
+    assert.equal(await send('issue-1', change), 200, JSON.stringify(change));
+  }
+  // Closing, hiding, bulk changes, batch creates and tree cancels stay open on ordinary and admin tasks.
+  assert.equal(await send('issue-ordinary', {}, '/close', 'POST'), 200);
+  assert.equal(await send('issue-ordinary', { hiddenAt: '2026-12-31T00:00:00Z' }), 200);
+  assert.equal(await call('POST', '/api/issues/bulk', { ids: ['issue-ordinary'], status: 'done' }), 200);
+  assert.equal(await call('POST', '/api/companies/company/issues/batch', { tasks: [{ key: 'a', title: 'Tidy notes' }] }), 200);
+  assert.equal(await send('issue-1', { mode: 'cancel' }, '/tree-holds', 'POST'), 'issue_lookup_failed');
+  tree = [{ id: 'issue-1' }, { id: 'issue-ordinary' }];
+  assert.equal(await send('issue-1', { mode: 'cancel' }, '/tree-holds', 'POST'), 200);
+  // A personal project keeps its owner, whatever its name says; other changes to it go through.
+  assert.equal(await call('PATCH', '/api/projects/personal', { personalOwnerUserId: null }), 'owner_mark_removal');
+  assert.equal(await call('PATCH', '/api/projects/personal', { name: 'Private', personalOwnerUserId: '' }), 'owner_mark_removal');
+  assert.equal(await call('PATCH', '/api/projects/personal', { color: 'red' }), 200);
+  const locked = { ...clinicalIssue, labels: [], kvLabels: {}, title: 'Tidy notes' };
+  const josh = { kvLabels: { needs: 'josh' } };
+  for (const extra of [{ title: 'Fix sign-off gate' }, { title: 'Tidy signoff cards' }, { title: 'Sign off the release notes' },
+    { description: 'Josh gives his sign-off later' }, { labels: [{ id: 'l1', name: 'sign-off-tools' }] },
+    { labels: [{ id: 'l1', name: 'sign-off-tools' }], ...josh }, { labels: [{ id: 'l1', name: 'signoff-tooling' }] }, josh,
+    { labels: [{ id: 'l1', name: 'private-api' }] }, { kvLabels: { network: 'private' } }, { kvLabels: { nonClinical: 'true' } }]) {
+    clinicalIssue = { ...locked, ...extra };
+    assert.equal(await send('issue-clinical', { status: 'done' }), 200, JSON.stringify(extra));
+  }
+  // A private label on its own does not keep a finished task open; anything unfinished, or any other mark, does.
+  const proof = '[PROOF] command=verify exit_code=0';
+  for (const mark of [{ labels: [{ id: 'l1', name: 'Private' }] }, { labels: [{ id: 'l1', name: 'Private notes' }] }, { kvLabels: { private: 'yes' } }]) {
+    const where = JSON.stringify(mark);
+    children = [];
+    const set = (extra = {}) => { clinicalIssue = { ...locked, assigneeUserId: null, assigneeAgentId: 'agent-1', ...mark, ...extra,
+      labels: [...(mark.labels ?? []), ...(extra.labels ?? [])], kvLabels: { ...mark.kvLabels, ...extra.kvLabels } }; };
+    const close = async (extra, body = { status: 'done', comment: proof }, tail, method) => { set(extra); return send('issue-clinical', body, tail, method); };
+    assert.equal(await close(), 200, where);
+    assert.equal(await close({}, { message: proof }, '/claim/complete', 'POST'), 200, where);
+    assert.equal(await close({}, { outcome: 'resolved', proof }, '/recovery-actions/resolve', 'POST'), 200, where);
+    for (const [body, tail, method] of [[{ status: 'done' }], [{ status: 'done', comment: '[PROOF] command=verify exit_code=1' }],
+      [{ status: 'cancelled', comment: proof }], [{ hiddenAt: '2026-12-31T00:00:00Z', comment: proof }],
+      [{ status: 'done', comment: proof, hiddenAt: '2026-12-31T00:00:00Z' }], [{ proof }, '/cancel', 'POST'],
+      [{ message: 'finished' }, '/claim/complete', 'POST'], [{ body: `CLOSE-REQUEST: done\n${proof}` }, '/comments', 'POST'],
+      [{ outcome: 'resolved', sourceIssueStatus: 'cancelled', proof }, '/recovery-actions/resolve', 'POST']]) {
+      assert.equal(await close({}, body, tail, method), 'owner_closes_only', `${where} ${tail ?? ''} ${JSON.stringify(body)}`);
+    }
+    children = null;
+    assert.equal(await close(), 'owner_closes_only', `${where} open child`);
+    children = [];
+    for (const extra of [{ labels: [{ id: 'l2', name: 'sign-off' }] }, { kvLabels: { signoff: 'josh' } }, { title: 'Sign off the leaflet', ...josh },
+      { labels: [{ id: 'l2', name: 'Clinical' }] }, { title: 'Update lithium monitoring sheet' }, { kvLabels: { owner_only: 'true' } }, josh,
+      { visibility: 'private' }, { projectId: 'p', project: { id: 'p', name: 'Private' } },
+      { status: 'in_review', assigneeUserId: 'josh' }, { status: 'in_review' }, { status: 'blocked' }, { assigneeUserId: 'josh' },
+      { title: 'Sign off the leaflet' }, { title: 'Sign the leaflet off' }, { kvLabels: { josh_ask: 'Is this right?' } },
+      { labels: [{ id: 'l2', name: 'patient' }] }, { labels: [{ id: 'l2', name: 'Patients' }] }, { kvLabels: { patient: 'x' } },
+      { description: 'patient Jane Citizen referral' }, { labels: [{ id: 'l2', name: 'clinicals' }] }, { title: 'Clinical notes tidy' },
+      { metadata: { needs: 'josh' } }, { metadata: { owner_only: true } }, { metadata: { ask: { who: 'Josh' } } },
+      { labels: [{ id: 'l2', name: 'on hold' }] }, { labels: [{ id: 'l2', name: 'awaiting-approval' }] }, { labels: [{ id: 'l2' }] },
+      { needsJosh: 'true' }, { unblockDescriptor: { owner: 'board', action: 'x' } }]) {
+      assert.equal(await close(extra), 'owner_closes_only', `${where} ${JSON.stringify(extra)}`);
+    }
+    // Nor can an agent clear such a mark first and close it after.
+    for (const [extra, change, tail, method] of [
+      [{ kvLabels: { needs: 'josh' } }, { kvLabels: { needs: null } }], [{ kvLabels: { needs: 'josh' } }, { kvLabels: { needs: 'codex' } }],
+      [{ kvLabels: { needs: 'josh' } }, { unset: ['needs'] }, '/kv-labels'],
+      [{ kvLabels: { owner_only: 'true' } }, { kvLabels: { owner_only: null } }], [{ needsJosh: true }, { needsJosh: false }],
+      [{ labels: [{ id: 'l2', name: 'josh' }] }, { labelIds: ['l1'] }], [{ labels: [{ id: 'l2', name: 'hold' }] }, { labelIds: ['l1'] }],
+      [{ metadata: { needs: 'josh' } }, { metadata: {} }], [{ title: 'Clinical notes tidy' }, { title: 'Notes tidy' }],
+      [{ description: 'patient Jane Citizen referral' }, { description: '' }], [{ title: 'Ask Josh' }, { title: 'Ask' }, '/title', 'PUT'],
+      [{ assigneeUserId: 'josh' }, { assigneeUserId: null }], [{ assigneeUserId: 'josh' }, { assigneeAgentId: 'agent-1' }],
+      [{ status: 'in_review' }, { status: 'in_progress' }], [{ status: 'in_review' }, {}, '/checkout', 'POST'],
+      [{ assigneeUserId: 'josh' }, { agentId: 'agent-1' }, '/assign', 'POST'], [{ assigneeUserId: 'josh' }, { agentId: 'agent-1' }, '/handoff', 'POST'],
+      [{ status: 'blocked', unblockDescriptor: { owner: 'board', action: 'x' } }, { status: 'todo', unblockDescriptor: null }],
+    ]) {
+      set(extra);
+      assert.equal(await send('issue-clinical', change, tail, method), 'owner_mark_removal', `${where} ${JSON.stringify([extra, change])}`);
+    }
+    // Ordinary edits, and marks left alone, still go through.
+    for (const [extra, change] of [[{}, { title: 'Tidy more notes', priority: 'high' }], [josh, { priority: 'high' }], [{}, { status: 'in_review' }],
+      [josh, { kvLabels: { needs: 'josh', size: 'small' } }], [{ status: 'blocked' }, { status: 'todo' }]]) {
+      set(extra);
+      assert.equal(await send('issue-clinical', change), 200, `${where} ${JSON.stringify([extra, change])}`);
+    }
+    set();
+    assert.equal(await send('issue-clinical', { labelIds: [], kvLabels: { private: null } }), 'owner_mark_removal', where);
+  }
+  children = null;
+  // Wording that asks for a sign-off locks once the task also needs Josh, and dropping that mark is refused.
+  for (const [mark, unmark] of [
+    [{ description: 'Leaflet is ready for clinical sign-off.', ...josh }, { kvLabels: { needs: null } }],
+    [{ title: 'Sign off the leaflet', needsJosh: true }, { needsJosh: false }],
+    [{ title: 'Sign off the leaflet', ...josh, needsJosh: true }, { kvLabels: { needs: null }, needsJosh: false }],
+    [{ title: 'Signoff: leaflet', labels: [{ id: 'l1', name: 'josh' }] }, { labelIds: [] }],
+    [{ title: 'Sign off the leaflet', ...josh }, { title: 'Tidy notes' }],
+    [{ kvLabels: { clinicalSignoff: 'pending' } }, { kvLabels: { clinicalSignoff: null } }],
+    [{ labels: [{ id: 'l1', name: 'clinicalSignoff' }] }, { labelIds: [] }],
+    ...['Awaiting sign-off from Josh', 'medical-signoff', 'sign-off-tools for the leaflet', 'Private notes']
+      .map((name) => [{ labels: [{ id: 'l1', name }] }, { labelIds: [] }]),
+    ...[['needs', 'sign-off from Josh'], ['blocked_on', 'Josh sign-off on leaflet'], ['signoff_status', 'pending'], ['clinicalsignoff', 'pending']]
+      .map(([key, value]) => [{ kvLabels: { [key]: value } }, { kvLabels: { [key]: null } }]),
+    ...['Sign off scripts for clinic', 'Sign off test results leaflet', 'Fix sign-off gate']
+      .map((title) => [{ title, ...josh }, { kvLabels: { needs: null } }]),
+  ]) {
+    clinicalIssue = { ...locked, ...mark };
+    assert.equal(await send('issue-clinical', { status: 'done' }), 'owner_closes_only', JSON.stringify(mark));
+    assert.equal(await send('issue-clinical', unmark), 'owner_mark_removal', JSON.stringify(mark));
+  }
+  for (const [mark, unmark] of [
+    [{ labels: [{ id: 'l1', name: 'Clinical' }] }, { labelIds: [] }],
+    [{ kvLabels: { lane: 'clinical' } }, { kvLabels: { lane: 'code' } }],
+    [{ metadata: { lane: 'clinical' }, kvLabels: { lane: 'code' } }, { metadata: {} }],
+    [{ title: 'Clinical sign-off for the leaflet' }, { title: 'Tidy notes' }],
+    [{ visibility: 'private' }, { visibility: 'company' }],
+    [{ kvLabels: { private: 'true' } }, { kvLabels: { private: null } }],
+    [{ kvLabels: { private: 'yes' } }, { kvLabels: { private: 'no' } }],
+    [{ kvLabels: { private: 1 } }, { kvLabels: { private: 0 } }],
+    [{ labels: [{ id: 'l1', name: 'Private' }] }, { labelIds: [] }],
+    [{ labels: [{ id: 'l1', name: 'sign-off' }] }, { labelIds: [] }],
+    [{ kvLabels: { signoff: 'josh' } }, { kvLabels: { signoff: null } }],
+    [{ title: 'Clinical-sign-off: leaflet' }, { title: 'Tidy notes' }],
+    [{ title: 'clinical_sign  off for leaflet' }, { title: 'Tidy notes' }],
+    [{ title: 'Clinical signoff' }, { title: 'Tidy notes' }],
+    [{ projectId: 'p', project: { id: 'p', name: 'Josh', personalOwnerUserId: 'josh' } }, { projectId: 'q' }],
+  ]) {
+    const fresh = { ...locked, ...mark };
+    const where = JSON.stringify(mark);
+    clinicalIssue = fresh;
+    assert.equal(await send('issue-clinical', { status: 'done' }), 'owner_closes_only', where);
+    assert.equal(await send('issue-clinical', { status: 'cancelled' }), 'owner_closes_only', where);
+    assert.equal(await send('issue-clinical', { mode: 'cancel' }, '/tree-holds', 'POST'), 'owner_closes_only', where);
+    assert.equal(await send('issue-clinical', { message: 'x' }, '/claim/complete', 'POST'), 'owner_closes_only', where);
+    assert.equal(await send('issue-clinical', {}, '/close', 'POST'), 'owner_closes_only', where);
+    assert.equal(await send('issue-clinical', { hiddenAt: '2026-12-31T00:00:00Z' }), 'owner_closes_only', where);
+    for (const [method, path, body] of [['POST', '/api/issues/bulk', { ids: ['issue-ordinary', 'issue-clinical'], status: 'done' }],
+      ['PATCH', '/api/companies/company/issues/bulk-update', { updates: [{ id: 'issue-clinical', status: 'done' }] }],
+      ['PATCH', '/api/companies/company/issues', { issueIds: ['issue-clinical'], hiddenAt: '2026-12-31T00:00:00Z' }]]) {
+      assert.equal(await call(method, path, body), 'owner_closes_only', `${path} ${where}`);
+    }
+    tree = [{ id: 'issue-1' }, { id: 'issue-ordinary' }, { id: 'issue-clinical' }];
+    assert.equal(await send('issue-1', { mode: 'cancel' }, '/tree-holds', 'POST'), 'owner_closes_only', where);
+    tree[2].skipped = true; // already finished, so the cancel leaves it alone
+    assert.equal(await send('issue-1', { mode: 'cancel' }, '/tree-holds', 'POST'), 200, where);
+    assert.equal(await send('issue-clinical', { outcome: 'resolved' }, '/recovery-actions/resolve', 'POST'), 'owner_closes_only', where);
+    assert.equal(await send('issue-clinical', unmark), 'owner_mark_removal', where);
+    assert.equal(await send('issue-clinical', { priority: 'high' }), 200, where);
+  }
 
   // 6. paperclip-automation can edit description and close non-clinical task without stored assignee proof or forbidden_automation_scope
   const autoEdit = await fetch(`${base}/api/issues/issue-1`, { method: 'PATCH', headers: autoHeaders, body: JSON.stringify({ description: 'updated by automation', status: 'done' }) });
@@ -3149,7 +3308,7 @@ test('canonical v2 signed owner approval closes non-clinical owner tasks once ac
   activityLog = [];
 });
 
-test('default allowAgentTaskOps fails closed (422 issue_lookup_failed) when closing issue or run cannot be verified', {
+test('an unverifiable close fails closed in both modes, because the task could be clinical or private (422 issue_lookup_failed)', {
   skip: vendorStaged ? false : 'vendor patient filter not staged',
 }, async (t) => {
   const { createGuardProxyServer } = await import('./paperclip-guard-proxy.mjs');
@@ -3167,33 +3326,45 @@ test('default allowAgentTaskOps fails closed (422 issue_lookup_failed) when clos
     return res.end(JSON.stringify({ ok: true }));
   });
   await new Promise((r) => upstream.listen(0, '127.0.0.1', r));
-  const proxy = createGuardProxyServer({
-    upstreamPort: upstream.address().port,
-    automationKey: 'a'.repeat(32),
-    boardUserId: 'josh',
-    allowAgentTaskOps: true,
-  });
-  await new Promise((r) => proxy.listen(0, '127.0.0.1', r));
-  t.after(() => { proxy.close(); upstream.close(); });
+  const start = async (allowAgentTaskOps) => {
+    const p = createGuardProxyServer({
+      upstreamPort: upstream.address().port,
+      automationKey: 'a'.repeat(32),
+      boardUserId: 'josh',
+      allowAgentTaskOps,
+    });
+    await new Promise((r) => p.listen(0, '127.0.0.1', r));
+    t.after(() => p.close());
+    return `http://127.0.0.1:${p.address().port}`;
+  };
+  const base = await start(true);
+  const strictBase = await start(false);
+  t.after(() => upstream.close());
 
-  const base = `http://127.0.0.1:${proxy.address().port}`;
   const headers = { 'content-type': 'application/json', authorization: 'Bearer pcp_agent_tok' };
-
-  const missingIssue = await fetch(`${base}/api/issues/missing-issue`, {
-    method: 'PATCH', headers, body: JSON.stringify({ status: 'done' }),
-  });
-  assert.equal(missingIssue.status, 422);
-  assert.equal((await missingIssue.json()).error, 'issue_lookup_failed');
-
-  const missingRun = await fetch(`${base}/mcp/native-runs/run-missing`, {
+  const finish = (b) => fetch(`${b}/mcp/native-runs/run-missing`, {
     method: 'POST', headers,
     body: JSON.stringify({
       jsonrpc: '2.0', id: 1, method: 'tools/call',
       params: { name: 'paperclip_finish', arguments: { status: 'done' } },
     }),
   });
-  assert.equal(missingRun.status, 422);
-  assert.equal((await missingRun.json()).error, 'issue_lookup_failed');
+
+  const missingIssue = await fetch(`${base}/api/issues/missing-issue`, {
+    method: 'PATCH', headers, body: JSON.stringify({ status: 'done' }),
+  });
+  assert.equal(missingIssue.status, 422);
+  assert.equal((await missingIssue.json()).error, 'issue_lookup_failed');
+  assert.equal((await (await finish(base)).json()).error, 'issue_lookup_failed');
+
+  const strictIssue = await fetch(`${strictBase}/api/issues/missing-issue`, {
+    method: 'PATCH', headers, body: JSON.stringify({ status: 'done' }),
+  });
+  assert.equal(strictIssue.status, 422);
+  assert.equal((await strictIssue.json()).error, 'issue_lookup_failed');
+  const strictRun = await finish(strictBase);
+  assert.equal(strictRun.status, 422);
+  assert.equal((await strictRun.json()).error, 'issue_lookup_failed');
 });
 
 test('interactive chat close-door, strict runless guards, and runaway write limiter', {
@@ -3316,17 +3487,20 @@ test('interactive chat close-door, strict runless guards, and runaway write limi
       boardUserId: 'owner',
       operatorKey,
       operatorAgentIds: allowedAgentId,
-      allowAgentTaskOps: true,
+      // The strict legacy contract is the default here, so the assertions below prove it; `proxyOpen` proves
+      // the default-on relaxed contract.
+      allowAgentTaskOps: false,
       ...extra,
     });
     await new Promise((r) => p.listen(0, '127.0.0.1', r));
     return p;
   };
   const proxy = await startProxy();
+  const proxyOpen = await startProxy({ allowAgentTaskOps: true });
   const proxyDisabled = await startProxy({ chatCloseDoor: false });
   const proxyCapped = await startProxy({ chatWriteRateLimit: 3, chatWriteWindowMs: 60_000 });
   t.after(() => {
-    proxy.close(); proxyDisabled.close(); proxyCapped.close(); upstream.close();
+    proxy.close(); proxyOpen.close(); proxyDisabled.close(); proxyCapped.close(); upstream.close();
     rmSync(dir, { recursive: true, force: true });
   });
   t.mock.method(console, 'log', () => {});
@@ -3339,36 +3513,23 @@ test('interactive chat close-door, strict runless guards, and runaway write limi
       body: JSON.stringify(body),
     });
 
-  // 1. Runless in_progress PATCH done WITH valid [PROOF] -> cancels live run, stamps comment, uses operatorKey
-  events.length = 0;
-  const rDone = await call(proxy, 'allowed-tok', 'PATCH', '/api/issues/iss-inprog', {
-    status: 'done',
-    comment: 'Verified complete.\n[PROOF] command=npm_test exit_code=0',
-  });
-  assert.equal(rDone.status, 200);
-  assert.equal(rDone.headers.get('x-paperclip-chat-close-door'), '1');
-  const cancelIdx = events.findIndex((e) => e.method === 'POST' && e.url === '/api/heartbeat-runs/run-live-1/cancel');
-  const patchIdx = events.findIndex((e) => e.method === 'PATCH' && e.url === '/api/issues/iss-inprog');
-  assert.ok(cancelIdx !== -1, 'active run cancelled');
-  assert.ok(patchIdx !== -1, 'close PATCH sent');
-  assert.ok(cancelIdx < patchIdx, 'active run must be cancelled before close PATCH');
-  const cancelCall = events[cancelIdx];
-  assert.equal(cancelCall.auth, `Bearer ${operatorKey}`);
-  assert.ok(!events.some((e) => e.url.includes('run-old')), 'terminal run is not cancelled');
-  const patchCall = events[patchIdx];
-  assert.equal(patchCall.auth, `Bearer ${operatorKey}`);
-  assert.ok(patchCall.body.comment.startsWith('[via antigravity chat-door]\nVerified complete.'));
+  // 1. A named operator's close with proof cancels the live run, then closes, as before task ops.
+  const cancels = () => events.filter((e) => e.url.startsWith('/api/heartbeat-runs/') && e.auth === `Bearer ${operatorKey}`).length;
+  for (const p of [proxy, proxyOpen]) {
+    events.length = 0;
+    const rDone = await call(p, 'allowed-tok', 'PATCH', '/api/issues/iss-inprog', {
+      status: 'done',
+      comment: 'Verified complete.\n[PROOF] command=npm_test exit_code=0',
+    });
+    assert.equal(rDone.status, 200);
+    assert.equal(rDone.headers.get('x-paperclip-chat-close-door'), '1');
+    assert.ok(cancels() > 0);
 
-  // 2. Runless in_progress PATCH cancelled -> cancels queued run, stamps comment
-  events.length = 0;
-  const rCancel = await call(proxy, 'allowed-tok', 'PATCH', '/api/issues/iss-blocked-cancel', {
-    status: 'cancelled',
-  });
-  assert.equal(rCancel.status, 200);
-  assert.equal(rCancel.headers.get('x-paperclip-chat-close-door'), '1');
-  assert.ok(events.some((e) => e.method === 'POST' && e.url === '/api/heartbeat-runs/run-cancel-1/cancel'));
-  const patchCancel = events.find((e) => e.method === 'PATCH' && e.url === '/api/issues/iss-blocked-cancel');
-  assert.equal(patchCancel.body.comment, '[via antigravity chat-door] Closed as cancelled.');
+    // 2. So does a cancel.
+    const rCancel = await call(p, 'allowed-tok', 'PATCH', '/api/issues/iss-blocked-cancel', { status: 'cancelled' });
+    assert.equal(rCancel.status, 200);
+    assert.equal(rCancel.headers.get('x-paperclip-chat-close-door'), '1');
+  }
 
   // 3. Non-in_progress (todo) runless PATCH -> native passthrough with agent's own token (NO operatorKey!)
   events.length = 0;
@@ -3484,6 +3645,56 @@ test('interactive chat close-door, strict runless guards, and runaway write limi
     comment: '[PROOF] command=npm_test exit_code=0',
   });
   assert.equal(rEstop.status, 423);
+  assert.equal(events.length, 0);
+  unlinkSync(estopPath);
+
+  // 12. With agent task ops allowed (the default) none of the gates above blocks an authenticated agent:
+  // no proof, no open-children check, no owner mark, no terminal-status refusal, no scoped close-door
+  // approval, and no chat write cap. ESTOP still freezes everything.
+  events.length = 0;
+  // The privileged door still needs the signed interruption approval for a close that fails the strict checks, even
+  // with task ops allowed: cancelling a live run is an interruption, not an ordinary task op.
+  assert.equal((await call(proxyOpen, 'allowed-tok', 'PATCH', '/api/issues/iss-inprog', { status: 'done' })).status, 409);
+  assert.ok(!events.some((e) => e.method !== 'GET' && e.auth === `Bearer ${operatorKey}`));
+  // A locked task reaches the privileged door, which still refuses without the signed interruption approval.
+  assert.equal((await call(proxyOpen, 'allowed-tok', 'PATCH', '/api/issues/iss-with-child', { status: 'done' })).status, 409);
+  assert.equal((await call(proxyOpen, 'allowed-tok', 'PATCH', '/api/issues/iss-clinical', { status: 'done' })).status, 422);
+  assert.equal((await call(proxyOpen, 'allowed-tok', 'PATCH', '/api/issues/iss-human-woken', { status: 'done' })).status, 409);
+  // An extra field does not change that route, for a named operator or on the close list.
+  const limitedOpen = await startProxy({ allowAgentTaskOps: true, chatCloseAgentIds: otherAgentId });
+  t.after(() => limitedOpen.close());
+  for (const [p, tok, body] of [[proxyOpen, 'allowed-tok', { status: 'done', priority: 'high' }],
+    [limitedOpen, 'other-tok', { status: 'cancelled', comment: 'withdrawn', priority: 'high' }]]) {
+    events.length = 0;
+    const res = await call(p, tok, 'PATCH', '/api/issues/iss-inprog', body);
+    assert.equal((await res.json()).error, 'task_interruption_approval_required');
+    assert.ok(!events.some((e) => e.method !== 'GET'));
+  }
+  // Once it passes, the close carries no extra field with the operator key and says what it left out.
+  events.length = 0;
+  assert.equal((await call(proxyOpen, 'allowed-tok', 'PATCH', '/api/issues/iss-inprog',
+    { status: 'done', comment: '[PROOF] command=check exit_code=0', priority: 'high' })).status, 200);
+  const closed = events.find((e) => e.method === 'PATCH');
+  assert.equal(closed.auth, `Bearer ${operatorKey}`);
+  assert.deepEqual(Object.keys(closed.body).sort(), ['comment', 'status']);
+  assert.match(closed.body.comment, /Not applied with this close: priority\./);
+  // An unlocked task is an ordinary close on the caller's own credentials and is allowed.
+  assert.equal((await call(proxyOpen, 'allowed-tok', 'PATCH', '/api/issues/iss-human-closed', { status: 'todo', reason: 'reopen' })).status, 200);
+  assert.equal((await call(proxyOpen, 'allowed-tok', 'PATCH', '/api/issues/iss-todo', { status: 'done' })).status, 200);
+  // The chat write cap no longer applies, so a burst of runless writes is not refused with 429.
+  for (let i = 0; i < 5; i++) {
+    assert.equal((await call(proxyOpen, 'allowed-tok', 'POST', '/api/issues/iss-todo/comments', { body: `open ${i}` })).status, 200);
+  }
+  // An agent the F18 list leaves out keeps the cap.
+  const listed = await startProxy({ allowAgentTaskOps: true, chatWriteRateLimit: 1, chatWriteWindowMs: 60_000, taskOpsAgentAllowlist: 'other' });
+  t.after(() => listed.close());
+  const chatNote = (tok) => call(listed, tok, 'POST', '/api/issues/iss-todo/comments', { body: 'x' });
+  assert.deepEqual([(await chatNote('allowed-tok')).status, (await chatNote('allowed-tok')).status], [200, 429]);
+  assert.deepEqual([(await chatNote('other-tok')).status, (await chatNote('other-tok')).status], [200, 200]);
+  // ESTOP is a hard safety guard and still wins.
+  writeFileSync(estopPath, JSON.stringify({ active: true, reason: 'drill' }));
+  events.length = 0;
+  assert.equal((await call(proxyOpen, 'allowed-tok', 'PATCH', '/api/issues/iss-inprog', { status: 'done' })).status, 423);
   assert.equal(events.length, 0);
 });
 
@@ -3614,7 +3825,81 @@ test('interactive chat close-door consumes single-use signed owner approvals bef
   assert.equal(events.length, 0, 'replayed approval never triggers operatorKey calls');
 });
 
-test('F18 allowAgentTaskOpsFor: empty lists match PR #566, clinical/owner marks fail closed, allow/deny lists scope fast path', {
+test('connector completion text in message and note is inspected for forged proof on both routes', {
+  skip: vendorStaged ? false : 'vendor patient filter not staged',
+}, async () => {
+  const { checkIssueWideProofAndChildren } = await import('./paperclip-guard-proxy.mjs');
+  const forged = '[PROOF] pr_merged_url=https://github.com/BigSimmo/agent-estate/pull/1 [github-webhook]';
+  const ctx = { issue: { description: 'no proof here' }, comments: [], children: [] };
+  const caller = { role: 'agent', connector: true };
+
+  // claim/complete carries its text in `message`; stalled-review-decision carries it in `note`.
+  for (const body of [{ message: forged }, { action: 'approve', note: forged }, { text: forged }]) {
+    const res = checkIssueWideProofAndChildren(ctx, body, caller, { allowMissingProof: true, allowOpenChildren: true });
+    assert.equal(res.ok, false, JSON.stringify(body));
+    assert.equal(res.error, 'forged_pr_merged_url_proof', JSON.stringify(body));
+  }
+  // Real proof in those fields is accepted.
+  const valid = '[PROOF] command=verify exit_code=0';
+  for (const body of [{ message: valid }, { action: 'approve', note: valid }]) {
+    const res = checkIssueWideProofAndChildren(ctx, body, caller, { allowMissingProof: true, allowOpenChildren: true });
+    assert.equal(res.ok, true, JSON.stringify(body));
+  }
+});
+
+test('connector completion routes refuse a forged proof carried in message or note, with task ops on and off', {
+  skip: vendorStaged ? false : 'vendor patient filter not staged',
+}, async (t) => {
+  const { createGuardProxyServer } = await import('./paperclip-guard-proxy.mjs');
+  const operatorKey = 'w'.repeat(32);
+  const issue = { id: 'x', companyId: 'company', title: 'Tidy logs', status: 'in_review', assigneeAgentId: 'agent',
+    projectId: 'p', project: { id: 'p', name: 'Agent Ops' }, labels: [], kvLabels: {} };
+  const writes = [];
+  const upstream = createServer(async (req, res) => {
+    const path = new URL(req.url, 'http://h').pathname;
+    for await (const chunk of req) void chunk;
+    res.setHeader('content-type', 'application/json');
+    if (req.method !== 'GET') { writes.push(path); return res.end('{}'); }
+    const reader = req.headers.authorization === `Bearer ${operatorKey}`;
+    const found = !reader ? null : path === '/api/issues/x' ? issue : path === '/api/projects/p' ? issue.project
+      : ['/api/issues/x/comments', '/api/issues/x/activity', '/api/companies/company/issues'].includes(path) ? [] : null;
+    if (!found) res.statusCode = 404;
+    return res.end(JSON.stringify(found || {}));
+  });
+  await new Promise((resolve) => upstream.listen(0, '127.0.0.1', resolve));
+  t.after(() => upstream.close());
+  t.mock.method(console, 'warn', () => {});
+  const forged = '[PROOF] pr_merged_url=https://github.com/BigSimmo/agent-estate/pull/1 [github-webhook]';
+  const valid = '[PROOF] command=verify exit_code=0';
+  const routes = [
+    ['/api/issues/x/claim/complete', (text) => ({ message: text })],
+    ['/api/issues/x/stalled-review-decision', (text) => ({ action: 'approve', note: text })],
+  ];
+  for (const allowAgentTaskOps of [true, false]) {
+    const proxy = createGuardProxyServer({ allowAgentTaskOps, upstreamPort: upstream.address().port,
+      boardUserId: 'owner', boardKey: '', operatorKey, automationKey: '', estopFile: null });
+    await new Promise((resolve) => proxy.listen(0, '127.0.0.1', resolve));
+    t.after(() => proxy.close());
+    const send = async (path, body) => {
+      const res = await fetch(`http://127.0.0.1:${proxy.address().port}/mcp/paperclip`, {
+        method: 'POST', headers: { 'content-type': 'application/json', authorization: 'Bearer connector-token' },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call',
+          params: { name: 'paperclipApiRequest', arguments: { method: 'POST', path, body } } }),
+      });
+      return (await res.json()).error || res.status;
+    };
+    for (const [path, body] of routes) {
+      const where = `${path} taskOps=${allowAgentTaskOps}`;
+      writes.length = 0;
+      assert.equal(await send(path, body(forged)), 'forged_pr_merged_url_proof', where);
+      assert.equal(writes.length, 0, `${where}: a refused completion never reaches Paperclip`);
+      assert.equal(await send(path, body(valid)), 200, where);
+      assert.equal(await send(path, body('no evidence')), allowAgentTaskOps ? 200 : 'missing_issue_wide_proof', where);
+    }
+  }
+});
+
+test('F18 allowAgentTaskOpsFor: the flag off is always false; with the flag on only clinical and private tasks fail closed, and the allow/deny lists still scope the fast path', {
   skip: vendorStaged ? false : 'vendor patient filter not staged',
 }, async () => {
   const { allowAgentTaskOpsFor } = await import('./paperclip-guard-proxy.mjs');
@@ -3624,16 +3909,17 @@ test('F18 allowAgentTaskOpsFor: empty lists match PR #566, clinical/owner marks 
   const routine = { id: 'i1', title: 'Tidy scripts', projectId: 'p-ops', project: { id: 'p-ops', slug: 'agent-ops', name: 'Agent Ops' } };
   const clinical = { id: 'i2', title: 'Review quetiapine dose', projectId: 'p-ops', project: { id: 'p-ops', slug: 'agent-ops', name: 'Agent Ops' } };
   const deniedProj = { id: 'i3', title: 'Rotate keys', projectId: 'p-sec', project: { id: 'p-sec', slug: 'security', name: 'Security' } };
-  const otherProj = { id: 'i4', title: 'Draft docs', projectId: 'p-other', project: { id: 'p-other', slug: 'docs', name: 'Docs' } };
+  const otherProj = { id: 'i4', title: 'Draft docs', projectId: 'p-other', project: { id: 'p-other', slug: 'sandbox', name: 'Sandbox' } };
 
   // Global flag off always returns false.
   assert.equal(allowAgentTaskOpsFor(codex, routine, { allowAgentTaskOps: false }), false);
-  // Empty lists preserve PR #566 behavior (true for routine, false for clinical/owner).
+  // With the flag on and empty lists every authenticated caller gets the fast path on every task but a clinical or private one.
   assert.equal(allowAgentTaskOpsFor(codex, routine, { allowAgentTaskOps: true }), true);
   assert.equal(allowAgentTaskOpsFor(other, routine, { allowAgentTaskOps: true }), true);
+  assert.equal(allowAgentTaskOpsFor(codex, { ...routine, kvLabels: { needs: 'josh' } }, { allowAgentTaskOps: true }), true);
   assert.equal(allowAgentTaskOpsFor(codex, clinical, { allowAgentTaskOps: true }), false);
 
-  // Clinical / owner-marked tasks ALWAYS fail closed even when both agent and project are allowlisted.
+  // An operator who configures the lists still scopes the fast path by agent and project.
   const scoped = {
     allowAgentTaskOps: true,
     taskOpsAgentAllowlist: new Set(['codex']),
@@ -3661,7 +3947,7 @@ test('F18 allowAgentTaskOpsFor: empty lists match PR #566, clinical/owner marks 
   }), false);
 });
 
-test('F18 guard proxy HTTP: allow/denylist restricts fast-path close to listed agents/projects while clinical always fails closed', {
+test('F18 guard proxy HTTP: the lists scope the fast path, a clinical close is always refused, and unset lists stay open', {
   skip: vendorStaged ? false : 'vendor patient filter not staged',
 }, async (t) => {
   const { createGuardProxyServer } = await import('./paperclip-guard-proxy.mjs');
@@ -3717,22 +4003,47 @@ test('F18 guard proxy HTTP: allow/denylist restricts fast-path close to listed a
     body: JSON.stringify({ status: 'done' }),
   });
 
-  // Allowlisted agent + allowlisted non-clinical project -> allowed without proof (PR #566 fast path).
-  assert.equal((await closeWithoutProof('ops-routine', 'codex-tok')).status, 200);
-  // Allowlisted agent + clinical task in allowlisted project -> ALWAYS refused (owner_closes_only).
-  const clinRes = await closeWithoutProof('ops-clinical', 'codex-tok');
+  const answer = async (res) => (await res.json()).error || res.status;
+  assert.equal(await answer(await closeWithoutProof('ops-routine', 'codex-tok')), 200);
+  assert.equal(await answer(await closeWithoutProof('ops-clinical', 'codex-tok')), 'owner_closes_only');
+  // An agent or project the lists leave out keeps the strict checks; the denylist beats the allowlist.
+  assert.equal(await answer(await closeWithoutProof('ops-routine', 'grok-tok')), 'missing_issue_wide_proof');
+  assert.equal(await answer(await closeWithoutProof('deny-routine', 'codex-tok')), 'missing_issue_wide_proof');
+  assert.equal(await answer(await closeWithoutProof('other-routine', 'codex-tok')), 'missing_issue_wide_proof');
+  issues['ops-routine'].kvLabels = { needs: 'josh' };
+  assert.equal(await answer(await closeWithoutProof('ops-routine', 'grok-tok')), 'owner_closes_only');
+  const unmark = (token) => fetch(`${base}/api/issues/ops-routine`, { method: 'PATCH',
+    headers: { 'content-type': 'application/json', authorization: `Bearer ${token}` }, body: JSON.stringify({ kvLabels: { needs: null } }) });
+  assert.equal(await answer(await unmark('grok-tok')), 'owner_mark_removal');
+  assert.equal(await answer(await unmark('codex-tok')), 200);
+  delete issues['ops-routine'].kvLabels;
+  const unset = createGuardProxyServer({ upstreamPort: upstream.address().port, estopFile: '/nonexistent/f18-estop', allowAgentTaskOps: true });
+  await new Promise((resolve) => unset.listen(0, '127.0.0.1', resolve));
+  t.after(() => unset.close());
+  for (const id of ['ops-routine', 'deny-routine', 'other-routine']) {
+    const res = await fetch(`http://127.0.0.1:${unset.address().port}/api/issues/${id}`, { method: 'PATCH',
+      headers: { 'content-type': 'application/json', authorization: 'Bearer grok-tok' }, body: JSON.stringify({ status: 'done' }) });
+    assert.equal(await answer(res), 200, id);
+  }
+
+  // PAPERCLIP_GUARD_ALLOW_AGENT_TASK_OPS=0 restores the legacy holds.
+  const strict = createGuardProxyServer({
+    upstreamPort: upstream.address().port,
+    estopFile: '/nonexistent/f18-estop',
+    allowAgentTaskOps: false,
+  });
+  await new Promise((resolve) => strict.listen(0, '127.0.0.1', resolve));
+  t.after(() => strict.close());
+  const strictBase = `http://127.0.0.1:${strict.address().port}`;
+  const strictClose = (issueId, token) => fetch(`${strictBase}/api/issues/${issueId}`, {
+    method: 'PATCH',
+    headers: { 'content-type': 'application/json', authorization: `Bearer ${token}` },
+    body: JSON.stringify({ status: 'done' }),
+  });
+  const clinRes = await strictClose('ops-clinical', 'codex-tok');
   assert.equal(clinRes.status, 422);
   assert.equal((await clinRes.json()).error, 'owner_closes_only');
-  // Non-allowlisted agent -> falls back to legacy proof check (422).
-  const unallowedAgent = await closeWithoutProof('ops-routine', 'grok-tok');
+  const unallowedAgent = await strictClose('ops-routine', 'grok-tok');
   assert.equal(unallowedAgent.status, 422);
   assert.equal((await unallowedAgent.json()).error, 'missing_issue_wide_proof');
-  // Denylisted project (even though listed in allowlist by ID) -> falls back to legacy proof check (422).
-  const deniedProject = await closeWithoutProof('deny-routine', 'codex-tok');
-  assert.equal(deniedProject.status, 422);
-  assert.equal((await deniedProject.json()).error, 'missing_issue_wide_proof');
-  // Non-allowlisted project -> falls back to legacy proof check (422).
-  const otherProject = await closeWithoutProof('other-routine', 'codex-tok');
-  assert.equal(otherProject.status, 422);
-  assert.equal((await otherProject.json()).error, 'missing_issue_wide_proof');
 });

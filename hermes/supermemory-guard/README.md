@@ -33,7 +33,7 @@ Automatic saving and the mirroring of memory notes (`on_memory_write`) follow `m
 3. Restart Hermes when it is idle, then check the log has no `Supermemory guard:` error.
 4. Automatic saving is on by default. To keep it off, set `memory_auto_capture` to `false` in the switch file, or with no switch file write `{"autoCapture": false}` to `autosave.json` in the guard folder, and restart once more.
 
-`python apply.py check --plugin <plugin> --guard <guard> --home <home>` says `installed` only if the block is in place and the address is dead.
+`python apply.py check --plugin <plugin> --guard <guard> --home <home>` says `installed` only if the block is in place, the address is dead, and the guard self-test passes.
 
 ## Undo
 

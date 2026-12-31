@@ -147,6 +147,14 @@ test("negated or blank card option is refused with card-not-affirmative; an affi
   for (const n of ["card_yes_restart", "card_ok", "card_go_ahead", "card_yes_accent"]) assert.equal(v(rec(n), PV.records[n].request).ok, true, n);
 });
 
+test("impossible dates are refused", async () => {
+  const { parseStrictIsoTimestampMs } = await import("../owner-approval.mjs");
+  assert.ok(Number.isNaN(parseStrictIsoTimestampMs("2026-02-31T10:00:00Z")));
+  assert.ok(Number.isNaN(parseStrictIsoTimestampMs("2026-02-29T10:00:00+08:00")));
+  assert.ok(Number.isFinite(parseStrictIsoTimestampMs("2024-02-29T10:00:00Z")));
+  assert.equal(v({ ...mk({ said_at: "2026-02-31T10:00:00Z" }) }, { target: "JOSA-1", step: RUN_STEP }, { publicKeys: genKeys }).reason, "bad-time");
+});
+
 test("resume synonyms and combining marks: norm and owner-only match Python; restart agent / merge pr stay relayable", () => {
   assert.equal(v2Norm("e\u0301stop"), "estop");
   assert.equal(v2Norm("r\u00e9sume"), "resume");
@@ -213,6 +221,7 @@ const genKeys = loadOwnerPublicKeys({ path: genFile });
 const ISSUE = { id: "i1", identifier: "JOSA-1" };
 const mk = (over = {}) => {
   const r = { ...rec("valid_typed"), id: "g1", key_id: "gen-k1", scope: { targets: ["JOSA-1"], steps: [RUN_STEP] }, ...over };
+  if (r.words === undefined) delete r.words;
   delete r.sig;
   r.sig = edSign(null, canonicalV2(r), kp.privateKey).toString("base64");
   return r;
@@ -427,6 +436,108 @@ test("run path: an unreadable or corrupt ledger refuses", () => {
   writeFileSync(ledger, "{not json\n");               // corrupt line
   assert.equal(findOwnerApprovalForRun([c(mk())], opts).reason, "ledger-unreadable");
   assert.equal(withOwnerApprovalLine("p", [c(mk())], opts).line, null);
+});
+
+// --- josh, 31 Dec 2026: taps of any length, a yes with a condition, a yes passed on ---
+const { cardSaysYes, readYes, runQuestion } = await import("../owner-approval.mjs");
+const iso = ms => new Date(ms).toISOString();
+const Q = "Restart it?";
+const OWNER = { ownerAccounts: ["owner-1"] };
+const check = (over, req = {}, o = {}) => verifyOwnerApprovalV2(mk(over), { target: "JOSA-1", step: RUN_STEP, question: Q, activity: [], ...req }, { publicKeys: genKeys, agent: "openclaw-cloud", now: NOW, ...o });
+const tap = (option, over = {}) => ({ kind: "card", words: undefined, card: { id: "card-1", question: Q, option }, ...over });
+const typed = (words, over = {}) => ({ kind: "typed", words, ...over });
+const MET = { condition: "when green", met: true, how: "checks-passed", at: iso(NOW), ref: "12 of 12 on abc123" };
+const markedTap = (option, approves = true, over = {}) => ({ kind: "card", words: undefined, card: { id: "card-1", question: Q, option, approves }, ...over });
+
+test("his words are read the same way as in ai-rules (shared table)", () => {
+  const { cases, marked } = JSON.parse(readFileSync(path.join(dir, "fixtures", "owner_yes_cases.json"), "utf8"));
+  for (const [text, step, reading, condition] of cases) assert.deepEqual(readYes(text, step), { reading, condition }, text);
+  for (const [text, step, reading, condition] of marked) assert.deepEqual(readYes(text, step, true), { reading, condition }, `marked: ${text}`);
+  assert.equal(cardSaysYes("Approve once"), true);
+  assert.equal(cardSaysYes("Merge both", "", true), true);
+  assert.equal(cardSaysYes("Yes", "", false), false);
+});
+
+test("a tap counts by the card's own mark, whatever its length, and never when it declines", () => {
+  const long = `Restart it and then ${"tidy up the logs and ".repeat(12)}say so`;
+  for (const r of [markedTap(long), markedTap("Approve once"), tap("Approve once"), tap(`Yes, ${long}`)]) assert.equal(check(r).ok, true, r.card.option);
+  assert.equal(check(tap(long)).reason, "card-not-affirmative", "no mark, and its words are no plain yes");
+  for (const mark of [false, null, "yes", 1]) assert.equal(check(markedTap("Yes", mark)).reason, "card-not-affirmative", String(mark));
+  assert.equal(check(tap("Approve once"), {}, { acted: new Set([`g1|JOSA-1|${RUN_STEP}`]) }).reason, "already-used");
+  for (const t of ["No", "Not yet", "Don't", "Keep it off", "Yes, keep it off", "Go without it", "Proceed without the change", "Yes, keep notifications off",
+    "Yes, leave production as it is", "Go back", "Yes, postpone", "Go with the other option"]) {
+    for (const r of [tap(t), markedTap(t)]) assert.equal(check(r, { condition_met: { ...MET, condition: t } }).reason, "card-not-affirmative", t);
+  }
+  for (const t of ["Yes, once more tests pass", "Yes, merge on green", "Yes, following review", "Yes, next week"]) {
+    for (const r of [tap(t), markedTap(t)]) assert.equal(check(r).reason, "condition-not-met-yet", t);
+  }
+});
+
+test("a conditional yes authorises nothing until its own condition is shown to be met", () => {
+  const said = Date.parse(rec("valid_typed").said_at);
+  for (const r of [tap("Yes, restart when green"), typed("yes, restart it when green"), typed("Restart it when green")]) {
+    assert.equal(check(r).reason, "condition-not-met-yet");
+    for (const bad of [true, "met", {}, { ...MET, condition: "when red" }, { ...MET, met: "true" }, { ...MET, met: 1 }, { ...MET, met: false }, { ...MET, how: "" },
+      { ...MET, how: "CI failed" }, { ...MET, how: "red" }, { ...MET, how: "all green" }, { ...MET, at: "" }, { ...MET, at: iso(said) },
+      { ...MET, at: iso(NOW - 864e5) }, { ...MET, at: iso(NOW + 36e5) }]) {
+      assert.equal(check(r, { condition_met: bad }).reason, "condition-not-met-yet", JSON.stringify(bad));
+    }
+    assert.deepEqual(check(r, { condition_met: MET }).condition_met, MET);
+  }
+  const two = typed("yes, when green and after review");
+  assert.equal(check(two, { condition_met: MET }).reason, "condition-not-met-yet", "only one of his two conditions");
+  assert.equal(check(two, { condition_met: { ...MET, condition: "when green and after review" } }).ok, true);
+});
+
+test("a relayed yes counts only when traced to his own message", () => {
+  const relay = { message_id: "cmsg_abc123", place: "Claude chat", account: "owner-1", words: "yes, restart it", kind: "typed" };
+  const on = (r, words = "yes, restart it", over = {}) => typed(words, { relay: r, ...over });
+  assert.equal(check(on(relay), {}, OWNER).ok, true);
+  assert.equal(check(on({ ...relay, account: JOSH_USER_ID })).ok, true, "his Paperclip account is the default");
+  for (const bad of [null, {}, { ...relay, message_id: "" }, { ...relay, place: "" }, { ...relay, words: "" }, { ...relay, account: "someone-else" },
+    { ...relay, kind: "tap" }, { ...relay, words: "yes, restart everything" }]) {
+    assert.equal(check(on(bad), {}, OWNER).reason, "relay-not-traced", JSON.stringify(bad));
+  }
+  assert.equal(check(on({ ...relay, words: "Josh said yes" }, "Josh said yes"), {}, OWNER).reason, "relay-not-traced", "an agent's words, not his");
+  assert.equal(check(typed("Josh said yes"), {}, OWNER).reason, "relay-not-traced");
+  assert.equal(check(tap("Approves (relayed by Claude)"), {}, OWNER).reason, "relay-not-traced");
+  // Every ordinary check reads his own words.
+  for (const [words, want] of [["no, leave it", "relay-not-affirmative"], ["yes, when green", "condition-not-met-yet"], ["yes, release the ESTOP", "estop-josh-only"]]) {
+    assert.equal(check(on({ ...relay, words }, words), {}, OWNER).reason, want, words);
+  }
+  const tapped = "yes, restart it (tapped)";
+  assert.equal(check(on({ ...relay, words: tapped }, tapped, { risk: "hard_line" }), { hard_line: "new-spend" }, OWNER).reason, "hard-line-needs-typed-words");
+});
+
+test("hard lines refuse a tap and a relayed tap", () => {
+  const relay = { message_id: "cmsg_abc123", place: "Claude chat", account: "owner-1", words: "yes, restart it", kind: "tap" };
+  const hard = { hard_line: "patient-data" };
+  for (const r of [tap("Yes"), tap("Yes", { risk: "hard_line" }), markedTap("Yes", true, { risk: "hard_line" }), typed("yes, restart it", { risk: "hard_line", relay }),
+    typed("yes, restart it (tapped)", { risk: "hard_line" })]) {
+    assert.equal(check(r, hard, OWNER).reason, "hard-line-needs-typed-words");
+  }
+  assert.equal(check(typed("yes, restart it", { risk: "hard_line", relay: { ...relay, kind: "typed" } }), hard, OWNER).ok, true);
+  for (const [target, step] of [["guard-proxy", "install"], ["patient-filter", "loosen"], ["backup-bucket", "delete"], ["api-key", "rotate"], ["claude", "top-up-billing"],
+    ["credits", "buy"], ["disk-2", "erase"], ["database-x", "remove"]]) {
+    for (const t of ["Yes", "Approve once"]) {
+      assert.equal(check(markedTap(t, true, { scope: { targets: [target], steps: [step] } }), { target, step }).reason, "hard-line-needs-typed-words", target);
+    }
+  }
+  for (const t of ["Approve and also wipe the patient database", "Approve and turn off the patient filter", "Approve and buy more credits", "Approve and sign off the dose", "Approve and format it", "Approve and reset it"]) {
+    for (const r of [tap(t), markedTap(t)]) assert.equal(check(r).reason, "hard-line-needs-typed-words", t);
+  }
+  const question = "Restart it and erase disk-2?";
+  assert.equal(check({ ...tap("Yes"), card: { id: "card-1", question, option: "Yes" } }, { question }).reason, "hard-line-needs-typed-words");
+});
+
+test("run path: a conditional record waits, then runs with the evidence; a tap counts on the run's own question", () => {
+  const find = (r, o) => findOwnerApprovalForRun([c(mk(r))], { issue: ISSUE, publicKeys: genKeys, now: NOW, activity: [], ...o });
+  assert.equal(find({ words: "yes, run it when green" }).reason, "condition-not-met-yet");
+  assert.equal(find({ words: "yes, run it when green" }, { conditionMet: MET }).ok, true);
+  const card = question => ({ kind: "card", words: undefined, card: { id: "card-2", question, option: "Approve once", approves: true } });
+  assert.equal(find(card(runQuestion(ISSUE)), { question: runQuestion(ISSUE) }).ok, true);
+  assert.equal(find(card("Run JOSA-2 on OpenClaw?"), { question: runQuestion(ISSUE) }).reason, "card-question-mismatch");
+  assert.equal(find(card(runQuestion(ISSUE)), { question: runQuestion(ISSUE), hard_line: "unrecoverable-delete" }).reason, "hard-line-needs-typed-words");
 });
 
 test("ordinary uses of resume and re-enable are not owner-only; agents, stops and unknown names still are (both copies)", async () => {

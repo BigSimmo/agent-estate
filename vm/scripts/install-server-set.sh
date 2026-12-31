@@ -37,6 +37,8 @@ fi
 
 R="${ROOT:-}"                       # test prefix only
 SVC=$R/opt/paperclip/services
+ADAPTERS=$R/opt/paperclip/worker/adapters
+EVIDENCE_FILE=paperclip-completion-evidence.mjs
 BASE=$R/root/audit-fix-backups/server-set
 STATE=$BASE/installed.tsv           # file <tab> commit <tab> sha256
 REPO="$(cd "$(dirname "$0")/../.." && pwd)"
@@ -63,7 +65,7 @@ restore_state() {
   mv -f "$tmp" "$STATE"
 }
 
-# Restore every file in backup $1. Carries on past an error and reports it.
+# Restore every file in backup $1 (and any synced worker-adapter copy recorded in adapters.tsv).
 restore() {
   local dir=$1 bad=0 f existed old new
   while IFS=$'\t' read -r f existed old new; do
@@ -76,6 +78,18 @@ restore() {
       if rm -f "${SVC:?}/${f:?}"; then echo "removed $f (it was new)"; else echo "COULD NOT REMOVE $f" >&2; bad=1; fi
     fi
   done < "$dir/manifest.tsv"
+  if [ -f "$dir/adapters.tsv" ]; then
+    while IFS=$'\t' read -r f existed old new; do
+      rm -f "${ADAPTERS:?}/${f:?}".install-tmp.*
+      if [ "$existed" = 1 ]; then
+        if [ -f "$ADAPTERS/$f" ] && [ "$(sum "$ADAPTERS/$f")" = "$old" ]; then continue; fi
+        if place "$dir/adapters/$f" "$ADAPTERS/$f" "$dir/adapters/$f" && [ "$(sum "$ADAPTERS/$f")" = "$old" ]; then echo "restored adapter copy $f"
+        else echo "COULD NOT RESTORE adapter copy $f: copy $dir/adapters/$f back by hand" >&2; bad=1; fi
+      elif [ -e "$ADAPTERS/$f" ]; then
+        if rm -f "${ADAPTERS:?}/${f:?}"; then echo "removed adapter copy $f (it was new)"; else echo "COULD NOT REMOVE adapter copy $f" >&2; bad=1; fi
+      fi
+    done < "$dir/adapters.tsv"
+  fi
   restore_state "$dir" || { echo "COULD NOT RESTORE the state file $STATE" >&2; bad=1; }
   return $bad
 }
@@ -95,6 +109,19 @@ if [ "$MODE" = undo ]; then
       [ "$now" = "$new" ] || [ "$now" = "$old" ] || die "$f was changed after this install; nothing undone"
     fi
   done < "$UNDO_DIR/manifest.tsv"
+  if [ -f "$UNDO_DIR/adapters.tsv" ]; then
+    while IFS=$'\t' read -r f existed old new; do
+      [[ $f =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]*$ ]] || die "bad adapter file name in the manifest"
+      if [ "$existed" = 1 ]; then
+        [ -f "$UNDO_DIR/adapters/$f" ] && [ "$(sum "$UNDO_DIR/adapters/$f")" = "$old" ] || die "the adapter backup of $f is missing or changed"
+      fi
+      [ ! -L "$ADAPTERS/$f" ] || die "adapter copy $f is now a symlink"
+      if [ -e "$ADAPTERS/$f" ]; then
+        now=$(sum "$ADAPTERS/$f")
+        [ "$now" = "$new" ] || [ "$now" = "$old" ] || die "adapter copy $f was changed after this install; nothing undone"
+      fi
+    done < "$UNDO_DIR/adapters.tsv"
+  fi
   restore "$UNDO_DIR" || die "undo did not finish"
   echo "UNDONE. No service was restarted: restart the ones that loaded the undone files."
   exit 0
@@ -229,13 +256,42 @@ report_services() {
   done
   # The cloud worker also imports ops-common directly.
   [ -z "${WANT[paperclip-ops-common.mjs]:-}" ] || found+=(paperclip-cloud-worker)
+  [ "$SYNC_EVIDENCE_ADAPTER" != 1 ] || found+=(paperclip-cloud-worker)
   echo "Nothing was restarted."
   [ ${#found[@]} = 0 ] || echo "Would need a restart to load the new files: $(printf '%s\n' "${found[@]}" | sort -u | xargs)"
   [ ${#timers[@]} = 0 ] || echo "Timer jobs that pick the files up on their next run: $(printf '%s\n' "${timers[@]}" | sort -u | xargs)"
   [ ${#found[@]} != 0 ] || [ ${#timers[@]} != 0 ] || echo "No known service loads these files; check by hand."
   [ -z "${HIT[paperclip-guard-proxy.mjs]:-}" ] || echo "Guard proxy: after its restart run the sign-in check (docs/guard-proxy-install.md)."
-  [ -z "${WANT[paperclip-completion-evidence.mjs]:-}" ] || echo "Note: the copy in /opt/paperclip/worker/adapters is not updated by this script."
+  if [ -n "${WANT[$EVIDENCE_FILE]:-}" ]; then
+    if [ "$SYNC_EVIDENCE_ADAPTER" = 1 ]; then
+      echo "Adapter copy synced: $ADAPTERS/$EVIDENCE_FILE"
+    elif [ -d "$ADAPTERS" ]; then
+      echo "Adapter copy already matches: $ADAPTERS/$EVIDENCE_FILE"
+    else
+      echo "Note: $ADAPTERS is absent; only $SVC/$EVIDENCE_FILE is updated."
+    fi
+  elif [ -f "$SVC/$EVIDENCE_FILE" ] && [ -f "$ADAPTERS/$EVIDENCE_FILE" ] && [ ! -L "$ADAPTERS/$EVIDENCE_FILE" ]; then
+    if [ "$(sum "$SVC/$EVIDENCE_FILE")" != "$(sum "$ADAPTERS/$EVIDENCE_FILE")" ]; then
+      echo "WARNING: $ADAPTERS/$EVIDENCE_FILE differs from $SVC/$EVIDENCE_FILE; name $EVIDENCE_FILE to sync both."
+    fi
+  fi
 }
+
+check_sync_evidence_adapter() {
+  SYNC_EVIDENCE_ADAPTER=0
+  if [ -n "${WANT[$EVIDENCE_FILE]:-}" ] && [ -d "$ADAPTERS" ]; then
+    if [ -e "$ADAPTERS/$EVIDENCE_FILE" ] || [ -L "$ADAPTERS/$EVIDENCE_FILE" ]; then
+      [ -f "$ADAPTERS/$EVIDENCE_FILE" ] && [ ! -L "$ADAPTERS/$EVIDENCE_FILE" ] || die "$ADAPTERS/$EVIDENCE_FILE is not a plain file"
+      if [ "$(sum "$ADAPTERS/$EVIDENCE_FILE")" != "${WANT[$EVIDENCE_FILE]}" ]; then
+        SYNC_EVIDENCE_ADAPTER=1
+      fi
+    else
+      SYNC_EVIDENCE_ADAPTER=1
+    fi
+  fi
+}
+
+check_sync_evidence_adapter
 
 echo "commit $COMMIT"
 for f in "${ORDER[@]}"; do
@@ -245,6 +301,12 @@ for f in "${ORDER[@]}"; do
     echo "  WARNING: $f is executable in git but not on the server; the server's permissions are kept"
   fi
 done
+if [ -n "${WANT[$EVIDENCE_FILE]:-}" ] && [ -d "$ADAPTERS" ]; then
+  if [ ! -e "$ADAPTERS/$EVIDENCE_FILE" ]; then awhat="new"
+  elif [ "$SYNC_EVIDENCE_ADAPTER" = 1 ]; then awhat="replace"
+  else awhat="unchanged content"; fi
+  echo "  $ADAPTERS/$EVIDENCE_FILE: $awhat ${WANT[$EVIDENCE_FILE]}"
+fi
 if [ "$MODE" = dry ]; then
   report_services
   echo "DRY RUN: nothing was changed. Add --apply to install."
@@ -252,6 +314,7 @@ if [ "$MODE" = dry ]; then
 fi
 
 lock
+check_sync_evidence_adapter
 BK=$BASE/$(date -u +%Y%m%dT%H%M%SZ)-$$
 mkdir "$BK" "$BK/files"
 cp "$STATE" "$BK/state.before" 2>/dev/null || : > "$BK/state.before"
@@ -265,6 +328,16 @@ for f in "${ORDER[@]}"; do
     printf '%s\t0\t-\t%s\n' "$f" "${WANT[$f]}"
   fi
 done > "$BK/manifest.tsv"
+if [ "$SYNC_EVIDENCE_ADAPTER" = 1 ]; then
+  mkdir "$BK/adapters"
+  if [ -e "$ADAPTERS/$EVIDENCE_FILE" ]; then
+    cp -p "$ADAPTERS/$EVIDENCE_FILE" "$BK/adapters/$EVIDENCE_FILE"
+    chown --reference="$ADAPTERS/$EVIDENCE_FILE" "$BK/adapters/$EVIDENCE_FILE"
+    printf '%s\t1\t%s\t%s\n' "$EVIDENCE_FILE" "$(sum "$BK/adapters/$EVIDENCE_FILE")" "${WANT[$EVIDENCE_FILE]}" > "$BK/adapters.tsv"
+  else
+    printf '%s\t0\t-\t%s\n' "$EVIDENCE_FILE" "${WANT[$EVIDENCE_FILE]}" > "$BK/adapters.tsv"
+  fi
+fi
 echo "backup $BK"
 
 APPLYING=1
@@ -283,6 +356,20 @@ for f in "${ORDER[@]}"; do
   syntax "$SVC/$f" "$f" || die "$f: failed its check after copying"
   echo "installed $f"
 done
+if [ "$SYNC_EVIDENCE_ADAPTER" = 1 ]; then
+  if [ -e "$ADAPTERS/$EVIDENCE_FILE" ]; then
+    alike=$ADAPTERS/$EVIDENCE_FILE
+  else
+    alike=$TMP/like.adapter.$EVIDENCE_FILE
+    : > "$alike"
+    chown --reference="$ADAPTERS" "$alike"
+    chmod 0644 "$alike"
+  fi
+  place "$TMP/new/$EVIDENCE_FILE" "$ADAPTERS/$EVIDENCE_FILE" "$alike"
+  [ "$(sum "$ADAPTERS/$EVIDENCE_FILE")" = "${WANT[$EVIDENCE_FILE]}" ] || die "adapter $EVIDENCE_FILE: hash differs after copying"
+  syntax "$ADAPTERS/$EVIDENCE_FILE" "$EVIDENCE_FILE" || die "adapter $EVIDENCE_FILE: failed its check after copying"
+  echo "synced adapter copy $EVIDENCE_FILE"
+fi
 
 cp "$STATE" "$TMP/state" 2>/dev/null || : > "$TMP/state"
 {

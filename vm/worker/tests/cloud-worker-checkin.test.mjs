@@ -101,11 +101,104 @@ test("error class never carries message text", () => {
   assert.equal(errorClassOf({ status: "completed" }), null);
 });
 
-test("a clean poll clears a past error class", async () => {
-  const { HubCheckin } = await import("../hub-checkin.mjs");
-  const c = new HubCheckin({ env: {}, fetchFn: async () => ({ ok: true }) });
+test("sticky lastError survives a single clean poll and failed check-in, clears on check-in success or N clean polls", async () => {
+  let failSend = true;
+  let holdResolve = null;
+  const statuses = [];
+  const c = new HubCheckin({
+    env: { EDGE_HUB_CHECKIN_URL: "http://hub.test/api/checkin", EDGE_HUB_CHECKIN_KEY: KEY, CLOUD_WORKER_CHECKIN_SEC: "1" },
+    clearAfterCleanPolls: 3,
+    activeCountFn: () => 2,
+    keyFile: "/nonexistent",
+    fetchFn: async (_url, init) => {
+      statuses.push(JSON.parse(init.body));
+      if (holdResolve) await new Promise((r) => { holdResolve(r); });
+      return { ok: !failSend, status: failSend ? 500 : 200, body: { cancel: async () => {} } };
+    },
+  });
   c.record({ status: "poll_error", statusCode: 503 });
   assert.equal(c.payload(Date.now()).status, "warn");
+  assert.match(c.payload(Date.now()).note, /active=2/);
+  // One or two clean polls must not hide the error before Hub sees it.
   c.record({ status: "idle" });
+  c.record({ status: "idle" });
+  assert.equal(c.payload(Date.now()).status, "warn");
+  // Failed check-in keeps lastError sticky.
+  await c._send(Date.now());
+  assert.equal(c.lastError, "HTTP_503");
+  // Successful check-in clears lastError when no newer error arrived mid-flight.
+  failSend = false;
+  await c._send(Date.now());
+  assert.equal(statuses.at(-1).status, "warn");
+  assert.equal(c.lastError, null);
   assert.equal(c.payload(Date.now()).status, "ok");
+  // A newer error recorded while a check-in is in flight is NOT cleared by the older send succeeding.
+  c.record({ status: "poll_error", statusCode: 409 });
+  let releaseSend;
+  const sending = new Promise((resolve) => { holdResolve = (r) => { releaseSend = r; resolve(); }; });
+  const inFlight = c._send(Date.now());
+  await sending;
+  c.record({ status: "poll_error", statusCode: 502 });
+  releaseSend();
+  await inFlight;
+  assert.equal(c.lastError, "HTTP_502");
+  // N consecutive clean polls clear lastError even without a check-in send.
+  c.record({ status: "idle" });
+  c.record({ status: "idle" });
+  assert.equal(c.lastError, "HTTP_502");
+  c.record({ status: "idle" });
+  assert.equal(c.lastError, null);
+});
+
+test("start drives tick on an unref'd interval even with no polls, and stop clears it", async (t) => {
+  const hub = await fakeHub(t);
+  let active = 1;
+  const c = new HubCheckin({
+    env: { EDGE_HUB_CHECKIN_URL: hub.url, EDGE_HUB_CHECKIN_KEY: KEY, CLOUD_WORKER_CHECKIN_SEC: "1" },
+    tickIntervalMs: 25,
+    activeCountFn: () => active,
+    keyFile: "/nonexistent",
+  });
+  t.after(() => c.stop());
+  c.start();
+  assert.ok(c._timer);
+  await new Promise((r) => setTimeout(r, 90));
+  c.stop();
+  assert.equal(c._timer, null);
+  assert.ok(hub.hits.length >= 1);
+  assert.equal(hub.hits[0].body.status, "warn");
+  assert.match(hub.hits[0].body.note, /lastPoll=unknown/);
+  assert.match(hub.hits[0].body.note, /active=1/);
+  const count = hub.hits.length;
+  active = 0;
+  await new Promise((r) => setTimeout(r, 80));
+  assert.equal(hub.hits.length, count);
+});
+
+test("reports warn POLL_STALLED without advancing lastPoll if polling stops, while touchPoll keeps healthy long jobs ok", async () => {
+  const { c, advance } = make({ EDGE_HUB_CHECKIN_URL: "http://hub.test/api/checkin", EDGE_HUB_CHECKIN_KEY: KEY, CLOUD_WORKER_CHECKIN_SEC: "300" });
+  c.record({ status: "idle" });
+  const okPayload = c.payload(1_000_000);
+  assert.equal(okPayload.status, "ok");
+  const expectedLastPoll = new Date(1_000_000).toISOString();
+  assert.match(okPayload.note, new RegExp(`lastPoll=${expectedLastPoll}`));
+  // During a healthy 15-minute job, periodic lease heartbeats call touchPoll() and stay ok.
+  advance(600_000);
+  c.touchPoll();
+  assert.equal(c.payload(1_600_000).status, "ok");
+  // Advance past 20 min default pollStaleMs without record() or touchPoll() -> flags POLL_STALLED and freezes lastPoll.
+  advance(3_600_000);
+  // Frozen/disconnected poll outcomes must NOT refresh lastPollAt or clear stale status.
+  c.record({ status: "frozen" });
+  c.record(new Error("connect ECONNREFUSED"));
+  const stalled = c.payload(5_200_000);
+  assert.equal(stalled.status, "warn");
+  assert.match(stalled.note, /err=EXCEPTION/);
+  assert.match(stalled.note, new RegExp(`lastPoll=${new Date(1_600_000).toISOString()}`));
+  const c2 = make({ EDGE_HUB_CHECKIN_URL: "http://hub.test/api/checkin", EDGE_HUB_CHECKIN_KEY: KEY, CLOUD_WORKER_CHECKIN_SEC: "300" }).c;
+  c2.record({ status: "idle" });
+  c2.record({ status: "frozen" });
+  assert.equal(c2.payload(1_000_000 + 3_600_000).status, "warn");
+  assert.match(c2.payload(1_000_000 + 3_600_000).note, /err=POLL_STALLED/);
+  assert.match(c2.payload(1_000_000 + 3_600_000).note, new RegExp(`lastPoll=${expectedLastPoll}`));
 });

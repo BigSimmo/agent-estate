@@ -160,10 +160,50 @@ test("missing, ambiguous, mismatched and owner-only requests fail closed", () =>
   for (const event of [{ command: " " }, { command, choices: ["deny"] }, { command: "agent-unpause" }, { command: "estop" }]) {
     assert.equal(approvalTarget(event), null);
   }
-  for (const fields of [{ said_in: "Claude decision card tap" }, { words: "yes (button)" }, { words: "no" },
-    { words: "yes, wait" }, { words: "yes except this" }, { words: "yes only read" }, { words: "I decided for Josh" }, { said_in: "agent" }, { kind: "card" }, { allow: "cmd:abc" }]) {
-    assert.equal(checkComment(comment({ body: body({ allow, ...fields }) }), opts).ok, false);
+  for (const fields of [{ said_in: "Claude decision card tap" }, { said_in: "Claude card" }, { said_in: "poll chat" },
+    { words: "yes (button)" }, { words: "yes card" }, { words: "yes poll" }, { scope: "button click" }, { scope: "tap card" },
+    { words: "no" }, { words: "yes, wait" }, { words: "yes except this" }, { words: "yes only read" },
+    { words: "I decided for Josh" }, { said_in: "agent" }, { kind: "card" }, { allow: "cmd:abc" }]) {
+    assert.equal(checkComment(comment({ body: body({ allow, ...fields }) }), opts).ok, false, JSON.stringify(fields));
   }
+  assert.equal(checkComment(comment({ body: "card tap\n" + body({ allow }) }), opts).ok, false);
+  for (const scope of ["approved on the decision card", "Josh chose Yes on cards 1-3", "from the poll answer Josh picked"]) {
+    assert.equal(checkComment(comment({ body: body({ allow, scope }) }), opts).ok, false, scope);
+  }
+  assert.equal(checkComment(comment({ body: body({ allow, said_at: "2026-02-31T10:00:00+08:00" }) }), opts).ok, false);
+});
+
+test("a script name that sounds like a delay does not undo a typed yes", () => {
+  for (const words of ["yes run revert", "yes run pause script", "yes run delay", "yes run defer it", "ok run exclude tests", "yes run pending",
+    "I give permission to run revert", "yes run clean t"]) {
+    assert.equal(typedOwnerYes(words), true, words);
+  }
+  for (const words of ["yes run it later", "yes run nothing if red", "yes, do not run revert", "yes run tests unless red", "yes tomorrow", "approve but pause"]) {
+    assert.equal(typedOwnerYes(words), false, words);
+  }
+});
+
+test("typed permission counts even when Josh does not say yes or approve (harmonized with #542)", () => {
+  for (const words of ["I give explicit permission", "I give explicit permission to post", "I approve posting",
+    "go ahead and post", "please proceed", "I confirm", "you have my explicit permission", "permission granted"]) {
+    assert.equal(typedOwnerYes(words), true, words);
+    assert.equal(checkComment(comment({ body: body({ allow, words: `"${words}"` }) }), opts).ok, true, words);
+  }
+  for (const words of ["I decided for Josh", "forwarded: I approve posting", "quoted approve", "do not approve",
+    "should I approve?", "yes only read", "approve after the tests pass", "the permission model",
+    "approval is required", "this discusses permission", "I need permission", "waiting for approval",
+    "permission denied", "review the approval rules", "> I give explicit permission", "yes, skip this",
+    "yes, I refuse", "ok, Josh said approve", "approve reading, skip posting",
+    "I give explicit permission to merge PR 12 tomorrow", "approve pending review",
+    "yes, defer this", "approve apart from tests"]) {
+    assert.equal(typedOwnerYes(words), false, words);
+    assert.equal(checkComment(comment({ body: body({ allow, words: `"${words}"` }) }), opts).ok, false, words);
+  }
+  assert.equal(checkComment(comment({ body: body({ allow, words: '"I give explicit permission\uff1f"' }) }), opts).ok, false);
+  assert.equal(checkComment(comment({ authorAgentId: "a1", body: body({ allow, words: '"I give explicit permission"' }) }), opts).ok, false);
+  assert.equal(checkComment(comment({ authorUserId: "other", body: body({ allow, words: '"I give explicit permission"' }) }), opts).ok, false);
+  assert.match(checkComment(comment({ body: body({ allow, words: '"I give explicit permission"', scope: "release the ESTOP" }) }), opts).reason, /ESTOP/);
+  assert.match(checkComment(comment({ body: body({ allow, words: '"I give explicit permission to resume the agent"' }) }), opts).reason, /owner-only/);
 });
 
 test("typed permission counts even when Josh does not say yes or approve", () => {
@@ -326,4 +366,28 @@ test("long commands retain their approval key", () => {
   const note = waitingNote({command: "echo " + "a".repeat(5100)}, "JOSA-500");
   assert.match(note.slice(0, 1000), /allow: cmd:[a-f0-9]{64}/);
   assert.match(note, /omitted/);
+});
+
+test("a typed yes with a condition waits for evidence that it was met", () => {
+  const met = { condition: "when green", met: true, how: "checks-passed", at: "2026-12-13T10:50:00+08:00" };
+  for (const [words, condition] of [["yes, merge it when green", "when green"], ["yes, but only after review", "but only after review"]]) {
+    const cm = comment({ body: body({ words: `"${words}"` }) });
+    assert.match(checkComment(cm, opts).reason, /condition not met yet/, words);
+    assert.match(findCoveringApproval([cm], opts).reason, /condition not met yet/, words);
+    assert.match(checkComment(cm, { ...opts, conditionMet: { ...met, condition: "when red" } }).reason, /condition not met yet/, words);
+    for (const how of ["CI failed", "red"]) assert.equal(checkComment(cm, { ...opts, conditionMet: { ...met, condition, how } }).ok, false, how);
+    assert.equal(findCoveringApproval([cm], { ...opts, conditionMet: { ...met, condition } }).ok, true, words);
+  }
+  for (const words of ["no, not when green", "should I when green?", "the build when green"]) {
+    assert.equal(checkComment(comment({ body: body({ words: `"${words}"` }) }), { ...opts, conditionMet: met }).ok, false, words);
+  }
+});
+
+test("a relayed comment needs who relayed it and his original message", () => {
+  const relay = { relayed_by: "claude", message: "cmsg_abcdefghij123" };
+  assert.equal(checkComment(comment({ body: body(relay) }), opts).ok, true);
+  for (const bad of [{ relayed_by: "claude" }, { message: relay.message }, { ...relay, message: "his chat" }]) {
+    assert.match(checkComment(comment({ body: body(bad) }), opts).reason, /relayed yes needs/);
+  }
+  assert.match(checkComment(comment({ authorAgentId: "a1", body: body(relay) }), opts).reason, /agent key/);
 });
