@@ -10,12 +10,15 @@ set -euo pipefail
 umask 077
 ROOT=/opt/switchboard-agents
 LINE=/opt/switchboard-line/vm/switchboard
+STATE=/var/lib/switchboard-line
 WORKER=paperclip-worker
 CLAUDE_URL=https://registry.npmjs.org/@anthropic-ai/claude-code-linux-x64/-/claude-code-linux-x64-2.1.358.tgz
 CLAUDE_SHA256=b4867406bbf4053e627d466a46dde08b509962e4f0cd240deefc08ed440617d5
 AGY_URL=https://storage.googleapis.com/antigravity-public/antigravity-cli/1.6.7-6098544143237120/linux-x64/cli_linux_x64.tar.gz
 AGY_SHA256=aecc6f5f38c7b8176a3b8ce4e5bf43f400a07a23d81cd892cb24cfcf73ab2eb6
 [ "$(id -u)" = 0 ] || { echo "run as root" >&2; exit 1; }
+
+as_worker() { runuser -u "$WORKER" -- /usr/bin/env -i -C / "$@"; }
 
 agent() {
   case "${1:-}" in
@@ -46,16 +49,24 @@ case "${1:-}" in
   sign-in)
     agent "${2:-}"
     [ -t 0 ] && [ -t 1 ] || { echo "this needs a real window" >&2; exit 1; }
-    # The program runs as the line's own user, not root. Its finished login is then moved where that user can only read it.
-    work="$(mktemp -d /var/lib/switchboard-line/.sign-in.XXXXXX)"
-    trap 'rm -rf "$work"' EXIT
-    chown "$WORKER:$WORKER" "$work"
-    runuser -u "$WORKER" -- env -i /usr/bin/node "$LINE/$signin" "$work/$login" "$ROOT/$name/$name"
-    [ -f "$work/$login" ] && [ ! -L "$work/$login" ] && [ -s "$work/$login" ] || { echo "no login was made" >&2; exit 1; }
-    install -m 0440 -o root -g "$WORKER" "$work/$login" "$ROOT/$name/.$login.new"
+    # The program runs as the line's own user, never root. Its folder sits inside one that only root can change, and that user
+    # reads the finished login out, so a link put in its place can't make root open another file.
+    work="$(mktemp -d /opt/.switchboard-sign-in.XXXXXX)"
+    trap 'rm -rf "$work"; rm -f "$ROOT/$name/.$login.new"' EXIT
+    chmod 0711 "$work"
+    install -d -m 0700 -o "$WORKER" -g "$WORKER" "$work/own"
+    as_worker /usr/bin/node "$LINE/$signin" "$work/own/$login" "$ROOT/$name/$name"
+    as_worker /bin/cat "$work/own/$login" > "$ROOT/$name/.$login.new"
+    [ -s "$ROOT/$name/.$login.new" ] || { echo "no login was made" >&2; exit 1; }
+    chown "root:$WORKER" "$ROOT/$name/.$login.new"; chmod 0440 "$ROOT/$name/.$login.new"
     mv -f "$ROOT/$name/.$login.new" "$ROOT/$name/$login"
     echo "$name: signed in on this server"
     ;;
-  sign-out) agent "${2:-}"; rm -f "$ROOT/$name/$login"; echo "$name: signed out on this server" ;;
+  sign-out)
+    agent "${2:-}"
+    rm -f "$ROOT/$name/$login"
+    as_worker /bin/rm -rf "$STATE/$name/runs" # A run that was cut off may have left a copy.
+    echo "$name: signed out on this server"
+    ;;
   *) echo "usage: $0 get | sign-in claude|antigravity | sign-out claude|antigravity" >&2; exit 2 ;;
 esac

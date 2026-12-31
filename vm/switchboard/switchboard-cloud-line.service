@@ -43,6 +43,8 @@ KillMode=mixed
 TimeoutStopSec=10
 # Claude and Antigravity are large programs, and each runs only while it answers.
 MemoryMax=1800M
+# If one answer runs out of memory, only that answer ends.
+OOMPolicy=continue
 TasksMax=256
 CapabilityBoundingSet=
 NoNewPrivileges=true

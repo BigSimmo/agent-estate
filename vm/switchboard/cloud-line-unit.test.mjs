@@ -23,3 +23,18 @@ test('switchboard-cloud-line.service uses optional secrets ReadOnlyPaths and sta
   assert.match(unit, /^TimeoutStartSec=20min$/m);
   assert.ok(unit.indexOf('ExecCondition=') < unit.indexOf('ExecStartPre='));
 });
+
+test('every file that the install scripts run from the installed line is on its list', () => {
+  const read = name => fs.readFileSync(path.join(HERE, name), 'utf8');
+  const files = read('cloud-line-files.txt').split('\n');
+  const used = [...read('cloud-plans-install.sh').matchAll(/signin=(\S+\.mjs)/g)].map(([, name]) => name);
+  assert.equal(used.length, 2);
+  for (const name of [...used, 'claude-answer.mjs', 'agy-answer.mjs']) assert.ok(files.includes(`vm/switchboard/${name}`), name);
+  // Everything a listed file loads is listed too.
+  for (const file of files.filter(name => name.endsWith('.mjs'))) {
+    for (const [, target] of fs.readFileSync(path.join(HERE, '../..', file), 'utf8').matchAll(/['"](\.\.?\/[^'"\s]+\.(?:mjs|py|json))['"]/g)) {
+      const needed = path.posix.join(path.posix.dirname(file), target);
+      if (needed !== 'vm/switchboard/stub.mjs') assert.ok(files.includes(needed), `${file} needs ${needed}`);
+    }
+  }
+});

@@ -12,7 +12,7 @@ import { wakeRecipe } from './agents.mjs';
 import { PAGE_REFUSED, readSecret } from './cloud-openclaw.mjs';
 import { runLine } from './host.mjs';
 import { createDial, createPressure } from './pc-line.mjs';
-import { signedIn } from './cloud-plans.mjs';
+import { clearPlanRuns, signedIn } from './cloud-plans.mjs';
 
 export const CLOUD_AGENTS = Object.freeze(['antigravity', 'claude-cli', 'codex', 'hermes-cloud', 'hermes-local', 'openclaw-cloud', 'openclaw-local', 'paperclip']);
 const EXCHANGE = 'https://switchboard-test.joshsimpson.workers.dev';
@@ -33,6 +33,7 @@ export function createCloudRecipes(source, launch = spawn, programs = PROGRAMS, 
   const env = Object.fromEntries(Object.entries(source).filter(([name]) => PASSED.test(name)));
   const busy = new Map();
   const refused = new Map();
+  clearPlanRuns(env);
   const endGroup = child => { try { process.kill(-child.pid, 'SIGKILL'); } catch {} };
   return {
     // One answer at a time for each real agent. A second one is refused before it starts, so the PC may take it.
@@ -48,6 +49,7 @@ export function createCloudRecipes(source, launch = spawn, programs = PROGRAMS, 
       busy.set(slot, child);
       const free = () => { if (busy.get(slot) === child) busy.delete(slot); };
       child.once('close', free);
+      child.once('close', () => clearPlanRuns(env, kind, child.pid));
       child.once('close', code => { if (code === PAGE_REFUSED) refused.set(kind, now() + REFUSED_MS); });
       child.once('error', () => { if (!child.pid) free(); });
       return child;

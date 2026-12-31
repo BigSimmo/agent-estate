@@ -3,7 +3,7 @@
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { LOGIN as AGY_LOGIN, answerAgy } from './agy-answer.mjs';
+import { LOGIN as AGY_LOGIN, answerAgy, clearRuns } from './agy-answer.mjs';
 import { LOGIN as CLAUDE_LOGIN, answerClaude } from './claude-answer.mjs';
 
 // Root's folder, made by cloud-plans-install.sh. The line can read it and can't change it.
@@ -20,6 +20,14 @@ export function signedIn(kind, env) {
   if (!Object.hasOwn(PLANS, kind)) return true;
   const folder = join(env.SWITCHBOARD_PLANS ?? ROOT, kind);
   return [PLANS[kind].file, PLANS[kind].login].every(name => existsSync(join(folder, name)));
+}
+
+// A run that was cut off leaves its copy of the login behind. The line clears one run when it ends, and all of them when it starts.
+export function clearPlanRuns(env, kind, pid) {
+  if (!env.SWITCHBOARD_STATE) return;
+  for (const name of kind ? [kind] : Object.keys(PLANS)) {
+    if (Object.hasOwn(PLANS, name)) try { clearRuns(join(env.SWITCHBOARD_STATE, name), pid ? `${pid}-` : ''); } catch {}
+  }
 }
 
 // https://code.claude.com/docs/en/managed-settings#where-each-mechanism-stores-the-policy

@@ -110,7 +110,14 @@ test('Claude and Antigravity are left to the PC until this server has a login fo
   const { programs } = standIns(t);
   const plans = folder(t);
   const all = { ...programs, claude: programs.openclaw, antigravity: programs.openclaw };
-  const { ask } = line(t, { recipes: createCloudRecipes({ PATH: process.env.PATH, SWITCHBOARD_PLANS: plans }, undefined, all) });
+  const state = folder(t);
+  let cut;
+  // A copy of a login left by a run that was cut off goes when the line starts, and when a run ends.
+  const left = pid => { const dir = join(state, 'claude', 'runs', `${pid}-x`); mkdirSync(dir, { recursive: true }); return dir; };
+  const old = left(1);
+  const { ask } = line(t, { recipes: createCloudRecipes({ PATH: process.env.PATH, SWITCHBOARD_PLANS: plans, SWITCHBOARD_STATE: state },
+    (...args) => { const child = spawn(...args); cut = left(child.pid); return child; }, all) });
+  assert.equal(existsSync(old), false);
   await ready();
   for (const [agent, name, login] of [['claude-cli', 'claude', 'claude-login'], ['antigravity', 'antigravity', 'antigravity-oauth-token-unified']]) {
     mkdirSync(join(plans, name));
@@ -118,6 +125,7 @@ test('Claude and Antigravity are left to the PC until this server has a login fo
     assert.equal((await ask(agent).end()).reason, 'did not start');
     writeFileSync(join(plans, name, login), 'made up');
     assert.match((await ask(agent, 'who').end()).text, new RegExp(`${agent}$`));
+    if (name === 'claude') await settled(() => !existsSync(cut));
     rmSync(join(plans, name, login));
     assert.equal((await ask(agent).end()).reason, 'did not start');
   }
