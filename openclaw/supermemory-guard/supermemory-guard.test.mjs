@@ -315,7 +315,7 @@ test('apply keeps a backup, runs twice safely, and remove restores the exact fil
   run(['apply', ...args, '--backup', `${paths.backup}-2`]);
   assert.equal(readFileSync(paths.target, 'utf8'), once);
   assert.throws(() => run(['apply', ...args, '--backup', paths.backup]));
-  const [code, said] = run(['remove', '--plugin', paths.plugin]);
+  const [code, said] = run(['remove', '--plugin', paths.plugin, '--config', paths.config]);
   assert.equal(code, 0);
   assert.match(said, /^removed; nothing at all will be sent/);
   assert.deepEqual(JSON.parse(readFileSync(path.join(paths.guard, 'autosave.json'), 'utf8')), { autoCapture: false });
@@ -672,6 +672,13 @@ test('apply.mjs requires filter-switches.mjs, checks self-test, and gates remove
   assert.throws(() => run(['remove', '--plugin', paths.plugin, '--config', paths.config]), /not http:\/\/127\.0\.0\.1:9/);
   assert.equal(readFileSync(paths.target, 'utf8'), installed);
   assert.throws(() => run(['remove', '--plugin', paths.plugin, '--allow-unfiltered']), /--config/);
+  // Leaving --config out must not get round that check, and must not turn the saving switch off either.
+  const autosave = path.join(paths.guard, 'autosave.json');
+  writeFileSync(autosave, '{"autoCapture":true}');
+  assert.throws(() => run(['remove', '--plugin', paths.plugin]), /--config .* is required/);
+  assert.throws(() => run(['remove', '--plugin', paths.plugin, '--guard', paths.guard]), /--config .* is required/);
+  assert.equal(readFileSync(paths.target, 'utf8'), installed);
+  assert.equal(readFileSync(autosave, 'utf8'), '{"autoCapture":true}');
   const [rmCode, rmSaid] = run(['remove', '--plugin', paths.plugin, '--config', paths.config, '--allow-unfiltered']);
   assert.equal(rmCode, 0);
   assert.match(rmSaid, /UNFILTERED/);

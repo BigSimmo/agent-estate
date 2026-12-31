@@ -3,12 +3,13 @@
 //
 //   node apply.mjs check  --plugin <dir> --guard <dir> --config <openclaw.json>
 //   node apply.mjs apply  --plugin <dir> --guard <dir> --config <openclaw.json> --backup <new dir>
-//   node apply.mjs remove --plugin <dir> [--guard <dir>]
+//   node apply.mjs remove --plugin <dir> --config <openclaw.json> [--guard <dir>] [--allow-unfiltered]
 //
 // <guard dir> holds supermemory-guard.mjs, patient-filter.mjs and sensitive-patterns.json. Keep it outside the plugin
 // folder. Only dist/index.js changes: a marked block is added at its end. `remove` takes out that block and turns off the
 // switch in the guard folder (autosave.json), so a later install starts with saving off. If an
-// update already dropped the block, only --guard says where that switch is.
+// update already dropped the block, only --guard says where that switch is. Taking out an installed block needs --config,
+// because without it nothing shows whether the plugin would then send unfiltered.
 // The OpenClaw config is only read: apply and check need the plugin's baseUrl to be DEAD_URL already, so that an update
 // which drops the block sends nothing. The gateway owns that file, so it is never written here. Nothing is restarted.
 import { chmodSync, copyFileSync, existsSync, mkdirSync, readFileSync, realpathSync, renameSync, statSync, writeFileSync } from 'node:fs';
@@ -87,6 +88,9 @@ export function run(argv) {
   const text = readFileSync(target, 'utf8');
   if (mode === 'remove') {
     if (allowUnfiltered && !config) throw new Error('--config <openclaw.json> is required with --allow-unfiltered');
+    if (!config && text.includes(START)) {
+      throw new Error(`--config <openclaw.json> is required: without it nothing shows that baseUrl is ${DEAD_URL}, and removing the guard could send unfiltered. Nothing was changed.`);
+    }
     if (config && !allowUnfiltered && !isDead(config)) {
       throw new Error(`The plugin baseUrl in --config is not ${DEAD_URL}, so removing the guard would send unfiltered. Nothing was changed.`);
     }

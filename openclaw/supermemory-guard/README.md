@@ -26,7 +26,7 @@ After a plugin update, run `apply.mjs check` with the same `--plugin`, `--guard`
 
 ## Undo
 
-1. `node apply.mjs remove --plugin <installed plugin folder> --config <openclaw.json>`, then reload. It checks (read-only) that `baseUrl` in `--config` is still `http://127.0.0.1:9` and refuses to remove the guard if it is not (unless `--allow-unfiltered` is passed explicitly). This takes the block out and turns off `autosave.json` (add `--guard <guard folder>` if an update already dropped the block, or the switch stays on). Nothing at all is sent after this.
+1. `node apply.mjs remove --plugin <installed plugin folder> --config <openclaw.json>`, then reload. It checks (read-only) that `baseUrl` in `--config` is still `http://127.0.0.1:9` and refuses to remove the guard if it is not (unless `--allow-unfiltered` is passed explicitly). While the block is installed, `--config` is required. This takes the block out and turns off `autosave.json` (add `--guard <guard folder>` if an update already dropped the block, or the switch stays on). Nothing at all is sent after this.
 2. Full undo (unfiltered): pass `--allow-unfiltered --config <openclaw.json>` to `remove` (note: this script never writes `openclaw.json`), then take `baseUrl` out of the OpenClaw config through the gateway and reload. The plugin then works as published, with **no filter**.
 
 ## What this does not cover
