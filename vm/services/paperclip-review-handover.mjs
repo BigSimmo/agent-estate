@@ -68,6 +68,9 @@ function recoveryPending(issue) {
 
 function commitConflict(issue, head) {
   const text = lower(`${issue.title ?? ''}\n${issue.description ?? ''}`);
+  for (const [, sha] of text.matchAll(/\/commits?\/([a-f0-9]{4,40})\b/g)) {
+    if (!head.startsWith(sha)) return true;
+  }
   const targets = text.matchAll(/\b(?:review:\s*(?:<[^>\n]+>|approve|changes)|verdict|sha|commit|at)\s+[`]?([a-f0-9]{7,40})\b/g);
   return [...targets].some(m => !head.startsWith(m[1]) || (/^(review:|verdict)/.test(m[0]) && m[1] !== head)) ||
     (text.match(/\b[a-f0-9]{40}\b/g) ?? []).some(id => id !== head);
@@ -329,13 +332,13 @@ export async function runReviewHandoverPass({ report, issues, call, readLeases, 
         }
         const next = chooseReviewer({ issue, agentsByName, outOfUsage, liveRuns, nowMs, notId: kv.earlier_reviewer ?? null });
         if (!next) { hold('no_reviewer_available'); continue; }
+        if (moves >= MAX_MOVES_PER_SWEEP) { hold('sweep_limit'); continue; }
+        moves += 1;
         if (!write) {
           out.assigned.push({ id, to: next.name });
           liveRuns.set(next.id, (liveRuns.get(next.id) ?? 0) + 1);
           continue;
         }
-        if (moves >= MAX_MOVES_PER_SWEEP) { hold('sweep_limit'); continue; }
-        moves += 1;
         const reason = await assign({ issue, route, head, next, entry, due: entry.due ?? 'resumed' });
         if (reason) hold(reason);
         continue;
@@ -409,9 +412,13 @@ export async function runReviewHandoverPass({ report, issues, call, readLeases, 
         out.stuck.push({ id, with: reviewer.name, due, reason });
         continue;
       }
-      if (!write) { out.moved.push({ id, from: reviewer.name, to: next.name, due }); continue; }
       if (moves >= MAX_MOVES_PER_SWEEP) { hold('sweep_limit'); continue; }
       moves += 1;
+      if (!write) {
+        out.moved.push({ id, from: reviewer.name, to: next.name, due });
+        liveRuns.set(next.id, (liveRuns.get(next.id) ?? 0) + 1);
+        continue;
+      }
       // A move that keeps failing for an hour is reported once; the job stays where it is meanwhile.
       attempt.movingSince ??= nowMs;
       if (nowMs - attempt.movingSince >= 60 * MIN && !attempt.reported) {

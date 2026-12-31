@@ -349,6 +349,36 @@ test('write conflicts never retry as ordinary requests', async t => {
   }
 });
 
+test('reject conflicting abbreviated commit links on labelled and plain reviews', async t => {
+  for (const kvLabels of [job().kvLabels, {}]) {
+    for (const hash of [HEAD, OLD]) {
+      const issue = job({}, { kvLabels, description: `Check ${HEAD}. https://github.com/example/repo/commit/${hash.slice(0, 8)}?diff=1` });
+      const b = board(t, { issue });
+      const report = await b.sweep(0, { reviewHandover: 'report' });
+      assert.equal(report.held.some(h => h.reason === 'text_out_of_date'), hash === OLD);
+    }
+  }
+});
+
+test('report reserves the last slot and shares one cap across assignments and moves', async t => {
+  const jobs = Array.from({ length: 5 }, (_, i) => job({ pc: 'ok' }, {
+    id: 'i' + i, identifier: 'JOSA-' + i, assigneeAgentId: i ? 'id-hermes-cloud' : null,
+  }));
+  const b = board(t, { outOfUsage: a => a.name === 'hermes-cloud' });
+  const report = await b.sweep(0, { reviewHandover: 'report' }, { issues: jobs });
+  assert.equal(report.assigned.length, 1);
+  assert.equal(report.moved.length, 2);
+  assert.equal(report.held.filter(h => h.reason === 'sweep_limit').length, 2);
+  const narrow = board(t, { agents: [agent('hermes-cloud'), agent('openclaw-cloud')],
+    outOfUsage: a => a.name === 'hermes-cloud' });
+  const scarce = await narrow.sweep(0, { reviewHandover: 'report' }, {
+    issues: jobs.slice(1), companyRuns: [run('running', 0, { agentId: 'id-openclaw-cloud' })],
+  });
+  assert.equal(scarce.moved.length, 1);
+  assert.equal(scarce.held.filter(h => h.reason === 'no_reviewer_available').length, 3);
+  assert.deepEqual([...b.writes, ...narrow.writes], []);
+});
+
 test('report mode and dry runs change nothing', async (t) => {
   const b = board(t);
   await b.sweep(0, {});
