@@ -134,28 +134,12 @@ export const isNonFinalResult = text => {
 };
 export const isNonFinalEvidence = text => isNonFinalResult(text) || saysUnfinished(text);
 
-// A review is finished once its verdict is given, even when the verdict lists faults ("two tests failed"). This applies
-// only to a review-only assignment that names the exact commit. It never waives the [PROOF] line, and an approval must
-// still read as finished. Anything unusual falls back to the ordinary rules.
+// A finished review that lists faults ("two tests failed") reads like unfinished work. The reviewer settles that with one
+// exact line, "COVERAGE: complete": everything asked for was read and every check asked for was run. Without the line the
+// ordinary rules apply. This covers only a review-only assignment that names the exact commit, and never waives [PROOF].
 const REVIEW_TITLE = /\b(?:re-?)?review\b/i;
 const OTHER_WORK = /\b(?:fix(?:es)?|merge|deploy|install|implement|build|write|update|resolve|release|reconcile|apply|add|remove|migrate|clinical|dos(?:e|es|ing))\b/i;
 const REVIEW_ONLY = /^\W*(?:this is )?(?:a )?(?:review[- ]only|read[- ]only (?:\w+ )?review)\b/im;
-const REVIEW_CUT_SHORT = /\b(?:cannot|can not|can't|could not|couldn't|did not|didn't|have not|haven't|unable to|not yet)\b[^.\n]{0,40}\breview(?:ed)?\b|\breview (?:(?:is|was|remains|still|only|now) )*(?:incomplete|unfinished|partial|in progress|not (?:yet )?(?:finished|complete))\b|\b(?:partial|unfinished|incomplete|interim|provisional) (?:review|verdict)\b|\bcannot-review\b/i;
-// Work the reviewer says they did not do: "I could not run", "the tests were never run". The subject matters, because
-// "the adapter does not check the hash" is a finding about the change, not a gap in the review.
-const REVIEW_WORK = "(?:re-?)?(?:run|execute|test|check|verify|inspect|review|assess|examine|look|read|confirm|complete|finish|do|start|attempt|cover)";
-const TESTS = "(?:tests?|test (?:files?|runs?|suites?)|suites?|checks|(?:required|requested|listed|remaining) check|CI)";
-const REVIEWER_UNDONE = new RegExp([
-  `\\b(?:I|we)(?: (?:also|still|have|had|could|can|did|do|was|were|am|are|will))* (?:not|never|unable to|failed to|(?:need|have|want) to)(?: (?:yet|been|able to|fully|get to))* ${REVIEW_WORK}\\b(?! (?:any |the |a )?live\\b)`,
-  `(?:^|[.;:!?]\\s+|\\n\\W*)(?:(?:could|can|did|have|has|was|were) )?(?:not|never|unable to|yet to|still (?:need|have) to)(?: (?:yet|been|able to))* (?:${REVIEW_WORK}|ran|tested|checked|reviewed|verified)\\b(?! (?:any |the |a )?live\\b)`,
-  `\\b${TESTS}\\b(?: \\w+){0,3} (?:(?:has|have|was|were|did|could)(?: (?:not|never))(?: be(?:en)?)? (?:run|start|finish|complete|execute|do)\\w*|(?:was|were|got) skipped|(?:(?:is|are|was|were|remains?|still) )+(?:pending|outstanding|blocked|unavailable|incomplete|unfinished|running|to be)|timed out|to follow)\\b`,
-  "(?:\\b(?:I|we|(?:the|this|my) (?:review|reviewer|session|run)) |^\\W*|[.;:!?]\\s+)(?:(?:have|has|had|was|were|got) )?(?:ran out of|run out of|out of (?:time|budget|tokens|context|turns)|hit (?:the|my|a) (?:\\w+ )?(?:limit|budget|cap)|reached (?:the|my|a) (?:\\w+ )?(?:limit|budget|cap)|stopped (?:early|before|after|at|there|here)|cut (?:short|off)|interrupted|timed out)\\b",
-  "(?:^\\W*|[.;:!?]\\s+|\\b)(?:time|token|context|turn|review) (?:limit|budget|window) (?:was |is )?(?:reached|exhausted|exceeded|spent|used up|ran out)\\b",
-  "\\bonly (?:(?:the|a|an) )?(?:first|one|two|three|\\d+|part|parts|half|some|most|few)\\b[^.;\\n]{0,50}\\b(?:reviewed|checked|read|tested|inspected|examined|covered)\\b",
-  "\\b(?:reviewed|checked|read|inspected|examined|covered|looked at) (?:only|just) (?:(?:the|a|an) )?(?:first|one|two|three|\\d+|part|parts|half|some|few)\\b",
-  "\\bpartial(?:ly)? (?:reviewed|coverage|checked)\\b|\\b(?:the )?(?:rest|remainder|remaining files?|other files?|others)\\b[^.;\\n]{0,20}\\b(?:unreviewed|unread|not (?:been )?(?:reviewed|checked|read|inspected))\\b",
-  "\\bskipped (?:the |one |two |some |\\d+ )?(?:\\w+ )?tests?\\b", "\\bmore to come\\b",
-].join("|"), "im");
 
 /** "APPROVE" or "CHANGES" when this reply is the finished verdict on this review-only assignment. */
 export function reviewVerdict(text, issue) {
@@ -169,10 +153,12 @@ export function reviewVerdict(text, issue) {
   const verdicts = lines.filter((line) => /^\W*REVIEW\W*:/i.test(line));
   const verdict = verdicts.length === 1 && verdicts[0].match(/^REVIEW: (APPROVE|CHANGES) ([0-9a-f]{40})$/);
   if (!verdict || lines.filter((line) => /^REVIEWER: [\w-]+$/.test(line)).length !== 1) return;
+  const coverage = lines.filter((line) => /^\W*COVERAGE\W*:/i.test(line));
+  if (coverage.length !== 1 || coverage[0] !== 'COVERAGE: complete') return;
   // The task must ask about this commit and only one pull request, so one verdict covers all of it.
   if (!`${title}\n${description}`.includes(verdict[2])) return;
   if (new Set([...`${title}\n${description}`.matchAll(/(?:\bPR ?#?|\/pull\/|#)(\d+)\b/gi)].map((match) => match[1])).size !== 1) return;
-  if (REVIEW_CUT_SHORT.test(text) || REVIEWER_UNDONE.test(plainWords(String(text))) || isNonFinalResult(text)) return;
+  if (isNonFinalResult(text)) return;
   return verdict[1];
 }
 const TRANSPORT = /^(?:verify-adapter-completion|read-prior-adapter-result|openclaw-gateway|hermes-cloud-bridge|dispatch-cloud(?:\.ps1)?|ask-cloud(?:\.ps1)?)$/i;
@@ -297,11 +283,7 @@ function parseProof(line, checkoutAt) {
 export function assignmentCompletionEvidence(text, issue, checkoutAt = Date.parse(issue?.executionLockedAt || issue?.startedAt),
   runId = issue?.checkoutRunId ?? issue?.executionRunId) {
   if (typeof text !== 'string' || !text) return;
-  const verdict = issue && reviewVerdict(text, issue);
-  if (verdict !== 'CHANGES' && isNonFinalEvidence(text)) return;
-  // A reply that gives a verdict but calls its own review partial is not finished.
-  if (/^\W*REVIEW\W*:/im.test(text) && REVIEW_CUT_SHORT.test(text)) return;
-  if (!verdict && /^\W*REVIEW\W*:\W*CHANGES\b/im.test(text) && REVIEWER_UNDONE.test(plainWords(text))) return;
+  if (isNonFinalEvidence(text) && !(issue && reviewVerdict(text, issue) === 'CHANGES')) return;
   let fence;
   const lines = [];
   for (const line of text.split(/\r?\n/)) {

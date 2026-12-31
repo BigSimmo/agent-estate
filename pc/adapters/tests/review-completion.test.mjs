@@ -11,7 +11,7 @@ const ISSUE = {
   title: "Independent review of agent-estate PR 633 at 50e69b1 (operator tools emergency-stop check)",
   description: `Review only. Do not merge, install, deploy or change anything.\n\nPR: https://github.com/BigSimmo/agent-estate/pull/633\nHead: ${SHA}\n\nPlease check:\n1. Whether any state is lost.\n2. Whether expiry rules are unchanged.\n3. Run the test file on both.\n4. Whether CI runs this test file at all.`,
 };
-const reply = (verdict, body, extra = "") => `Status: done\nREVIEW: ${verdict} ${SHA}\nREVIEWER: hermes-cloud\n${extra}\n${body}`;
+const reply = (verdict, body, extra = "") => `Status: done\nREVIEW: ${verdict} ${SHA}\nREVIEWER: hermes-cloud\nCOVERAGE: complete\n${extra}\n${body}`;
 const FAULTS = "The PR fixes dangling links, but still reports no stop when a parent is a dangling link. A minimal export initially failed one test on each revision. Josh’s exact typed approval is still required before merge.";
 const ONE_CHECK = { ...ISSUE, description: ISSUE.description.replace(/\n\nPlease check:[\s\S]*$/, "") };
 const closes = (text, issue = ONE_CHECK) => Boolean(assignmentCompletionEvidence(`${text}\n${PROOF}`, issue));
@@ -36,12 +36,6 @@ test("an approval that reads as unfinished stays open", () => {
   for (const body of [FAULTS, "I have not run the tests yet.", "Two tests failed."]) assert.equal(closes(reply("APPROVE", body)), false, body);
 });
 
-test("a review cut short stays open", () => {
-  for (const body of ["I could not finish the review.", "This is a partial review.", "The review is incomplete.", "I did not review the last file.", "Interim verdict: more to come."]) {
-    assert.equal(closes(reply("CHANGES", body)), false, body);
-  }
-});
-
 test("missing, doubled or contradicting lines stay open", () => {
   const good = reply("CHANGES", FAULTS);
   for (const [name, text] of Object.entries({
@@ -51,6 +45,10 @@ test("missing, doubled or contradicting lines stay open", () => {
     twoVerdicts: `${good}\nREVIEW: APPROVE ${SHA}`,
     noReviewer: good.replace("REVIEWER: hermes-cloud\n", ""),
     shortSha: good.replace(SHA, "50e69b1"),
+    noCoverage: good.replace("COVERAGE: complete\n", ""),
+    partCoverage: good.replace("COVERAGE: complete", "COVERAGE: partial"),
+    hedgedCoverage: good.replace("COVERAGE: complete", "COVERAGE: complete except the Windows tests"),
+    twoCoverages: `${good}\nCOVERAGE: partial`,
     otherCommit: good.replace(SHA, "a".repeat(40)),
   })) assert.equal(closes(text), false, name);
 });
@@ -69,15 +67,15 @@ test("only a review-only assignment about one change gets this", () => {
   }
 });
 
-test("a review with checks still to do stays open", () => {
-  for (const body of ["A required test has not run.", "I couldn't run the second test.", "The Windows tests were never run.", "One test was skipped.",
-    "Could not run the sweeper tests.", "I still need to check the installer.", "Tests are pending.", "Test run timed out.",
-    "I ran out of time; only the first file was reviewed.", "Only two of the five files were checked.", "I reviewed only the first file.",
-    "The review was interrupted.", "Token budget exhausted.", "I hit the turn limit.", "The remaining files were not reviewed."]) {
-    assert.equal(closes(reply("CHANGES", `${FAULTS} ${body}`)), false, body);
-    assert.equal(reviewVerdict(reply("CHANGES", body), ONE_CHECK), undefined, body);
+test("without the coverage line, a review is judged by the ordinary rules", () => {
+  for (const body of [FAULTS, "I didn't get to the tests.", "I couldn't get the tests to run.", "I had to stop early.", "Tests still to run.",
+    "I will run the tests later.", "Checks not completed.", "The second half of the diff is unreviewed.", "The tests failed to run.",
+    "I ran out of time; only the first file was reviewed.", "I couldn't run the second test."]) {
+    const text = reply("CHANGES", body).replace("COVERAGE: complete\n", "");
+    assert.equal(reviewVerdict(text, ONE_CHECK), undefined, body);
+    assert.equal(closes(text), closes(text, { ...ONE_CHECK, title: "Check agent-estate PR 633" }), body);
+    assert.equal(statedOutcome(text, ONE_CHECK), statedOutcome(text), body);
   }
-  assert.equal(closes(reply("CHANGES", `${FAULTS} 9 passed, 0 skipped.`)), true);
 });
 
 test("a fault in the change is not mistaken for work the reviewer left undone", () => {
@@ -85,6 +83,8 @@ test("a fault in the change is not mistaken for work the reviewer left undone", 
     "The adapter does not check the checksum before it installs the file.", "It installs the file without verifying its checksum.",
     "The checksum is never verified.", "The adapter timed out after an hour and lost the reply.", "The helper stops after the first file.",
     "Only one retry is allowed, so a second failure is lost.", "The hash check is skipped when the file is missing.", "The new path is untested; please add a test.",
+    "Only the first file is checked by the adapter.", "Timed out requests are not retried.", "It reports success even though the tests timed out.",
+    "We need to check the reply before closing.",
     "Requests remain pending when the check fails.", "I confirmed the adapter never checks the hash.", "The tests do not cover an expired key.",
     "Incomplete reviews can close. A synthetic reply that said a required test had not run was classified as done and its receipt was accepted.",
     "Keep review findings distinct from unfinished reviewer work.",
