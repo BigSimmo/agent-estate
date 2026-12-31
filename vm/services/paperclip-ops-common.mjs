@@ -571,8 +571,9 @@ export function clinicalOrPrivateMarks(issue) {
   const metadata = issue?.metadata && typeof issue.metadata === 'object' ? issue.metadata : {};
   const pairs = [...Object.entries(kv), ...Object.entries(metadata).filter(([key]) => PRIVATE_KEYS.includes(camelWords(key)) || SIGNOFF_RE.test(camelWords(key)))]
     .filter(([, value]) => !NOT_SET.includes(String(value ?? '').trim().toLowerCase())).map(([key, value]) => [camelWords(key), camelWords(value), key]);
-  if (issue?.visibility === 'private' || labels.some((label) => PRIVATE_RE.test(label)) ||
-    pairs.some(([key, value]) => key === 'private' || (value === 'private' && PRIVATE_KEYS.includes(key)))) marks.push('private');
+  if (issue?.visibility === 'private') marks.push('private');
+  if (labels.some((label) => PRIVATE_RE.test(label)) ||
+    pairs.some(([key, value]) => key === 'private' || (value === 'private' && PRIVATE_KEYS.includes(key)))) marks.push('private-label');
   for (const label of labels) if (CLINICAL_RE.test(label) && !marks.some((mark) => mark.startsWith('label:'))) marks.push(`label:${label}`);
   for (const [key, , raw] of pairs) if (CLINICAL_RE.test(key) && !marks.includes(`kv:${raw}`)) marks.push(`kv:${raw}`);
   if (labels.some((label) => SIGNOFF_RE.test(label)) || pairs.some(([key, value]) => SIGNOFF_RE.test(key) || SIGNOFF_RE.test(value))) marks.push('signoff');
@@ -581,6 +582,16 @@ export function clinicalOrPrivateMarks(issue) {
     pairs.some(([key, value]) => OWNER_KV_RE.test(`${key}-${value}`) && JOSH_RE.test(`${key}-${value}`));
   if (waitsOnJosh && [issue?.title, issue?.description].some((text) => SIGNOFF_RE.test(camelWords(text)))) marks.push('signoff-text');
   return marks;
+}
+
+/**
+ * True when a private label or key is the only thing that locks the task: not clinical, a sign-off, private by its own
+ * setting or project, or marked for Josh. josh, 31 Dec 2026: "a "private" label alone doesn't stop an agent closing a
+ * finished task, but my sign-off tasks stay locked".
+ */
+export function onlyPrivateLabel(issue) {
+  const marks = clinicalOrPrivateMarks(issue);
+  return marks.length > 0 && marks.every((mark) => mark === 'private-label') && ownerMarks(issue).length === 0;
 }
 
 /**

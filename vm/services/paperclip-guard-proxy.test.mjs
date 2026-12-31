@@ -2560,6 +2560,7 @@ test('default PAPERCLIP_GUARD_ALLOW_AGENT_TASK_OPS lets any authenticated caller
     assigneeAgentId: null,
   };
   let tree = null;
+  let children = null;
   let clinicalIssue = {
     id: 'issue-clinical',
     companyId: 'company',
@@ -2602,7 +2603,7 @@ test('default PAPERCLIP_GUARD_ALLOW_AGENT_TASK_OPS lets any authenticated caller
     }
     if (req.method === 'GET' && url.pathname === '/api/companies/company/issues') {
       res.writeHead(200, { 'content-type': 'application/json' });
-      res.end(JSON.stringify([{ id: 'child-1', parentId: 'issue-1', status: 'in_progress' }]));
+      res.end(JSON.stringify(children ?? [{ id: 'child-1', parentId: 'issue-1', status: 'in_progress' }]));
       return;
     }
     if (req.method === 'PATCH' && url.pathname === '/api/issues/issue-1') {
@@ -2700,6 +2701,37 @@ test('default PAPERCLIP_GUARD_ALLOW_AGENT_TASK_OPS lets any authenticated caller
     clinicalIssue = { ...locked, ...extra };
     assert.equal(await send('issue-clinical', { status: 'done' }), 200, JSON.stringify(extra));
   }
+  // A private label on its own does not keep a finished task open; anything unfinished, or any other mark, does.
+  const proof = '[PROOF] command=verify exit_code=0';
+  for (const mark of [{ labels: [{ id: 'l1', name: 'Private' }] }, { labels: [{ id: 'l1', name: 'Private notes' }] }, { kvLabels: { private: 'yes' } }]) {
+    const where = JSON.stringify(mark);
+    children = [];
+    const set = (extra = {}) => { clinicalIssue = { ...locked, assigneeUserId: null, assigneeAgentId: 'agent-1', ...mark, ...extra,
+      labels: [...(mark.labels ?? []), ...(extra.labels ?? [])], kvLabels: { ...mark.kvLabels, ...extra.kvLabels } }; };
+    const close = async (extra, body = { status: 'done', comment: proof }, tail, method) => { set(extra); return send('issue-clinical', body, tail, method); };
+    assert.equal(await close(), 200, where);
+    assert.equal(await close({}, { message: proof }, '/claim/complete', 'POST'), 200, where);
+    assert.equal(await close({ status: 'in_review' }, { body: `## Review: APPROVED\n${proof}` }, '/comments', 'POST'), 200, where);
+    assert.equal(await close({}, { outcome: 'resolved', proof }, '/recovery-actions/resolve', 'POST'), 200, where);
+    for (const [body, tail, method] of [[{ status: 'done' }], [{ status: 'done', comment: '[PROOF] command=verify exit_code=1' }],
+      [{ status: 'cancelled', comment: proof }], [{ hiddenAt: '2026-12-31T00:00:00Z', comment: proof }],
+      [{ status: 'done', comment: proof, hiddenAt: '2026-12-31T00:00:00Z' }], [{ proof }, '/cancel', 'POST'],
+      [{ message: 'finished' }, '/claim/complete', 'POST'], [{ body: `CLOSE-REQUEST: done\n${proof}` }, '/comments', 'POST'],
+      [{ outcome: 'resolved', sourceIssueStatus: 'cancelled', proof }, '/recovery-actions/resolve', 'POST']]) {
+      assert.equal(await close({}, body, tail, method), 'owner_closes_only', `${where} ${tail ?? ''} ${JSON.stringify(body)}`);
+    }
+    children = null;
+    assert.equal(await close(), 'owner_closes_only', `${where} open child`);
+    children = [];
+    for (const extra of [{ labels: [{ id: 'l2', name: 'sign-off' }] }, { kvLabels: { signoff: 'josh' } }, { title: 'Sign off the leaflet', ...josh },
+      { labels: [{ id: 'l2', name: 'Clinical' }] }, { title: 'Update lithium monitoring sheet' }, { kvLabels: { owner_only: 'true' } }, josh,
+      { visibility: 'private' }, { projectId: 'p', project: { id: 'p', name: 'Private' } }]) {
+      assert.equal(await close(extra), 'owner_closes_only', `${where} ${JSON.stringify(extra)}`);
+    }
+    set();
+    assert.equal(await send('issue-clinical', { labelIds: [], kvLabels: { private: null } }), 'owner_mark_removal', where);
+  }
+  children = null;
   // Wording that asks for a sign-off locks once the task also needs Josh, and dropping that mark is refused.
   for (const [mark, unmark] of [
     [{ description: 'Leaflet is ready for clinical sign-off.', ...josh }, { kvLabels: { needs: null } }],

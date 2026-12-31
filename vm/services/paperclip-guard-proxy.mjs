@@ -14,7 +14,7 @@ import {
 } from './paperclip-owner-approval-v2.mjs';
 import {
   readEstop, estopFile, isWeakSecret, requireStrongSecret, textHasValidProof, findStoredAssigneeProof, commentsSinceCheckout, completeProofList, hasStalledClosure,
-  allowAgentTaskOps, clinicalOrPrivateMarks, storedAssigneeProofRefusal, isCompletionProof, terminalStatusRefusal, latestHumanStatusChange, TERMINAL_ISSUE_STATUSES, ownerClosesOnly, ownerMarks, takenFromOwner,
+  allowAgentTaskOps, clinicalOrPrivateMarks, onlyPrivateLabel, storedAssigneeProofRefusal, isCompletionProof, terminalStatusRefusal, latestHumanStatusChange, TERMINAL_ISSUE_STATUSES, ownerClosesOnly, ownerMarks, takenFromOwner,
 } from './paperclip-ops-common.mjs';
 let redactObjectPatientData;
 try {
@@ -877,7 +877,8 @@ function parseTaskOpsList(raw) {
  * Granular per-agent and per-project task-ops fast-path decision (F18).
  * - With PAPERCLIP_GUARD_ALLOW_AGENT_TASK_OPS on (the default) and no allow/deny list set, ANY authenticated agent, MCP connector,
  *   automation caller or board caller gets the fast path on any ordinary or owner-marked admin task.
- * - Clinical and private tasks (clinicalOrPrivateMarks) ALWAYS fail closed (false): only Josh closes them.
+ * - Clinical and private tasks (clinicalOrPrivateMarks) ALWAYS fail closed (false): only Josh closes them, except
+ *   that a finished task whose only mark is a private label closes with proof (ownerCloseRefusal).
  *   The hard safety guards (PHI/secret scanning, ESTOP, restricted admin routes, sign-in allowlists,
  *   forged webhook proof, hard DELETE) are separate stages and are not affected by this function.
  * - With the flag off (PAPERCLIP_GUARD_ALLOW_AGENT_TASK_OPS=0) the whole fast path is off, so the legacy
@@ -1349,7 +1350,7 @@ export function createGuardProxyServer(userOptions = {}) {
     return resolved.failed ? ctx.issue : resolved.issue;
   }
 
-  async function ownerCloseRefusal(issue, caller, reqHeaders, closeStep = 'close', pendingApprovals = null, { allowSignedApproval = true } = {}) {
+  async function ownerCloseRefusal(issue, caller, reqHeaders, closeStep = 'close', pendingApprovals = null, { allowSignedApproval = true, finishBody = null } = {}) {
     if (!actorNeedsOwnerGuard(caller)) return null;
     if (!issue?.id) return LOOKUP_REFUSAL;
     // Resolve project metadata first so a clinical/private project mark can never be bypassed by the flag or a signed approval.
@@ -1358,9 +1359,12 @@ export function createGuardProxyServer(userOptions = {}) {
     if (resolved.failed) return LOOKUP_REFUSAL;
     const fullIssue = resolved.issue;
     // Clinical and private tasks are ALWAYS Josh's to close, whatever the flag, allowlist or signed approval says.
-    if (clinicalOrPrivateMarks(fullIssue).length > 0) return OWNER_CLOSES_REFUSAL;
+    // One that only carries a private label closes as done once it is finished: valid proof and no open child tasks.
+    // Callers pass finishBody only for a close as done, so cancelling or hiding one is still refused.
+    if (clinicalOrPrivateMarks(fullIssue).length > 0 &&
+      !(finishBody && onlyPrivateLabel(fullIssue) && await hasFinishedEvidence(fullIssue.id, finishBody, caller, reqHeaders))) return OWNER_CLOSES_REFUSAL;
     // With agent task ops open to this caller no other owner mark, takenFromOwner or signed approval stands in the way.
-    if (taskOpen(caller, fullIssue)) return null;
+    if (taskOpen(caller, { projectId: fullIssue.projectId, project: fullIssue.project })) return null;
     // Legacy strict mode (the flag is off, or an F18 list leaves this caller or project out): explicitly owner-marked
     // tasks are ALWAYS Josh-only — never overridable by signed approval.
     if (ownerMarks(fullIssue).length > 0) return OWNER_CLOSES_REFUSAL;
@@ -1396,7 +1400,7 @@ export function createGuardProxyServer(userOptions = {}) {
     const issueId = run?.statusCode === 200 && (run.json?.nativeIssueId ?? run.json?.issueId);
     if (!issueId) return LOOKUP_REFUSAL;
     const { issue } = await fetchIssueContext(opts.upstreamHost, opts.upstreamPort, issueId, headers);
-    const refusal = await ownerCloseRefusal(issue, caller, reqHeaders, 'done', pendingApprovals);
+    const refusal = await ownerCloseRefusal(issue, caller, reqHeaders, 'done', pendingApprovals, { finishBody: isObject(args) ? args : {} });
     return refusal === OWNER_CLOSES_REFUSAL ? { status: 422, payload: { ...refusal.payload,
       message: 'This task is clinical or needs Josh, so only he closes it. Report needs_review with your proof instead.' } } : refusal;
   }
@@ -1405,7 +1409,11 @@ export function createGuardProxyServer(userOptions = {}) {
   async function passesStrictClose(issueId, issue, body, caller, reqHeaders) {
     if (ownerMarks(issue).length > 0) return false;
     if (await nonBoardStatusRefusal(issueId, issue, body.status, reqHeaders, caller, body)) return false;
-    if (lower(body.status) !== 'done') return true;
+    return lower(body.status) !== 'done' || await hasFinishedEvidence(issueId, body, caller, reqHeaders);
+  }
+
+  // The strict finished check: valid proof in the call or on the task, and no open child tasks.
+  async function hasFinishedEvidence(issueId, body, caller, reqHeaders) {
     const headers = lookupHeaders(caller, reqHeaders);
     const ctx = await fetchIssueContext(opts.upstreamHost, opts.upstreamPort, issueId, headers);
     await loadOpenChildren(opts.upstreamHost, opts.upstreamPort, ctx, headers);
@@ -1463,6 +1471,7 @@ export function createGuardProxyServer(userOptions = {}) {
       const fullIssue = await ensureProjectForTaskOps(ctx, caller, reqHeaders);
       const refusal = await ownerCloseRefusal(fullIssue, caller, reqHeaders, closeStep, pendingApprovals, {
         allowSignedApproval: tail !== '/comments',
+        finishBody: closeStep === 'done' && !request && !body.hiddenAt ? body : null,
       });
       if (refusal) return refusal;
       // With task ops open, missing proof and open children are permitted, but a forged pr_merged_url/[github-webhook]
@@ -1659,7 +1668,7 @@ export function createGuardProxyServer(userOptions = {}) {
         if (!ctx.issue || ctx.issue?.status === 'in_review') {
           const fullIssue = await ensureProjectForTaskOps(ctx, caller, reqHeaders);
           const refusal = await ownerCloseRefusal(fullIssue, caller, reqHeaders, 'done', pendingApprovals, {
-            allowSignedApproval: false,
+            allowSignedApproval: false, finishBody: bodyObj,
           });
           if (refusal) return refusal;
           // With agent task ops allowed (the default) no proof or open-children check stands in the way; the
@@ -1681,7 +1690,8 @@ export function createGuardProxyServer(userOptions = {}) {
         const issueId = decodeURIComponent(recoveryMatch[1]);
         const ctx = await fetchIssueContext(opts.upstreamHost, opts.upstreamPort, issueId, readHeaders);
         const fullIssue = await ensureProjectForTaskOps(ctx, caller, reqHeaders);
-        const refusal = await ownerCloseRefusal(fullIssue, caller, reqHeaders, closes ? 'done' : 'cancelled', pendingApprovals);
+        const refusal = await ownerCloseRefusal(fullIssue, caller, reqHeaders, closes ? 'done' : 'cancelled', pendingApprovals,
+          { finishBody: closes && lower(bodyObj.sourceIssueStatus) !== 'cancelled' ? bodyObj : null });
         if (refusal) return refusal;
         if (!closes) return null;
         // With agent task ops allowed (the default) no proof or open-children check stands in the way; the

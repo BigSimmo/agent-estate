@@ -66,7 +66,7 @@ Layers opt-in scoping cleanly on top of merged PR #566 (`PAPERCLIP_GUARD_ALLOW_A
 
 Semantics:
 1. **Default unchanged:** When all three variables are unset/empty, behavior is identical to merged PR #566.
-2. **Clinical/private/owner-marked tasks always fail closed:** `ownerMarks(fullIssue).length > 0` returns `false` from `allowAgentTaskOpsFor` and `422 owner_closes_only` from `ownerCloseRefusal`, regardless of allowlist entries.
+2. **Clinical, sign-off and private tasks never get the fast path:** `clinicalOrPrivateMarks` returns `false` from `allowAgentTaskOpsFor`, and closing one gives `422 owner_closes_only`, whatever the lists say. One exception: a finished task (valid proof, no open child tasks) whose only mark is a private label closes as done. Other owner marks follow the flag and the lists.
 3. **Denylist beats allowlist:** Any match in `PAPERCLIP_GUARD_TASK_OPS_PROJECT_DENYLIST` disables the fast path.
 4. **Non-empty allowlists restrict fast path:** Unlisted agents or projects fall back to legacy strict checks (proof, open children, owner-close, signed approval, terminal status, blocked reason).
 5. **Missing metadata fails closed:** If project scoping is configured and issue/project metadata cannot be read, `allowAgentTaskOpsFor` returns `false`.
