@@ -766,18 +766,18 @@ def pending_root():
     return pathlib.Path(os.getenv("LOCALAPPDATA") or pathlib.Path.home()) / "paperclip/openclaw-pending"
 
 
-def admission_path(session, token):
-    # Same scope as the gateway idempotency key. Never store the prompt or token.
-    return pending_root() / "admissions" / chat_run_id(f"agent:main:peer-{session}", token)
+def admission_path(token):
+    # Original and returned slugs must resolve to the same reservation.
+    return pending_root() / "admissions" / hashlib.sha256(token.encode()).hexdigest()
 
 
-def pin_chat(path, slug, first):
+def pin_chat(path, session, slug, first):
     # Reserve before sending. Only the process that won O_EXCL may advance
     # the binding, and only after an explicit archive refusal.
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     flags = os.O_WRONLY | (os.O_CREAT | os.O_EXCL if first else os.O_TRUNC)
     with os.fdopen(os.open(path, flags, 0o600), "w", encoding="ascii") as stream:
-        stream.write(slug + "\n")
+        stream.write(session + "\n" + slug + "\n")
         stream.flush()
         os.fsync(stream.fileno())
 
@@ -785,12 +785,14 @@ def pin_chat(path, slug, first):
 def bound_chat(path, session):
     try:
         with path.open(encoding="ascii") as stream:
-            record = stream.read(42)
+            record = stream.read(83)
     except FileNotFoundError:
         return None
-    slug = record.removesuffix("\n")
+    original, _, tail = record.partition("\n")
+    slug = tail.removesuffix("\n")
     suffix = re.search(r"-u([0-9a-f]{1,8})$", slug)
-    if not record.endswith("\n") or slug not in archived_fallback_slugs(session, suffix[1] if suffix else None):
+    if (not original or original != safe_name(original) or session not in (original, slug)
+            or not tail.endswith("\n") or slug not in archived_fallback_slugs(original, suffix[1] if suffix else None)):
         raise ValueError("incomplete OpenClaw admission, reconcile before retrying")
     return slug
 
@@ -855,16 +857,23 @@ def main():
     state = {"g": None, "redact": None, "token": None, "version": {}}
     send_succeeded = False
     try:
-        token = safe_name(get_opt(args, "--token", ""))
+        options = args[2:] if mode == "send" else args[1:]
+        token = safe_name(get_opt(options, "--token", ""))
         if mode == "send":
+            # Only a new wrapper dispatch supplies --fresh-dispatch. Old callers
+            # presenting --token might be retrying a pre-upgrade admission.
+            legacy = "--token" in options and "--fresh-dispatch" not in options
+            if "--token" in options and (not token or options.count("--token") != 1):
+                raise ValueError("ambiguous dispatch identity")
             token = token or uuid.uuid4().hex[:16]
-            admission = admission_path(session_slug, token)
+            admission = admission_path(token)
             pinned = bound_chat(admission, session_slug)
-            if pinned:
+            if legacy or pinned:
                 # Never send a retry, even if the gateway forgot the acknowledgement.
                 mode = "wait"
-                session_key = f"agent:main:peer-{pinned}"
-                record_session_choice(get_opt(args, "--session-out", ""), pinned)
+                session_key = f"agent:main:peer-{pinned or session_slug}"
+                if pinned:
+                    record_session_choice(get_opt(args, "--session-out", ""), pinned)
         guard_deadline = time.monotonic() + 34.0 if mode == "guards" else None
         if mode == "guards":
             g, conn, redact = connect_with_retry(attempts=1, connect_timeout_s=25.0, backoff_s=0.0, deadline=guard_deadline)
@@ -950,7 +959,7 @@ def main():
             if scoped_history(hist_before, session_key) is None:
                 emit({"ok": False, "sessionKey": session_key, "notSent": True, "error": "baseline history did not match the requested session"}, 1, state["redact"])
             before_msgs = [m for m in unwrap_messages(hist_before) if isinstance(m, dict)]
-            pin_chat(admission, candidate, first_pin)
+            pin_chat(admission, session_slug, candidate, first_pin)
             first_pin = False
             if any(owns_run_message(msg, token) for msg in before_msgs):
                 # A caller retry may arrive after the original turn was admitted or archived.

@@ -1523,7 +1523,7 @@ const sendArgs = [
   sessionSlug,
   "--wait",
   String(sendBudget.waitSeconds),
-  ...(routeMode === "dpapi" ? ["--token", runToken, ...(sessionOutFile ? ["--session-out", sessionOutFile] : [])] : []),
+  ...(routeMode === "dpapi" ? ["--token", runToken, "--fresh-dispatch", ...(sessionOutFile ? ["--session-out", sessionOutFile] : [])] : []),
   ...forwardedArgs,
 ];
 if (issueId) await requireCurrentOrigin();
