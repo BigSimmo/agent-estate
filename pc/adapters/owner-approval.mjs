@@ -263,22 +263,18 @@ const CARD_YES_RE = /^(?:(?:i )?approve[ds]?|i confirm|yes|yep|yeah|y|ok|okay|go
 const CARD_SAFE_IDIOM_RE = /\bno need to ask(?: me)? again\b|\bdon t need to ask(?: me)? again\b/g;
 const CARD_NO_RE = /\b(no|nope|nah|not|dont|don t|wont|cant|\w+n t|do not|never|stop|wait|hold|cancel|decline|reject|later|maybe|unsure|undo)\b/;
 const CARD_COND_RE = /\b(if|once|when|unless|assuming|provided|pending|after|until|abort|nothing|none|neither|nor|cannot|refuse|avoid|skip|keep|leave|retain|preserve|except|without|instead|forget|ignore|disregard|scrap)\b/g;
-// Phrases that hold a word from the list above but set no condition. Only the phrase itself is set aside, so "keep the
-// backup if tests pass" is still refused, and so is "keep the backup" when the step is about that backup.
-const CARD_PLAIN_RE = new RegExp([
-  "(?:keep|retain|preserve) (?:the |a |an |my |our |your |all )?(?:old )?(backup|copy|snapshot|log|record)s?(?= (?:and|too|as well|safe|in place)\\b|$)",
-  "(?:just |only |this )?once$", // one time, as in "Approve once"
-  "(?:tell|message|notify|let) me (?:know )?(?:when|once|after) (?:it s |it is )?(?:done|finished|complete)$",
-  "(?<=\\bthe )pending(?= [a-z]+$)", // "merge the pending change"
-].map(p => `\\b(?:${p})`).join("|"), "g");
-// approval_record.card_says_yes(option, step), plus the plain phrases above.
+// Limits and conditions in other words. These refuse whatever the step is called.
+const CARD_LIMIT_RE = /\b(?:only|but|before|as long as|so long as|subject to|provided|providing|given|on condition|conditional|contingent|depending|in case|excluding|minus|apart from|other than|(?:ask|check|confirm|review|test)\b.* first)\b/;
+// The one phrase let past the lists above, only at the end of the label and never when the step is about that thing.
+const CARD_KEEP_RE = /\b(?:keep|retain) (?:the |a |my |our |all )?(?:old )?(backup|snapshot|log)s?$/;
+const CARD_MAX_WORDS = 12;
+// approval_record.card_says_yes(option, step), stricter on limits and length, and letting "keep the backup" through.
 export function cardSaysYes(option, step = "") {
   const label = v2Norm(option).replace(CARD_SAFE_IDIOM_RE, " ").replace(/ +/g, " ").trim();
-  const stepWords = new Set(v2Norm(step).split(" ").filter(Boolean));
-  const plain = label.replace(CARD_PLAIN_RE, (phrase, kept) => kept && [...stepWords].some(w => w.includes(kept)) ? phrase : " ");
-  const conds = plain.match(CARD_COND_RE) || [];
-  return !String(option ?? "").includes("?") && CARD_YES_RE.test(label) && !CARD_NO_RE.test(label)
-    && conds.every(w => stepWords.has(w));
+  const stepWords = v2Norm(step).split(" ").filter(Boolean);
+  const rest = label.replace(CARD_KEEP_RE, (phrase, kept) => stepWords.some(w => w.includes(kept)) ? phrase : "");
+  return !String(option ?? "").includes("?") && CARD_YES_RE.test(label) && !CARD_NO_RE.test(label) && !CARD_LIMIT_RE.test(label)
+    && label.split(" ").length <= CARD_MAX_WORDS && (rest.match(CARD_COND_RE) || []).every(w => stepWords.includes(w));
 }
 // Typed permission from Josh's own chat. The wording need not be
 // exactly "yes" or "approve"; the block still names the task and the allowed step. The words must be an affirmative

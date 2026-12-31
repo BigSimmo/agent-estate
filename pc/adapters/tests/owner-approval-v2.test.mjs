@@ -152,16 +152,20 @@ test("cardSaysYes mirrors approval_record.card_says_yes and v2Time/parseStrictIs
   for (const bad of ["Yes, if CI passes", "Yes, except backups", "Yes, merge?", "Yes, cant do prod", "Yes, wouldn\u2019t run", "Yes, wait until Monday", "Yes, skip tests", "Yes, keep old"]) {
     assert.equal(cardSaysYes(bad, "restart"), false, bad);
   }
-  for (const plain of ["Yes, keep the backup", "Yes, keep a backup and restart", "Yes, retain all logs", "Approve once", "Yes, just this once",
-    "Yes, tell me when it's done", "Yes, merge the pending change"]) {
+  for (const plain of ["Yes", "Yes, merge it", "Approve now", "Yes, restart the bridge now", "Yes, close these 11", "Yes, keep the backup",
+    "Yes, restart and keep the backup", "Yes, retain all logs"]) {
     assert.equal(cardSaysYes(plain, "restart"), true, plain);
   }
-  for (const real of ["Yes, if the backup works", "Yes, keep the backup if tests pass", "Yes, but not the backup", "Yes, keep the backup but not the logs",
-    "Yes, keep only the backup", "Yes, keep the backup branch", "Yes, keep it paused", "Yes, keep it", "Yes, leave it", "Yes, once CI passes",
-    "Yes, tell me when it's done and then run it when green", "Yes, tell me when to start", "Yes, pending review", "Yes, after the pending review",
-    "Yes, preserve everything", "Yes, unless it fails", "Keep the backup"]) {
+  for (const real of ["Yes, only with the pending approval", "Yes, subject to the pending review", "Yes, keep the backup and only then merge",
+    "Yes, as long as CI passes", "Yes, subject to review", "Yes, provided CI passes", "Yes, but only staging", "Yes, only then", "Yes, only when green",
+    "Yes, only after CI", "Yes, only once reviewed", "Yes, only with a backup", "Yes, merge the pending change", "Yes, once CI passes", "Yes, tell me when it's done",
+    "Yes, if the backup works", "Yes, keep the backup if tests pass", "Yes, if green keep the backup", "Yes, only after CI, keep the backup", "Yes, but not the backup",
+    "Yes, keep the backup but not the logs", "Yes, keep only the backup", "Yes, keep the backup and check first", "Yes, check with me first", "Yes, keep the backup branch",
+    "Yes, keep it paused", "Yes, keep it", "Yes, leave it", "Yes, preserve everything", "Yes, unless it fails", "Yes, before Friday", "Yes, everything other than prod",
+    "Yes, go on with this very long label that sets out many separate things to do", "Keep the backup"]) {
     assert.equal(cardSaysYes(real, "restart"), false, real);
   }
+  assert.equal(cardSaysYes("Yes, but only staging", "restart but only staging"), false);
   assert.equal(cardSaysYes("Yes, keep the backup", "remove-backups"), false);
   assert.equal(cardSaysYes("Yes, no need to ask me again", "restart"), true);
   assert.equal(cardSaysYes("Yes, don\u2019t need to ask again", "restart"), true);
