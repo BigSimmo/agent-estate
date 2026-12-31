@@ -90,7 +90,7 @@ def message_signature(msg):
 
 
 def find_new_messages(msgs, before_sigs):
-    """Return messages appended after the baseline snapshot, handling 50-message window rotation."""
+    """Return messages appended after the baseline snapshot, handling window rotation."""
     dict_msgs = [m for m in msgs if isinstance(m, dict)]
     if not before_sigs:
         return dict_msgs
@@ -522,7 +522,7 @@ def cap_reply_utf8(text, max_bytes=MAX_REPLY_BYTES):
     return encoded[:max_bytes].decode("utf-8", errors="ignore"), True
 
 
-def poll_for_final(state, session_key, select_new, wait_s, token, history_limit=50, started_at=None):
+def poll_for_final(state, session_key, select_new, wait_s, token, history_limit=WAIT_HISTORY_LIMIT, started_at=None):
     """Poll the run's chat history for a confirmed reply or a stable reply on older gateways.
 
     Emits {pending: true, runToken} when the wait budget ends first; the run keeps going on
@@ -900,7 +900,7 @@ def main():
             candidates = [previous] + [slug for slug in candidates if slug != previous]
         for candidate in candidates:
             session_key = f"agent:main:peer-{candidate}"
-            hist_before = call_read_with_retry(state, "chat.history", {"sessionKey": session_key, "limit": 50}, timeout_s=25.0, attempts=2)
+            hist_before = call_read_with_retry(state, "chat.history", {"sessionKey": session_key, "limit": WAIT_HISTORY_LIMIT}, timeout_s=25.0, attempts=2)
             if not isinstance(hist_before, dict) or not hist_before.get("ok"):
                 if is_archived_error(hist_before):
                     continue

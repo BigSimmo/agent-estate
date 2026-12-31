@@ -253,6 +253,24 @@ class WaitModeTests(unittest.TestCase):
         self.assertEqual(out["reply"], "Finished.")
         self.assertEqual(FakeGW.send_attempts, [])
 
+    def test_send_tracks_52_message_review_and_deduplicates_retry(self):
+        args = ["send", "review", "--session", "josa-1", "--token", "abc123", "--wait", "60"]
+        history = [user("[From x] [run:abc123] review", 1)]
+        history.extend({"role": "toolResult", "content": str(i)} for i in range(50))
+        history.append(assistant("Finished.", 52))
+        FakeGW.history_at = lambda: history if FakeGW.sent else []
+        for _ in range(2):
+            code, out = run(self.mod, args)
+            self.assertEqual(code, 0)
+            self.assertEqual(out["reply"], "Finished.")
+            self.assertEqual(len(FakeGW.send_attempts), 1)
+        history.extend([user("[run:another] different task", 53), assistant("Other reply", 54)])
+        code, out = run(self.mod, args)
+        self.assertEqual(code, 1)
+        self.assertTrue(out["pending"])
+        self.assertNotIn("reply", out)
+        self.assertEqual(len(FakeGW.send_attempts), 1)
+
     def test_terminal_match_returns_in_one_poll_and_legacy_waits_for_stability(self):
         text = "Finished. STATUS: done"
         FakeGW.history = [user("[From x] [run:abc123] task", 1), assistant(text, 1)]
