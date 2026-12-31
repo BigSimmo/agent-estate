@@ -88,6 +88,21 @@ export function grantsOverride(words, number) {
   if (!GRANT_FULL_RE.test(text)) return false;
   return explicitPrNumbers(text).has(Number(number));
 }
+// "Yes, merge PR 7 when green" (Josh, 31 Dec 2026 22:04 AWST: "my yes with a condition counts once that condition is met").
+// The words before the condition must be a full grant by themselves. `needs` lists what must be true ('checks', 'review'), or is
+// null for any other condition: this script can't see those, so they are never met here. Returns null when there is no condition.
+const CHECKS_COND_RE = /^(?:(?:it(?:'s| is)|they(?:'re| are)) )?(?:(?:all |the )*(?:ci|checks?|tests?|builds?) )?(?:(?:is|are|have|has) )?(?:all )?(?:green|pass(?:es|ed|ing)?)$/i;
+const REVIEW_COND_RE = /^(?:(?:it(?:'s| is| has been)) )?(?:(?:a|an|the|independent|outside) )*(?:review(?:ed)?|approval|approved)(?: (?:is done|passes|approves it|approves))?$/i;
+export function conditionalGrant(words, number) {
+  const text = withoutPoliteEnd(String(words || '')).replace(/\s+/g, ' ');
+  const m = /^(.*?),? ((?:but )?(?:only )?(?:when|once|after|if|as soon as|provided|following|on|unless|until|before|subject to) (.+?))[.!]?$/i.exec(text);
+  if (!m || /\?/.test(text) || GRANT_RELAY_RE.test(text) || !grantsOverride(m[1], number)) return null;
+  const parts = m[3].split(/ and (?:(?:when|once|after|if) )?/i);
+  const kinds = parts.map((x) => (CHECKS_COND_RE.test(x) ? 'checks' : REVIEW_COND_RE.test(x) ? 'review' : ''));
+  const known = !/^(?:but )?(?:only )?(?:unless|until|before)\b/i.test(m[2]) && kinds.every(Boolean);
+  return { condition: m[2], needs: known ? [...new Set(kinds)] : null };
+}
+const CONDITION_MET_RE = /^CONDITION-MET: (\S.*?) \| (\S.{2,}?) \| ([0-9a-fA-F]{40})$/;
 // Two rounds at most (Josh, 22 Dec 2026 22:36 AWST). Once two commits have had an independent verdict and the last one
 // was CHANGES, the author fixes each must-fix, proves it with a test, and posts these column-0 lines in one comment:
 //   MUST-FIX-CLOSED: <full head sha>
@@ -571,9 +586,20 @@ export function mustFixClosed(comments, head, author, authorAgent, cutoff, autho
   });
 }
 
+// `seen` is what this run found out for itself at the head: { checks, review }. The author's CONDITION-MET line is needed as well,
+// for this exact head and in his exact words, but it is never proof.
+function conditionSeen({ condition, needs }, comments, author, since, headSha, seen) {
+  if (!headSha || !needs || !needs.every((n) => seen[n] === true)) return false;
+  return comments.some((c) => TRUSTED_ASSOCIATIONS.has(c.author_association) && (c.user?.login || '').toLowerCase() === author.toLowerCase()
+    && Date.parse(c.created_at || '') >= since && lines(c.body).some((l) => {
+    const m = CONDITION_MET_RE.exec(l);
+    return Boolean(m) && plainQuotes(m[1]).toLowerCase() === condition.toLowerCase() && m[3].toLowerCase() === headSha.toLowerCase();
+  }));
+}
+
 // Josh's quoted words must be typed permission naming this PR by number, at a stated time after the last verdict of any kind. The
 // note itself must also have been first posted after that verdict: editing an old note never makes it newer.
-export function ownerOverride(comments, head, author, after = '', number = 0, { allowApp = false, now = Date.now(), repo = '' } = {}) {
+export function ownerOverride(comments, head, author, after = '', number = 0, { allowApp = false, now = Date.now(), repo = '', headSha = '', seen = {}, unmet = [] } = {}) {
   if (!head || !author || !number) return false;
   const last = after ? Date.parse(after) : -Infinity;
   return comments.some((c) => {
@@ -585,9 +611,14 @@ export function ownerOverride(comments, head, author, after = '', number = 0, { 
     const ls = lines(c.body);
     if (!ls.some((l) => {
       const m = JOSH_WORDS_RE.exec(l);
-      if (!m || !(app || grantsOverride(m[1], number))) return false; // an App note's words are already checked
+      if (!m) return false;
+      const asked = app || grantsOverride(m[1], number) ? null : conditionalGrant(m[1], number); // an App note's words are already checked
+      if (!app && !asked && !grantsOverride(m[1], number)) return false;
       const spoken = spokenAt(m);
-      return spoken > last && spoken <= posted;
+      if (!(spoken > last && spoken <= posted)) return false;
+      if (!asked || conditionSeen(asked, comments, author, posted, headSha, seen)) return true;
+      unmet.push(asked.condition);
+      return false;
     })) return false;
     return ls.some((l) => {
       const m = OWNER_OVERRIDE_RE.exec(l);
@@ -778,11 +809,27 @@ export function reviewApproval(reviews, head, author, authorAgent = null, cutoff
 
 const clip = (s) => (s.length > 140 ? s.slice(0, 137) + '...' : s);
 
-// Pure: returns { state, description }.
+// The state of every other check on a commit. The two gates themselves are left out. Used by pr-gate too.
+const BAD = new Set(['failure', 'timed_out', 'cancelled', 'action_required', 'startup_failure', 'stale']);
+export function checksState(checkRuns, statuses) {
+  const latest = new Map();
+  for (const r of checkRuns) {
+    if (r.name.split(' / ').includes('pr-gate')) continue;
+    const key = `${r.app?.slug}/${r.name}`;
+    if (!latest.has(key) || latest.get(key).id < r.id) latest.set(key, r);
+  }
+  const others = statuses.filter((s) => s.context !== 'pr-gate' && s.context !== CONTEXT);
+  if ([...latest.values()].some((r) => BAD.has(r.conclusion)) || others.some((s) => s.state === 'failure' || s.state === 'error')) return 'failed';
+  if (!latest.size && !others.length) return 'waiting';
+  if ([...latest.values()].some((r) => r.status !== 'completed') || others.some((s) => s.state === 'pending')) return 'waiting';
+  return 'passed';
+}
+
+// Pure: returns { state, description }. `checksPassed` is what the caller saw at this head (see checksState).
 // `patches` maps a changed path to its patch text. A protected path without one is judged by its path alone.
 // `prCommits` lists the PR's own commits; `changedSince` lists earlier heads proven to differ from this one in the
 // reviewed part. Left out, no round counts and no must-fix can be closed by its author.
-export function evaluate({ pr, files, comments, reviews, config, sameDiff = [], cleanUpdate = [], patches = new Map(), prCommits = [], changedSince = [], now = Date.now() }) {
+export function evaluate({ pr, files, comments, reviews, config, sameDiff = [], cleanUpdate = [], patches = new Map(), prCommits = [], changedSince = [], checksPassed = false, now = Date.now() }) {
   const headSha = pr.head?.sha || '';
   if (!headSha) return { state: 'failure', description: 'no head sha' };
   const head = [headSha, ...sameDiff.filter((s) => /^[0-9a-f]{40}$/i.test(s))];
@@ -838,12 +885,14 @@ export function evaluate({ pr, files, comments, reviews, config, sameDiff = [], 
     return { state: 'success', description: clip(`${capped ? 'two review rounds used' : 'low risk'}; must-fixes closed with a test by ${authorAgent} at ${headSha.slice(0, 12)}`) };
   }
   // Josh decides a disagreement: after two rounds his words, given after the last verdict, settle it, on any PR.
+  const unmet = [];
   if (!ownerWordsHold && !reviewer && (cutoff ? capped : !lowRisk)) {
     const lastVerdictAt = [cutoff, verdicts.at(-1)?.at || ''].sort().at(-1);
-    if (ownerOverride(comments, head, author, lastVerdictAt, pr.number, { allowApp, now, repo: pr.base?.repo?.name }) && (reviewer || selfReviewed(comments, head, author, authorAgent))) {
+    if (ownerOverride(comments, head, author, lastVerdictAt, pr.number, { allowApp, now, repo: pr.base?.repo?.name, headSha, seen: { checks: checksPassed, review: Boolean(reviewer) }, unmet }) && (reviewer || selfReviewed(comments, head, author, authorAgent))) {
       return { state: 'success', description: clip(`OWNER-OVERRIDE (Josh's words) + ${reviewer ? `independent approval by ${reviewer}` : `SELF-REVIEW by ${authorAgent}`} for ${headSha.slice(0, 12)}`) };
     }
   }
+  const notYet = unmet.length ? `Josh's yes has a condition not met yet: "${unmet[0]}"; needs CONDITION-MET for this head` : '';
   // A trusted REVIEW: CHANGES holds even a low-risk PR (an exempt bot's included) until it is approved or closed.
   if (lowRisk && cutoff && !reviewer) {
     return { state: 'failure', description: 'REVIEW: CHANGES holds this PR; fix it, then MUST-FIX-CLOSED: <head sha> + TEST: <proof>, or a later approval' };
@@ -889,6 +938,7 @@ export function evaluate({ pr, files, comments, reviews, config, sameDiff = [], 
     && selfReviewed(comments, headSha, author, authorAgent)) {
     return { state: 'success', description: clip(`easy to undo; SELF-REVIEW by ${authorAgent} for ${headSha.slice(0, 12)}`) };
   }
+  if (notYet) return { state: 'failure', description: clip(notYet) };
   const why = authorAgent
     ? `needs REVIEW: APPROVE <full 40-char head sha> + REVIEWER: <name != ${authorAgent}>`
     : 'PR body needs AUTHOR-AGENT: <name>, then an independent REVIEW: APPROVE <head sha>';
@@ -1079,7 +1129,14 @@ export async function processPr({ repo, number, token, config, api, onlyIfChange
     const { same: sameDiff, changed: changedSince, clean: cleanUpdate } = await compareHeads({ repo, token, api, pr, comments, reviews, config: cfg });
     const prCommits = citedShas(comments, reviews).length
       ? (await api.paged(`/repos/${repo}/pulls/${number}/commits`, token)).map((c) => c.sha || '') : [];
-    const result = evaluate({ pr, files, comments, reviews, config: cfg, sameDiff, cleanUpdate, patches, prCommits, changedSince });
+    // The checks are looked up only when a note says a condition was met.
+    let checksPassed = false;
+    if (comments.some((c) => /^CONDITION-MET: /m.test(c.body || ''))) {
+      const runs = await api.call('GET', `/repos/${repo}/commits/${head}/check-runs?per_page=100`, token);
+      const combined = await api.call('GET', `/repos/${repo}/commits/${head}/status?per_page=100`, token);
+      checksPassed = runs.total_count === runs.check_runs.length && checksState(runs.check_runs, combined.statuses || []) === 'passed';
+    }
+    const result = evaluate({ pr, files, comments, reviews, config: cfg, sameDiff, cleanUpdate, patches, prCommits, changedSince, checksPassed });
     console.log(`PR #${number} head ${head}: ${result.state} (${result.description})`);
     if (current && current.state === result.state && current.description === result.description) return result;
     // Two runs can overlap. A verdict posted since this one read them must not be covered by an older success.

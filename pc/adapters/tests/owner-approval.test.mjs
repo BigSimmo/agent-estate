@@ -369,12 +369,13 @@ test("long commands retain their approval key", () => {
 });
 
 test("a typed yes with a condition waits for evidence that it was met", () => {
-  const met = { condition: "when green", how: "all 12 checks passed", at: "2026-12-13T10:50:00+08:00" };
+  const met = { condition: "when green", met: true, how: "checks-passed", at: "2026-12-13T10:50:00+08:00" };
   for (const [words, condition] of [["yes, merge it when green", "when green"], ["yes, but only after review", "but only after review"]]) {
     const cm = comment({ body: body({ words: `"${words}"` }) });
     assert.match(checkComment(cm, opts).reason, /condition not met yet/, words);
     assert.match(findCoveringApproval([cm], opts).reason, /condition not met yet/, words);
     assert.match(checkComment(cm, { ...opts, conditionMet: { ...met, condition: "when red" } }).reason, /condition not met yet/, words);
+    for (const how of ["CI failed", "red"]) assert.equal(checkComment(cm, { ...opts, conditionMet: { ...met, condition, how } }).ok, false, how);
     assert.equal(findCoveringApproval([cm], { ...opts, conditionMet: { ...met, condition } }).ok, true, words);
   }
   for (const words of ["no, not when green", "should I when green?", "the build when green"]) {
