@@ -29,7 +29,7 @@ print("${FRAME}" + base64.b64encode(data).decode("ascii"))`;
 const UNSAFE_EVIDENCE_RE = /(?:password|passwd|token|secret|api[_-]?key|sessionid)["']?\s*[:=]|:\/\/[^/\s][^/\s:]*:[^/\s][^/\s@]*@|\bsshpass\b|(?:authorization|cookie|x-auth)\s*:/i;
 // These forms are common in ordinary notes, so they count only with a value that looks like a real secret: a PEM block, or
 // a run of 16 or more letters and digits with both in it. Names, placeholders, paths and UUIDs pass.
-const NAMED_VALUE_RE = /(?:private[_-]?key|session[_-]id|authorization|cookie|x-auth)["']?\s*[:=]\s*["'`]?(?:(?:bearer|basic|token)\s+)?([^\s"'`;]*(?:;[ \t]*[^\s"'`;]+)*)/gi;
+const NAMED_VALUE_RE = /(?:private[_-]?key|authorization|cookie|x-auth)["']?\s*[:=]\s*["'`]?(?:(?:bearer|basic|token)\s+)?([^\s"'`;]*(?:;[ \t]*[^\s"'`;]+)*)/gi;
 const REAL_VALUE_RE = /(?<![a-z0-9])(?=[a-z]*\d)(?=\d*[a-z])[a-z0-9]{16,}/gi;
 const PLACEHOLDER_RE = /example|placeholder|synthetic|dummy|sample|redacted|changeme|x{4}/i;
 

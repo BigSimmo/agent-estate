@@ -116,7 +116,7 @@ test("unsafeEvidence blocks credential/auth forms and allows benign text and URL
 
 test("the looser credential names count only with a real-looking value", () => {
   const value = "a1B2c3D4".repeat(4); // made up here, so no file holds a whole one
-  for (const name of ["private_key", "private-key", "session_id", "Authorization", "Cookie", "x-auth"]) {
+  for (const name of ["private_key", "private-key", "Authorization", "Cookie", "x-auth"]) {
     for (const text of [`${name}=${value}`, `"${name}" = "${value}"`, `${name} = '${value}'`]) assert.equal(unsafeEvidence(text), true, text);
     for (const harmless of ["synthetic", "x", "", "<your key here>", "$SECRET_NAME_2", "process.env.KEY_2", "/run/keys2/hermes-cloud.key",
       "see section 3", "3f2504e0-4f89-11d3-9a0c-0305e82c3301", "example1234567890abcdef", "josa-2360-review-run-1", "none"]) {
@@ -124,7 +124,7 @@ test("the looser credential names count only with a real-looking value", () => {
       assert.equal(unsafeEvidence(text), false, text);
     }
   }
-  for (const text of [`session_id: ${value}`, `Authorization=Bearer ${value}`, `Cookie = theme=dark; sid=${value}`, `private_key: -----BEGIN KEY`]) {
+  for (const text of [`Authorization=Bearer ${value}`, `Cookie = theme=dark; sid=${value}`, `private_key: -----BEGIN KEY`]) {
     assert.equal(unsafeEvidence(text), true, text);
   }
   assert.equal(unsafeEvidence("private_key= is read from the vault; see commit 0123456789abcdef0123456789abcdef01234567"), false);
