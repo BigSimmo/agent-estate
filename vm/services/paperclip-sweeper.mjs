@@ -3043,6 +3043,9 @@ export async function sweepOnce(options = {}) {
     // Returning usage lifts only the usage hold. Any other hold on the task stays.
     if (issueReplayHold({ ...fresh, status: 'todo', unblockDescriptor: null }) || fresh.executionBlocker || fresh.activeRecoveryAction ||
         leasedIds.has(issue.id)) return 'held_for_another_reason';
+    const currentLeases = await readLeases();
+    if (!currentLeases) return 'lease_state_unavailable';
+    if (currentLeases.some((l) => l.issueId === issue.id)) return 'lease_present';
     const res = await call('PATCH', route, { status: 'todo', unblockDescriptor: null }).catch(() => null);
     return res?.statusCode >= 200 && res.statusCode < 300 ? null : 'not_saved';
   };
@@ -3482,7 +3485,7 @@ export async function sweepOnce(options = {}) {
       if (owner && !['paused', 'terminated'].includes(owner.status) && !availabilityBlocked(owner, nowMs) && !usageReleased.has(pool)) {
         const identifier = issue.identifier || issue.id;
         const why = dryRun ? 'preview' : await releaseParked(issue);
-        if (limited(owner) && why !== 'held_for_another_reason') usageReleased.add(pool);
+        if (limited(owner) && !['held_for_another_reason', 'lease_present'].includes(why)) usageReleased.add(pool);
         report.usageReleased.push({ identifier, agent: sanitizeAgentLabel(owner.name, 'unknown'), ...(why && { held: why }) });
         continue;
       }
