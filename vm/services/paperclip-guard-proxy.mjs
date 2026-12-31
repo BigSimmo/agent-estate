@@ -185,6 +185,8 @@ function keepsMarks(issue, tail, body, marksOf = ownerMarks) {
     }
     return true;
   };
+  // A sign-off in the wording locks only with a needs-Josh mark, so those marks are also tested against short wording.
+  if (marksOf(issue).includes('signoff-text') && !survives({ ...wordless, title: 'Sign off' }, [...MARK_FIELDS, 'needsJosh'])) return false;
   return survives(issue, TEXT_FIELDS) && survives(wordless, MARK_FIELDS) && survives(wordless, ['needsJosh']) && survives(wordless, ['visibility']) && survives(wordless, ['projectId']);
 }
 
@@ -873,7 +875,7 @@ function parseTaskOpsList(raw) {
 
 /**
  * Granular per-agent and per-project task-ops fast-path decision (F18).
- * - With PAPERCLIP_GUARD_ALLOW_AGENT_TASK_OPS on (the default), ANY authenticated agent, MCP connector,
+ * - With PAPERCLIP_GUARD_ALLOW_AGENT_TASK_OPS on (the default) and no allow/deny list set, ANY authenticated agent, MCP connector,
  *   automation caller or board caller gets the fast path on any ordinary or owner-marked admin task.
  * - Clinical and private tasks (clinicalOrPrivateMarks) ALWAYS fail closed (false): only Josh closes them.
  *   The hard safety guards (PHI/secret scanning, ESTOP, restricted admin routes, sign-in allowlists,
@@ -1286,8 +1288,9 @@ export function createGuardProxyServer(userOptions = {}) {
   // setting it to 0 restores every legacy hold.
   const actorNeedsOwnerGuard = (caller) => caller.role !== 'board' || Boolean(caller.connector);
 
-  // Task ops are open on this task: the flag is on and it is neither clinical nor private.
-  const taskOpen = (issue) => opts.allowAgentTaskOps && clinicalOrPrivateMarks(issue).length === 0;
+  // Task ops are open on this task for this caller: the flag is on, the F18 lists (when set) allow it, and the task is
+  // neither clinical nor private.
+  const taskOpen = (caller, issue) => allowAgentTaskOpsFor(caller, issue, opts);
 
   // A connector's own token cannot read /api, so its lookups (only reads) use a server key.
   function lookupHeaders(caller, reqHeaders) {
@@ -1356,14 +1359,11 @@ export function createGuardProxyServer(userOptions = {}) {
     const fullIssue = resolved.issue;
     // Clinical and private tasks are ALWAYS Josh's to close, whatever the flag, allowlist or signed approval says.
     if (clinicalOrPrivateMarks(fullIssue).length > 0) return OWNER_CLOSES_REFUSAL;
-    // With agent task ops allowed (the default) no other owner mark, takenFromOwner or signed approval stands in the way.
-    // The F18 allow/deny lists scope the fast path and do not gate a close.
-    if (opts.allowAgentTaskOps) return null;
-    // Legacy strict mode (PAPERCLIP_GUARD_ALLOW_AGENT_TASK_OPS=0): clinical, private, or explicitly owner-marked
-    // tasks are ALWAYS Josh-only — never overridable by allowlist or signed approval.
+    // With agent task ops open to this caller no other owner mark, takenFromOwner or signed approval stands in the way.
+    if (taskOpen(caller, fullIssue)) return null;
+    // Legacy strict mode (the flag is off, or an F18 list leaves this caller or project out): explicitly owner-marked
+    // tasks are ALWAYS Josh-only — never overridable by signed approval.
     if (ownerMarks(fullIssue).length > 0) return OWNER_CLOSES_REFUSAL;
-    // Routine non-clinical/non-private tasks close with zero friction when allowed by the F18 allow/denylists.
-    if (allowAgentTaskOpsFor(caller, fullIssue, opts)) return null;
     // His login also makes the connector's own tasks, so there only the marks and who holds it now decide. A run session is an agent.
     const marksOnly = caller.connector && !caller.runSession && caller.role !== 'agent';
     const his = marksOnly ? (it) => ownerMarks(it).length > 0 || Boolean(it.assigneeUserId && !it.assigneeAgentId) : ownerClosesOnly;
@@ -1401,6 +1401,17 @@ export function createGuardProxyServer(userOptions = {}) {
       message: 'This task is clinical or needs Josh, so only he closes it. Report needs_review with your proof instead.' } } : refusal;
   }
 
+  // The strict checks a runless close passes when task ops are off, applied whatever the flag says.
+  async function passesStrictClose(issueId, issue, body, caller, reqHeaders) {
+    if (ownerMarks(issue).length > 0) return false;
+    if (await nonBoardStatusRefusal(issueId, issue, body.status, reqHeaders, caller, body)) return false;
+    if (lower(body.status) !== 'done') return true;
+    const headers = lookupHeaders(caller, reqHeaders);
+    const ctx = await fetchIssueContext(opts.upstreamHost, opts.upstreamPort, issueId, headers);
+    await loadOpenChildren(opts.upstreamHost, opts.upstreamPort, ctx, headers);
+    return checkIssueWideProofAndChildren(ctx, body, caller, { allowMissingProof: false }).ok;
+  }
+
   // Each named task gets the same check as a single close. Read a few at a time.
   async function anyCloseRefusal(ids, caller, reqHeaders) {
     const headers = lookupHeaders(caller, reqHeaders);
@@ -1436,6 +1447,7 @@ export function createGuardProxyServer(userOptions = {}) {
       if (!opts.allowAgentTaskOps) return OWNER_CLOSES_REFUSAL;
       const ctx = known ?? await fetchIssueContext(opts.upstreamHost, opts.upstreamPort, decodeURIComponent(match[1]), lookupHeaders(caller, reqHeaders));
       const fullIssue = await ensureProjectForTaskOps(ctx, caller, reqHeaders);
+      if (!taskOpen(caller, fullIssue)) return OWNER_CLOSES_REFUSAL;
       return await ownerCloseRefusal(fullIssue, caller, reqHeaders, 'cancelled', pendingApprovals) ??
         await subtreeCancelRefusal(fullIssue, caller, reqHeaders);
     }
@@ -1453,10 +1465,10 @@ export function createGuardProxyServer(userOptions = {}) {
         allowSignedApproval: tail !== '/comments',
       });
       if (refusal) return refusal;
-      // With the flag on, missing proof and open children are permitted, but a forged pr_merged_url/[github-webhook]
+      // With task ops open, missing proof and open children are permitted, but a forged pr_merged_url/[github-webhook]
       // proof is still refused.
       if (done && caller.connector) {
-        const permit = opts.allowAgentTaskOps;
+        const permit = taskOpen(caller, fullIssue);
         if (!permit) await loadOpenChildren(opts.upstreamHost, opts.upstreamPort, ctx, lookupHeaders(caller, reqHeaders));
         const proofCheck = checkIssueWideProofAndChildren(ctx, body, caller, { allowMissingProof: permit, allowOpenChildren: permit });
         if (!proofCheck.ok) return { status: 422, payload: proofCheck };
@@ -1464,17 +1476,18 @@ export function createGuardProxyServer(userOptions = {}) {
     }
     // A move out of a project that cannot be read could be a move out of the private one.
     if (!ctx.issue || (Object.hasOwn(body, 'projectId') && ctx.issue.projectId && !ctx.issue.project?.name && body.projectId !== ctx.issue.projectId)) return LOOKUP_REFUSAL;
-    // With the flag on an agent may drop an admin mark, but never the clinical or private one that locks the task.
-    const marksOf = opts.allowAgentTaskOps ? clinicalOrPrivateMarks : (it) => [...ownerMarks(it), ...clinicalOrPrivateMarks(it)];
+    // With task ops open to this caller in this project an agent may drop an admin mark, but never the clinical or
+    // private one that locks the task.
+    const scoped = await ensureProjectForTaskOps(ctx, caller, reqHeaders);
+    const open = taskOpen(caller, { projectId: scoped.projectId, project: scoped.project });
+    const marksOf = open ? clinicalOrPrivateMarks : (it) => [...ownerMarks(it), ...clinicalOrPrivateMarks(it)];
     return keepsMarks(ctx.issue, tail, body, marksOf) ? null : MARK_REFUSAL;
   }
 
   async function inspectIssueMutation(method, rawPath, bodyObj, caller, reqHeaders, pendingApprovals = null) {
     const pathname = normalisePath(rawPath);
     const readHeaders = lookupHeaders(caller, reqHeaders);
-    // With agent task ops allowed (the default) the strict runless-close guards step aside: a runless agent chat
-    // edits, closes and reopens like any other authenticated caller.
-    const runlessStrict = !opts.allowAgentTaskOps && opts.strictRunlessClose && isRunlessAgentCaller(caller, reqHeaders);
+    const strictRunless = opts.strictRunlessClose && isRunlessAgentCaller(caller, reqHeaders);
     const patchIssueMatch = method === 'PATCH' && pathname.match(/^\/(?:api\/)?issues\/([^/]+)$/i);
     if (patchIssueMatch && bodyObj && typeof bodyObj === 'object') {
       const issueId = decodeURIComponent(patchIssueMatch[1]);
@@ -1485,9 +1498,11 @@ export function createGuardProxyServer(userOptions = {}) {
       if (ownerRefusal) return ownerRefusal;
 
       const fullIssue = await ensureProjectForTaskOps(ctx, caller, reqHeaders);
-      // With agent task ops allowed (the default) no proof, open-children or F18-list gate applies to an open task;
+      // With agent task ops allowed (the default) no proof or open-children gate applies to an open task;
       // only the forged-webhook proof rejection below survives. A clinical or private task keeps the legacy checks.
-      const taskOpsAllowed = taskOpen(fullIssue);
+      const taskOpsAllowed = taskOpen(caller, fullIssue);
+      // The strict runless-close guards step aside too: a runless agent chat then acts like any other caller.
+      const runlessStrict = strictRunless && !taskOpsAllowed;
 
       const existingChat =
         ctx.issue?.originating_chat ?? ctx.issue?.metadata?.originating_chat ?? null;
@@ -1626,7 +1641,7 @@ export function createGuardProxyServer(userOptions = {}) {
       const issueId = decodeURIComponent(checkoutMatch[1]);
       const ctx = await fetchIssueContext(opts.upstreamHost, opts.upstreamPort, issueId, readHeaders);
       const fullIssue = await ensureProjectForTaskOps(ctx, caller, reqHeaders);
-      const checkoutAllowed = taskOpen(fullIssue);
+      const checkoutAllowed = taskOpen(caller, fullIssue);
       if (!checkoutAllowed && ctx.issue && TERMINAL_ISSUE_STATUSES.has(String(ctx.issue.status || '').toLowerCase())) {
         return terminalStatusResponse(issueId, caller, 'issue_terminal_status', ctx.issue.status, 'checkout');
       }
@@ -1649,7 +1664,7 @@ export function createGuardProxyServer(userOptions = {}) {
           if (refusal) return refusal;
           // With agent task ops allowed (the default) no proof or open-children check stands in the way; the
           // forged-webhook proof rejection inside checkIssueWideProofAndChildren still applies.
-          const commentAllowed = taskOpen(fullIssue);
+          const commentAllowed = taskOpen(caller, fullIssue);
           if (!commentAllowed) await loadOpenChildren(opts.upstreamHost, opts.upstreamPort, ctx, readHeaders);
           const proofCheck = checkIssueWideProofAndChildren(ctx, bodyObj, caller, { allowMissingProof: commentAllowed, allowOpenChildren: commentAllowed });
           if (!proofCheck.ok) return { status: 422, payload: proofCheck };
@@ -1671,7 +1686,7 @@ export function createGuardProxyServer(userOptions = {}) {
         if (!closes) return null;
         // With agent task ops allowed (the default) no proof or open-children check stands in the way; the
         // forged-webhook proof rejection inside checkIssueWideProofAndChildren still applies.
-        const recoveryAllowed = taskOpen(fullIssue);
+        const recoveryAllowed = taskOpen(caller, fullIssue);
         if (!recoveryAllowed) await loadOpenChildren(opts.upstreamHost, opts.upstreamPort, ctx, readHeaders);
         const proofCheck = checkIssueWideProofAndChildren(ctx, bodyObj, caller, { allowMissingProof: recoveryAllowed, allowOpenChildren: recoveryAllowed });
         if (!proofCheck.ok) return { status: 422, payload: proofCheck };
@@ -2037,7 +2052,9 @@ export function createGuardProxyServer(userOptions = {}) {
 
       // 5b. Per-agent runaway rate cap for runless interactive chat writes (20 / 10 min by default).
       // With agent task ops allowed (the default) no rate cap blocks an authenticated agent's task writes.
-      if (!opts.allowAgentTaskOps && isRunlessAgentCaller(caller, req.headers) && isRunlessIssueWriteRoute(method, pathname)) {
+      // An agent or project left out by an F18 list keeps the cap.
+      const capped = !opts.allowAgentTaskOps || (hasTaskOpsLists && !allowAgentTaskOpsFor(caller, inspectedIssue, opts));
+      if (capped && isRunlessAgentCaller(caller, req.headers) && isRunlessIssueWriteRoute(method, pathname)) {
         const limitVerdict = chatWriteLimiter.take(caller.agentId);
         if (!limitVerdict.allowed) {
           res.setHeader('retry-after', String(limitVerdict.retryAfterSeconds));
@@ -2102,25 +2119,20 @@ export function createGuardProxyServer(userOptions = {}) {
           Boolean(currentIssue.checkoutRunId || currentIssue.executionRunId)
         );
         if (needsCloseDoor) {
-          // The privileged forwarder must never carry unrelated field edits. With agent task ops allowed such a
-          // request is an ordinary task edit, so it falls through to the caller's own credentials instead of being
-          // refused here; the privileged door is only for a bare close that has to interrupt a live run.
-          const carriesEdits = Object.keys(parsedBody).some(k => !['status', 'comment', 'commentClientRequestId'].includes(k));
-          if (carriesEdits && opts.allowAgentTaskOps) {
-            // fall through to forwardToUpstream on the caller's token
-          } else {
-            if (carriesEdits) {
-              return sendRefusal(res, 422, { error: 'chat_close_only' }, { method, pathname, caller, req });
-            }
-            // The closure reason is only required on the dedicated close allowlist.
-            if (opts.chatCloseAgentIds.size > 0 && (typeof parsedBody.comment !== 'string' || !parsedBody.comment.trim())) {
-              return sendRefusal(res, 422, { error: 'closure_reason_required' }, { method, pathname, caller, req });
-            }
-            // Interrupting a live run with the operator key needs the owner's exact-task approval in BOTH modes and
-            // whichever allowlist admitted the caller, because this door cancels live runs before the terminal
-            // update. Without it the operator-key writes below are refused outright.
-            const scopedClose = true;
-            const agentTag = safeLogCode(caller.agentSlug || caller.agentId) || caller.agentId;
+          // The privileged forwarder must never carry unrelated field edits. Extra fields do not change the route or
+          // its approval: with agent task ops allowed they are left out of the close and named in its comment.
+          const extras = Object.keys(parsedBody).filter(k => !['status', 'comment', 'commentClientRequestId'].includes(k));
+          if (extras.length && !opts.allowAgentTaskOps) {
+            return sendRefusal(res, 422, { error: 'chat_close_only' }, { method, pathname, caller, req });
+          }
+          const closeList = opts.chatCloseAgentIds.size > 0;
+          if (closeList && (typeof parsedBody.comment !== 'string' || !parsedBody.comment.trim())) {
+            return sendRefusal(res, 422, { error: 'closure_reason_required' }, { method, pathname, caller, req });
+          }
+          // This door cancels live runs with the operator key, so it needs the owner's exact-task approval. Only a
+          // named operator's close that passes every strict check (proof, children, marks, status) goes without.
+          const scopedClose = closeList || !await passesStrictClose(issueId, currentIssue, parsedBody, caller, req.headers);
+          const agentTag = safeLogCode(caller.agentSlug || caller.agentId) || caller.agentId;
           const checkEstop = () => {
             const estop = readEstop(opts.estopFile);
             if (estop.active) {
@@ -2199,13 +2211,14 @@ export function createGuardProxyServer(userOptions = {}) {
           }
           if (checkEstop()) return;
           const stamp = `[via ${agentTag} chat-door]`;
-          const patchBody = { ...parsedBody };
+          const patchBody = Object.fromEntries(Object.entries(parsedBody).filter(([k]) => !extras.includes(k)));
           if (typeof patchBody.comment === 'string' && patchBody.comment.trim()) {
             const trimmed = patchBody.comment.trim();
             patchBody.comment = trimmed.startsWith(stamp) ? trimmed : `${stamp}\n${trimmed}`;
           } else {
             patchBody.comment = `${stamp} Closed as ${requestedCloseStatus}.`;
           }
+          if (extras.length) patchBody.comment += `\nNot applied with this close: ${extras.map((k) => safeLogCode(k) || 'unnamed field').join(', ')}.`;
           const serializedPatch = Buffer.from(JSON.stringify(patchBody), 'utf8');
           const patchTag = `[paperclip-guard-proxy] chat-close-door PATCH ${issueId} status=${requestedCloseStatus} by agent ${agentTag}`;
           console.log(`${patchTag}: sending`);
@@ -2227,7 +2240,6 @@ export function createGuardProxyServer(userOptions = {}) {
             'x-paperclip-chat-close-door': '1',
           });
           return res.end(up.text);
-          }
         }
       }
 

@@ -2692,9 +2692,27 @@ test('default PAPERCLIP_GUARD_ALLOW_AGENT_TASK_OPS lets any authenticated caller
   assert.equal(await call('PATCH', '/api/projects/personal', { name: 'Private', personalOwnerUserId: '' }), 'owner_mark_removal');
   assert.equal(await call('PATCH', '/api/projects/personal', { color: 'red' }), 200);
   const locked = { ...clinicalIssue, labels: [], kvLabels: {}, title: 'Tidy notes' };
-  for (const title of ['Fix sign-off gate', 'Tidy signoff cards']) {
-    clinicalIssue = { ...locked, title };
-    assert.equal(await send('issue-clinical', { status: 'done' }), 200, title);
+  const josh = { kvLabels: { needs: 'josh' } };
+  for (const extra of [{ title: 'Fix sign-off gate' }, { title: 'Tidy signoff cards' }, { title: 'Sign off the release notes' },
+    { description: 'Josh gives his sign-off later' }, { labels: [{ id: 'l1', name: 'sign-off-tools' }] },
+    { labels: [{ id: 'l1', name: 'sign-off-tools' }], ...josh }, { title: 'Fix sign-off gate', ...josh }, josh,
+    { labels: [{ id: 'l1', name: 'private-api' }] }, { kvLabels: { network: 'private' } }, { kvLabels: { nonClinical: 'true' } }]) {
+    clinicalIssue = { ...locked, ...extra };
+    assert.equal(await send('issue-clinical', { status: 'done' }), 200, JSON.stringify(extra));
+  }
+  // Wording that asks for a sign-off locks once the task also needs Josh, and dropping that mark is refused.
+  for (const [mark, unmark] of [
+    [{ description: 'Leaflet is ready for clinical sign-off.', ...josh }, { kvLabels: { needs: null } }],
+    [{ title: 'Sign off the leaflet', needsJosh: true }, { needsJosh: false }],
+    [{ title: 'Sign off the leaflet', ...josh, needsJosh: true }, { kvLabels: { needs: null }, needsJosh: false }],
+    [{ title: 'Signoff: leaflet', labels: [{ id: 'l1', name: 'josh' }] }, { labelIds: [] }],
+    [{ title: 'Sign off the leaflet', ...josh }, { title: 'Tidy notes' }],
+    [{ kvLabels: { clinicalSignoff: 'pending' } }, { kvLabels: { clinicalSignoff: null } }],
+    [{ labels: [{ id: 'l1', name: 'clinicalSignoff' }] }, { labelIds: [] }],
+  ]) {
+    clinicalIssue = { ...locked, ...mark };
+    assert.equal(await send('issue-clinical', { status: 'done' }), 'owner_closes_only', JSON.stringify(mark));
+    assert.equal(await send('issue-clinical', unmark), 'owner_mark_removal', JSON.stringify(mark));
   }
   for (const [mark, unmark] of [
     [{ labels: [{ id: 'l1', name: 'Clinical' }] }, { labelIds: [] }],
@@ -3417,27 +3435,23 @@ test('interactive chat close-door, strict runless guards, and runaway write limi
       body: JSON.stringify(body),
     });
 
-  // 1. The door cancels live runs before the terminal update, so an unsigned operator-key write is refused
-  //    outright, whichever allowlist admitted the caller. No run is cancelled and no PATCH reaches upstream.
-  events.length = 0;
-  const rDone = await call(proxy, 'allowed-tok', 'PATCH', '/api/issues/iss-inprog', {
-    status: 'done',
-    comment: 'Verified complete.\n[PROOF] command=npm_test exit_code=0',
-  });
-  assert.equal(rDone.status, 409);
-  assert.equal((await rDone.json()).error, 'task_interruption_approval_required');
-  assert.equal(rDone.headers.get('x-paperclip-chat-close-door'), null);
-  assert.ok(!events.some((e) => e.method !== 'GET' && e.auth === `Bearer ${operatorKey}`),
-    'no operator-key mutation without the signed interruption approval');
+  // 1. A named operator's close with proof cancels the live run, then closes, as before task ops.
+  const cancels = () => events.filter((e) => e.url.startsWith('/api/heartbeat-runs/') && e.auth === `Bearer ${operatorKey}`).length;
+  for (const p of [proxy, proxyOpen]) {
+    events.length = 0;
+    const rDone = await call(p, 'allowed-tok', 'PATCH', '/api/issues/iss-inprog', {
+      status: 'done',
+      comment: 'Verified complete.\n[PROOF] command=npm_test exit_code=0',
+    });
+    assert.equal(rDone.status, 200);
+    assert.equal(rDone.headers.get('x-paperclip-chat-close-door'), '1');
+    assert.ok(cancels() > 0);
 
-  // 2. The same refusal applies to a cancel through the door.
-  events.length = 0;
-  const rCancel = await call(proxy, 'allowed-tok', 'PATCH', '/api/issues/iss-blocked-cancel', {
-    status: 'cancelled',
-  });
-  assert.equal(rCancel.status, 409);
-  assert.equal((await rCancel.json()).error, 'task_interruption_approval_required');
-  assert.ok(!events.some((e) => e.method !== 'GET' && e.auth === `Bearer ${operatorKey}`));
+    // 2. So does a cancel.
+    const rCancel = await call(p, 'allowed-tok', 'PATCH', '/api/issues/iss-blocked-cancel', { status: 'cancelled' });
+    assert.equal(rCancel.status, 200);
+    assert.equal(rCancel.headers.get('x-paperclip-chat-close-door'), '1');
+  }
 
   // 3. Non-in_progress (todo) runless PATCH -> native passthrough with agent's own token (NO operatorKey!)
   events.length = 0;
@@ -3560,14 +3574,32 @@ test('interactive chat close-door, strict runless guards, and runaway write limi
   // no proof, no open-children check, no owner mark, no terminal-status refusal, no scoped close-door
   // approval, and no chat write cap. ESTOP still freezes everything.
   events.length = 0;
-  // The privileged door still needs the signed interruption approval even with task ops allowed: cancelling a live
-  // run is an interruption, not an ordinary task op.
+  // The privileged door still needs the signed interruption approval for a close that fails the strict checks, even
+  // with task ops allowed: cancelling a live run is an interruption, not an ordinary task op.
   assert.equal((await call(proxyOpen, 'allowed-tok', 'PATCH', '/api/issues/iss-inprog', { status: 'done' })).status, 409);
   assert.ok(!events.some((e) => e.method !== 'GET' && e.auth === `Bearer ${operatorKey}`));
   // A locked task reaches the privileged door, which still refuses without the signed interruption approval.
   assert.equal((await call(proxyOpen, 'allowed-tok', 'PATCH', '/api/issues/iss-with-child', { status: 'done' })).status, 409);
   assert.equal((await call(proxyOpen, 'allowed-tok', 'PATCH', '/api/issues/iss-clinical', { status: 'done' })).status, 422);
   assert.equal((await call(proxyOpen, 'allowed-tok', 'PATCH', '/api/issues/iss-human-woken', { status: 'done' })).status, 409);
+  // An extra field does not change that route, for a named operator or on the close list.
+  const limitedOpen = await startProxy({ allowAgentTaskOps: true, chatCloseAgentIds: otherAgentId });
+  t.after(() => limitedOpen.close());
+  for (const [p, tok, body] of [[proxyOpen, 'allowed-tok', { status: 'done', priority: 'high' }],
+    [limitedOpen, 'other-tok', { status: 'cancelled', comment: 'withdrawn', priority: 'high' }]]) {
+    events.length = 0;
+    const res = await call(p, tok, 'PATCH', '/api/issues/iss-inprog', body);
+    assert.equal((await res.json()).error, 'task_interruption_approval_required');
+    assert.ok(!events.some((e) => e.method !== 'GET'));
+  }
+  // Once it passes, the close carries no extra field with the operator key and says what it left out.
+  events.length = 0;
+  assert.equal((await call(proxyOpen, 'allowed-tok', 'PATCH', '/api/issues/iss-inprog',
+    { status: 'done', comment: '[PROOF] command=check exit_code=0', priority: 'high' })).status, 200);
+  const closed = events.find((e) => e.method === 'PATCH');
+  assert.equal(closed.auth, `Bearer ${operatorKey}`);
+  assert.deepEqual(Object.keys(closed.body).sort(), ['comment', 'status']);
+  assert.match(closed.body.comment, /Not applied with this close: priority\./);
   // An unlocked task is an ordinary close on the caller's own credentials and is allowed.
   assert.equal((await call(proxyOpen, 'allowed-tok', 'PATCH', '/api/issues/iss-human-closed', { status: 'todo', reason: 'reopen' })).status, 200);
   assert.equal((await call(proxyOpen, 'allowed-tok', 'PATCH', '/api/issues/iss-todo', { status: 'done' })).status, 200);
@@ -3575,6 +3607,12 @@ test('interactive chat close-door, strict runless guards, and runaway write limi
   for (let i = 0; i < 5; i++) {
     assert.equal((await call(proxyOpen, 'allowed-tok', 'POST', '/api/issues/iss-todo/comments', { body: `open ${i}` })).status, 200);
   }
+  // An agent the F18 list leaves out keeps the cap.
+  const listed = await startProxy({ allowAgentTaskOps: true, chatWriteRateLimit: 1, chatWriteWindowMs: 60_000, taskOpsAgentAllowlist: 'other' });
+  t.after(() => listed.close());
+  const chatNote = (tok) => call(listed, tok, 'POST', '/api/issues/iss-todo/comments', { body: 'x' });
+  assert.deepEqual([(await chatNote('allowed-tok')).status, (await chatNote('allowed-tok')).status], [200, 429]);
+  assert.deepEqual([(await chatNote('other-tok')).status, (await chatNote('other-tok')).status], [200, 200]);
   // ESTOP is a hard safety guard and still wins.
   writeFileSync(estopPath, JSON.stringify({ active: true, reason: 'drill' }));
   events.length = 0;
@@ -3831,7 +3869,7 @@ test('F18 allowAgentTaskOpsFor: the flag off is always false; with the flag on o
   }), false);
 });
 
-test('F18 guard proxy HTTP: with the flag on only a clinical close is refused; the flag off restores the owner hold', {
+test('F18 guard proxy HTTP: the lists scope the fast path, a clinical close is always refused, and unset lists stay open', {
   skip: vendorStaged ? false : 'vendor patient filter not staged',
 }, async (t) => {
   const { createGuardProxyServer } = await import('./paperclip-guard-proxy.mjs');
@@ -3887,13 +3925,28 @@ test('F18 guard proxy HTTP: with the flag on only a clinical close is refused; t
     body: JSON.stringify({ status: 'done' }),
   });
 
-  // With the flag on no task-op gate stands between an authenticated caller and an ordinary close: no proof, no
-  // open-children check, no admin mark, and the F18 lists no longer scope it either.
-  assert.equal((await closeWithoutProof('ops-routine', 'codex-tok')).status, 200);
-  assert.equal((await closeWithoutProof('ops-clinical', 'codex-tok')).status, 422);
-  assert.equal((await closeWithoutProof('ops-routine', 'grok-tok')).status, 200);
-  assert.equal((await closeWithoutProof('deny-routine', 'codex-tok')).status, 200);
-  assert.equal((await closeWithoutProof('other-routine', 'codex-tok')).status, 200);
+  const answer = async (res) => (await res.json()).error || res.status;
+  assert.equal(await answer(await closeWithoutProof('ops-routine', 'codex-tok')), 200);
+  assert.equal(await answer(await closeWithoutProof('ops-clinical', 'codex-tok')), 'owner_closes_only');
+  // An agent or project the lists leave out keeps the strict checks; the denylist beats the allowlist.
+  assert.equal(await answer(await closeWithoutProof('ops-routine', 'grok-tok')), 'missing_issue_wide_proof');
+  assert.equal(await answer(await closeWithoutProof('deny-routine', 'codex-tok')), 'missing_issue_wide_proof');
+  assert.equal(await answer(await closeWithoutProof('other-routine', 'codex-tok')), 'missing_issue_wide_proof');
+  issues['ops-routine'].kvLabels = { needs: 'josh' };
+  assert.equal(await answer(await closeWithoutProof('ops-routine', 'grok-tok')), 'owner_closes_only');
+  const unmark = (token) => fetch(`${base}/api/issues/ops-routine`, { method: 'PATCH',
+    headers: { 'content-type': 'application/json', authorization: `Bearer ${token}` }, body: JSON.stringify({ kvLabels: { needs: null } }) });
+  assert.equal(await answer(await unmark('grok-tok')), 'owner_mark_removal');
+  assert.equal(await answer(await unmark('codex-tok')), 200);
+  delete issues['ops-routine'].kvLabels;
+  const unset = createGuardProxyServer({ upstreamPort: upstream.address().port, estopFile: '/nonexistent/f18-estop', allowAgentTaskOps: true });
+  await new Promise((resolve) => unset.listen(0, '127.0.0.1', resolve));
+  t.after(() => unset.close());
+  for (const id of ['ops-routine', 'deny-routine', 'other-routine']) {
+    const res = await fetch(`http://127.0.0.1:${unset.address().port}/api/issues/${id}`, { method: 'PATCH',
+      headers: { 'content-type': 'application/json', authorization: 'Bearer grok-tok' }, body: JSON.stringify({ status: 'done' }) });
+    assert.equal(await answer(res), 200, id);
+  }
 
   // PAPERCLIP_GUARD_ALLOW_AGENT_TASK_OPS=0 restores the legacy holds.
   const strict = createGuardProxyServer({

@@ -543,12 +543,21 @@ export function ownerMarks(issue) {
 }
 
 const CLINICAL_RE = /(^|-)clinical(-|$)/;
-const PRIVATE_RE = /(^|-)private(-|$)/;
-const SIGNOFF_RE = /(^|-)sign-?offs?(-|$)/;
+const PRIVATE_LABEL_RE = /^(my-|josh-)?private(-tasks?)?$/;
+const PRIVATE_KEYS = ['private', 'visibility', 'privacy', 'lane'];
+// The sign-off itself, as a whole label, key or value. "sign-off-tools" names code, not a sign-off.
+const SIGNOFF_RE = /^((needs?|awaiting|waiting|pending|clinical|josh|for|on)-)*sign-?offs?(-(needed|required|pending|clinical|by|josh))*$/;
+// Wording that asks for a sign-off, unless it names the tooling. It counts only on a task that also waits on Josh.
+const SIGNOFF_TEXT_RE = /(^|-)sign(s|ed|ing)?-?offs?(?=-|$)(?!-(tool|gate|card|button|label|check|script|code|test|guard|queue|route|workflow)(s|ing)?(-|$))/;
+const JOSH_RE = /(^|-)(josh|owner)(-|$)/;
+// markWords, with camelCase split: clinicalSignoff reads as clinical-signoff.
+const camelWords = (value) => markWords(String(value ?? '').replace(/([a-z0-9])([A-Z])/g, '$1-$2'));
 const NOT_SET = ['', 'false', '0', 'no', 'none', 'null'];
 /**
  * The marks no agent may close past or remove, whatever PAPERCLIP_GUARD_ALLOW_AGENT_TASK_OPS says: clinical (including
- * a sign-off label or key) and private. In a title only "clinical sign-off" counts, so work on the sign-off tools stays open. The other owner marks (owner_only, needs josh, holds) are admin and follow the flag.
+ * a sign-off label or key) and private. In wording, "clinical sign-off" in a title counts alone; any other sign-off in
+ * the title or description counts only on a task that also needs Josh, so work on the sign-off tools stays open. The
+ * other owner marks (owner_only, needs josh, holds) are admin and follow the flag.
  */
 export function clinicalOrPrivateMarks(issue) {
   // ownerMarks lets kvLabels.lane hide metadata.lane, so the lane in metadata is read on its own.
@@ -558,14 +567,19 @@ export function clinicalOrPrivateMarks(issue) {
     (mark.startsWith('label:') && CLINICAL_RE.test(mark.slice(6))) ||
     (mark.startsWith('kv:') && CLINICAL_RE.test(markWords(`${mark.slice(3)}-${kv[mark.slice(3)] ?? ''}`))));
   if (lane && !marks.includes('kv:lane')) marks.push('kv:lane');
-  const labels = (Array.isArray(issue?.labels) ? issue.labels : []).map((label) => markWords(label?.name ?? label).replace(/\bnon-?private\b/g, ''));
+  const labels = (Array.isArray(issue?.labels) ? issue.labels : []).map((label) => camelWords(label?.name ?? label));
   const metadata = issue?.metadata && typeof issue.metadata === 'object' ? issue.metadata : {};
-  const pairs = [...Object.entries(kv), ...Object.entries(metadata).filter(([key]) => ['private', 'signoff', 'sign-off'].includes(markWords(key)))]
-    .filter(([, value]) => !NOT_SET.includes(String(value ?? '').trim().toLowerCase())).map(([key, value]) => [markWords(key), markWords(value)]);
-  if (issue?.visibility === 'private' || labels.some((label) => PRIVATE_RE.test(label)) ||
-    pairs.some(([key, value]) => key === 'private' || value === 'private')) marks.push('private');
-  if (labels.some((label) => SIGNOFF_RE.test(label)) || pairs.some(([key, value]) => SIGNOFF_RE.test(`${key}-${value}`))) marks.push('signoff');
+  const pairs = [...Object.entries(kv), ...Object.entries(metadata).filter(([key]) => key !== 'lane' && (camelWords(key) === 'private' || SIGNOFF_RE.test(camelWords(key))))]
+    .filter(([, value]) => !NOT_SET.includes(String(value ?? '').trim().toLowerCase())).map(([key, value]) => [camelWords(key), camelWords(value), key]);
+  if (issue?.visibility === 'private' || labels.some((label) => PRIVATE_LABEL_RE.test(label)) ||
+    pairs.some(([key, value]) => key === 'private' || (value === 'private' && PRIVATE_KEYS.includes(key)))) marks.push('private');
+  for (const label of labels) if (CLINICAL_RE.test(label) && !marks.some((mark) => mark.startsWith('label:'))) marks.push(`label:${label}`);
+  for (const [key, , raw] of pairs) if (CLINICAL_RE.test(key) && !marks.includes(`kv:${raw}`)) marks.push(`kv:${raw}`);
+  if (labels.some((label) => SIGNOFF_RE.test(label)) || pairs.some(([key, value]) => SIGNOFF_RE.test(key) || SIGNOFF_RE.test(value))) marks.push('signoff');
   if (!marks.includes('text') && /(^|-)clinical-sign-?offs?(-|$)/.test(markWords(issue?.title))) marks.push('text');
+  const waitsOnJosh = issue?.needsJosh === true || labels.some((label) => JOSH_RE.test(label)) ||
+    pairs.some(([key, value]) => OWNER_KV_RE.test(`${key}-${value}`) && JOSH_RE.test(`${key}-${value}`));
+  if (waitsOnJosh && [issue?.title, issue?.description].some((text) => SIGNOFF_TEXT_RE.test(camelWords(text)))) marks.push('signoff-text');
   return marks;
 }
 
