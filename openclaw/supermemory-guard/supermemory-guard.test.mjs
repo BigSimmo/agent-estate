@@ -144,6 +144,18 @@ test('flagged text is never sent', async (t) => {
   }
 });
 
+test('the guard loads with the current filter, and a lone Medicare number goes through', async (t) => {
+  // 30 Dec 2026: a lone Medicare number is a notice only. A self-test that expects it to block stops all memory.
+  const paths = setUp();
+  const { loadCheck } = await import('./supermemory-guard.mjs');
+  assert.equal(loadCheck(paths.guard).reason, '');
+  const p = await load(paths, t);
+  await p.client.addMemory(JSON.stringify({ medicareNumber: CARD }), {});
+  assert.equal(p.sent.length, 1);
+  await assert.rejects(p.client.addMemory(JSON.stringify({ patient_name: NAME, medicareNumber: CARD }), {}));
+  assert.equal(p.sent.length, 1);
+});
+
 test('ordinary technical text passes', async (t) => {
   const p = await load(setUp(), t);
   const texts = ['Commit A1234567b and build 20261222 passed; the URN list has 12 items.', 'id 3f2504e0-4f89-11d3-9a0c-0305e82c3301, then return 1234567 rows.',

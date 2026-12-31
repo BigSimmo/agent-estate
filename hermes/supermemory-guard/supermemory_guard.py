@@ -194,14 +194,13 @@ def _self_test(check: Callable[[Any], dict], has_core_non_patient_reason: Callab
     card = "2" + "123" + "45670" + "1"
     patient = f"Patient: Jane Citizen, UMRN {number}"
     password = "password: " + "Zebra" + "-Quartz" + "-8841"
-    medicare = {"medicare": card}
     must_block = {
         "a name beside a hospital number": patient,
         "a name and a hospital number in separate fields": {"name": "Jane Citizen", "umrn": number},
         # Josh, 30 Dec 2026: a lone Medicare number is a notice only, so these carry a made-up name.
         "a name and a Medicare number in JSON text": '{"name": "Jane Citizen", "medicareNumber": "' + card + '"}',
         "a name and a Medicare number in fields": {"patient": {"name": "Jane Citizen"}, "medicare": card},
-        "a password": "password: " + "Zebra" + "-Quartz" + "-8841",
+        "a password": password,
     }
     results = {}
     for label, value in must_block.items():
@@ -216,8 +215,6 @@ def _self_test(check: Callable[[Any], dict], has_core_non_patient_reason: Callab
             return "it is missing has_core_non_patient_reason"
         if not has_core_non_patient_reason(results["a password"].get("reasons") or []):
             return "has_core_non_patient_reason did not flag a password"
-        if not has_core_non_patient_reason(results["a Medicare number in a field"].get("reasons") or []):
-            return "has_core_non_patient_reason did not flag a Medicare number"
         if has_core_non_patient_reason(results["a name beside a hospital number"].get("reasons") or []):
             return "has_core_non_patient_reason flagged a patient-only match"
     return ""

@@ -170,7 +170,6 @@ function selfTest(check, hasCoreNonPatientReason) {
   const number = ['A', '12', '34', '567'].join('');
   const card = ['2', '123', '45670', '1'].join('');
   const patient = `Patient: Jane Citizen, UMRN ${number}`;
-  const medicare = { medicare: card };
   const password = `password: ${['Zebra', 'Quartz', '8841'].join('-')}`;
   const mustBlock = {
     'a name beside a hospital number': patient,
@@ -178,7 +177,7 @@ function selfTest(check, hasCoreNonPatientReason) {
     // Josh, 30 Dec 2026: a lone Medicare number is a notice only, so these carry a made-up name.
     'a name and a Medicare number in JSON text': JSON.stringify({ name: 'Jane Citizen', medicareNumber: card }),
     'a name and a Medicare number in fields': { patient: { name: 'Jane Citizen' }, medicare: card },
-    'a password': `password: ${['Zebra', 'Quartz', '8841'].join('-')}`,
+    'a password': password,
   };
   const results = {};
   for (const [label, value] of Object.entries(mustBlock)) {
@@ -190,7 +189,6 @@ function selfTest(check, hasCoreNonPatientReason) {
   if (hasCoreNonPatientReason !== undefined) {
     if (typeof hasCoreNonPatientReason !== 'function') return 'it is missing hasCoreNonPatientReason';
     if (!hasCoreNonPatientReason(results['a password'].reasons || [])) return 'hasCoreNonPatientReason did not flag a password';
-    if (!hasCoreNonPatientReason(results['a Medicare number in a field'].reasons || [])) return 'hasCoreNonPatientReason did not flag a Medicare number';
     if (hasCoreNonPatientReason(results['a name beside a hospital number'].reasons || [])) return 'hasCoreNonPatientReason flagged a patient-only match';
   }
   return '';
