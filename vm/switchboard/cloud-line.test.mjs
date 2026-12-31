@@ -9,7 +9,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { BUILT_IN } from './claude-answer.mjs';
 import { hermesArgs, ask } from './cloud-hermes.mjs';
-import { CLOUD_AGENTS, averaged, cloudStop, createCloudRecipes, startCloudLine } from './cloud-line.mjs';
+import { CLOUD_AGENTS, cloudStop, createCloudRecipes, full, startCloudLine } from './cloud-line.mjs';
 import { hasPolicy } from './cloud-plans.mjs';
 import { cookieStore, gatewayOrigin, openGateway, readCloudDevice, readSecret } from './cloud-openclaw.mjs';
 import { REMOTE_COMMAND } from './hermes-cloud-ssh.mjs';
@@ -79,7 +79,7 @@ test('answers for the cloud agents together, and for no other', { skip }, async 
   // The programs get only the settings they use.
   assert.doesNotMatch((await ask('openclaw-cloud', 'env').end()).text, /ANTHROPIC/);
   const before = frames.length;
-  for (const agent of ['dot', 'grok-bot', 'pc']) ask(agent);
+  for (const agent of ['dot', 'pc']) ask(agent);
   await delay(200);
   assert.equal(frames.length, before);
 });
@@ -94,14 +94,19 @@ test('refuses a second OpenClaw answer before it starts, so the PC may take it',
   assert.match((await ask('hermes-cloud').end()).text, /four/);
 });
 
-test('Codex and Hermes Local answer through Hermes Cloud, and every agent and the board can answer at once', { skip }, async t => {
+test('every agent and the board can answer at once', { skip }, async t => {
   const { programs, log } = standIns(t);
-  const { ask } = line(t, { programs: { ...programs, paperclip: programs.openclaw } });
+  const root = folder(t);
+  for (const name of ['hermes', 'hermes-grok']) mkdirSync(join(root, 'chatgpt', name), { recursive: true });
+  for (const name of ['ready', 'hermes/auth.json', 'hermes-grok/auth.json']) writeFileSync(join(root, 'chatgpt', name), '');
+  const all = { ...programs, paperclip: programs.openclaw, hermes: programs.openclaw, grok: programs.openclaw };
+  const { ask } = line(t, { recipes: createCloudRecipes({ PATH: process.env.PATH, SWITCHBOARD_PLANS: root, SWITCHBOARD_STATE: root }, undefined, all) });
   await ready();
   assert.equal((await ask('codex').end()).text, '[Codex, answered by the Hermes model, text only] four');
   assert.equal((await ask('hermes-local', 'who').end()).text, 'hermes-local');
-  for (const agent of ['codex', 'hermes-local', 'hermes-cloud', 'openclaw-cloud']) ask(agent, 'wait');
-  await settled(() => log().match(/pid/g)?.length === 4);
+  assert.match((await ask('grok-bot', 'who').end()).text, /^\[Grok Bot, .*\] grok-bot$/);
+  for (const agent of ['codex', 'grok-bot', 'hermes-local', 'hermes-cloud', 'openclaw-cloud']) ask(agent, 'wait');
+  await settled(() => log().match(/pid/g)?.length === 5);
   assert.match((await ask('paperclip').end()).text, /four/);
   assert.equal((await ask('codex').end()).reason, 'did not start');
 });
@@ -152,17 +157,6 @@ test('the real Claude program file answers with this server\'s login only, leave
   assert.equal(hasPolicy(() => false), false);
 });
 
-test("a reply given for Hermes Local says that Hermes Cloud wrote it, and an unreadable one is no answer", { skip }, async t => {
-  const exe = join(folder(t), 'ssh');
-  const env = { HERMES_CLOUD_SSH_HOST: 'h', HERMES_CLOUD_SSH_KNOWN_HOSTS: '/k', HERMES_CLOUD_SSH_EXE: exe, PATH: process.env.PATH };
-  const run = output => {
-    writeFileSync(exe, `#!/bin/sh\ncat >/dev/null\nprintf '%s' '${output}'\n`, { mode: 0o755 });
-    return spawnSync(process.execPath, [fileURLToPath(new URL('./cloud-hermes.mjs', import.meta.url)), 'hermes-local'], { env, input: 'two plus two?', encoding: 'utf8' });
-  };
-  assert.deepEqual(JSON.parse(run('{"text":"four","tools":[]}').stdout), { text: '[Hermes Local, answered by Hermes Cloud, text only] four', tools: [] });
-  for (const bad of ['', 'four', '{"tools":[]}']) assert.deepEqual([run(bad).status, run(bad).stdout], [1, '']);
-});
-
 test('a stop refuses new questions, and cancels a running one within two seconds, even one that ignores it', { skip }, async t => {
   for (const question of ['wait', 'wait stubborn']) {
     let stop = false;
@@ -180,7 +174,7 @@ test('a stop refuses new questions, and cancels a running one within two seconds
   }
 });
 
-test('a busy or unreadable server refuses as full', { skip }, async t => {
+test("a server short of memory, or one that can't be read, refuses as full", { skip }, async t => {
   const { programs } = standIns(t);
   for (const readLoad of [() => null, () => ({ total: 1, idle: 1, cores: 2, free: 2 ** 29 })]) {
     const { ask } = line(t, { programs, readLoad });
@@ -189,30 +183,24 @@ test('a busy or unreadable server refuses as full', { skip }, async t => {
   }
 });
 
-test('a short burst on the server is not a full server, but a lasting one is, and so is low memory or an unreadable count', () => {
-  let time = 0, total = 0, idle = 0, now;
+test('a busy processor never refuses, but low memory and an unreadable or old load do', () => {
+  let time = 0, total = 0;
   const pressure = createPressure(() => time);
-  const read = averaged(() => now);
-  const run = (seconds, share, more = {}) => {
-    const seen = [];
-    for (let i = 0; i < seconds; i++) {
-      time += 1000; total += 200; idle += 200 * (1 - share); now = { total, idle, cores: 2, free: 4 * 2 ** 30, ...more };
-      pressure.sample(read());
-      seen.push(pressure.loaded());
-    }
-    return seen;
+  const after = (next = {}) => {
+    time += 1000; total += 200;
+    pressure.sample(next && { total, idle: 0, cores: 2, free: 4 * 2 ** 30, ...next });
+    return full(pressure);
   };
-  assert.equal(run(60, 0.4).at(-1), false);
-  assert.ok(run(40, 1).every(loaded => !loaded));
-  assert.equal(run(25, 1).at(-1), true);
-  assert.equal(run(20, 0.4).at(-1), false);
-  assert.equal(run(1, 0.4, { free: 2 ** 29 }).at(-1), true);
-  assert.equal(run(20, 0.4).at(-1), false);
-  now = null;
-  time += 1000;
-  pressure.sample(read());
-  assert.equal(pressure.loaded(), true);
-  assert.equal(run(5, 0.4).at(-1), false);
+  assert.equal(full(pressure), true);
+  assert.equal(after(), true); // Nothing to compare with yet.
+  for (let i = 0; i < 90; i++) assert.equal(after(), false);
+  assert.equal(after({ free: 2 ** 30 }), true);
+  assert.equal(after(), false);
+  assert.equal(after(null), true);
+  after();
+  assert.equal(after(), false);
+  time += 3001;
+  assert.equal(full(pressure), true);
 });
 
 test('the server emergency stop covers every agent here, and anything unclear means stopped', t => {
@@ -220,7 +208,7 @@ test('the server emergency stop covers every agent here, and anything unclear me
   const file = join(dir, 'ESTOP');
   const stopped = cloudStop(file);
   for (const agent of CLOUD_AGENTS) assert.equal(stopped(agent), false);
-  assert.equal(stopped('grok-bot'), true);
+  assert.equal(stopped('dot'), true);
   for (const marker of ['', 'stop', '{"reason":"test"}', '{broken', JSON.stringify({ expires_at: new Date(Date.now() + 60_000).toISOString() })]) {
     writeFileSync(file, marker);
     for (const agent of CLOUD_AGENTS) assert.equal(stopped(agent), true, marker);

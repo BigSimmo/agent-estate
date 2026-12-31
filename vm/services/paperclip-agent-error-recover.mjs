@@ -20,8 +20,9 @@ import { humanReviewOnly } from './paperclip-review-handover.mjs';
 const HOUR_MS = 3600_000;
 export const RECOVER_MAX = 3;
 export const RECOVER_BACKOFF_MS = Object.freeze([5 * 60_000, 15 * 60_000, 45 * 60_000]);
-export const PROBE_STALE_MS = 2 * HOUR_MS;
-export const PROBE_EVERY_MS = 2 * HOUR_MS;
+// Just inside FRESHNESS_LIMITS.agentSilentMs (6 h): an idle agent stays eligible for work without a run every 2 h.
+export const PROBE_STALE_MS = 5 * HOUR_MS;
+export const PROBE_EVERY_MS = 5 * HOUR_MS;
 export const REROUTE_MAX_PER_SWEEP = 6;
 export const HOLD_READ_MAX_PER_SWEEP = 8;
 const KNOWN_ISSUE_STATUS = new Set(['backlog', 'todo', 'in_progress', 'in_review', 'blocked', 'done', 'cancelled', 'canceled']);

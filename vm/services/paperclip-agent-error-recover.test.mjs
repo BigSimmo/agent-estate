@@ -2,8 +2,9 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
   assessInstanceEnvironment, classifyAgentError, errorRecoverMode, heartbeatFresh, pickHealthyAgent,
-  planAgentErrorRecover, recoverBackoffMs, reviewAuthorNames, runAgentErrorRecoverPass, settingsDriftAlerts, PROBE_TITLE,
+  planAgentErrorRecover, recoverBackoffMs, reviewAuthorNames, runAgentErrorRecoverPass, settingsDriftAlerts, PROBE_STALE_MS, PROBE_TITLE,
 } from './paperclip-agent-error-recover.mjs';
+import { FRESHNESS_LIMITS } from './paperclip-freshness.mjs';
 
 const nowMs = Date.parse('2026-12-30T10:10:00Z');
 const agents = [
@@ -87,10 +88,16 @@ test('reroutes queued and review work, never to the author, never JOSA-1894', ()
 test('stale heartbeat plans one functional probe; fresh heartbeat does not', () => {
   assert.equal(heartbeatFresh({ lastHeartbeatAt: '2026-12-30T10:00:00Z' }, nowMs), true);
   const stale = planAgentErrorRecover({
-    agents: [{ id: 'cli', name: 'claude-cli', status: 'idle', lastHeartbeatAt: '2026-12-30T07:00:00Z' }],
+    agents: [{ id: 'cli', name: 'claude-cli', status: 'idle', lastHeartbeatAt: '2026-12-30T05:00:00Z' }],
     runs: [], issues: [], nowMs,
   });
   assert.equal(stale.probes[0].name, 'claude-cli');
+  // Three quiet hours is no reason to start a run, and every probe lands before the 6 h work-eligibility limit.
+  assert.equal(planAgentErrorRecover({
+    agents: [{ id: 'cli', name: 'claude-cli', status: 'idle', lastHeartbeatAt: '2026-12-30T07:00:00Z' }],
+    runs: [], issues: [], nowMs,
+  }).probes.length, 0);
+  assert.ok(PROBE_STALE_MS + 45 * 60_000 < FRESHNESS_LIMITS.agentSilentMs);
   const fresh = planAgentErrorRecover({
     agents: [{ id: 'cli', name: 'claude-cli', status: 'idle', lastHeartbeatAt: '2026-12-30T10:05:00Z' }],
     runs: [], issues: [], nowMs,
@@ -551,7 +558,7 @@ test('live pass does not overwrite a newer assignee, and probes use the env proj
   const writes = [];
   const liveAgents = new Map([
     ['codex', { id: 'codex', name: 'codex', status: 'error', lastHeartbeatAt: '2026-12-30T09:00:00Z' }],
-    ['cli', { id: 'cli', name: 'claude-cli', status: 'idle', lastHeartbeatAt: '2026-12-30T07:00:00Z' }],
+    ['cli', { id: 'cli', name: 'claude-cli', status: 'idle', lastHeartbeatAt: '2026-12-30T05:00:00Z' }],
   ]);
   const issues = [{ id: 'q1', identifier: 'JOSA-1', status: 'todo', assigneeAgentId: 'codex', projectId: 'p', title: 'queued' }];
   const call = async (method, route, body) => {

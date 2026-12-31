@@ -59,12 +59,18 @@ export function reviewReceipt({ claim, issue, run, comment, pr }) {
   // Some adapters publish the final result after the process exits. Require its actual run ID.
   const verdict = findVerdict([comment], { reviewerId: agentId, head });
   const lines = comment.body.trim().split(/\r?\n/);
-  if (lines[0] === '[' + reviewer + '] Completed run:') lines.shift();
-  if (reviewer === 'hermes-local' && lines[0] === '[hermes-local] Run result:' &&
+  const openClaw = /^\[(openclaw-(?:local|cloud))\] Completed(?: \([a-zA-Z0-9_./:+-]{1,160}\))?:$/.exec(lines[0]);
+  if (openClaw?.[1] === reviewer || lines[0] === '[' + reviewer + '] Completed run:') lines.shift();
+  else if (reviewer === 'hermes-local' && lines[0] === '[hermes-local] Run result:' &&
       lines[1] === 'Status: in_review') lines.splice(0, 2);
   const [line, name, ...rest] = lines;
+  // Require a source reference and explanation outside adapter metadata. The
+  // coordinator still checks whether that evidence actually supports the verdict.
+  const evidence = rest.filter(s => !/^\s*\[PROOF\]/i.test(s)).join(' ');
+  const explanation = evidence.replace(/\b[\w./-]+\.[a-z][\w-]*(?::\d+)?\b/gi, ' ');
   requireMatch(verdict && line === 'REVIEW: ' + verdict.verdict.toUpperCase() + ' ' + head &&
-    name === 'REVIEWER: ' + reviewer && rest.join(' ').trim() &&
+    name === 'REVIEWER: ' + reviewer && evidence !== explanation && /\b[a-z]{3,}\b/i.test(explanation) &&
+    !rest.some(s => /\[(?!PROOF\])[-\w]+\]\s*(?:Completed\b|Run\b|Reply\b|Still working\b|Original run\b)|^\s*(?:Status:|CANNOT-REVIEW\b)/i.test(s)) &&
     !rest.some(s => /^\s*(?:\[[\w-]+\]\s*)?(?:VERDICT\b|(?:REVIEW(?:ER)?|AUTHOR-AGENT|OWNER[- ][\w-]+|JOSH-WORDS|SELF-REVIEW|MUST-FIX-CLOSED|FOLLOW-UP|RISK|HOLD|SAFETY)\s*:)/i.test(s)),
     'ambiguous or incomplete verdict');
   return { repo, number, head, baseRef, baseSha, draftPilot, round, attempt, agentId, reviewer, runId, issueId,

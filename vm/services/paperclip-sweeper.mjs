@@ -25,13 +25,13 @@ import { assignmentCompletionEvidence, assignmentEvidencePlan } from './papercli
 import { isPaidTask, paidAgentNames, autoHandoffNote, checkHandoff, evaluateRepair, handoffBySkillEnabled, handoffNoteMode, loungeEnabled, LOUNGE_DESCRIPTION, LOUNGE_PREFIX, nightShiftEnabled, nightShiftGate, nightWindow, onPlan, pickAgentBySkill, planHoldEnabled, planLounge, planSelfAssign, recordRepair, repairGraceMs, repairSelfcheckEnabled, selfAssignEnabled, selfAssignExclusion, selfAssignMax, skillReasonLine, unprovenRepairComment } from './paperclip-discipline.mjs';
 import { FRESHNESS_LIMITS, applyFreshness, backlogExempt, freshnessEnabled, notePcOff, pcIsOff, pcOffMsBetween, pcRouteState, planFreshness, pruneFreshnessState, readHubPcOff, readPcHealth } from './paperclip-freshness.mjs';
 import { humanReviewOnly, runReviewHandoverPass, usesReviewHandover } from './paperclip-review-handover.mjs';
-import { adapterRefusal, availabilityMode, availabilityBlocked, trialAgents, refreshAvailability, limited, low } from './paperclip-availability.mjs';
+import { adapterRefusal, availabilityMode, availabilityBlocked, trialAgents, refreshAvailability, refusal, limited, low, usageParked } from './paperclip-availability.mjs';
 import { availabilityAlerts, deliverAllowanceNotices, publishAllowanceStatus } from './paperclip-availability-alerts.mjs';
 import { requiredSkills } from './paperclip-discipline.mjs';
 import { agentsOutOfCredits } from './paperclip-agent-credits.mjs';
 import { runHubClearedAlertsPass } from './paperclip-hub-cleared-alerts.mjs';
 import { runFailedRunNotes } from './paperclip-failed-run-notes.mjs';
-import { cancelOldClaim, chooseFallback, movedLabels, moveHold, onlyQueuedClaim, readOnlyJob, recoverDecision, stayPut, withoutLock } from './paperclip-fallback-chooser.mjs';
+import { cancelOldClaim, chooseFallback, movedLabels, moveHold, onlyQueuedClaim, onlyThisAgent, readOnlyJob, recoverDecision, stayPut, withoutLock } from './paperclip-fallback-chooser.mjs';
 import { runRepeatBlockPass, runRepeatBlockUndo } from './paperclip-repeat-block.mjs';
 import { workingAgentsMode } from './paperclip-working-agents.mjs';
 import { heldByPaidPause, runPaidPausePass } from './paperclip-paid-pause.mjs';
@@ -424,7 +424,8 @@ export function agentDriftChanges(agents, prev = {}, nowMs = Date.now(), outOfCr
   return { changes, next };
 }
 
-const USAGE_LIMIT_ERROR = /\b(?:usage|rate|quota)[_\s-]+limit(?:s|ed)?(?=\W|_|$)|\b(?:insufficient|exceeded|exhausted)[_\s-]+quota\b|\bquota\b.{0,40}\b(?:exceeded|exhausted|reached)\b|\btoo many requests\b|\bhit your limit\b|\b(?:http|status(?: code)?)\s*[:=]?\s*429\b/i;
+const USAGE_RUNS_READ = 12;
+const USAGE_LIMIT_ERROR = /\b(?:usage|rate|quota)[_\s-]+limit(?:s|ed)?(?=\W|_|$)|\b(?:insufficient|exceeded|exhausted)[_\s-]+quota\b|\bquota\b.{0,40}\b(?:exceeded|exhausted|reached)\b|\btoo many requests\b|\bhit your limit\b|\b(?:http|status(?: code)?)\s*[:=]?\s*(?:429\b|402 payment required\b)|\busage balance (?:is )?exhausted\b/i;
 const TIMEOUT = /(?:^|[^a-z0-9])(?:time[_\s-]*out|timed[_\s-]*out|etimedout|deadline[_\s-]*exceeded)(?![a-z0-9])/i;
 
 function runError(run) {
@@ -534,6 +535,11 @@ export function classifyStaleIssue(issue, agentsById, nowMs, state = { rewakes: 
   if (runTimedOut(lastRunByIssue.get(issue.id))) return { action: 'escalate', reason: 'run_timed_out' };
   if (queueUnclaimed(lastRunByIssue.get(issue.id))) return { action: 'escalate', reason: 'queue_unclaimed' };
 
+  // Parked because its agent ran out of usage: hand it to an agent that has some. Never raised to josh while it waits.
+  if (usageParked(issue) && limited(agent) && !issue.assigneeUserId && issue.visibility !== 'private') {
+    return reassignEnabled && !reassignCount && workingAgentsMode() === 'on' && agent.status !== 'paused'
+      ? { action: 'reassign', reason: 'allowance_unavailable' } : { action: null };
+  }
   if (s === 'blocked') {
     const limit = freshnessEnabled(process.env) ? STALE_HOURS.blockedFresh : STALE_HOURS.blocked;
     return age >= limit ? { action: 'escalate', reason: `blocked_over_${limit}h` } : { action: null };
@@ -2650,6 +2656,7 @@ export async function sweepOnce(options = {}) {
     pendingReconciliation: [],
     requeued: [],
     usageRetries: [],
+    usageReleased: [],
     usageRetryReconciliation: [],
     usageRetryExhausted: [],
     usageChecksUnavailable: [],
@@ -3025,6 +3032,20 @@ export async function sweepOnce(options = {}) {
     .every((key) => (a[key] ?? null) === (b[key] ?? null));
   const sameRevision = (a, b) => ['statusVersion', 'updatedAt']
     .every((key) => (a[key] ?? null) === (b[key] ?? null));
+  const usageReleased = new Set(); // one test per allowance per sweep
+  const releaseParked = async (issue) => {
+    if (!writerKey) return 'writer credential required';
+    if (readEstop(options.estopFile).active) return 'estop_active';
+    const route = issuePath(issue.id);
+    const read = await call('GET', route).catch(() => null);
+    const fresh = read?.json?.issue ?? read?.json;
+    if (read?.statusCode !== 200 || fresh?.id !== issue.id || !usageParked(fresh) || !sameAssignment(issue, fresh) || executionLocked(fresh)) return 'issue_changed';
+    // Returning usage lifts only the usage hold. Any other hold on the task stays.
+    if (issueReplayHold({ ...fresh, status: 'todo', unblockDescriptor: null }) || fresh.executionBlocker || fresh.activeRecoveryAction ||
+        leasedIds.has(issue.id)) return 'held_for_another_reason';
+    const res = await call('PATCH', route, { status: 'todo', unblockDescriptor: null }).catch(() => null);
+    return res?.statusCode >= 200 && res.statusCode < 300 ? null : 'not_saved';
+  };
   const readRun = async (issue) => {
     const response = await readIssueEvidence(`${issuePath(issue.id)}/runs`);
     const history = response?.json;
@@ -3197,29 +3218,37 @@ export async function sweepOnce(options = {}) {
   if (availability !== 'off' && agentsById.size) {
     const feed = Array.isArray(companyRuns) ? companyRuns : [];
     const runs = [...feed];
-    // List responses sometimes omit the typed error. Enrich at most one recent failure per agent.
-    const latest = new Map();
+    // List responses sometimes omit the typed error. Read back to each agent's newest refusal: Paperclip restarts
+    // a refused job about six times, and those attempts end without the provider's message.
+    const recent = new Map();
     for (const run of feed) {
       if (!run?.agentId || !agentsById.has(run.agentId) || !run.id || run.status !== 'failed' ||
           (run.errorCode && run.errorCode !== 'adapter_failed') || run.errorMessage) continue;
       const at = Date.parse(run.finishedAt);
-      if (at <= nowMs && nowMs - at <= 24 * HOUR_MS &&
-          (!latest.has(run.agentId) || at > Date.parse(latest.get(run.agentId).finishedAt))) latest.set(run.agentId, run);
+      if (at <= nowMs && nowMs - at <= 24 * HOUR_MS) recent.set(run.agentId, [...(recent.get(run.agentId) ?? []), run]);
     }
-    const missing = [...latest.values()];
-    await mapLimit(missing, READ_CONCURRENCY, async r => {
-      const issueId = r.issueId || r.contextSnapshot?.issueId;
-      if (r.errorCode === 'adapter_failed' && issueId) {
-        const response = await call('GET', '/api/issues/' + encodeURIComponent(issueId) + '/comments').catch(() => null);
-        if (response?.statusCode === 200) {
-          const event = adapterRefusal(r, agentsById.get(r.agentId), response.json?.comments ?? response.json);
-          if (event) runs.push(event);
+    const issueComments = new Map(); // restarted attempts share one task, so read its comments once
+    const commentsOf = (id) => {
+      if (!issueComments.has(id)) issueComments.set(id, call('GET', '/api/issues/' + encodeURIComponent(id) + '/comments').catch(() => null));
+      return issueComments.get(id);
+    };
+    await mapLimit([...recent.values()], READ_CONCURRENCY, async list => {
+      list.sort((a, b) => Date.parse(b.finishedAt) - Date.parse(a.finishedAt));
+      for (const r of list.slice(0, USAGE_RUNS_READ)) {
+        const issueId = r.issueId || r.contextSnapshot?.issueId;
+        if (r.errorCode === 'adapter_failed' && issueId) {
+          const response = await commentsOf(issueId);
+          const event = response?.statusCode === 200
+            ? adapterRefusal(r, agentsById.get(r.agentId), response.json?.comments ?? response.json) : null;
+          if (event) { runs.push(event); return; }
+          continue;
         }
-        return;
+        const res = await paperclip('GET', '/api/heartbeat-runs/' + encodeURIComponent(r.id), authHeaders).catch(() => null);
+        if (res?.statusCode === 200 && res.json?.id === r.id && res.json.agentId === r.agentId && res.json.status === 'failed') {
+          runs.push({ ...res.json, finishedAt: r.finishedAt });
+          if (refusal(res.json, Date.parse(r.finishedAt))) return;
+        }
       }
-      const res = await paperclip('GET', '/api/heartbeat-runs/' + encodeURIComponent(r.id), authHeaders).catch(() => null);
-      if (res?.statusCode === 200 && res.json?.id === r.id && res.json.agentId === r.agentId && res.json.status === 'failed')
-        runs.push({ ...res.json, finishedAt: r.finishedAt });
     });
     try {
       const rows = refreshAvailability({ agents: [...agentsById.values()], runs, nowMs, dryRun });
@@ -3269,7 +3298,7 @@ export async function sweepOnce(options = {}) {
     [issue.id, proofEndpoints.map((_, j) => proofReadResults[i * proofEndpoints.length + j])]));
 
   // Kept whether or not the worker is a registered job, and for a worker of any name: a poll proves the PC is on.
-  const pcLife = { lastSeenAt: state.pcLife?.lastSeenAt };
+  const pcLife = { lastSeenAt: state.pcLife?.lastSeenAt, workerId: state.pcLife?.workerId ?? state.automationDirect?.pc?.workerId };
   notePcLife(pcLife, workerStatus, nowMs);
   const pcRecord = Object.hasOwn(options, 'pcHealth') ? options.pcHealth : readPcHealth();
   let pcHealth = pcRecord;
@@ -3392,7 +3421,7 @@ export async function sweepOnce(options = {}) {
       reconcileLegacyRetry((await readRun(issue)).run);
     }
 
-    if (issue.status === 'blocked') {
+    if (issue.status === 'blocked' && !(availability === 'on' && usageParked(issue))) { // parked tasks: step 2a-ii
       const { run, reason } = await readRun(issue);
       reconcileLegacyRetry(run);
       if (reason) {
@@ -3444,6 +3473,21 @@ export async function sweepOnce(options = {}) {
       }
     }
 
+    // 2a-ii. A task parked for lack of usage goes back to its agent once that agent has usage again, or, when nobody else
+    // can take it, as the one task that tests whether usage has returned.
+    const parkedForUsage = usageParked(issue);
+    if (parkedForUsage && availability === 'on' && !report.availabilityError) {
+      const owner = agentsById.get(issue.assigneeAgentId);
+      const pool = owner?.availability?.pool ?? issue.assigneeAgentId;
+      if (owner && !['paused', 'terminated'].includes(owner.status) && !availabilityBlocked(owner, nowMs) && !usageReleased.has(pool)) {
+        const identifier = issue.identifier || issue.id;
+        const why = dryRun ? 'preview' : await releaseParked(issue);
+        if (limited(owner) && why !== 'held_for_another_reason') usageReleased.add(pool);
+        report.usageReleased.push({ identifier, agent: sanitizeAgentLabel(owner.name, 'unknown'), ...(why && { held: why }) });
+        continue;
+      }
+    }
+
     // 2b. Reassign stuck tasks whose owner cannot run (or stuck-canary) / report wake candidates / escalate.
     const decision = recoverDecision(
       classifyStaleIssue(issue, agentsById, nowMs, state, lastRunByIssue, { stuckReassignEnabled: reassignMode.enabled, planHoldEnabled: planHoldEnabled(options) }),
@@ -3456,7 +3500,7 @@ export async function sweepOnce(options = {}) {
       const quotaMove = limited(currentOwner);
       const applyMove = reassignMode.write && (!reassignMode.quotaOnly ||
         (availability === 'on' && quotaMove && decision.reason === 'allowance_unavailable'));
-      if (quotaMove && (report.availabilityError || !availabilityBlocked(currentOwner, nowMs) || issue.status !== 'todo' || issue.startedAt || currentOwner.status === 'paused' || workingAgentsMode() !== 'on')) {
+      if (quotaMove && (report.availabilityError || !availabilityBlocked(currentOwner, nowMs) || (!parkedForUsage && (issue.status !== 'todo' || issue.startedAt)) || currentOwner.status === 'paused' || workingAgentsMode() !== 'on')) {
         sr.held.push({ issueId: issue.id, identifier, reason: 'allowance_hold' });
         continue;
       }
@@ -3473,8 +3517,10 @@ export async function sweepOnce(options = {}) {
         continue;
       }
       const queuedClaim = onlyQueuedClaim(issue, runHistoryByIssue.get(issue.id) ?? []); // never started: may be cancelled
-      const unlocked = queuedClaim ? withoutLock(issue) : issue;
-      const snapshotHold = stayPut(issue, nowMs) ?? (!leases ? 'lease_state_unavailable'
+      // A task parked for lack of usage is judged as the untouched to-do task it will become.
+      const asWaiting = (row) => parkedForUsage ? { ...row, status: 'todo', startedAt: null, unblockDescriptor: null } : row;
+      const unlocked = asWaiting(queuedClaim ? withoutLock(issue) : issue);
+      const snapshotHold = stayPut(issue, nowMs) ?? (quotaMove && onlyThisAgent(issue, currentOwner) ? 'limited_to_one_agent' : null) ?? (!leases ? 'lease_state_unavailable'
         : leasedIds.has(issue.id) ? 'lease_present'
         : executionLocked(unlocked) ? 'execution_locked'
         : (issueReplayHold(unlocked) || issue.executionBlocker || issue.activeRecoveryAction) ? 'execution_uncertain_or_held'
@@ -3567,7 +3613,11 @@ export async function sweepOnce(options = {}) {
         maybeEscalateAt24h();
         continue;
       }
-      const freshUnlocked = queuedClaim ? withoutLock(fresh) : fresh;
+      if (parkedForUsage && !usageParked(fresh)) {
+        sr.held.push({ issueId: issue.id, identifier, reason: 'issue_changed' });
+        continue;
+      }
+      const freshUnlocked = asWaiting(queuedClaim ? withoutLock(fresh) : fresh);
       const staysPut = stayPut(fresh, nowMs) ?? (isB10StuckCanary(fresh) ? null : moveHold(freshUnlocked, { owner: currentOwner, nowMs, pcState, mode: workingAgentsMode(options) }));
       if (staysPut || executionLocked(freshUnlocked) || issueReplayHold(freshUnlocked) || fresh.executionBlocker || fresh.activeRecoveryAction) {
         sr.held.push({ issueId: issue.id, identifier, reason: staysPut ?? (executionLocked(freshUnlocked) ? 'execution_locked' : 'execution_uncertain_or_held') });
@@ -3600,7 +3650,7 @@ export async function sweepOnce(options = {}) {
       }
       // The old owner's claim ends first; nothing is handed on while any of it is left.
       const claimLeft = await cancelOldClaim({ issue: fresh, call, readLeases, estopFile: options.estopFile,
-        neverStarted: quotaMove || (!readOnlyJob(fresh) && !isB10StuckCanary(fresh)) });
+        neverStarted: quotaMove || (!readOnlyJob(fresh) && !isB10StuckCanary(fresh)), personOk: quotaMove, refusedOnly: parkedForUsage });
       if (claimLeft) {
         sr.held.push({ issueId: issue.id, identifier, reason: claimLeft });
         maybeEscalateAt24h();
@@ -3612,7 +3662,10 @@ export async function sweepOnce(options = {}) {
         maybeEscalateAt24h();
         continue;
       }
-      const patched = await call('PATCH', route, { assigneeAgentId: target.id, assigneeUserId: null, kvLabels: movedLabels(fresh, state) }).catch(() => null);
+      const labels = movedLabels(fresh, state);
+      if (quotaMove && currentOwner && String(labels.for || '').trim().toLowerCase() === String(currentOwner.name).trim().toLowerCase()) labels.for = target.name;
+      const patched = await call('PATCH', route, { assigneeAgentId: target.id, assigneeUserId: null, kvLabels: labels,
+        ...(parkedForUsage && { status: 'todo', unblockDescriptor: null }) }).catch(() => null);
       if (!patched || patched.statusCode < 200 || patched.statusCode >= 300) {
         const failReason = patched ? `HTTP ${patched.statusCode}` : 'request failed';
         sr.failures.push({ issueId: issue.id, identifier, reason: failReason });
@@ -3645,6 +3698,7 @@ export async function sweepOnce(options = {}) {
       });
       const commentBody = [handoffNote,
         skillPick ? `Hand-off reason: ${skillReasonLine(skillPick.reason)}` : '',
+        quotaMove ? `${oldOwnerName} is out of usage. Check what is already done before changing anything.` : '',
         extraNote,
         noteGate.flag ? `Hand-off note flagged: ${noteGate.reasons.join(', ')}` : ''].filter(Boolean).join('\n');
       const posted = await call('POST', `${route}/comments`, { body: commentBody }).catch(() => null);
@@ -3668,7 +3722,7 @@ export async function sweepOnce(options = {}) {
 
   if (!dryRun) {
     // In every sweep, fast ones too, so a spell with the PC off has no gaps, and the freshness pass below sees this sweep's poll.
-    state.pcLife = { lastSeenAt: pcLife.lastSeenAt };
+    state.pcLife = { lastSeenAt: pcLife.lastSeenAt, lastPollAt: pcLife.lastPollAt, workerId: pcLife.workerId };
     notePcOff(state, pcIsOff([...agentsById.values()], pcHealth, nowMs, pcLife.lastSeenAt), nowMs);
   }
 
@@ -4446,7 +4500,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
       .then((r) => { withheld = r.automationCheckOverdue === true; return r; })
       .then((r) => {
         logQueuedHolds(r.queuedHolds);
-        console.log(`[paperclip-sweeper] ${JSON.stringify({ dryRun: dry, defaultedToPreview, ...(r.fastPasses ? { fastPasses: true } : {}), availability: r.availability, allowanceCard: r.allowanceCard, pendingAllowanceNotices: r.pendingAllowanceNotices, availabilityError: r.availabilityError, outOfCredits: r.outOfCredits, usageRetries: r.usageRetries, usageRetryReconciliation: r.usageRetryReconciliation, usageRetryExhausted: r.usageRetryExhausted, usageChecksUnavailable: r.usageChecksUnavailable, stale48h: r.stale48h, stale72h: r.stale72h, stale7d: r.stale7d, provenButBlocked: r.provenButBlocked, provenCloseCandidates: r.provenCloseCandidates, provenClosed: r.provenClosed, provenCloseRefused: r.provenCloseRefused, provenCloseIneligible: r.provenCloseIneligible, proofChecksUnavailable: r.proofChecksUnavailable, runsChecked: r.runsChecked, keyWarnings: r.keyWarnings, agentDrift: (r.agentDrift || []).map((c) => `${c.identifier}:${c.reason}`), rewoken: r.rewoken, escalated: r.escalated.length, newNotify: r.notified, released: r.forceReleased.length, expiredLeaseCandidates: r.expiredLeaseCandidates, leaseCheckUnavailable: r.leaseCheckUnavailable, replayHeld: r.replayHeld, unconfirmedWrites: r.unconfirmedWrites, pendingReconciliation: r.pendingReconciliation, morningBrief: Boolean(r.morningBrief), morningBriefError: r.morningBriefError, morningBriefSkipped: r.morningBriefSkipped, spendPublished: Boolean(r.spendSummary), spendError: r.spendError, spendSkipped: r.spendSkipped, staleCanaryCandidates: r.staleCanaryCandidates, expiredTests: r.expiredTests, testExpiryFailures: r.testExpiryFailures, testExpiryStoppedRuns: r.testExpiryStoppedRuns, alertAutoClosed: r.alertAutoClosed, alertAutoCloseFailures: r.alertAutoCloseFailures, hubClearedAlerts: r.hubClearedAlerts, staleLocks: r.staleLocks ? { enabled: r.staleLocks.enabled, candidates: r.staleLocks.candidates.map((c) => c.identifier), released: r.staleLocks.released.map((c) => c.identifier), held: r.staleLocks.held.length, failures: r.staleLocks.failures, error: r.staleLocks.error } : undefined, stuckReassign: r.stuckReassign ? { enabled: r.stuckReassign.enabled, write: r.stuckReassign.write, candidates: r.stuckReassign.candidates.map((c) => `${c.identifier}:${c.fromAgentName}->${c.toAgentName}`), reassigned: r.stuckReassign.reassigned.map((c) => `${c.identifier}:${c.fromAgentName}->${c.toAgentName}`), refused: r.stuckReassign.refused, held: r.stuckReassign.held.length, failures: r.stuckReassign.failures } : undefined, automation: r.automationCheck ? { stale: r.automationCheck.stale, created: r.automationCheck.created, closed: r.automationCheck.closed, skipped: r.automationCheck.skipped, failures: r.automationCheck.failures, failed: r.automationCheck.failed, unreadable: r.automationCheck.unreadable, paused: r.automationCheck.paused, complete: r.automationCheck.complete, hub: r.automationCheck.hub, registerCheck: r.automationCheck.registerCheck } : undefined, automationCheckError: r.automationCheckError, automationCheckOverdue: r.automationCheckOverdue, taskHygiene: r.taskHygiene, ownerSuggestions: r.ownerSuggestions, backlogDigest: r.backlogDigest, ...(r.selfAssign ? { selfAssign: { planned: r.selfAssign.planned.length, assigned: r.selfAssign.assigned.length, failures: r.selfAssign.failures.length } } : {}), ...(r.repairSelfcheck ? { repairSelfcheck: { recorded: r.repairSelfcheck.recorded.length, checked: r.repairSelfcheck.checked, escalated: r.repairSelfcheck.escalated } } : {}), ...(r.nightShift ? { nightShift: { held: r.nightShift.held.length } } : {}), repeatBlock: r.repeatBlock, failedRunNotes: r.failedRunNotes, retryCap: r.retryCap && { mode: r.retryCap.mode, count: r.retryCap.count, capped: r.retryCapped, candidates: (r.retryCap.candidates || []).map((c) => c.identifier), scanned: r.retryCap.scanned, commentReads: r.retryCap.commentReads, readLimitHit: r.retryCap.readLimitHit, timeBudgetHit: r.retryCap.timeBudgetHit, failures: r.retryCap.failures.length }, closeRequests: r.closeRequests && { enabled: r.closeRequests.enabled, requested: r.closeRequests.requested.length, closed: r.closeRequests.closed.map((c) => `${c.issueId}:${c.status}`), held: r.closeRequests.held, failures: r.closeRequests.failures, error: r.closeRequests.error }, freshness: r.freshness && { planned: r.freshness.planned, applied: r.freshness.applied, skipped: r.freshness.skipped, failed: r.freshness.failed, escalations: r.freshness.escalations }, reviewRouter: reviewRouterLog(r.reviewRouter), reviewHandover: r.reviewHandover, boardCadence: r.boardCadence, proofClose: r.proofClose, secondCheck: r.secondCheck, paidPause: r.paidPause, nightSafe: r.nightSafe, dailyCheckJob: r.dailyCheckJob, blockedSort: r.blockedSort, seenBefore: r.seenBefore, openclawGuards: r.openclawGuards, openclawVersion: r.openclawVersion })}`);
+        console.log(`[paperclip-sweeper] ${JSON.stringify({ dryRun: dry, defaultedToPreview, ...(r.fastPasses ? { fastPasses: true } : {}), availability: r.availability, allowanceCard: r.allowanceCard, pendingAllowanceNotices: r.pendingAllowanceNotices, availabilityError: r.availabilityError, outOfCredits: r.outOfCredits, usageReleased: r.usageReleased, usageRetries: r.usageRetries, usageRetryReconciliation: r.usageRetryReconciliation, usageRetryExhausted: r.usageRetryExhausted, usageChecksUnavailable: r.usageChecksUnavailable, stale48h: r.stale48h, stale72h: r.stale72h, stale7d: r.stale7d, provenButBlocked: r.provenButBlocked, provenCloseCandidates: r.provenCloseCandidates, provenClosed: r.provenClosed, provenCloseRefused: r.provenCloseRefused, provenCloseIneligible: r.provenCloseIneligible, proofChecksUnavailable: r.proofChecksUnavailable, runsChecked: r.runsChecked, keyWarnings: r.keyWarnings, agentDrift: (r.agentDrift || []).map((c) => `${c.identifier}:${c.reason}`), rewoken: r.rewoken, escalated: r.escalated.length, newNotify: r.notified, released: r.forceReleased.length, expiredLeaseCandidates: r.expiredLeaseCandidates, leaseCheckUnavailable: r.leaseCheckUnavailable, replayHeld: r.replayHeld, unconfirmedWrites: r.unconfirmedWrites, pendingReconciliation: r.pendingReconciliation, morningBrief: Boolean(r.morningBrief), morningBriefError: r.morningBriefError, morningBriefSkipped: r.morningBriefSkipped, spendPublished: Boolean(r.spendSummary), spendError: r.spendError, spendSkipped: r.spendSkipped, staleCanaryCandidates: r.staleCanaryCandidates, expiredTests: r.expiredTests, testExpiryFailures: r.testExpiryFailures, testExpiryStoppedRuns: r.testExpiryStoppedRuns, alertAutoClosed: r.alertAutoClosed, alertAutoCloseFailures: r.alertAutoCloseFailures, hubClearedAlerts: r.hubClearedAlerts, staleLocks: r.staleLocks ? { enabled: r.staleLocks.enabled, candidates: r.staleLocks.candidates.map((c) => c.identifier), released: r.staleLocks.released.map((c) => c.identifier), held: r.staleLocks.held.length, failures: r.staleLocks.failures, error: r.staleLocks.error } : undefined, stuckReassign: r.stuckReassign ? { enabled: r.stuckReassign.enabled, write: r.stuckReassign.write, candidates: r.stuckReassign.candidates.map((c) => `${c.identifier}:${c.fromAgentName}->${c.toAgentName}`), reassigned: r.stuckReassign.reassigned.map((c) => `${c.identifier}:${c.fromAgentName}->${c.toAgentName}`), refused: r.stuckReassign.refused, held: r.stuckReassign.held.length, failures: r.stuckReassign.failures } : undefined, automation: r.automationCheck ? { stale: r.automationCheck.stale, created: r.automationCheck.created, closed: r.automationCheck.closed, skipped: r.automationCheck.skipped, failures: r.automationCheck.failures, failed: r.automationCheck.failed, unreadable: r.automationCheck.unreadable, paused: r.automationCheck.paused, complete: r.automationCheck.complete, hub: r.automationCheck.hub, registerCheck: r.automationCheck.registerCheck } : undefined, automationCheckError: r.automationCheckError, automationCheckOverdue: r.automationCheckOverdue, taskHygiene: r.taskHygiene, ownerSuggestions: r.ownerSuggestions, backlogDigest: r.backlogDigest, ...(r.selfAssign ? { selfAssign: { planned: r.selfAssign.planned.length, assigned: r.selfAssign.assigned.length, failures: r.selfAssign.failures.length } } : {}), ...(r.repairSelfcheck ? { repairSelfcheck: { recorded: r.repairSelfcheck.recorded.length, checked: r.repairSelfcheck.checked, escalated: r.repairSelfcheck.escalated } } : {}), ...(r.nightShift ? { nightShift: { held: r.nightShift.held.length } } : {}), repeatBlock: r.repeatBlock, failedRunNotes: r.failedRunNotes, retryCap: r.retryCap && { mode: r.retryCap.mode, count: r.retryCap.count, capped: r.retryCapped, candidates: (r.retryCap.candidates || []).map((c) => c.identifier), scanned: r.retryCap.scanned, commentReads: r.retryCap.commentReads, readLimitHit: r.retryCap.readLimitHit, timeBudgetHit: r.retryCap.timeBudgetHit, failures: r.retryCap.failures.length }, closeRequests: r.closeRequests && { enabled: r.closeRequests.enabled, requested: r.closeRequests.requested.length, closed: r.closeRequests.closed.map((c) => `${c.issueId}:${c.status}`), held: r.closeRequests.held, failures: r.closeRequests.failures, error: r.closeRequests.error }, freshness: r.freshness && { planned: r.freshness.planned, applied: r.freshness.applied, skipped: r.freshness.skipped, failed: r.freshness.failed, escalations: r.freshness.escalations }, reviewRouter: reviewRouterLog(r.reviewRouter), reviewHandover: r.reviewHandover, boardCadence: r.boardCadence, proofClose: r.proofClose, secondCheck: r.secondCheck, paidPause: r.paidPause, nightSafe: r.nightSafe, dailyCheckJob: r.dailyCheckJob, blockedSort: r.blockedSort, seenBefore: r.seenBefore, openclawGuards: r.openclawGuards, openclawVersion: r.openclawVersion })}`);
       })
       .catch((err) => {
         failed = true;

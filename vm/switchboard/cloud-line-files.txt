@@ -6,6 +6,7 @@ vm/switchboard/agy-answer.mjs
 vm/switchboard/agy-signin.mjs
 vm/switchboard/claude-answer.mjs
 vm/switchboard/claude-signin.mjs
+vm/switchboard/cloud-chatgpt.mjs
 vm/switchboard/cloud-hermes.mjs
 vm/switchboard/cloud-line.mjs
 vm/switchboard/cloud-openclaw.mjs
@@ -14,6 +15,8 @@ vm/switchboard/cloud-plans.mjs
 vm/switchboard/hermes-answer.py
 vm/switchboard/hermes-cloud-answer.py
 vm/switchboard/hermes-cloud-ssh.mjs
+vm/switchboard/hermes-server-answer.py
+vm/switchboard/hermes-signin.mjs
 vm/switchboard/host.mjs
 vm/switchboard/openclaw-answer.mjs
 vm/switchboard/openclaw-line.mjs

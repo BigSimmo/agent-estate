@@ -1,8 +1,9 @@
 name: pr-gate
-# Sets the PR labels and the `pr-gate` status (docs/pr-labels.md). Other repositories call this same file, so there is
-# one copy of the rules. The script always comes from this repository's default branch; PR code is never run.
+# The one PR check. In one run it posts the `guard-review` status (docs/guard-review.md: who must approve), then the PR
+# labels and the `pr-gate` status (docs/pr-labels.md). Other repositories call this same file, so there is one copy of the rules. The script always comes from this repository's default branch; PR code is never run.
 # Label changes, pushes and edits arrive through "PR gate ping" (workflow_run), because GitHub refuses
 # pull_request_target on these public repositories and a plain pull_request run would use the PR's own copy.
+# There is no pull_request_review trigger for the same reason. A formal review is picked up at the next event or scan.
 on:
   workflow_run:
     workflows: ["PR gate ping"]
@@ -17,11 +18,24 @@ on:
         description: report (print only) or on (set labels and the status)
         type: string
         default: report
+      review_config:
+        description: path of the caller's guard-review config on its default branch; empty means no guard-review status
+        type: string
+        default: ''
 permissions:
   contents: read
 jobs:
   pr-gate:
-    if: (github.event_name != 'issue_comment' || github.event.issue.pull_request) && (github.event_name != 'workflow_run' || github.event.workflow_run.event == 'pull_request')
+    # A bot comment counts only from the two BigSimmo Apps, or when it is Codex's review state. Limit notices and other
+    # bot chatter start nothing (241 of them in one week, 24 to 31 Dec 2026). A person's comment always counts.
+    if: >-
+      (github.event_name != 'workflow_run' || github.event.workflow_run.event == 'pull_request') &&
+      (github.event_name != 'issue_comment' || (github.event.issue.pull_request &&
+      (github.event.comment.user.type != 'Bot' ||
+      github.event.comment.user.login == 'bigsimmo-agents[bot]' ||
+      github.event.comment.user.login == 'bigsimmo-reviewer[bot]' ||
+      (github.event.comment.user.login == 'chatgpt-codex-connector[bot]' &&
+      (github.event.action != 'created' || contains(github.event.comment.body, 'codex-review-state'))))))
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -39,16 +53,28 @@ jobs:
           repository: BigSimmo/agent-estate
           ref: review-base
           persist-credentials: false
+      - name: Read the calling repository's own list of protected files
+        if: inputs.review_config
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          path: caller
+          sparse-checkout: ${{ inputs.review_config }}
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+      # Runs first and on its own, so a fault in one check never hides the other.
+      - name: Review check
+        if: inputs.review_config || github.repository == 'BigSimmo/agent-estate'
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_NUMBER: ${{ github.event.issue.number || github.event.workflow_run.pull_requests[0].number }}
+          GUARD_REVIEW_CONFIG: ${{ inputs.review_config && format('{0}/caller/{1}', github.workspace, inputs.review_config) || '' }}
+        run: node tools/guard-review/guard-review.mjs ${{ (github.event_name == 'schedule' || (github.event_name == 'workflow_run' && !github.event.workflow_run.pull_requests[0])) && '--scan' || '' }}
       - name: Set labels and status
+        if: ${{ !cancelled() }}
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           PR_NUMBER: ${{ github.event.issue.number || github.event.workflow_run.pull_requests[0].number }}
           PR_GATE_MODE: ${{ inputs.mode || 'report' }}
+          GUARD_REVIEW_CONFIG: ${{ inputs.review_config && format('{0}/caller/{1}', github.workspace, inputs.review_config) || '' }}
         run: node tools/pr-gate/pr-gate.mjs ${{ (github.event_name == 'schedule' || (github.event_name == 'workflow_run' && !github.event.workflow_run.pull_requests[0])) && '--scan' || '' }}
-      # A formal GitHub review starts no workflow that is safe to trust, so guard-review would only see it at its own
-      # 6-hour scan. This half-hourly run looks for one too, without starting another job.
-      - name: Pick up formal reviews
-        if: ${{ !cancelled() && github.event_name == 'schedule' && github.repository == 'BigSimmo/agent-estate' }}
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: node tools/guard-review/guard-review.mjs --scan
