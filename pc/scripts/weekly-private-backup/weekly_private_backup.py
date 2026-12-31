@@ -77,6 +77,9 @@ MAY_BE_LOCKED = re.compile(r"^openclaw-windows-browser/(browser/[^/]+/user-data|
 SQLITE_SIDE = ("-wal", "-shm", "-journal")
 
 
+LONG = "\\\\?\\"
+
+
 class BackupError(Exception):
     pass
 
@@ -92,9 +95,14 @@ def log(line: str) -> None:
         pass
 
 
+def private(name: str) -> str:
+    """A file named in the log by its top folder and a short code, not its real name."""
+    return f"{name.split('/')[0]} file {hashlib.sha256(name.encode()).hexdigest()[:10]}"
+
+
 def long_path(p) -> str:
     s = os.path.abspath(str(p))
-    return "\\\\?\\" + s if os.name == "nt" and not s.startswith("\\\\") else s
+    return LONG + s if os.name == "nt" and not s.startswith("\\\\") else s
 
 
 def sha_file(path) -> str:
@@ -169,22 +177,45 @@ class DecryptReader(io.RawIOBase):
 
 
 # --- building ---
-def sqlite_snapshot(path: str) -> bytes:
-    uri = Path(path.removeprefix("\\\\?\\")).as_uri() + "?mode=ro"
-    src = sqlite3.connect(uri, uri=True, timeout=20)
-    mem = sqlite3.connect(":memory:")
-    try:
-        src.backup(mem)
-        return mem.serialize()
-    finally:
-        mem.close()
-        src.close()
+def sqlite_snapshot(path: str, wait: int = 20, limit: int = 300) -> bytes:
+    """Consistent copy of a database. Raises sqlite3.Error if it stays locked, instead of waiting for ever."""
+    before = os.stat(path)
+    quiet = not any(os.path.exists(path + side) for side in SQLITE_SIDE)
+    # A closed database is opened as unchanging, so SQLite leaves no side files in the live folder.
+    for mode in (("mode=ro&immutable=1", "mode=ro") if quiet else ("mode=ro",)):
+        src = sqlite3.connect(f"{Path(path.removeprefix(LONG)).as_uri()}?{mode}", uri=True, timeout=wait)
+        mem = sqlite3.connect(":memory:")
+        deadline = time.monotonic() + limit
+
+        def tick(*_):
+            if time.monotonic() > deadline:
+                raise sqlite3.OperationalError("database stayed locked")
+
+        try:
+            src.execute("SELECT count(*) FROM sqlite_master").fetchone()  # respects the timeout, backup() does not
+            src.backup(mem, pages=2000, progress=tick, sleep=0.1)
+            data = mem.serialize()
+        finally:
+            mem.close()
+            src.close()
+        after = os.stat(path)
+        if "immutable" not in mode or (
+                (before.st_size, before.st_mtime_ns) == (after.st_size, after.st_mtime_ns)
+                and not any(os.path.exists(path + side) for side in SQLITE_SIDE)):
+            return data
+    raise sqlite3.OperationalError("database kept changing")
 
 
 def left_out(rel: str, name: str) -> bool:
     return rel in SKIP_PATHS or bool(SKIP_PATH_RE.match(rel)) or \
         (name.lower() in CACHE_DIRS and bool(CACHE_AREA.match(rel))) or \
         (name in INSTALLED_DIRS and rel.startswith("Tools-OpenClaw/"))
+
+
+def linked_ok(target: str) -> bool:
+    """A link is fine when its target is backed up under its own name, or is an installed program."""
+    where = Path(target)
+    return "node_modules" in where.parts or any(where.is_relative_to(Path(os.path.realpath(r))) for r, _, _ in OPENCLAW_SOURCES)
 
 
 def walk(root: Path, label: str, notes: dict):
@@ -198,7 +229,10 @@ def walk(root: Path, label: str, notes: dict):
         for d in sorted(dirs):
             full, rel = os.path.join(cur, d), f"{rel_dir}/{d}"
             if os.path.islink(full) or getattr(os.path, "isjunction", lambda _: False)(full):
-                notes["links"][rel] = os.readlink(full)
+                target = os.path.realpath(full).removeprefix(LONG)
+                notes["links"][rel] = target
+                if not left_out(rel, d) and not linked_ok(target):
+                    raise BackupError(f"a linked folder points outside the backup: {private(rel)}")
             elif left_out(rel, d):
                 notes["left_out"].append(rel)
             else:
@@ -226,7 +260,7 @@ def read_source(path: str, name: str, notes: dict) -> bytes | None:
             return data
         except sqlite3.Error as err:
             if not MAY_BE_LOCKED.search(name):
-                raise BackupError(f"database could not be copied safely: {name} ({type(err).__name__})") from None
+                raise BackupError(f"database could not be copied safely: {private(name)} ({type(err).__name__})") from None
             notes["unreadable"].append(name)
             return None
     except FileNotFoundError:  # removed while running
@@ -236,12 +270,12 @@ def read_source(path: str, name: str, notes: dict) -> bytes | None:
         if MAY_BE_LOCKED.search(name):
             notes["unreadable"].append(name)
             return None
-        raise BackupError(f"file could not be read: {name} ({type(err).__name__})") from None
+        raise BackupError(f"file could not be read: {private(name)} ({type(err).__name__})") from None
 
 
 def build(out: Path, passphrase: bytes, sources, extra: dict[str, bytes], meta: dict) -> dict:
     """Stream everything into one encrypted tar.gz. MANIFEST.json is the last member."""
-    notes = {"left_out": [], "links": {}, "databases": [], "unreadable": [], "vanished": []}
+    notes = {"left_out": [], "links": {}, "databases": [], "unreadable": [], "vanished": [], "not_present": []}
     hashes: dict[str, str] = {}
     part = Path(f"{out}.part")
     with open(part, "wb") as raw:
@@ -252,9 +286,10 @@ def build(out: Path, passphrase: bytes, sources, extra: dict[str, bytes], meta: 
                 if not root.is_dir():
                     if required:
                         raise BackupError(f"missing folder: {label}")
+                    notes["not_present"].append(label)
                     continue
                 for path, name in walk(root, label, notes):
-                    if name.endswith(SQLITE_SIDE) and os.path.exists(path[: path.rindex("-")]):
+                    if name.endswith(SQLITE_SIDE) and name.rpartition("-")[0] in notes["databases"]:
                         continue  # already inside the database snapshot
                     data = read_source(path, name, notes)
                     if data is None:
@@ -309,10 +344,10 @@ def restore(archive: Path, passphrase: bytes, dest: Path) -> dict:
         con = sqlite3.connect(Path(dest / name).absolute().as_uri() + "?mode=ro&immutable=1", uri=True)
         try:
             if con.execute("PRAGMA quick_check").fetchone()[0] != "ok":
-                raise BackupError(f"restored database is damaged: {name}")
+                raise BackupError(f"restored database is damaged: {private(name)}")
         except sqlite3.OperationalError as err:
             if "no such" not in str(err):  # needs an add-on (for example vector search) that isn't loaded here
-                raise BackupError(f"restored database cannot be opened: {name}") from None
+                raise BackupError(f"restored database cannot be opened: {private(name)}") from None
         finally:
             con.close()
     return manifest
@@ -337,7 +372,21 @@ def hermes_payload(repo: Path, work: Path) -> tuple[dict[str, bytes], dict]:
         "hermes-fixes/uncommitted.patch": git(repo, "diff", "--binary", "HEAD", binary=True),
     }
     for name in filter(None, git(repo, "ls-files", "--others", "--exclude-standard", "-z").split("\0")):
-        extra[f"hermes-fixes/untracked/{name}"] = Path(repo, name).read_bytes()
+        if name.endswith("/"):
+            raise BackupError("the Hermes folder holds another repository that this backup doesn't cover")
+        with open(long_path(Path(repo, name)), "rb") as fh:
+            extra[f"hermes-fixes/untracked/{name}"] = fh.read()
+    # Work parked elsewhere in the same repository: other local branches, and stashes as patches.
+    if git(repo, "rev-list", "-n", "1", "--branches", "--not", "--remotes=origin", "HEAD"):
+        other = work / "other-branches.bundle"
+        git(repo, "bundle", "create", str(other), "--branches", "--not", "--remotes=origin")
+        git(repo, "bundle", "verify", str(other))
+        extra["hermes-fixes/other-branches.bundle"] = other.read_bytes()
+    for i, sha in enumerate(git(repo, "stash", "list", "--format=%H").split()):
+        extra[f"hermes-fixes/stashes/{i}-{sha[:11]}.patch"] = git(repo, "diff", "--binary", f"{sha}^1", sha, binary=True)
+        if len(git(repo, "rev-list", "--parents", "-n", "1", sha).split()) > 3:  # untracked files in the stash
+            extra[f"hermes-fixes/stashes/{i}-{sha[:11]}-untracked.patch"] = \
+                git(repo, "show", "--binary", "--format=", "--root", f"{sha}^3", binary=True)
     return extra, {"head": head, "tree": git(repo, "rev-parse", "HEAD^{tree}"), "base": base,
                    "upstream": HERMES_UPSTREAM}
 
@@ -424,11 +473,34 @@ def prune_local(prefix: str, drive: Path) -> None:
             Path(f"{old}.sha256").unlink(missing_ok=True)
 
 
-def run_job(job: str, passphrase: bytes, keep_restore: Path | None) -> None:
+def wipe(folder: Path) -> None:
+    """Remove this script's own plain-text work folder and prove it is gone."""
+    def writable(func, path, _):
+        os.chmod(path, 0o700)
+        func(path)
+
+    for attempt in range(6):
+        try:
+            shutil.rmtree(long_path(folder), onerror=writable)
+        except OSError:
+            pass
+        if not folder.exists():
+            return
+        time.sleep(2 * attempt)
+    raise BackupError(f"the test restore could not be removed: {folder.name} in the temp folder")
+
+
+def sweep() -> None:
+    for old in Path(tempfile.gettempdir()).glob("wpb-restore-*"):
+        if old.is_dir() and time.time() - old.stat().st_mtime > 6 * 3600:
+            wipe(old)
+
+
+def run_job(job: str, passphrase: bytes, keep_restore: Path | None) -> str:
     stamp = f"{dt.datetime.now():%Y%m%d-%H%M}"
     LOCAL_OUT.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(prefix="wpb-", ignore_cleanup_errors=True) as tmp:
-        work = Path(tmp)
+    work = Path(tempfile.mkdtemp(prefix="wpb-restore-"))
+    try:
         if job == "openclaw":
             prefix, name, drive = "OpenClaw-Local-full", f"OpenClaw-Local-full-{stamp}", DRIVE_ROOT / "OpenClaw Local"
             sources, extra, meta = OPENCLAW_SOURCES, {}, {}
@@ -445,9 +517,14 @@ def run_job(job: str, passphrase: bytes, keep_restore: Path | None) -> None:
             check_hermes(folder, restored, work)
         if not in_cloud(placed.name, out.stat().st_size):
             raise BackupError("Google has not confirmed the upload")
-        prune_local(prefix, drive)
-        log(f"PASS {job} {out.name} bytes={out.stat().st_size} files={len(man['files'])} "
-            f"databases={len(man['databases'])} locked_browser_files={len(man['unreadable'])} restored=ok drive=ok")
+    finally:
+        wipe(work)
+    prune_local(prefix, drive)
+    log(f"PASS {job} {out.name} bytes={out.stat().st_size} files={len(man['files'])} "
+        f"databases={len(man['databases'])} links={len(man['links'])} changed_while_running={len(man['vanished'])} "
+        f"locked_browser_files={len(man['unreadable'])} not_present={len(man['not_present'])} restored=ok drive=ok")
+    return f"weekly copy checked, {len(man['unreadable'])} locked browser files left out" if man["unreadable"] \
+        else "weekly copy checked"
 
 
 def main() -> int:
@@ -466,6 +543,11 @@ def main() -> int:
         import ctypes
         ctypes.windll.kernel32.SetPriorityClass(ctypes.windll.kernel32.GetCurrentProcess(), 0x4000)
     failed = 0
+    if not args.restore:
+        try:
+            sweep()
+        except (OSError, BackupError) as err:
+            log(f"WARN old test restore not removed ({err})")
     jobs = ("openclaw", "hermes-fixes") if args.job == "all" else (args.job,)
     try:
         passphrase, _ = daily_module().load_l308_passphrase(item=KEY_ITEM)
@@ -481,8 +563,7 @@ def main() -> int:
         return 0
     for job in jobs:
         try:
-            run_job(job, passphrase, args.keep_restore)
-            check_in(f"backup-{job}", "ok", "weekly copy checked")
+            check_in(f"backup-{job}", "ok", run_job(job, passphrase, args.keep_restore))
         except Exception as err:
             failed = 1
             log(f"FAIL {job}: {err if isinstance(err, BackupError) else type(err).__name__}")

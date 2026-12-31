@@ -114,11 +114,19 @@ def test_hermes_fixes_rebuild_from_upstream(tmp_path):
     subprocess.run(["git", "clone", "-q", str(up), str(mine)], check=True)
     (mine / "a").write_text("one\nfix\n")
     g(mine, "commit", "-qam", "fix")
+    (mine / "a").write_text("stashed idea\n")
+    g(mine, "stash")
+    g(mine, "branch", "idea")
+    g(mine, "checkout", "-q", "idea")
+    g(mine, "commit", "-q", "--allow-empty", "-m", "side work")
+    g(mine, "checkout", "-q", "main")
     (mine / "loose.txt").write_text("not saved yet")
     work = tmp_path / "w"
     work.mkdir()
     extra, meta = wpb.hermes_payload(mine, work)
     assert extra["hermes-fixes/untracked/loose.txt"] == b"not saved yet"
+    assert "hermes-fixes/other-branches.bundle" in extra
+    assert any(b"stashed idea" in v for k, v in extra.items() if "/stashes/" in k)
     out = tmp_path / "h.enc"
     wpb.build(out, KEY, [], extra, meta)
     man = wpb.restore(out, KEY, tmp_path / "back")
@@ -132,3 +140,49 @@ def test_only_caches_and_installs_are_left_out():
     assert wpb.left_out("Tools-OpenClaw/BrowserNode/node_modules", "node_modules")
     assert not wpb.left_out(f"{b}/extensions/x/node_modules/y/cache", "cache")
     assert not wpb.left_out(f"{b}/extensions/x/node_modules", "node_modules")
+
+
+def test_side_files_are_kept_unless_the_database_was_copied(tmp_path):
+    src = tmp_path / "s"
+    (src / "day").mkdir(parents=True)
+    for n in ("day-journal", "enc.db", "enc.db-wal"):
+        (src / n).write_bytes(b"not sqlite")
+    man = wpb.build(tmp_path / "o", KEY, [(src, "openclaw", True)], {}, {})
+    assert set(man["files"]) == {"openclaw/day-journal", "openclaw/enc.db", "openclaw/enc.db-wal"}
+
+
+def test_locked_database_gives_up(tmp_path):
+    db = tmp_path / "l.db"
+    con = sqlite3.connect(db, isolation_level=None)
+    con.execute("create table t(x)")
+    con.execute("PRAGMA locking_mode=EXCLUSIVE")
+    con.execute("BEGIN EXCLUSIVE")
+    con.execute("insert into t values(1)")
+    with pytest.raises(sqlite3.Error):
+        wpb.sqlite_snapshot(str(db), wait=1, limit=2)
+    con.close()
+
+
+def test_closed_database_leaves_no_side_files(tmp_path):
+    db = tmp_path / "c.db"
+    con = sqlite3.connect(db)
+    con.execute("PRAGMA journal_mode=WAL")
+    con.execute("create table t(x)")
+    con.commit()
+    con.close()
+    assert wpb.sqlite_snapshot(str(db))
+    assert [p.name for p in tmp_path.iterdir()] == ["c.db"]
+
+
+def test_link_outside_the_backup_fails_and_wipe_is_proved(tmp_path, monkeypatch):
+    src, away = tmp_path / "s", tmp_path / "away"
+    src.mkdir(), away.mkdir()
+    (src / "skills").symlink_to(away, target_is_directory=True)
+    with pytest.raises(wpb.BackupError, match="outside"):
+        wpb.build(tmp_path / "o", KEY, [(src, "openclaw", True)], {}, {})
+    wpb.wipe(src)
+    assert not src.exists() and away.exists()
+    monkeypatch.setattr(wpb.shutil, "rmtree", lambda *a, **k: None)
+    monkeypatch.setattr(wpb.time, "sleep", lambda _: None)
+    with pytest.raises(wpb.BackupError, match="could not be removed"):
+        wpb.wipe(away)
