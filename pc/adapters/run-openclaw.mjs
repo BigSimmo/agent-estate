@@ -22,6 +22,7 @@ import {
   setIssueMonitor,
 } from "./paperclip-run-helper.mjs";
 import { PENDING_UNBLOCK_ACTION } from "./openclaw-rewake.mjs";
+import { applyTaskChanges, TASK_CHANGE_NOTE } from "./peer-task-changes.mjs";
 import { claimOwnerApprovalOnTask, defaultRunLedgerPath, detectHardLine, detectHeldCommandReason, loadOwnerPublicKeys, neutraliseApprovalClaims, runQuestion, withOwnerApprovalLine } from "./owner-approval.mjs";
 
 // 13 Dec 2026 (Josh, decision card 03:49Z "Yes, all four"; replaces the blanket refusal from earlier that day):
@@ -1121,10 +1122,10 @@ if (!parsed.promptArg && brief.issue?.status && ["done", "cancelled"].includes(S
 // 12 Dec 2026 (Josh: "complete everything you are able to", 03:06 UTC): OpenClaw refused board writes for
 // lack of owner authority on the PC node. This adapter already posts the reply and sets the task status with
 // the run's own Paperclip identity, so tell OpenClaw to reply only. 1 Jan 2027: that is about this job's own task. A change the job
-// asks for on a different task is not posted by the adapter, so OpenClaw makes it itself (Josh, 31 Dec 2026 23:33 AWST; JOSA-2511).
+// asks for on a different task is not posted by the adapter, so OpenClaw asks for it with a TASK-CHANGE line (Josh, 31 Dec 2026 23:33 AWST; JOSA-2511, 2516).
 const BOARD_NOTE = "[Paperclip adapter] Your reply is posted to this task and the task status is set for you "
   + "by the Paperclip adapter. Do not update this job's own task yourself; just do the work and reply. "
-  + "If the job asks for a change to a different Paperclip task, make that change with your own Paperclip tools; if you have none, say so. "
+  + TASK_CHANGE_NOTE
   + "Where the job asks you to comment on its own task or mark it done, put that text in your reply. "
   + "For Windows PC tasks, call `node_exec` directly on the Windows Browser (JOSH) node: `nodes` needs operator.admin, which "
   + "this route lacks. If `nodes` returns an owner-authority refusal, treat it as non-fatal and carry on with `node_exec`.";
@@ -1207,19 +1208,26 @@ const reportFinal = async (res, envelope = "", evaluated = evaluateRes(res)) => 
   if (hasSensitiveContent(summary).blocked) {
     summary = `[openclaw-${target}] Run completed (output redacted by secret/PHI guard).`;
   }
+  // Changes the job asked for on other tasks, made once, after the reply is final.
+  const changes = res.exitCode === 0 && !res.timedOut && ["done", "blocked"].includes(evaluated.disposition) &&
+    brief.wakeReason !== "execution_review_requested" // a review changes no other task
+    ? await applyTaskChanges(neutraliseApprovalClaims(String(parseLastJsonLine(res.stdout)?.reply ?? "")), { job: brief.issue }) : { lines: [], failed: false };
+  if (changes.lines.length) summary += `\n\nOther tasks, changed by the adapter:\n${changes.lines.map((line) => `- ${line}`).join("\n")}`;
+  const disposition = changes.failed && evaluated.disposition === "done" ? "blocked" : evaluated.disposition;
   if (envelope) summary = `${envelope}\n${summary}`;
-  if (evaluated.disposition === "done") {
+  if (disposition === "done") {
     // Transport receipt only; Paperclip still requires independent task proof to close.
     summary += `\n\n[PROOF] command=openclaw-gateway target=${target} exit_code=${res.exitCode ?? 0} ` +
       `reply_sha256=${createHash("sha256").update(summary).digest("hex").slice(0, 16)} verified_at=${new Date().toISOString()}`;
   }
   // Added last, as a quoted line under the header: the proof hash and every reader that judges the reply skip it.
   if (guardAlert) summary = summary.replace(/^\[openclaw-.*$/m, (header) => `${header}\n> Safety alert: ${guardAlert} The job still ran.\n`);
-  return reportRunResult(brief.issue, summary, evaluated.disposition, {
+  return reportRunResult(brief.issue, summary, disposition, {
     wakeReason: brief.wakeReason,
     agentName: `openclaw-${target}`,
     runStartedAt: startedAt,
     needsStatedDone: true,
+    ...(disposition !== evaluated.disposition ? { unblockAction: "A change this job asked for on another task was not made. The reason is in the reply." } : {}),
     ...(evaluated.outcome === "blocked" && evaluated.earlyStop ? { unblockAction: evaluated.unblockAction ?? EARLY_STOP_UNBLOCK_ACTION } : {}),
   });
 };
