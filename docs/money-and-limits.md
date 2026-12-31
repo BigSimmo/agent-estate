@@ -38,7 +38,7 @@ ChatGPT credit limit (built 25 Dec 2026): `vm/services/paperclip-credit-limit.mj
 | Jobs per project (`maxProjectWip`) | 2 | `PAPERCLIP_PROJECT_WIP` (1 means one per project; live VM override: 4 as of 20 Dec 2026) | sidecar |
 | Jobs per repo (`maxRepoWip`) | 1, across projects | not recorded | sidecar |
 | OpenClaw local jobs (`maxOpenclawLocalWip`) | 1 | `PAPERCLIP_OPENCLAW_LOCAL_WIP` | sidecar |
-| One registration waits for a PC slot | 5 minutes | `PAPERCLIP_QUEUE_TTL_MS`, capped by `maxQueueMs` (5 minutes) | sidecar |
+| One registration waits for a PC slot | 5 minutes | `PAPERCLIP_QUEUE_TTL_MS`, capped by `maxQueueMs` (30 minutes) | sidecar |
 | Total queue wait per task | 30 minutes, then the run ends `queue_wait_exceeded` (exit 75) and one Paperclip task is raised | `PAPERCLIP_MAX_QUEUE_WAIT_MS` | sidecar; `docs/josa-996-queue-budget.md` |
 | Run time limit (`maxExecutionMs`) | 30 minutes | not recorded | sidecar |
 | Run budget clock | Starts at the lease grant, not when queued | `PAPERCLIP_LEASE_STARTED_AT` | `pc/adapters/run-budget.mjs` |

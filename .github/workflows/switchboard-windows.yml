@@ -1,0 +1,64 @@
+name: Switchboard on Windows
+# The 16-minute Windows run. It was part of "Estate snapshot regressions", which starts on any change under pc/ or
+# registry/; only about a third of those touch Switchboard (77 merged PRs against 26, 20 to 31 Dec 2026).
+on:
+  pull_request:
+    paths:
+      - pc/scripts/*switchboard*
+      - pc/scripts/install-*-v2.ps1
+      - pc/worker/vendor/**
+      - pc/adapters/owner-approval.mjs
+      - vm/switchboard/**
+      - vm/services/paperclip-ops-common.mjs
+      - .github/workflows/switchboard-windows.yml
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: switchboard-windows-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+jobs:
+  switchboard-service:
+    name: switchboard-service (windows)
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      # The installer pins exact file contents, so keep the line endings as committed.
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          repository: BigSimmo/ai-rules
+          ref: 249d1097df992e42e36f42c822080a4c93d3308c
+          path: ai-rules-pinned
+          persist-credentials: false
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          repository: BigSimmo/hermes-agent
+          ref: c7c848d38065ebfda71c7b576d2b375d2e398c7f
+          path: hermes-pinned
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: '3.14'
+      - name: Hermes' own packages, without running its installer
+        shell: powershell
+        run: |
+          python -m pip install --quiet uv==0.11.32
+          uv export --quiet --project hermes-pinned --frozen --no-emit-project --output-file requirements.txt
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          uv pip install --quiet --python 3.14 --only-binary :all: --require-hashes --no-deps --target hermes-packages -r requirements.txt
+          exit $LASTEXITCODE
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: 24.19.0
+      - name: Use the PC's Node version in its usual place
+        shell: powershell
+        run: |
+          $source=(Get-Command node).Source
+          if ($source -ine 'C:\Program Files\nodejs\node.exe') { Copy-Item -Force $source 'C:\Program Files\nodejs\node.exe' }
+      - name: Everyday Switchboard host, installed and run for real with harmless programs (PS 5.1)
+        shell: powershell
+        run: ./pc/scripts/test-switchboard-service.ps1 -Rules "$PWD\ai-rules-pinned" -HermesSource "$PWD\hermes-pinned" -Packages "$PWD\hermes-packages" -Python (python -c "import sys;print(sys.base_prefix)")

@@ -10,10 +10,11 @@
 // Exit code mirrors the PC adapter's exit code. SIGTERM (run cancelled/timed out) cancels
 // the PC lease. The run token is never logged.
 
-import { launchBlocked } from "./paperclip-availability.mjs";
+import { launchBlocked, launchOutOfUsage, refusedOutput } from "./paperclip-availability.mjs";
 import { setTimeout as delay } from "node:timers/promises";
 
 const SIDECAR = (process.env.PAPERCLIP_REMOTE_RUN_SIDECAR || "http://127.0.0.1:3102").replace(/\/+$/, "");
+const BOARD = (process.env.PAPERCLIP_REMOTE_RUN_BOARD || "http://127.0.0.1:3101").replace(/\/+$/, "");
 const POLL_MS = Number(process.env.PAPERCLIP_REMOTE_RUN_POLL_MS || 5000);
 // Must outlast the sidecar's registration (20 s token check + roster refresh, 2 x 5 s), or a slow check fails the run.
 const requestTimeout = Number(process.env.PAPERCLIP_REMOTE_RUN_REQUEST_TIMEOUT_MS || 30000);
@@ -65,6 +66,35 @@ async function register(signal) {
   return call("POST", "/remote-runs", { runId, env, timeoutMs }, signal);
 }
 
+// This agent is out of usage. Mark its task blocked, or Paperclip restarts the same refused job several times over.
+// The sweeper then moves the task to an agent with usage, or gives it back when this one's usage returns.
+// Best effort: the run ends the same way whatever happens here.
+async function parkForUsage() {
+  const id = process.env.PAPERCLIP_TASK_ID || process.env.PAPERCLIP_ISSUE_ID;
+  const agentId = process.env.PAPERCLIP_AGENT_ID;
+  if (!id || !agentId) return;
+  const board = async (method, body) => {
+    const res = await fetch(`${BOARD}/api/issues/${encodeURIComponent(id)}`, {
+      method, redirect: "error", signal: AbortSignal.timeout(15000),
+      headers: { authorization: `Bearer ${token}`, "content-type": "application/json", "X-Paperclip-Run-Id": runId },
+      body: body && JSON.stringify(body),
+    });
+    const json = res.ok ? await res.json() : null;
+    return json?.issue ?? json;
+  };
+  try {
+    // Paperclip can lift the first block set during a task's own run, so look again and set it once more.
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const issue = await board("GET");
+      if (issue?.id !== id || issue.assigneeAgentId !== agentId || issue.assigneeUserId ||
+          !["todo", "in_progress"].includes(issue.status)) return;
+      await board("PATCH", { status: "blocked", unblockDescriptor: { owner: { agentId },
+        action: "This agent has run out of usage. The task moves to another agent, or restarts here when usage returns." } });
+      log("task parked: out of usage");
+    }
+  } catch { log("task could not be parked"); }
+}
+
 async function main() {
   if (!runId || !token) { log("missing PAPERCLIP_RUN_ID or run token; refusing"); return 2; }
   // Only a due recovery trial needs the authenticated run lookup. Pin it to
@@ -76,7 +106,7 @@ async function main() {
     });
     return res.ok ? res.json() : null;
   });
-  if (blocked) { log("availability_hold"); return 69; }
+  if (blocked) { log("availability_hold"); if (launchOutOfUsage(process.env)) await parkForUsage(); return 69; }
   const stop = new AbortController();
   const path = `/remote-runs/${encodeURIComponent(runId)}`;
   let cancellation;
@@ -188,6 +218,7 @@ async function main() {
             process.stdout.write(line + "\n");
           }
         }
+        if (st === "failed" && (s.json.reason === "availability_hold" ? launchOutOfUsage(process.env) : refusedOutput(s.json.summary))) await parkForUsage();
         return st === "done" ? 0 : Number.isInteger(code) && code > 0 && code <= 255 ? code : 1;
       }
     }

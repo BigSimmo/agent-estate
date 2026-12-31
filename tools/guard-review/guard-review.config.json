@@ -1,5 +1,7 @@
 {
   "_comment": "High-risk list for the guard-review status check. Edit here only; the script reads this file from the default branch. Matching is case-insensitive on repo-relative paths.",
+  "_ownReviewUntil": "Josh, 31 Dec 2026 21:48 AWST: for 24 hours every PR may be reviewed by its own agent (SELF-REVIEW: PASS), emergency stop and patient filter included (21:49). Owner-words files still need his words. Remove both lines once it has passed.",
+  "ownReviewUntil": "2027-01-01T21:48:30+08:00",
   "scope": "guard",
   "requireDifferentLogin": false,
   "_requireDifferentLogin": "Owner decision (Josh, 2026-12-22 19:12 AWST): intentionally kept false as a temporary hold pending the live Paperclip bot test (JOSA-1705, Grok bot test) confirming non-author agents can review BigSimmo-authored PRs as bigsimmo-agents[bot] without lock-out. Do not flip to true until JOSA-1705 passes and Josh approves.",
@@ -52,6 +54,7 @@
     ".githooks/"
   ],
   "paths": [
+    "tools/pr-gate/pr-gate.mjs",
     "vm/services/paperclip-phi.mjs",
     "vm/services/paperclip-guard-proxy.mjs",
     "pc/adapters/owner-approval.mjs",
@@ -113,14 +116,17 @@
     "tools/deployment-receipt/"
   ],
   "topPaths": [
+    "pc/bridges/paperclip-review-autoclose.py",
     "pc/scripts/uninstall-pc-door-service.ps1",
     "vm/services/paperclip-upload-scan.mjs"
   ],
-  "_ownerWords": "Owner rule (Josh, 23 Dec 2026): on these paths every changed file, tests and comment-only edits included, needs an independent approval of the exact head plus a human OWNER's dated JOSH-WORDS. Words match whole tokens of the plain or camelCase-split path; a test named after a listed file counts as that file. Carry-over ends when any owner-words file differs between the approved head and the current one.",
+  "_appYes": "Files where the agents App may record an override Josh typed in any of his chats, for 24 hours, with a link (Josh, 31 Dec 2026 20:23 AWST). The App note is taken on trust, so list only files that hold no emergency stop, patient filter, approval or merge-check rules.",
+  "appYesPaths": [".github/workflows/backup-freshness.yml", ".github/workflows/docs-freshness.yml", ".github/workflows/library-daily-test.yml", ".github/workflows/patch-compat-weekly.yml", ".github/workflows/registry-weekly.yml"],
+  "_ownerWords": "Owner rule (Josh, 23 Dec 2026): on these paths every changed file, tests and comment-only edits included, is an owner-words change (a PR of only named tests needs the review alone since 31 Dec 2026). It needs an independent approval of the exact head plus a human OWNER's dated JOSH-WORDS. Words match whole tokens of the plain or camelCase-split path; a test named after a listed file counts as that file. Carry-over ends when any owner-words file differs between the approved head and the current one.",
   "ownerWordsPaths": [
     "tools/guard-review/guard-review.mjs",
     "tools/guard-review/guard-review.config.json",
-    ".github/workflows/guard-review.yml",
+    ".github/workflows/pr-gate.yml",
     "vm/services/paperclip-upload-scan.mjs",
     "vm/services/paperclip-upload-scan.test.mjs",
     "pc/worker/tests/item8-save-path.test.mjs",

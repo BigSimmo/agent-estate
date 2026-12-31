@@ -45,7 +45,7 @@ run's start, so time spent waiting for a free PC slot used up the 15-minute budg
    Paperclip and the sweeper.
 
 7. **Waiting runs queue longer (20 Dec 2026).** One registration now waits up to 5 min for a PC slot (env
-   `PAPERCLIP_QUEUE_TTL_MS`, capped by `maxQueueMs`, 5 min), up from 2 min. A task's total queued allowance is
+   `PAPERCLIP_QUEUE_TTL_MS`, capped by `maxQueueMs`, 30 min since 31 Dec, was 5), up from 2 min. A task's total queued allowance is
    30 min, up from 10. With two PC slots and jobs longer than 2 min, most waiting runs used to expire and retry
    (11 in 3 min on 20 Dec), which added load and burned the allowance. Paperclip's own run timeout for the VM launcher
    must be longer than 5 min plus the job; check the agents' `timeoutSec` before deploying.

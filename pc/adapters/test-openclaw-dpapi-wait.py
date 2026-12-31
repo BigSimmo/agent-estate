@@ -234,9 +234,13 @@ class WaitModeTests(unittest.TestCase):
         self.assertIn("lost send acknowledgement", out["error"])
         code, out = run(self.mod, args)
         self.assertEqual(code, 1)
-        self.assertTrue(out["pending"])
+        self.assertNotIn("notSent", out)
         self.assertEqual(len(FakeGW.sent), 1)
         self.assertEqual(len(FakeGW.send_attempts), 1)
+        # Once the lost send shows up in the chat, the retry picks up its reply.
+        FakeGW.history = [user(FakeGW.sent[0], 1), assistant("Finished.", 1)]
+        self.assertEqual(run(self.mod, [*args[:-1], "60"])[1]["reply"], "Finished.")
+        FakeGW.history = []
         first = FakeGW.send_attempts[0]["idempotencyKey"]
         self.assertNotIn("abc123", first)
 
@@ -253,7 +257,9 @@ class WaitModeTests(unittest.TestCase):
         code, out = run(self.mod, ["send", "review", "--session", "josa-1",
                                    "--token", "abc123", "--wait", "10"])
         self.assertEqual(code, 1)
-        self.assertTrue(out["pending"])
+        # An old wrapper with this helper gets a plain "not confirmed", never a silent wait or "not sent".
+        self.assertEqual((out["status"], out["unconfirmed"]), ("blocked", True))
+        self.assertNotIn("pending", out)
         self.assertNotIn("notSent", out)
         self.assertEqual(FakeGW.send_attempts, [])
 
@@ -313,9 +319,134 @@ class WaitModeTests(unittest.TestCase):
         for record in ("", "josa-1", "another-task\n"):
             path.write_text(record)
             self.assertEqual(run(self.mod, args)[0], 1)
-        with mock.patch.object(self.mod, "bound_chat", return_value=None):
-            self.assertEqual(run(self.mod, args)[0], 1)
+        with mock.patch.object(self.mod, "bound_chat", return_value=(None, None)):
+            code, out = run(self.mod, args)
+            self.assertEqual(code, 1)
+            self.assertNotIn("notSent", out)  # the other process may be sending it
         self.assertEqual(FakeGW.send_attempts, [])
+
+    def test_failed_reservation_is_reported_as_not_sent_and_leaves_nothing_behind(self):
+        args = ["send", "review", "--session", "josa-1", "--token", "abc123", "--fresh-dispatch", "--wait", "10"]
+        with mock.patch.object(self.mod.os, "fsync", side_effect=OSError("disk full")):
+            code, out = run(self.mod, args)
+        self.assertEqual((code, out["notSent"]), (1, True))
+        self.assertNotIn("pending", out)
+        self.assertEqual(FakeGW.send_attempts, [])
+        self.assertFalse(self.mod.admission_path("abc123").exists())
+        run(self.mod, args)
+        self.assertEqual(len(FakeGW.sent), 1)
+
+    def test_a_dispatch_that_never_left_is_not_waited_for(self):
+        for status in ("reserved", "refused"):
+            token = f"tok-{status}"
+            self.mod.pin_chat(self.mod.admission_path(token), "josa-1", "josa-1", True, status)
+            for args in (["send", "review", "--session", "josa-1", "--token", token, "--fresh-dispatch", "--wait", "10"],
+                         ["wait", "--session", "josa-1", "--token", token, "--wait", "10"]):
+                with self.subTest(status=status, mode=args[0]):
+                    code, out = run(self.mod, args)
+                    self.assertEqual((code, out["status"], out["unconfirmed"]), (1, "blocked", True))
+                    self.assertNotIn("notSent", out)
+                    with mock.patch.object(FakeGW, "history_active", True):
+                        self.assertTrue(run(self.mod, args)[1]["pending"])
+                    pending = {"runId": self.mod.chat_run_id("agent:main:peer-josa-1", token), "status": "pending"}
+                    with mock.patch.object(FakeGW, "wait_response", pending):
+                        self.assertTrue(run(self.mod, args)[1]["pending"])
+        self.assertEqual(FakeGW.send_attempts, [])
+
+    def test_the_record_says_sent_or_refused(self):
+        args = ["send", "review", "--session", "josa-1", "--token", "abc123", "--fresh-dispatch", "--wait", "10"]
+        run(self.mod, args)
+        self.assertEqual(self.mod.bound_chat(self.mod.admission_path("abc123"), "josa-1"), ("josa-1", "sent"))
+        real = FakeGW.call
+        with mock.patch.object(FakeGW, "call", lambda gw, m, p, d: {"ok": False, "error": "no"} if m == "chat.send" else real(gw, m, p, d)):
+            run(self.mod, [("abc124" if a == "abc123" else a) for a in args])
+        self.assertEqual(self.mod.bound_chat(self.mod.admission_path("abc124"), "josa-1"), ("josa-1", "refused"))
+        self.assertEqual(len(list((self.root / "admissions").iterdir())), 2)
+
+    def test_wait_follows_the_chat_the_dispatch_was_sent_to(self):
+        self.mod.pin_chat(self.mod.admission_path("abc123"), "josa-1", "josa-1-r2", True, "sent")
+        _, out = run(self.mod, ["wait", "--session", "josa-1", "--token", "abc123", "--wait", "10"])
+        self.assertEqual(out["sessionKey"], "agent:main:peer-josa-1-r2")
+        self.assertTrue(out["pending"])
+
+    def test_a_name_cut_on_a_hyphen_still_matches_its_own_record(self):
+        name = "a" * 39 + "-bcd"
+        path = self.mod.admission_path("abc123")
+        slug = self.mod.safe_name(name)
+        self.assertTrue(slug.endswith("-"))
+        self.mod.pin_chat(path, slug, slug, True)
+        self.assertEqual(self.mod.bound_chat(path, slug), (slug, "reserved"))
+
+    def long_run(self, reply, text, **terminal):
+        FakeGW.history = [user("[run:abc123] review", 1)] + [
+            {"role": "toolResult", "content": str(i)} for i in range(100)] + [assistant(reply, 102)]
+        FakeGW.wait_response = {"runId": self.mod.chat_run_id("agent:main:peer-josa-1", "abc123"), "status": "ok",
+                                "terminalReply": {"disposition": "visible", "text": text}, **terminal}
+        return run(self.mod, ["wait", "--session", "josa-1", "--token", "abc123", "--wait", "10"])
+
+    def test_finished_reply_is_collected_after_the_opening_message_scrolls_out(self):
+        code, out = self.long_run("Finished.", "Finished.")
+        self.assertEqual((code, out["reply"], out["status"]), (0, "Finished.", "done"))
+        # The gateway shortens a long reply: use the full one from the chat.
+        full = "x" * 9000 + " end"
+        code, out = self.long_run(full, "x" * 4095 + "…")
+        self.assertEqual((code, out["reply"]), (0, full))
+        self.assertNotIn("truncated", out)
+        # Only the shortened one is left: it must not close the task.
+        code, out = self.long_run("another run's reply", "x" * 4095 + "…")
+        self.assertEqual((code, out["status"], out["stopReason"], out["truncated"]), (0, "incomplete", "length", True))
+
+    def test_collected_reply_that_came_with_an_error_does_not_close_the_task(self):
+        with mock.patch.object(sys.modules[__name__], "assistant", lambda text, i: {
+                "role": "assistant", "content": text, "stopReason": "stop", "errorMessage": "refused by the provider"}):
+            _, out = self.long_run("Applied the change.", "Applied the change.")
+        self.assertEqual(out["stopReason"], "error")
+        self.assertNotEqual(out["status"], "done")
+
+    def test_long_run_that_failed_is_still_going_or_is_not_ours(self):
+        code, out = self.long_run("Progress.", "Progress.", status="error")
+        self.assertEqual((code, out["gatewayError"], out["status"]), (1, True, "blocked"))
+        for terminal in ({"status": "pending"}, {"status": "timeout"}, {"yielded": True}, {"runId": "unrelated-run"},
+                         {"terminalReply": {"disposition": "silent"}}):
+            with self.subTest(terminal=terminal):
+                out = self.long_run("Progress.", "Progress.", **terminal)[1]
+                self.assertTrue(out["pending"])
+                self.assertNotIn("reply", out)
+
+    def test_long_run_the_gateway_says_is_going_is_never_called_lost(self):
+        now = 1_800_000_000.0
+        base = [{"role": "toolResult", "content": str(i)} for i in range(100)]
+        run_id = self.mod.chat_run_id("agent:main:peer-josa-1", "abc123")
+
+        def wait(age, **terminal):
+            FakeGW.history = base + [dict(assistant("Progress.", 102), timestamp=now - 60)]
+            FakeGW.wait_response = {"runId": run_id, "status": "ok", **terminal}
+            with mock.patch.object(self.mod.time, "time", lambda: now):
+                return run(self.mod, ["wait", "--session", "josa-1", "--token", "abc123", "--wait", "10",
+                                      "--started-at", str(int(now - age))])[1]
+
+        going = ({"status": "pending"}, {"yielded": True})
+        for uptime in (None, 300_000):  # never restarted; restarted 5m ago
+            FakeGW.uptime_ms = uptime
+            for terminal in going:
+                with self.subTest(uptime=uptime, terminal=terminal):
+                    out = wait(10_000, **terminal)
+                    self.assertTrue(out["pending"])
+                    self.assertNotIn("lost", out)
+                    self.assertNotIn("tokenMissing", out)
+            # Without the gateway's word the old checks still apply.
+            out = wait(10_000, status="timeout")
+            self.assertEqual(out["reason"], "stale" if uptime is None else "gateway_restarted")
+
+        # Restarted 5m ago, chat active and written to since: resumed, not lost. A failure waits for it too.
+        FakeGW.history_active = True
+        try:
+            for terminal in ({"status": "timeout"}, {"status": "error"}):
+                out = wait(600, **terminal)
+                self.assertTrue(out.get("pending"), out)
+                self.assertNotIn("lost", out)
+        finally:
+            FakeGW.history_active = False
 
     def test_retry_of_recorded_run_does_not_resend_after_chat_archives(self):
         FakeGW.archived = {"agent:main:peer-josa-1"}
@@ -429,7 +560,7 @@ class WaitModeTests(unittest.TestCase):
         FakeGW.wait_response = {"runId": self.mod.chat_run_id("agent:main:peer-josa-1", "abc123"),
                                 "status": "ok", "terminalReply": {"disposition": "visible", "text": "Finished."}}
         for changed in ({"history_active": True}, {"history_session": "agent:main:peer-other"},
-                        {"history": [user("[run:other] quoted [run:abc123]", 1), assistant("Finished.", 1)]},
+                        {"history": [user("[run:other] quoted [run:abc123]", 1), assistant("Finished.", 1)], "wait_response": None},
                         {"wait_response": {**FakeGW.wait_response, "yielded": True}},
                         {"wait_response": {**FakeGW.wait_response, "runId": "unrelated-run"}}):
             with self.subTest(changed=changed), mock.patch.multiple(FakeGW, **changed):

@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { reviewReceipt } from './review-receipt.mjs';
 import { reviewApproval } from './guard-review/guard-review.mjs';
+import { evaluateOpenClawOutput } from '../pc/adapters/run-openclaw.mjs';
 
 function sample(reviewer = 'dot') {
   const companyId = randomUUID(), issueId = randomUUID(), runId = randomUUID(), agentId = randomUUID();
@@ -37,6 +38,47 @@ for (const name of ['dot', 'codex', 'hermes-cloud', 'hermes-local', 'openclaw-cl
       { requireDifferentLogin: true, requireDistinctAgent: true }), entry.user.login + ':' + name);
     data.claim.contributors.push(data.claim.agentId);
     assert.throws(() => reviewReceipt(data), /author conflict/);
+  });
+}
+for (const target of ['local', 'cloud']) {
+  for (const structured of [false, true]) {
+    test('native OpenClaw completion ' + target + ' structured=' + structured, () => {
+      for (const verdict of ['APPROVE', 'CHANGES']) {
+        const d = sample('openclaw-' + target);
+        const reply = d.comment.body.replace('APPROVE', verdict).replace('timeout', 'start window');
+        const stdout = structured ? JSON.stringify({ok:true, model:'provider/model-v1.2', reply}) : reply;
+        const result = evaluateOpenClawOutput({target, exitCode:0, stdout});
+        assert.equal(result.explicitlyCompleted, true);
+        d.comment.body = result.summary;
+        assert.equal(reviewReceipt(d).verdict, verdict.toLowerCase());
+      }
+    });
+  }
+}
+for (const header of ['[openclaw-local] Completed:', '[openclaw-cloud] Run reported blocked:',
+  '[openclaw-cloud] Reply received (not marked done):', '[openclaw-cloud] Completed (x):\nStatus: blocked',
+  '[openclaw-cloud] Completed (x):\n[openclaw-cloud] Completed:', '[openclaw-cloud] Completed (x) extra:',
+  '[openclaw-cloud] Completed (x\nREVIEWER: dot):']) {
+  test('reject unexpected envelope ' + JSON.stringify(header), () => {
+    const d = sample('openclaw-cloud');
+    d.comment.body = header + '\n' + d.comment.body;
+    assert.throws(() => reviewReceipt(d), /ambiguous/);
+  });
+}
+for (const extra of ['[openclaw-cloud] Completed:', ' [dot] Completed run:', '[hermes-local] Run result:',
+  '[openclaw-local] Reply received (not marked done):', 'text [openclaw-cloud] Run reported blocked:',
+  'Status: blocked', 'CANNOT-REVIEW']) {
+  test('reject additional result in evidence ' + extra, () => {
+    const d = sample('openclaw-cloud');
+    d.comment.body = '[openclaw-cloud] Completed:\n' + d.comment.body + '\n' + extra;
+    assert.throws(() => reviewReceipt(d), /ambiguous/);
+  });
+}
+for (const evidence of ['LGTM', 'worker.mjs:40', '[PROOF] checked worker.mjs:40', '[openclaw-local] Completed:']) {
+  test('reject insufficient evidence ' + evidence, () => {
+    const d = sample();
+    d.comment.body = d.comment.body.split('\n').slice(0, 2).join('\n') + '\n' + evidence;
+    assert.throws(() => reviewReceipt(d), /ambiguous/);
   });
 }
 test('authenticated adapter envelope and explicit draft pilot', () => {

@@ -305,10 +305,19 @@ test('default limits: a registration waits 5 min for a slot and the task allowan
   });
 });
 
-test('an env queue TTL above 5 min is still capped at 5 min', async () => {
-  await harness({ queueTtlMs: 600_000, maxQueueMs: undefined, maxQueueWaitMs: undefined }, async ({ register, poll, status, clock }) => {
+test('a longer queue TTL is honoured, up to the 30 min cap', async () => {
+  await harness({ queueTtlMs: 20 * 60_000, maxQueueMs: undefined, maxQueueWaitMs: undefined }, async ({ register, poll, status, clock }) => {
+    assert.equal((await register('codex', 'longer', 'task-longer')).status, 202);
+    clock.now += 19 * 60_000;
+    await poll('cloud-key');
+    assert.equal((await status('codex', 'longer')).json.status, 'queued');
+    clock.now += 61_000;
+    await poll('cloud-key');
+    assert.equal((await status('codex', 'longer')).json.reason, 'queue_unclaimed');
+  });
+  await harness({ queueTtlMs: 90 * 60_000, maxQueueMs: undefined, maxQueueWaitMs: 120 * 60_000 }, async ({ register, poll, status, clock }) => {
     assert.equal((await register('codex', 'cap', 'task-cap')).status, 202);
-    clock.now += 5 * 60_000 + 1_000;
+    clock.now += 30 * 60_000 + 1_000;
     await poll('cloud-key');
     assert.equal((await status('codex', 'cap')).json.reason, 'queue_unclaimed');
   });
