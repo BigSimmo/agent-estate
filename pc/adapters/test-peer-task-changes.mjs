@@ -8,6 +8,11 @@ function fake(target = {}, { patchStatus = 200, jobNow = {} } = {}) {
   const task = { id: "t20", identifier: "JOSA-20", companyId: "c1", status: "backlog", priority: "medium", assigneeAgentId: "a1", ...target };
   const fetchImpl = async (route, { method = "GET", body } = {}) => {
     if (route === "/issues/j1") return { ok: true, status: 200, body: { ...job, status: "in_progress", ...jobNow } };
+    const woke = route.match(/^\/issues\/j1\/comments\/(.+)$/)?.[1];
+    if (woke) {
+      const found = [{ id: "c-woke", issueId: "j1", body: "Please close JOSA-20.", authorAgentId: "a9" }, { id: "c-own", issueId: "j1", body: "JOSA-20", derivedAuthorAgentId: "me" }].find((c) => c.id === woke);
+      return found ? { ok: true, status: 200, body: found } : { ok: false, status: 404 };
+    }
     if (route.endsWith("/agents")) return { ok: true, status: 200, body: [{ id: "a2", name: "codex" }] };
     if (method === "PATCH") {
       writes.push({ route, body });
@@ -75,4 +80,14 @@ test("stops for the emergency stop, the off switch and too many tasks", async ()
   assert.equal(f.writes.length, 0);
   const many = Array.from({ length: MAX_TASK_CHANGES + 1 }, (_, i) => CLOSE.replace("JOSA-20", `JOSA-${30 + i}`)).join("\n");
   assert.match((await apply(many, f)).lines.at(-1), /at most 5/);
+});
+
+test("the comment that woke the run can name the task; another comment, or the agent's own, can't", async () => {
+  const plain = { ...job, description: "Tidy up." };
+  for (const [id, made] of [["c-woke", true], ["c-own", false], ["c-other", false], ["", false]]) {
+    const f = fake();
+    const out = await apply(CLOSE, f, { job: plain, env: { PAPERCLIP_WAKE_COMMENT_ID: id } });
+    assert.equal(out.failed, !made, id);
+    assert.equal(f.writes.length, made ? 1 : 0, id);
+  }
 });

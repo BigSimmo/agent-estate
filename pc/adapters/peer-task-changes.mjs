@@ -13,7 +13,16 @@ export const TASK_CHANGE_NOTE = "To change a different Paperclip task that this 
   + "makes the change as you: TASK-CHANGE: JOSA-123 {\"status\":\"done\",\"priority\":\"low\",\"assignee\":\"codex\",\"comment\":\"why\"} "
   + "Use only the fields you need; status is backlog, todo, done or cancelled. The outcome is added under your reply, so don't look for a key or another route. ";
 
-const named = (job, identifier) => new RegExp(`(^|[^A-Z0-9-])${identifier}(?![0-9])`, "i").test(`${job?.title ?? ""}\n${job?.description ?? ""}`);
+const named = (job, identifier) => new RegExp(`(^|[^A-Z0-9-])${identifier}(?![0-9])`, "i").test(`${job?.title ?? ""}\n${job?.description ?? ""}\n${job?.wakeComment ?? ""}`);
+// The comment that woke this run is part of the job (as in the brief). Other comments are not, nor is one the agent wrote itself.
+async function wakeComment(job, fetchImpl, env) {
+  const id = String(env.PAPERCLIP_WAKE_COMMENT_ID ?? "").trim();
+  if (!id) return "";
+  const res = await fetchImpl(`/issues/${encodeURIComponent(job.id)}/comments/${encodeURIComponent(id)}`).catch(() => null);
+  const woke = res?.body?.comment ?? res?.body;
+  const own = [woke?.derivedAuthorAgentId, woke?.authorAgentId].includes(job.assigneeAgentId);
+  return res?.ok && woke?.id === id && (!woke.issueId || woke.issueId === job.id) && !own ? String(woke.body ?? "") : "";
+}
 const refusal = (res) => String(res?.body?.message || res?.body?.error || "no answer").replace(/\s+/g, " ").slice(0, 300);
 
 async function applyOne(identifier, json, { job, fetchImpl }) {
@@ -57,6 +66,7 @@ export async function applyTaskChanges(reply, { job, fetchImpl = paperclipFetch,
   const mine = wanted.length && job?.id ? await fetchImpl(`/issues/${encodeURIComponent(job.id)}`).catch(() => null) : null;
   const jobNow = mine?.body?.issue ?? mine?.body;
   const current = mine?.ok && jobNow?.id === job.id && jobNow.assigneeAgentId === job.assigneeAgentId && !["done", "cancelled"].includes(jobNow.status);
+  const asked = current ? { ...job, wakeComment: await wakeComment(job, fetchImpl, env) } : job;
   const lines = [];
   let failed = false;
   const seen = new Set();
@@ -67,7 +77,7 @@ export async function applyTaskChanges(reply, { job, fetchImpl = paperclipFetch,
     else if (!job?.id || !agentTaskOpsAllowed(env)) why = "not made: task changes are switched off here";
     else if (!current) why = "not made: this job is no longer this agent's open task";
     else if (frozen()) why = "not made: the emergency stop is on";
-    else why = await applyOne(identifier, json, { job, fetchImpl }).catch(() => "not confirmed: check the task before trying again");
+    else why = await applyOne(identifier, json, { job: asked, fetchImpl }).catch(() => "not confirmed: check the task before trying again");
     seen.add(identifier);
     if (why) failed = true;
     lines.push(`${identifier}: ${why ?? "changed"}`);
