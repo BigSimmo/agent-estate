@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs, { mkdirSync, readFileSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
-import { launchBlocked, adapterRefusal, trialAgents, snapshot, refreshAvailability, availabilityBlocked } from './paperclip-availability.mjs';
+import { launchOutOfUsage, refusalComment, refusedOutput, launchBlocked, adapterRefusal, trialAgents, snapshot, refreshAvailability, availabilityBlocked } from './paperclip-availability.mjs';
 
 const nowMs = Date.parse('2026-12-30T07:00:00Z');
 const iso = offset => new Date(nowMs + offset).toISOString();
@@ -35,8 +35,33 @@ test('ignores task text, accepts short delays, backs off undated refusals and do
   const prior = run([{...sample,error:'Insufficient credits, sensitive fixture'}]);
   assert.equal(JSON.stringify(prior).includes('sensitive fixture'),false);
   assert.equal(first(prior).reason,'no_credit');
-  assert.equal(first(prior).nextCheck,nowMs+14*60000);
-  assert.equal(first(run([{...sample,errorCode:'insufficient_quota',finishedAt:iso(0)}],{prior})).nextCheck,nowMs+30*60000);
+  assert.equal(first(prior).nextCheck,nowMs+59*60000);
+  assert.equal(first(run([{...sample,errorCode:'insufficient_quota',finishedAt:iso(0)}],{prior})).nextCheck,nowMs+120*60000);
+});
+
+test('a test run with no readable answer uses its turn, and its own late success still counts', () => {
+  const refused = {...failed,errorCode:'insufficient_quota',retryNotBefore:null};
+  const prior = run([refused]);
+  const key = Object.keys(prior.pools)[0];
+  const due = first(prior).nextCheck;
+  const probes = {[key]:{claimedAt:due,until:due+15*60000,agentId:'codex',runId:'trial',issueId:'job'}};
+  const later = (time,runs=[],before=prior) => first(snapshot({agents,groups,runs,prior:before,probes,nowMs:time}));
+  assert.equal(later(due+5*60000).nextCheck,due);
+  const waited = snapshot({agents,groups,runs:[],prior,probes,nowMs:due+20*60000});
+  assert.equal(first(waited).nextCheck,due+120*60000);
+  assert.equal(later(due+50*60000,[],waited).nextCheck,due+120*60000);
+  const success = {id:'trial',agentId:'codex',issueId:'job',status:'succeeded',invocationSource:'assignment',
+    startedAt:new Date(due).toISOString(),finishedAt:new Date(due+25*60000).toISOString(),usageJson:{inputTokens:5}};
+  assert.equal(later(due+50*60000,[success],waited).blocked,false);
+});
+
+test('only a refusal that is the whole output counts as no work done', () => {
+  const grok = 'Error: Internal error: {\n  "message": "API error (status 402 Payment Required): Grok Build usage balance exhausted",\n  "http_status": 402\n}';
+  assert.equal(refusedOutput(grok),true);
+  assert.equal(refusalComment('[grokbot] Run exited 1:\n'+grok),true);
+  assert.equal(refusalComment('[codex] Run exited 1:\nerror: Your AI credits balance is too low to continue.'),true);
+  for (const text of ['', 'Edited two files.\n'+grok, 'The log says: out of credits', undefined]) assert.equal(refusedOutput(text),false);
+  assert.equal(refusalComment('[codex] Completed run:\nOut of credits'),false);
 });
 
 test('stale or invalid remaining readings cannot clear a hold, fresh low allowance is usable', () => {
@@ -164,6 +189,8 @@ test('launcher blocks before dispatch, serializes trials, and recovers only from
   assert.equal(await check('claude-cli'),false);
   assert.equal(await check('unknown'),true);
   assert.equal(await check('claude-cli',nowMs+46*60000),true);
+  assert.deepEqual([['codex',0],['claude-cli',0],['unknown',0],['codex',46]].map(([id,m]) =>
+    launchOutOfUsage({PAPERCLIP_AGENT_ID:id},nowMs+m*60000,root)),[true,false,false,false]);
   const due=nowMs+60000;
   assert.equal(await check('codex',due,{PAPERCLIP_RUN_ID:''}),true);
   const original=assignment;

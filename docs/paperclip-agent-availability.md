@@ -32,3 +32,13 @@ Keep the gate directory root-owned. Before enabling, check every publishing swee
 One atomic directory lock serialises launcher trials. A crash can leave trials/reservations.json.lock. Inspect current registrations and confirm no writer is active before removing an empty, abandoned lock. Launchers may receive no issue ID. Each due trial reads only its own run through the local board proxy. It requires an assigned or automated run with a matching agent and issue before reserving. Receipt-based recovery requires those same identities and an accounting receipt. Timers cannot supply that evidence. The sidecar still checks its own reservations independently.
 
 On confirmed cancellation the same launcher reads back its own terminal response once. This does not grant access to any earlier result. A competing success or failure must remain available for normal collection. Never restart over uncollected results.
+
+## Tasks of an agent that is out of usage
+
+A refused or held job no longer stays open for Paperclip to restart. The PC adapter or the VM launcher sets the task to blocked with an unblock action that starts "<agent> has run out of usage." (USAGE_PARKED). At the next sweep:
+
+- The task moves once to a suitable agent that has usage, and returns to to-do. A task a person assigned moves too (josh, 31 Dec 2026). Pinned, clinical, private and single-agent tasks stay. So does a task whose earlier run lasted over 10 minutes or left any comment other than the refusal, because work may have been done.
+- A task that can't move goes back to its own agent when usage returns. While no reset time is known, one such task per allowance is released as the test when the next check is due.
+- A test that ends without a readable answer now counts as used. Undated empty balances are tested after 1, 2, 4 and then every 6 hours.
+
+The sweep output lists releases under usageReleased. To undo, restore the earlier sweeper, availability, chooser and launcher files together. Tasks already parked need setting to to-do by hand.

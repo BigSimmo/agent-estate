@@ -9,6 +9,7 @@
 import { readEstop, takenFromOwner } from './paperclip-ops-common.mjs';
 import { isNightTask } from './paperclip-discipline.mjs';
 import { agentRunnable } from './paperclip-freshness.mjs';
+import { refusalComment, usageParked } from './paperclip-availability.mjs';
 import { moveLimit, usesReviewHandover } from './paperclip-review-handover.mjs';
 import { fullList, handsOff, isLive, isLocked, kvOf, labelNames, lower, runIdOf } from './paperclip-recovery-guards.mjs';
 import { CLOUD_SEATS, PC_SEATS, pcOnlyJob, workingAgents, workingAgentsMode } from './paperclip-working-agents.mjs';
@@ -71,6 +72,7 @@ export function recoverDecision(decision, { issue, owner, lastRun, pcState, stat
   if (unclaimed && state.reassignments?.[issue.id] && lastRun?.agentId && lastRun.agentId !== issue.assigneeAgentId) return { action: null };
   if (!enabled) return decision;
   const used = movesSoFar(issue, state) >= MAX_MOVES;
+  if (used && usageParked(issue) && decision.action === 'reassign') return { action: null }; // waits for its agent's usage
   if (decision.action === 'reassign') return used ? { action: 'escalate', reason: 'already_moved_once' } : decision;
   if (workingMode === 'on' && !used && decision.action === 'rewake' && issue.status === 'todo' && issue.visibility !== 'private' &&
       !isNightTask(issue) && ownerNotWorking(owner, { nowMs })) return { action: 'reassign', reason: 'owner_not_working' };
@@ -116,22 +118,41 @@ export function onlyQueuedClaim(issue, runs) {
 }
 export const withoutLock = (issue) => ({ ...issue, checkoutRunId: null, executionRunId: null, executionLockedAt: null, executionAgentId: null, checkedOutBy: null });
 
+/** The task says that nobody but this agent may do it. */
+export function onlyThisAgent(issue, owner) {
+  const name = lower(owner?.name).replace(/[^a-z0-9-]/g, '');
+  if (!name) return true;
+  const names = [name, name.replace(/bot$/, ''), name.replace(/-(?:cli|local|cloud)$/, '')].join('|');
+  return new RegExp(`\\b(?:only (?:for )?(?:${names})|(?:${names})(?: bot)? only)\\b`, 'i').test(`${issue.title ?? ''}\n${issue.description ?? ''}`);
+}
+
+const QUICK_MS = 10 * 60_000; // includes the wait for a free PC slot
+/** Why a task parked for lack of usage may already have been worked on, or null when every attempt was simply refused. */
+export function workedBeforeRefusal(issue, runs, comments) {
+  if (!comments) return 'comments_unavailable';
+  if (runs.some((r) => r.agentId !== issue.assigneeAgentId || !['failed', 'cancelled'].includes(r.status) ||
+      (r.startedAt !== null && !(Date.parse(r.finishedAt) - Date.parse(r.startedAt) <= QUICK_MS)))) return 'has_started_before';
+  return comments.some((c) => !c.deletedAt && (c.authorAgentId || c.derivedAuthorAgentId) && !refusalComment(c.body)) ? 'has_started_before' : null;
+}
+
 /** Why this task may have been started, or was given to its agent by a person; null when neither. */
-function startedOrChosen(issue, runs, activity) {
+function startedOrChosen(issue, runs, activity, personOk) {
   if (issue.startedAt || runs.some((r) => r.startedAt !== null)) return 'has_started_before';
   if (!activity) return 'activity_unavailable';
   if (activity.some((e) => e.action === 'issue.checked_out')) return 'has_started_before';
   const given = activity.filter((e) => e.action === 'issue.updated' && e.details?.changes?.assigneeAgentId?.to === issue.assigneeAgentId)
     .sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt))[0];
   const byPerson = given ? ['user', 'board'].includes(lower(given.actorType)) : Boolean(issue.createdByUserId && !issue.createdByAgentId);
-  return byPerson ? 'assigned_by_person' : takenFromOwner(issue, activity) ? 'josh_or_clinical' : null;
+  return byPerson && !personOk ? 'assigned_by_person' : takenFromOwner(issue, activity) ? 'josh_or_clinical' : null;
 }
 
 /**
  * End the old owner's never-started run and prove nothing holds the task. Returns why it may not move, or null.
  * neverStarted: also refuse a task that any run or checkout ever began, or that a person gave to its agent.
+ * personOk: a person's choice of agent doesn't hold the task, because that agent is out of usage (josh, 31 Dec 2026).
+ * refusedOnly: every attempt so far was refused for lack of usage, so nothing was done.
  */
-export async function cancelOldClaim({ issue, call, readLeases, estopFile, neverStarted: mustBeUnstarted = false }) {
+export async function cancelOldClaim({ issue, call, readLeases, estopFile, neverStarted: mustBeUnstarted = false, personOk = false, refusedOnly = false }) {
   const route = `/api/issues/${encodeURIComponent(issue.id)}`;
   const get = (path) => call('GET', path).catch(() => null);
   const leased = async () => {
@@ -140,8 +161,12 @@ export async function cancelOldClaim({ issue, call, readLeases, estopFile, never
   };
   const runs = fullList(await get(`${route}/runs`), 'runs');
   if (!runs) return 'run_history_unavailable';
-  if (mustBeUnstarted) {
-    const why = startedOrChosen(issue, runs, fullList(await get(`${route}/activity`), 'activity'));
+  if (refusedOnly) {
+    const why = workedBeforeRefusal(issue, runs, fullList(await get(`${route}/comments`), 'comments')) ??
+      (takenFromOwner(issue, fullList(await get(`${route}/activity`), 'activity')) ? 'josh_or_clinical' : null);
+    if (why) return why;
+  } else if (mustBeUnstarted) {
+    const why = startedOrChosen(issue, runs, fullList(await get(`${route}/activity`), 'activity'), personOk);
     if (why) return why;
   }
   const live = runs.filter(isLive);

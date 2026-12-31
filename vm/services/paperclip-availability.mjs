@@ -63,6 +63,25 @@ function structuredRefusal(lines) {
   } catch { return null; }
 }
 
+/** A task its agent handed back because it ran out of usage. Written by the PC adapters and by the launcher below. */
+export const USAGE_PARKED = /^[\w .-]{1,60} has run out of usage\./;
+export const usageParked = issue => issue?.status === 'blocked' && Boolean(issue.assigneeAgentId) &&
+  issue.unblockDescriptor?.owner?.agentId === issue.assigneeAgentId && USAGE_PARKED.test(issue.unblockDescriptor.action || '');
+
+/** True when a failed run's whole output is the provider's own refusal, so no work was done. */
+export function refusedOutput(text) {
+  const lines = String(text ?? '').trim().split(/\r?\n/);
+  if (structuredRefusal(lines)) return true;
+  return lines.length <= 3 && Boolean(refusal({ errorMessage: lines[0] }, 0));
+}
+
+/** The same, for the comment an adapter leaves: "[agent] Run exited 1:" and then the output. */
+export function refusalComment(body) {
+  const lines = String(body ?? '').split(/\r?\n/);
+  if (/^\[HERMES_ROUTE [^\]\n]{1,300}\]$/.test(lines[0])) lines.shift();
+  return /^\[[a-z0-9-]+\] Run exited [1-9]\d*:$/.test(lines[0] || '') && refusedOutput(lines.slice(1).join('\n'));
+}
+
 // Some PC adapters record only adapter_failed on the run. Accept only the adapter's
 // first diagnostic line, attributed to that exact failed run and agent on its issue.
 export function adapterRefusal(run, agent, comments) {
@@ -83,6 +102,9 @@ export function adapterRefusal(run, agent, comments) {
   }
   return null;
 }
+
+// Minutes to wait before testing again when no reset time is known. An empty balance rarely refills within minutes.
+const backoff = (reason, count) => Math.min(360, (reason === 'rate_limited' ? 1 : reason === 'no_credit' ? 60 : 15) * 2 ** (count - 1));
 
 // Group only agents explicitly known to share a provider allowance. Agent names are never inferred from task text.
 export function snapshot({ agents, runs, prior = {}, nowMs, groups = {}, readings = {}, probes = {}, launchProbes = {} }) {
@@ -129,12 +151,21 @@ export function snapshot({ agents, runs, prior = {}, nowMs, groups = {}, reading
     if (old && at <= old.at) continue;
     const blocked = !['available','low'].includes(reason);
     if (!blocked && old?.blocked && (event.started <= old.at ||
-        (remainingPercent == null && event.started < (old.until ?? old.nextCheck)))) continue;
+        (remainingPercent == null && event.started < (old.until ?? old.dueAt ?? old.nextCheck)))) continue;
     const count = blocked ? Math.min(8, (old?.count || 0) + 1) : 0;
-    const delay = Math.min(360, (reason === 'rate_limited' ? 1 : 15) * 2 ** (count - 1));
+    const delay = backoff(reason, count);
     const reset = blocked ? until ?? (old?.until > at ? old.until : null) : null;
     pools.set(key, { reason, at, blocked, count, remainingPercent, until: reset,
       nextCheck: blocked ? reset ?? at + delay * minute : null });
+  }
+  // A test run that ended without a readable answer still used its turn. Otherwise the test stays due and is repeated
+  // every 15 minutes (Grok, 31 Dec 2026: 47 failed runs). dueAt keeps the first due time, so a late success still counts.
+  for (const [key, old] of pools) {
+    const last = Math.max(...[probes[key], launchProbes[key]].map(p => Number(p?.claimedAt) || 0));
+    if (!old.blocked || last <= Math.max(old.at, old.probedAt ?? 0) || nowMs - last < 15 * minute) continue;
+    const count = Math.min(8, (old.count || 0) + 1);
+    pools.set(key, { ...old, count, probedAt: last, dueAt: old.dueAt ?? old.until ?? old.nextCheck, until: null,
+      nextCheck: last + backoff(old.reason, count) * minute });
   }
   const rows = agents.map(({ id, name, status }) => {
     const key = keys.get(id);
@@ -250,6 +281,14 @@ function reserve(row, data, probes, reservations, nowMs, claim, runId, issueId) 
     } });
   }
   return false;
+}
+
+/** True only when the launcher view names this agent as out of usage. A stale or unreadable view holds work but says nothing. */
+export function launchOutOfUsage(env, nowMs = Date.now(), root = launchRoot) {
+  try {
+    const data = read(root + '/view/status.json', null);
+    return Math.abs(nowMs - data.checkedAt) <= 45 * minute && limited(data.agents.find(a => a.id === env.PAPERCLIP_AGENT_ID));
+  } catch { return false; }
 }
 
 // Check before any registration. Never contact the provider or try another
