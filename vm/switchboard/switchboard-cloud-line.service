@@ -1,5 +1,5 @@
 [Unit]
-Description=Switchboard answering line for Hermes, Codex, OpenClaw and the Paperclip board
+Description=Switchboard answering line for Hermes, Codex, OpenClaw, Claude, Antigravity and the Paperclip board
 After=network-online.target tailscaled.service paperclip-cloud-worker.service
 Wants=network-online.target tailscaled.service
 # A line that keeps failing stops and leaves the work to the PC, rather than using up the day's 1Password reads.
@@ -29,7 +29,8 @@ Environment=CLOUD_START_BASE_SEC=30
 Environment=CLOUD_START_CAP_SEC=900
 Environment="CLOUD_START_LABEL=The Switchboard cloud line"
 Environment="CLOUD_START_IMPACT=The Switchboard cloud line will not reconnect until you restart it."
-ExecCondition=+/opt/paperclip/worker/start-gate.sh
+# This line's own copy, so it can start on a server whose Paperclip worker doesn't have one.
+ExecCondition=+/bin/bash /opt/switchboard-line/vm/worker/start-gate.sh
 TimeoutStartSec=20min
 ExecStartPre=+/opt/paperclip/worker/fetch-cloud-secrets.sh
 ExecStart=/usr/bin/node /opt/switchboard-line/vm/switchboard/cloud-line.mjs
@@ -40,8 +41,11 @@ RestartPreventExitStatus=80
 # Only the line itself is told to stop. It gives a running answer up to 1.5 seconds to cancel.
 KillMode=mixed
 TimeoutStopSec=10
-MemoryMax=600M
-TasksMax=64
+# Claude and Antigravity are large programs, and each runs only while it answers.
+MemoryMax=1800M
+# If one answer runs out of memory, only that answer ends.
+OOMPolicy=continue
+TasksMax=256
 CapabilityBoundingSet=
 NoNewPrivileges=true
 ProtectSystem=strict
