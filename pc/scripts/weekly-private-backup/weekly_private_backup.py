@@ -210,7 +210,7 @@ def sqlite_snapshot(path: str, wait: int = 20, limit: int = 300) -> bytes:
 
 
 def left_out(rel: str, name: str) -> bool:
-    return rel in SKIP_PATHS or (rel.startswith(TRAY_APP + "/") and name != "Logs") or bool(SKIP_PATH_RE.match(rel)) or \
+    return rel in SKIP_PATHS or (rel.startswith(TRAY_APP + "/") and not (rel + "/").startswith(TRAY_APP + "/Logs/")) or bool(SKIP_PATH_RE.match(rel)) or \
         (name.lower() in CACHE_DIRS and bool(CACHE_AREA.match(rel))) or \
         (name in INSTALLED_DIRS and rel.startswith("Tools-OpenClaw/"))
 

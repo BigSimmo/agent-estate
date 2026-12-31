@@ -1,14 +1,17 @@
---- estate-drive-copy.sh
-+++ estate-drive-copy.sh
-@@ -139,3 +139,12 @@
+--- a/estate-drive-copy.sh
++++ b/estate-drive-copy.sh
+@@ -139,3 +139,14 @@
  fi
  
-+# OpenClaw in full and the Hermes safety fixes, encrypted (Josh, 31 Dec 2026). It has its own checks, log and Hub
-+# check-in, so it can't stop this copy.
-+WEEKLY_PRIVATE="$(dirname -- "${BASH_SOURCE[0]}")/weekly_private_backup.py"
-+if [[ "$DRY_RUN" != "1" && -f "$WEEKLY_PRIVATE" ]]; then
-+  timeout 5400 /c/Users/joshs/AppData/Local/Programs/Python/Python312/python.exe -B "$(cygpath -w "$WEEKLY_PRIVATE")" >/dev/null 2>&1 ||
-+    log "WARN weekly private backup failed (see weekly-private.log)"
-+fi
++# OpenClaw in full and the Hermes safety fixes, encrypted (Josh, 31 Dec 2026). Runs last, whether or not this copy
++# worked, and has its own checks, log and Hub check-in, so it can't stop or delay this copy.
++weekly_private() {
++  local script; script="$(dirname -- "${BASH_SOURCE[0]}")/weekly_private_backup.py"
++  [[ "$DRY_RUN" != "1" && -f "$script" ]] || return 0
++  timeout 5400 /c/Users/joshs/AppData/Local/Programs/Python/Python312/python.exe -B "$(cygpath -w "$script")" >/dev/null 2>&1 && return 0
++  log "WARN weekly private backup failed (see weekly-private.log)"
++  rm -rf -- "$(cygpath -u "$TEMP")"/wpb-restore-*  # a test restore left behind if it was cut off
++}
++trap weekly_private EXIT
 +
  TRANSPORT=""
