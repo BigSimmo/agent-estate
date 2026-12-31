@@ -257,6 +257,15 @@ export function isV2PatchedText(src) {
   );
 }
 
+/**
+ * True when the only gate code left in the patched target is the known active-execution guard this patch
+ * deliberately keeps: an agent that is actively working a task still owns execution.
+ */
+export function isKnownActiveExecutionGuardSite(src) {
+  const hits = src.match(/code\s*:\s*['"]MCP_ACTIVE_EXECUTION['"]/g) ?? [];
+  return hits.length === 1 && !/code\s*:\s*['"]MCP_REVIEW_REQUIRED['"]/.test(src);
+}
+
 export function isPatchedText(src) {
   return (
     isV2PatchedText(src) &&
@@ -327,10 +336,17 @@ export function runPatchCli(argv = process.argv.slice(2), env = process.env) {
       throw new Error("patch missing or incomplete");
     }
     // Verify the live file against the recorded patched hash, so a version bump or a hand edit is reported
-    // instead of passing as a healthy install.
-    if (fs.existsSync(recordPath)) {
+    // instead of passing as a healthy install. Without a record, or a record with no patched hash, the install
+    // cannot be verified at all, so the check fails rather than reporting ok.
+    if (!allowUnverifiedSha) {
+      if (!fs.existsSync(recordPath)) {
+        throw new Error(`no install record at ${recordPath}, so the patched file cannot be verified`);
+      }
       const record = JSON.parse(fs.readFileSync(recordPath, "utf8"));
-      if (record.patchedSha256 && record.patchedSha256 !== currentSha && !allowUnverifiedSha) {
+      if (!record.patchedSha256) {
+        throw new Error("install record has no patchedSha256, so the patched file cannot be verified");
+      }
+      if (record.patchedSha256 !== currentSha) {
         throw new Error(
           `patched file drifted: ${TARGET_REL} is ${currentSha}, install record says ${record.patchedSha256} ` +
           "(re-run apply, or pass --allow-unverified-sha to accept the difference)",
@@ -344,8 +360,11 @@ export function runPatchCli(argv = process.argv.slice(2), env = process.env) {
     const scan = scanForTaskOpsGates(dist);
     const targetRelPosix = TARGET_REL.split(path.sep).join("/");
     const remaining = scan.found.filter((hit) => hit.file !== targetRelPosix);
+    // Only the known active-execution guard in the patched target is expected; every other occurrence there,
+    // and any review gate, is a gate this patch does not cover.
+    const knownTargetGate = isKnownActiveExecutionGuardSite(src);
     const unexpectedInTarget = scan.found.filter(
-      (hit) => hit.file === targetRelPosix && hit.codes.some((code) => code !== "MCP_ACTIVE_EXECUTION"),
+      (hit) => hit.file === targetRelPosix && (!knownTargetGate || hit.codes.includes("MCP_REVIEW_REQUIRED")),
     );
     if (scan.unreadable.length) {
       throw new Error(`cannot verify ${scan.unreadable.length} file(s) under dist: ${scan.unreadable.slice(0, 5).join(", ")}`);
@@ -401,6 +420,19 @@ export function runPatchCli(argv = process.argv.slice(2), env = process.env) {
 
   // mode === "apply"
   if (isPatchedText(src)) {
+    // A file that looks patched but no longer matches what this patch wrote is drift, not a healthy install.
+    if (fs.existsSync(recordPath) && !allowUnverifiedSha) {
+      const record = JSON.parse(fs.readFileSync(recordPath, "utf8"));
+      if (!record.patchedSha256) {
+        throw new Error("install record has no patchedSha256, so the patched file cannot be verified");
+      }
+      if (record.patchedSha256 !== currentSha) {
+        throw new Error(
+          `patched file drifted: ${TARGET_REL} is ${currentSha}, install record says ${record.patchedSha256} ` +
+          "(restore the recorded file, or pass --allow-unverified-sha to accept the difference)",
+        );
+      }
+    }
     return { status: "already_applied", mode, target, sha256: currentSha };
   }
   const upgradingPrior = isV1PatchedText(src) || isV2PatchedText(src);

@@ -3346,36 +3346,27 @@ test('interactive chat close-door, strict runless guards, and runaway write limi
       body: JSON.stringify(body),
     });
 
-  // 1. Runless in_progress PATCH done WITH valid [PROOF] -> cancels live run, stamps comment, uses operatorKey
+  // 1. The door cancels live runs before the terminal update, so an unsigned operator-key write is refused
+  //    outright, whichever allowlist admitted the caller. No run is cancelled and no PATCH reaches upstream.
   events.length = 0;
   const rDone = await call(proxy, 'allowed-tok', 'PATCH', '/api/issues/iss-inprog', {
     status: 'done',
     comment: 'Verified complete.\n[PROOF] command=npm_test exit_code=0',
   });
-  assert.equal(rDone.status, 200);
-  assert.equal(rDone.headers.get('x-paperclip-chat-close-door'), '1');
-  const cancelIdx = events.findIndex((e) => e.method === 'POST' && e.url === '/api/heartbeat-runs/run-live-1/cancel');
-  const patchIdx = events.findIndex((e) => e.method === 'PATCH' && e.url === '/api/issues/iss-inprog');
-  assert.ok(cancelIdx !== -1, 'active run cancelled');
-  assert.ok(patchIdx !== -1, 'close PATCH sent');
-  assert.ok(cancelIdx < patchIdx, 'active run must be cancelled before close PATCH');
-  const cancelCall = events[cancelIdx];
-  assert.equal(cancelCall.auth, `Bearer ${operatorKey}`);
-  assert.ok(!events.some((e) => e.url.includes('run-old')), 'terminal run is not cancelled');
-  const patchCall = events[patchIdx];
-  assert.equal(patchCall.auth, `Bearer ${operatorKey}`);
-  assert.ok(patchCall.body.comment.startsWith('[via antigravity chat-door]\nVerified complete.'));
+  assert.equal(rDone.status, 409);
+  assert.equal((await rDone.json()).error, 'task_interruption_approval_required');
+  assert.equal(rDone.headers.get('x-paperclip-chat-close-door'), null);
+  assert.ok(!events.some((e) => e.method !== 'GET' && e.auth === `Bearer ${operatorKey}`),
+    'no operator-key mutation without the signed interruption approval');
 
-  // 2. Runless in_progress PATCH cancelled -> cancels queued run, stamps comment
+  // 2. The same refusal applies to a cancel through the door.
   events.length = 0;
   const rCancel = await call(proxy, 'allowed-tok', 'PATCH', '/api/issues/iss-blocked-cancel', {
     status: 'cancelled',
   });
-  assert.equal(rCancel.status, 200);
-  assert.equal(rCancel.headers.get('x-paperclip-chat-close-door'), '1');
-  assert.ok(events.some((e) => e.method === 'POST' && e.url === '/api/heartbeat-runs/run-cancel-1/cancel'));
-  const patchCancel = events.find((e) => e.method === 'PATCH' && e.url === '/api/issues/iss-blocked-cancel');
-  assert.equal(patchCancel.body.comment, '[via antigravity chat-door] Closed as cancelled.');
+  assert.equal(rCancel.status, 409);
+  assert.equal((await rCancel.json()).error, 'task_interruption_approval_required');
+  assert.ok(!events.some((e) => e.method !== 'GET' && e.auth === `Bearer ${operatorKey}`));
 
   // 3. Non-in_progress (todo) runless PATCH -> native passthrough with agent's own token (NO operatorKey!)
   events.length = 0;
@@ -3498,11 +3489,17 @@ test('interactive chat close-door, strict runless guards, and runaway write limi
   // no proof, no open-children check, no owner mark, no terminal-status refusal, no scoped close-door
   // approval, and no chat write cap. ESTOP still freezes everything.
   events.length = 0;
-  assert.equal((await call(proxyOpen, 'allowed-tok', 'PATCH', '/api/issues/iss-inprog', { status: 'done' })).status, 200);
-  assert.equal((await call(proxyOpen, 'allowed-tok', 'PATCH', '/api/issues/iss-with-child', { status: 'done' })).status, 200);
-  assert.equal((await call(proxyOpen, 'allowed-tok', 'PATCH', '/api/issues/iss-clinical', { status: 'done' })).status, 200);
+  // The privileged door still needs the signed interruption approval even with task ops allowed: cancelling a live
+  // run is an interruption, not an ordinary task op.
+  assert.equal((await call(proxyOpen, 'allowed-tok', 'PATCH', '/api/issues/iss-inprog', { status: 'done' })).status, 409);
+  assert.ok(!events.some((e) => e.method !== 'GET' && e.auth === `Bearer ${operatorKey}`));
+  // A locked task reaches the privileged door, which still refuses without the signed interruption approval.
+  assert.equal((await call(proxyOpen, 'allowed-tok', 'PATCH', '/api/issues/iss-with-child', { status: 'done' })).status, 409);
+  assert.equal((await call(proxyOpen, 'allowed-tok', 'PATCH', '/api/issues/iss-clinical', { status: 'done' })).status, 409);
+  assert.equal((await call(proxyOpen, 'allowed-tok', 'PATCH', '/api/issues/iss-human-woken', { status: 'done' })).status, 409);
+  // An unlocked task is an ordinary close on the caller's own credentials and is allowed.
   assert.equal((await call(proxyOpen, 'allowed-tok', 'PATCH', '/api/issues/iss-human-closed', { status: 'todo', reason: 'reopen' })).status, 200);
-  assert.equal((await call(proxyOpen, 'allowed-tok', 'PATCH', '/api/issues/iss-human-woken', { status: 'done' })).status, 200);
+  assert.equal((await call(proxyOpen, 'allowed-tok', 'PATCH', '/api/issues/iss-todo', { status: 'done' })).status, 200);
   // The chat write cap no longer applies, so a burst of runless writes is not refused with 429.
   for (let i = 0; i < 5; i++) {
     assert.equal((await call(proxyOpen, 'allowed-tok', 'POST', '/api/issues/iss-todo/comments', { body: `open ${i}` })).status, 200);

@@ -1393,12 +1393,22 @@ export function createGuardProxyServer(userOptions = {}) {
   async function inspectOwnerTask(method, pathname, body, caller, reqHeaders, known, pendingApprovals = null) {
     const match = pathname.match(/^\/(?:api\/)?issues\/([^/]+)(|\/(?:comments|title|kv-labels|handoff|cancel|tree-holds|stalled-review-decision|claim\/(?:release|complete)))$/i);
     if (!match || ['GET', 'HEAD'].includes(method) || !actorNeedsOwnerGuard(caller)) return null;
+    const tail = match[2].toLowerCase();
     // With agent task ops allowed (the default) no owner/proof/mark/lookup gate stands between an authenticated
     // caller and this task: closes, cancels, tree-hold cancels, label/title/project edits and mark removals all
-    // pass. The hard safety guards (PHI/secret scanning, ESTOP, restricted admin routes, sign-in allowlists,
-    // forged webhook proof, hard DELETE) are enforced by separate stages and are unaffected.
-    if (opts.allowAgentTaskOps) return null;
-    const tail = match[2].toLowerCase();
+    // pass. A connector completion is the one exception, because the base checked forged webhook proof there and
+    // that is a hard safety guard, not a task-op gate: missing proof and open children are permitted, a forged
+    // pr_merged_url/[github-webhook] proof is still refused.
+    if (opts.allowAgentTaskOps) {
+      const request = ['body', 'text', 'comment'].map((key) => CLOSE_REQUEST_RE.exec(String(body[key] ?? ''))?.[1]).find(Boolean);
+      const done = tail === '/claim/complete' || lower(request) === 'done' ||
+        (tail === '/stalled-review-decision' && lower(body.action) === 'approve');
+      if (!done || !caller.connector) return null;
+      const ctx = known ?? await fetchIssueContext(opts.upstreamHost, opts.upstreamPort, decodeURIComponent(match[1]), lookupHeaders(caller, reqHeaders));
+      await loadOpenChildren(opts.upstreamHost, opts.upstreamPort, ctx, lookupHeaders(caller, reqHeaders));
+      const proofCheck = checkIssueWideProofAndChildren(ctx, body, caller, { allowMissingProof: true, allowOpenChildren: true });
+      return proofCheck.ok ? null : { status: 422, payload: proofCheck };
+    }
     if (tail === '/tree-holds') {
       if (lower(body.mode) !== 'cancel') return null;
       if (!opts.allowAgentTaskOps) return OWNER_CLOSES_REFUSAL;
@@ -2069,11 +2079,14 @@ export function createGuardProxyServer(userOptions = {}) {
             if (carriesEdits) {
               return sendRefusal(res, 422, { error: 'chat_close_only' }, { method, pathname, caller, req });
             }
-            // Interrupting a live run with the operator key needs the owner's exact-task approval in BOTH modes.
-            const scopedClose = opts.chatCloseAgentIds.size > 0;
-            if (scopedClose && (typeof parsedBody.comment !== 'string' || !parsedBody.comment.trim())) {
+            // The closure reason is only required on the dedicated close allowlist.
+            if (opts.chatCloseAgentIds.size > 0 && (typeof parsedBody.comment !== 'string' || !parsedBody.comment.trim())) {
               return sendRefusal(res, 422, { error: 'closure_reason_required' }, { method, pathname, caller, req });
             }
+            // Interrupting a live run with the operator key needs the owner's exact-task approval in BOTH modes and
+            // whichever allowlist admitted the caller, because this door cancels live runs before the terminal
+            // update. Without it the operator-key writes below are refused outright.
+            const scopedClose = true;
             const agentTag = safeLogCode(caller.agentSlug || caller.agentId) || caller.agentId;
           const checkEstop = () => {
             const estop = readEstop(opts.estopFile);
