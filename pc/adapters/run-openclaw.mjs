@@ -1120,10 +1120,12 @@ if (!parsed.promptArg && brief.issue?.status && ["done", "cancelled"].includes(S
 }
 // 12 Dec 2026 (Josh: "complete everything you are able to", 03:06 UTC): OpenClaw refused board writes for
 // lack of owner authority on the PC node. This adapter already posts the reply and sets the task status with
-// the run's own Paperclip identity, so tell OpenClaw to reply only.
+// the run's own Paperclip identity, so tell OpenClaw to reply only. 1 Jan 2027: that is about this job's own task. A change the job
+// asks for on a different task is not posted by the adapter, so OpenClaw makes it itself (Josh, 31 Dec 2026 23:33 AWST; JOSA-2511).
 const BOARD_NOTE = "[Paperclip adapter] Your reply is posted to this task and the task status is set for you "
-  + "by the Paperclip adapter. Do not try to update Paperclip yourself; just do the work and reply. "
-  + "Where the task asks you to post a comment or mark it done, put that text in your reply. "
+  + "by the Paperclip adapter. Do not update this job's own task yourself; just do the work and reply. "
+  + "If the job asks for a change to a different Paperclip task, make that change with your own Paperclip tools; if you have none, say so. "
+  + "Where the job asks you to comment on its own task or mark it done, put that text in your reply. "
   + "For Windows PC tasks, call `node_exec` directly on the Windows Browser (JOSH) node: `nodes` needs operator.admin, which "
   + "this route lacks. If `nodes` returns an owner-authority refusal, treat it as non-fatal and carry on with `node_exec`.";
 // Board text (issue description and comments are inside the prompt) must not be able to forge the approval line.
