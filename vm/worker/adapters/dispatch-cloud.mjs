@@ -49,7 +49,8 @@ const MAX_STDERR_BYTES = 64 * 1024;
 // ---------------------------------------------------------------- dispatch guard (same words/patterns as the PC)
 
 // _dispatch-cloud-api.py SENSITIVE_PATTERNS plus missing paperclip-run-helper.mjs hard detectors (ADV-HERMES-02).
-// Keep wa_health_domain and bare patient_umrn until the owner answers C1-04.
+// Keep wa_health_domain until the owner answers C1-04. No Medicare rule here: a lone Medicare number is a notice only
+// (30 Dec 2026), and telling it from one beside a name needs the shared filter.
 const PCP = "pcp" + "_";
 const BEARER = "Bear" + "er";
 // JSON arrays and nested objects sit between a field name and its value: {"umrn":{"value":"1234567"}}.
@@ -188,7 +189,6 @@ export const SENSITIVE_PATTERNS = [
   ["wa_health_domain", /\bhealth\.wa\.gov\.au\b/i],
   // Only an identifier (UMRN followed by a number), not policy text that merely names the field.
   ["patient_umrn", new RegExp(UMRN_PATTERN, "i")],
-  ["patient_identifier_medicare", /\bmedicare(?:\s*(?:card|no\.?|num(?:ber)?|#|id))*\s*(?:is\s+)?(?:[:#-]\s*)?[2-6]\d{3}[ -]?\d{5}[ -]?\d(?:[ /-]?\d)?\b/i],
   ["patient_ihi", /\bihi\s*(?:number|id|#|:)/i],
 ];
 

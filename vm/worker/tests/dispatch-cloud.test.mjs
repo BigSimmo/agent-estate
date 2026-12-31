@@ -28,31 +28,13 @@ test("guard: every hard pattern blocks, by name", () => {
     pem_private_key: "-----BEGIN RSA PRIVATE KEY-----",
     wa_health_domain: "mail me at someone@health.wa.gov.au",
     patient_umrn: "UMRN 1234567 attended today",
-    patient_identifier_medicare: "Medicare number 2123 45678 1",
     patient_ihi: "IHI number 8003 6000",
   };
   for (const [name, text] of Object.entries(cases)) assert.equal(checkSensitive(text), name, name);
   assert.equal(checkSensitive("sk-svcacct-" + "s".repeat(20)), "sk_token");
   assert.equal(checkSensitive("sk-proj-" + "p".repeat(16)), "sk_token");
-  assert.equal(checkSensitive("Medicare 2123456781"), "patient_identifier_medicare");
-  assert.equal(checkSensitive("Medicare card 2123-45678-1-2"), "patient_identifier_medicare");
-  assert.equal(checkSensitive("Medicare 21234567890"), "patient_identifier_medicare");
-  assert.equal(checkSensitive("Medicare card number 2123 45678 1"), "patient_identifier_medicare");
-  assert.equal(checkSensitive("Medicare card no. 2123 45678 1"), "patient_identifier_medicare");
-  assert.equal(checkSensitive("Medicare is 2123 45678 1/2"), "patient_identifier_medicare");
-  assert.equal(checkSensitive("Medicare num 2123 45678 1"), "patient_identifier_medicare");
-  assert.equal(checkSensitive("Medicare card number: 2123 45678 1"), "patient_identifier_medicare");
-  assert.equal(checkSensitive("Medicare 2026-12-27"), null);
-  assert.equal(checkSensitive("Medicare 2026-12-27 10:30"), null);
-  assert.equal(checkSensitive("Medicare 2026-12-27 12"), null);
-  assert.equal(checkSensitive("Medicare 2025-01-02"), null);
-  assert.equal(checkSensitive("Medicare 2026-12-27 policy update"), null);
-  assert.equal(checkSensitive("Medicare 123456 item reference"), null);
-  assert.equal(checkSensitive("Medicare 1234567890"), null);
-  assert.equal(checkSensitive("Medicare 1234 56789 0"), null);
-  assert.equal(checkSensitive("Medicare 2123\n45678 1"), null);
-  assert.equal(checkSensitive("Medicare #123456"), null);
-  assert.equal(checkSensitive("Medicare 123456789"), null);
+  // 30 Dec 2026: a lone Medicare number is a notice only, so it does not stop a dispatch.
+  for (const text of ["Medicare number 2123 45678 1", "Medicare 2123456781", "Medicare 2026-12-27 policy update"]) assert.equal(checkSensitive(text), null, text);
   assert.equal(checkSensitive("Refactor the sidecar and run the tests."), null);
 });
 
