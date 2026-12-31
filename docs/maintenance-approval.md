@@ -47,3 +47,38 @@ activation. Other authentication types are deliberately unsupported.
 ```json
 {"scope":"JOSA-2309 / PR 627 / ea508881fc54a3603323d8ae05ef825a48038a74"}
 ```
+
+## Offline staging and timing check
+
+PR #627 is already installed. Do not reinstall it or use its approval for a different
+revision. The #631 grant is fixed to that scope and a 30-minute duration. It cannot
+bootstrap its own installation or cover a procedure that still needs 30 minutes
+remaining after two checks. For the initial installation, coordinate a separate
+board-admin window with enough margin for checks and rollback. A 60-minute window
+is an example, not an approval or a schedule.
+
+Use private copies of the installed route and task admission module. Do not commit
+server files or receipts. Run from the repository root with Node 24.
+
+    node vm/worker/maintenance-rehearsal.mjs prepare <instance-settings.js> <task-admission.js> <new-folder>
+    node --test vm/worker/maintenance-grant.test.mjs vm/worker/maintenance-rehearsal.test.mjs
+
+Set PAPERCLIP_REHEARSAL_INPUT to the directory containing both originals to run
+the two additional tests. A skipped test is not a pass. The restart test seeds a
+synthetic hold only in disposable child processes, with the delivery queue stubbed.
+The bundle includes no admission module, startup hook, credentials or live action.
+The manifest hashes must match a fresh read at installation. Preserve live ownership,
+permissions and config separately. The rollback copy assumes no existing sibling
+module. Stop and restage on drift. Verify a fresh server backup before touching files.
+
+To check two observations collected by a trusted operator, use:
+
+    node vm/worker/maintenance-rehearsal.mjs check <first.json> <last.json>
+
+Each private JSON file has an at field (UTC epoch milliseconds), board (the
+authenticated task-drain status object) and worker (the authenticated drain-readiness
+object). Only use successful fresh reads with the same clock. The first must precede
+the second by at least a minute, the last must be within 15 seconds, and at least 30
+minutes must remain. These checks cannot authenticate the supplied data. A pass
+does not prove a continuous independent hold, identity configuration, a safe release
+window or readiness to deploy. Those checks remain mandatory above.
