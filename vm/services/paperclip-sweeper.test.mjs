@@ -5538,7 +5538,7 @@ test('a task parked for lack of usage moves once, unless work was done, and goes
   const parked = { owner:{agentId:'ag-codex'}, action:'This agent has run out of usage. The task moves to another agent.' };
   const saved = {};
   t.after(() => { for (const [k,v] of Object.entries(saved)) if (v == null) delete process.env[k]; else process.env[k] = v; });
-  const setup = async ({ comments=[refusal], reason='no_credit', nextCheck=now+3600000, ran=60000, errorCode, extra }={}) => {
+  const setup = async ({ comments=[refusal], reason='no_credit', nextCheck=now+3600000, ran=60000, errorCode, extra, laterLeases }={}) => {
     const issue = { id:'parked-task', identifier:'JOSA-22222', title:'Read public notes', status:'blocked', projectId:'ops',
       assigneeAgentId:'ag-codex', startedAt:iso(-400000), updatedAt:iso(-280000), unblockDescriptor:parked, ...extra };
     const mock = await reassignSweep(t, { issues:[issue], runs:[] });
@@ -5553,6 +5553,8 @@ test('a task parked for lack of usage moves once, unless work was done, and goes
     mock.routes['/api/issues/parked-task/runs'] = [{id:'r1',agentId:'ag-codex',status:'failed',errorCode,startedAt:iso(-300000-ran),finishedAt:iso(-300000)}];
     mock.routes['/api/issues/parked-task/activity'] = [];
     mock.routes['/api/issues/parked-task/comments'] = comments;
+    let leaseReads = 0;
+    if (laterLeases) mock.routes['/worker-leases/status'] = () => ({ activeLeases: ++leaseReads === 1 ? [] : laterLeases });
     const report = await sweepOnce({...mock.options, nowMs:now, stuckReassignApply:true, pcHealth:{ok:true,checkedAt:iso(0)}});
     return { report, saved:mock.current['parked-task'] };
   };
@@ -5568,6 +5570,12 @@ test('a task parked for lack of usage moves once, unless work was done, and goes
   const kept = await setup({ reason:'available', extra:{ recoveryHold:true } });
   assert.equal(kept.saved.status,'blocked');
   assert.equal(kept.report.usageReleased[0].held,'held_for_another_reason');
+  // Leases are read again just before the write: a new or unreadable lease keeps the task parked.
+  for (const [laterLeases, held] of [[[{ leaseId:'l1', issueId:'parked-task', expiresAt:now+60000 }],'lease_present'],['unreadable','lease_state_unavailable']]) {
+    const leased = await setup({ reason:'available', laterLeases });
+    assert.equal(leased.saved.status,'blocked');
+    assert.equal(leased.report.usageReleased[0].held,held);
+  }
   for (const back of [{reason:'available'},{reason:'available',errorCode:'usage_limit_reached'},{nextCheck:now-1000}]) {
     const released = await setup(back);
     assert.deepEqual(released.report.usageReleased,[{identifier:'JOSA-22222',agent:'codex'}]);
