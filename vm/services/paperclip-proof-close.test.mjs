@@ -68,10 +68,30 @@ test('a proven, quiet job is closed once, silently', async (t) => {
   }
 });
 
-test('clinical, owner-marked and other reserved jobs stay open despite perfect proof', async (t) => {
+test('clinical, private and other reserved jobs stay open despite perfect proof; owner-marked admin jobs only with agent task ops off', async (t) => {
+  // Clinical and private jobs are held with agent task ops allowed (the default) too.
+  for (const [extra, reason] of [[{ labels: [{ name: 'clinical' }] }, 'josh_or_clinical'], [{ kvLabels: { lane: 'clinical' } }, 'josh_or_clinical'],
+    [{ title: 'Clinical sign-off for the leaflet' }, 'josh_or_clinical'], [{ visibility: 'private' }, 'private']]) {
+    const b = board(t, { issues: [task(1, extra)] });
+    assert.deepEqual(reasons(await b.sweep()), [reason], JSON.stringify(extra));
+    assert.deepEqual(b.writes, [], JSON.stringify(extra));
+  }
+  // An admin owner mark no longer keeps a proven job open; the review, blocker, lock and second-check holds below do.
+  for (const extra of [{ kvLabels: { needs: 'josh' } }, { kvLabels: { owner_only: 'true' } }, { assigneeUserId: 'u' }]) {
+    const b = board(t, { issues: [task(1, extra)] });
+    assert.deepEqual(reasons(await b.sweep()), [], JSON.stringify(extra));
+    assert.deepEqual(b.writes, [{ status: 'done', kvLabels: { proof_closed: 'r1' } }], JSON.stringify(extra));
+  }
+  // PAPERCLIP_GUARD_ALLOW_AGENT_TASK_OPS=0 restores the legacy owner holds.
   for (const [extra, reason] of [[{ labels: [{ name: 'clinical' }] }, 'josh_or_clinical'], [{ kvLabels: { lane: 'clinical' } }, 'josh_or_clinical'],
     [{ title: 'Update the medication flowchart' }, 'josh_or_clinical'], [{ kvLabels: { needs: 'josh' } }, 'josh_or_clinical'], [{ assigneeUserId: 'u' }, 'josh_or_clinical'],
-    [{ visibility: 'private' }, 'private'], [{ project: null }, 'project_unavailable'], [{ kvLabels: { risk: 'high' } }, 'review_decides'],
+    [{ visibility: 'private' }, 'private']]) {
+    const b = board(t, { issues: [task(1, extra)] });
+    assert.deepEqual(reasons(await b.sweep('on', { options: { proofClose: 'on', allowAgentTaskOps: false } })), [reason], JSON.stringify(extra));
+    assert.deepEqual(b.writes, [], JSON.stringify(extra));
+  }
+  // These holds are not owner holds and apply in both modes.
+  for (const [extra, reason] of [[{ project: null }, 'project_unavailable'], [{ kvLabels: { risk: 'high' } }, 'review_decides'],
     [{ executionPolicy: { stages: [{ type: 'review' }] } }, 'review_decides'], [{ unblockDescriptor: { owner: 'board' } }, 'waiting_on_something'],
     [{ blockedBy: [{ id: 'z', status: 'todo' }] }, 'open_blocker'], [{ blockedBy: undefined }, 'blockers_unknown'], [{ executionRunId: 'r1' }, 'issue_locked'],
     [{ kvLabels: { second_check: 'failed' } }, 'second_check_failed']]) {

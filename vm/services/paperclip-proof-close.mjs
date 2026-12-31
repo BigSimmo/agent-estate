@@ -6,7 +6,7 @@
 // adds the write. Paperclip has no "close only if nothing changed", so everything is read again just before the write.
 // One silent write: status done plus the label proof_closed=<run id>. No comment, so no agent is woken.
 // Undo: set those jobs back to their earlier status (kept in state.proofClose.closed) and remove the label.
-import { readEstop, takenFromOwner } from './paperclip-ops-common.mjs';
+import { allowAgentTaskOps, readEstop, takenFromOwner } from './paperclip-ops-common.mjs';
 import { fullList, handsOff, isLive, isLocked, kvOf, lower, runIdOf } from './paperclip-recovery-guards.mjs';
 import { humanReviewOnly, usesReviewHandover } from './paperclip-review-handover.mjs';
 import { failText, getIssue, issueRoute, lastLook, passMode, patchAndConfirm, stopsPass } from './paperclip-second-check.mjs';
@@ -31,10 +31,10 @@ function blockerHold(issue, openIds) {
 }
 
 /** Why the task itself rules out an automatic close, or null. */
-export function taskHold(issue, nowMs, openIds = new Set()) {
+export function taskHold(issue, nowMs, openIds = new Set(), { enforceOwnerHold = true } = {}) {
   const kv = kvOf(issue);
   if (!CAN_CLOSE.has(issue.status) || !issue.assigneeAgentId) return 'status_or_assignee';
-  const off = handsOff(issue, nowMs); // Josh's, clinical, private, held, tracking only, parked
+  const off = handsOff(issue, nowMs, { enforceOwnerHold }); // Josh's, clinical, private, held, tracking only, parked
   if (off) return off;
   if (issue.projectId && !issue.project?.name) return 'project_unavailable';
   if (isLocked(issue)) return 'issue_locked';
@@ -100,7 +100,7 @@ export async function runProofClosePass({ report, issues, call, dryRun, writerKe
         looked[id] = nowMs;
         const hold = (reason) => out.held.push({ issueId: id, reason });
         const issue = await getIssue(call, id);
-        const off = taskHold(issue, nowMs, openIds);
+        const off = taskHold(issue, nowMs, openIds, { enforceOwnerHold: !allowAgentTaskOps(options) });
         if (off) { hold(off); continue; }
         const route = issueRoute(id);
         const read = async () => proofVerdict({ issue, nowMs, hasProof, activity: await list(`${route}/activity`, 'activity'),
@@ -113,7 +113,7 @@ export async function runProofClosePass({ report, issues, call, dryRun, writerKe
         if (!write) continue;
         const again = await read(); // a comment, run or child may have arrived meanwhile
         if (again.reason) { hold(again.reason); continue; }
-        const late = await lastLook({ call, issue, readLeases, estopFile, hold: (fresh) => taskHold(fresh, nowMs, openIds) });
+        const late = await lastLook({ call, issue, readLeases, estopFile, hold: (fresh) => taskHold(fresh, nowMs, openIds, { enforceOwnerHold: !allowAgentTaskOps(options) }) });
         if (late) { hold(late); continue; }
         const after = await patchAndConfirm(call, id, { status: 'done', kvLabels: { proof_closed: verdict.runId } },
           (row) => row.status === 'done' && kvOf(row).proof_closed === verdict.runId);

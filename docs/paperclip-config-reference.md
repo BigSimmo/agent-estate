@@ -67,4 +67,4 @@ As recorded in [money-and-limits.md](money-and-limits.md) (20 Dec 2026), two sid
 | `PAPERCLIP_GUARD_TASK_OPS_PROJECT_ALLOWLIST` | `csv` | `[]` | Optional opt-in list of project IDs/slugs/names permitted fast-path task ops. Empty = unrestricted (PR #566 default). |
 | `PAPERCLIP_GUARD_TASK_OPS_PROJECT_DENYLIST` | `csv` | `[]` | Optional list of project IDs/slugs/names always denied fast-path task ops. |
 
-Clinical, private, and owner-marked tasks (`ownerMarks(issue).length > 0`) **always** fail closed regardless of these settings.
+Clinical, sign-off and private tasks (`clinicalOrPrivateMarks`) stay locked regardless of these settings, except that a finished task whose only mark is a private label can be closed as done.
