@@ -5538,9 +5538,9 @@ test('a task parked for lack of usage moves once, unless work was done, and goes
   const parked = { owner:{agentId:'ag-codex'}, action:'This agent has run out of usage. The task moves to another agent.' };
   const saved = {};
   t.after(() => { for (const [k,v] of Object.entries(saved)) if (v == null) delete process.env[k]; else process.env[k] = v; });
-  const setup = async ({ comments=[refusal], reason='no_credit', nextCheck=now+3600000, ran=60000 }={}) => {
+  const setup = async ({ comments=[refusal], reason='no_credit', nextCheck=now+3600000, ran=60000, errorCode, extra }={}) => {
     const issue = { id:'parked-task', identifier:'JOSA-22222', title:'Read public notes', status:'blocked', projectId:'ops',
-      assigneeAgentId:'ag-codex', startedAt:iso(-400000), updatedAt:iso(-280000), unblockDescriptor:parked };
+      assigneeAgentId:'ag-codex', startedAt:iso(-400000), updatedAt:iso(-280000), unblockDescriptor:parked, ...extra };
     const mock = await reassignSweep(t, { issues:[issue], runs:[] });
     const file = join(mock.estopDir,'availability.json');
     const blocked = reason !== 'available';
@@ -5550,7 +5550,7 @@ test('a task parked for lack of usage moves once, unless work was done, and goes
       if (!(k in saved)) saved[k] = process.env[k];
       process.env[k] = v;
     }
-    mock.routes['/api/issues/parked-task/runs'] = [{id:'r1',agentId:'ag-codex',status:'failed',startedAt:iso(-300000-ran),finishedAt:iso(-300000)}];
+    mock.routes['/api/issues/parked-task/runs'] = [{id:'r1',agentId:'ag-codex',status:'failed',errorCode,startedAt:iso(-300000-ran),finishedAt:iso(-300000)}];
     mock.routes['/api/issues/parked-task/activity'] = [];
     mock.routes['/api/issues/parked-task/comments'] = comments;
     const report = await sweepOnce({...mock.options, nowMs:now, stuckReassignApply:true, pcHealth:{ok:true,checkedAt:iso(0)}});
@@ -5565,7 +5565,10 @@ test('a task parked for lack of usage moves once, unless work was done, and goes
     assert.deepEqual(kept.report.stuckReassign.held.map(h => h.reason),['has_started_before']);
     assert.equal(kept.saved.status,'blocked');
   }
-  for (const back of [{reason:'available'},{nextCheck:now-1000}]) {
+  const kept = await setup({ reason:'available', extra:{ recoveryHold:true } });
+  assert.equal(kept.saved.status,'blocked');
+  assert.equal(kept.report.usageReleased[0].held,'held_for_another_reason');
+  for (const back of [{reason:'available'},{reason:'available',errorCode:'usage_limit_reached'},{nextCheck:now-1000}]) {
     const released = await setup(back);
     assert.deepEqual(released.report.usageReleased,[{identifier:'JOSA-22222',agent:'codex'}]);
     assert.equal(released.saved.status,'todo');

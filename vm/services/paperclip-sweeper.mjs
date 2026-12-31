@@ -3040,6 +3040,9 @@ export async function sweepOnce(options = {}) {
     const read = await call('GET', route).catch(() => null);
     const fresh = read?.json?.issue ?? read?.json;
     if (read?.statusCode !== 200 || fresh?.id !== issue.id || !usageParked(fresh) || !sameAssignment(issue, fresh) || executionLocked(fresh)) return 'issue_changed';
+    // Returning usage lifts only the usage hold. Any other hold on the task stays.
+    if (issueReplayHold({ ...fresh, status: 'todo', unblockDescriptor: null }) || fresh.executionBlocker || fresh.activeRecoveryAction ||
+        leasedIds.has(issue.id)) return 'held_for_another_reason';
     const res = await call('PATCH', route, { status: 'todo', unblockDescriptor: null }).catch(() => null);
     return res?.statusCode >= 200 && res.statusCode < 300 ? null : 'not_saved';
   };
@@ -3418,7 +3421,7 @@ export async function sweepOnce(options = {}) {
       reconcileLegacyRetry((await readRun(issue)).run);
     }
 
-    if (issue.status === 'blocked') {
+    if (issue.status === 'blocked' && !(availability === 'on' && usageParked(issue))) { // parked tasks: step 2a-ii
       const { run, reason } = await readRun(issue);
       reconcileLegacyRetry(run);
       if (reason) {
@@ -3478,8 +3481,8 @@ export async function sweepOnce(options = {}) {
       const pool = owner?.availability?.pool ?? issue.assigneeAgentId;
       if (owner && !['paused', 'terminated'].includes(owner.status) && !availabilityBlocked(owner, nowMs) && !usageReleased.has(pool)) {
         const identifier = issue.identifier || issue.id;
-        if (limited(owner)) usageReleased.add(pool);
         const why = dryRun ? 'preview' : await releaseParked(issue);
+        if (limited(owner) && why !== 'held_for_another_reason') usageReleased.add(pool);
         report.usageReleased.push({ identifier, agent: sanitizeAgentLabel(owner.name, 'unknown'), ...(why && { held: why }) });
         continue;
       }
