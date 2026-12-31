@@ -236,6 +236,8 @@ EVERYDAY_WORDS = frozenset((
 REPO_RELEASE_RE = re.compile(r"\b(?:deploy|deployment|merge|release)\b")
 REPO_EDIT_RE = re.compile(r"\b(?:add|commit|commits|cut|draw|fix|increase|install|lower|make|move|raise|reduce|refactor|remove|rename|switch|sync|tune|typo|upgrade|upload|uploads)\b")
 REPO_PLUMBING_RE = re.compile(r"\b(?:branch|builds?|ci|dependencies|github|lint|linter|lockfile|npm|pnpm|readme|runner|workflows?)\b")
+# A closing "and a flowchart of the release steps in the gateway" is about that system, not the repo, so the release check skips it.
+OTHER_RELEASE_RE = re.compile(r"\band (?:(?:add|draw|make) )?(?:a |the )?flowcharts? (?:for|of) (?:the |our )?(?:release|deploy|deployment|build|merge) (?:process|pipeline|steps) (?:for|in|of) (?:the |our )?(?:bridge|dashboard|gateway|helper|hermes|hub|notion|paperclip|proxy|telegram)$")
 
 
 def without_everyday_sayings(title: str) -> str:
@@ -243,7 +245,7 @@ def without_everyday_sayings(title: str) -> str:
     rest = EVERYDAY_RE.sub(" ", title).lower()
     if rest == title.lower() or re.search(r"[^\x20-\x7e]", title):
         return title
-    if re.search(r"\bmedications repo", title, re.I) and (REPO_RELEASE_RE.search(title.lower()) or (REPO_EDIT_RE.search(rest) and not REPO_PLUMBING_RE.search(rest))):
+    if re.search(r"\bmedications repo", title, re.I) and (REPO_RELEASE_RE.search(OTHER_RELEASE_RE.sub(" ", title.lower())) or (REPO_EDIT_RE.search(rest) and not REPO_PLUMBING_RE.search(rest))):
         return title
     return rest if all(word in EVERYDAY_WORDS for word in re.findall(r"[a-z0-9]+", rest)) else title
 
