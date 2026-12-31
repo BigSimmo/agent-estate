@@ -6,7 +6,7 @@
 // and heartbeat_runs. Many of those migrations use CREATE INDEX without
 // IF NOT EXISTS, so this tool never creates an official Paperclip index name.
 // If an official index is missing, it creates an estate_* copy of the same
-// columns. It also adds one coalesce index that 2026.1117.0 does not have.
+// columns. It also adds two lookup indexes that Paperclip does not have.
 // Rollback requires the selected name and the OID returned by apply.
 //
 //   node paperclip-db-hot-indexes.mjs
@@ -44,6 +44,17 @@ export const COALESCE_INDEX = Object.freeze({
   reason: '2026.1117.0 indexes issueId and taskId separately, so a coalesce() lookup cannot use either index.',
 });
 
+// Paperclip's recovery check reads the newest run for a recovery action. With no matching run it walks
+// every run and unpacks each stored snapshot. Still not in Paperclip's own schema as of 2026.1221.0.
+export const RECOVERY_ACTION_INDEX = Object.freeze({
+  name: 'estate_heartbeat_runs_ctx_recovery_action_created_idx',
+  table: 'heartbeat_runs',
+  columns: "company_id, (context_snapshot ->> 'recoveryActionId'), created_at DESC, id DESC",
+  reason: 'Paperclip looks up the latest run by recoveryActionId and has no index for it, so a lookup with no match reads every run.',
+});
+
+export const EXTRA_INDEXES = Object.freeze([COALESCE_INDEX, RECOVERY_ACTION_INDEX]);
+
 export function estateMirrorName(officialName) {
   return `estate_${officialName}`;
 }
@@ -65,12 +76,8 @@ export function planHotIndexes(presentNames = []) {
   const present = new Set(presentNames);
   const missingOfficial = OFFICIAL_HOT_INDEXES.filter((row) => !present.has(row.name));
   const create = [];
-  if (!present.has(COALESCE_INDEX.name)) {
-    create.push({
-      name: COALESCE_INDEX.name, table: COALESCE_INDEX.table,
-      sql: createIndexSql(COALESCE_INDEX.name, COALESCE_INDEX.table, COALESCE_INDEX.columns),
-      reason: COALESCE_INDEX.reason,
-    });
+  for (const { name, table, columns, reason } of EXTRA_INDEXES) {
+    if (!present.has(name)) create.push({ name, table, sql: createIndexSql(name, table, columns), reason });
   }
   for (const row of missingOfficial) {
     const name = estateMirrorName(row.name);
@@ -81,7 +88,7 @@ export function planHotIndexes(presentNames = []) {
       reason: `Official index ${row.name} is missing. An estate copy avoids blocking a later Paperclip migration that recreates ${row.name} without IF NOT EXISTS.`,
     });
   }
-  const rollback = [COALESCE_INDEX, ...OFFICIAL_HOT_INDEXES.map(row => ({ ...row, name: estateMirrorName(row.name) }))]
+  const rollback = [...EXTRA_INDEXES, ...OFFICIAL_HOT_INDEXES.map(row => ({ ...row, name: estateMirrorName(row.name) }))]
     .filter(row => present.has(row.name))
     .map(({ name, table }) => ({ name, table, sql: dropIndexSql(name) }));
   return { schema: PAPERCLIP_SCHEMA, missingOfficial: missingOfficial.map((row) => row.name), create, rollback };
