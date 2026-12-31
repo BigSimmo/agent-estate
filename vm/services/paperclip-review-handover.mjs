@@ -28,12 +28,12 @@ export const ENROL_MAX_AGE_MS = 48 * 60 * MIN; // older unlabelled reviews are l
 
 /** Reviewers in order. start = minutes to begin, finish = minutes from the start to a verdict. */
 export const REVIEWERS = Object.freeze({
-  'hermes-cloud': { start: 30, finish: 45 },
-  'openclaw-cloud': { start: 30, finish: 30, needs: ['size', 'small'] }, // long answers can be lost
+  'hermes-cloud': { start: 10, finish: 45 },
+  'openclaw-cloud': { start: 10, finish: 30, needs: ['size', 'small'] }, // long answers can be lost
   'claude-duet': { start: 75, finish: 45, polls: true, hoursAwst: [7, 21] }, // looks for work hourly, no runs
-  codex: { start: 30, finish: 90, needs: ['pc', 'ok'] }, // runs on the owner's PC
+  codex: { start: 10, finish: 90, needs: ['pc', 'ok'] }, // runs on the owner's PC
 });
-const DEFAULT_LIMITS = { start: 30, finish: 45 };
+const DEFAULT_LIMITS = { start: 10, finish: 45 };
 const UNUSABLE = new Set(['paused', 'error', 'terminated', 'pending_approval']);
 const ENDED = new Set(['succeeded', 'completed', 'interrupted', 'failed', 'cancelled', 'canceled', 'timed_out']);
 const OPEN = new Set(['todo', 'in_progress', 'in_review', 'blocked']);
