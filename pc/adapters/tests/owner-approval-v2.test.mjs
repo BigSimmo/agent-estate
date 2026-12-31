@@ -523,7 +523,7 @@ test("hard lines refuse a tap and a relayed tap", () => {
       assert.equal(check(markedTap(t, true, { scope: { targets: [target], steps: [step] } }), { target, step }).reason, "hard-line-needs-typed-words", target);
     }
   }
-  for (const t of ["Approve and also wipe the patient database", "Approve and turn off the patient filter", "Approve and buy more credits"]) {
+  for (const t of ["Approve and also wipe the patient database", "Approve and turn off the patient filter", "Approve and buy more credits", "Approve and sign off the dose", "Approve and format it", "Approve and reset it"]) {
     for (const r of [tap(t), markedTap(t)]) assert.equal(check(r).reason, "hard-line-needs-typed-words", t);
   }
   const question = "Restart it and erase disk-2?";

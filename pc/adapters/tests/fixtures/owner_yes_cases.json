@@ -99,9 +99,13 @@
 ["Yes, in two hours", "restart", "conditional", "in two hours"],
 ["Go", "restart", "yes", ""],
 ["Go ahead", "restart", "yes", ""],
-["Go for it", "restart", "yes", ""]
+["Go for it", "restart", "yes", ""],
+["Yes, restart at 5pm", "restart", "conditional", "at 5pm"],
+["Yes, the moment CI passes", "restart", "conditional", "the moment ci passes"]
 ],
 "marked": [
+["Restart at 5pm", "restart", "conditional", "at 5pm"],
+["Merge the moment CI passes", "restart", "conditional", "the moment ci passes"],
 ["Merge both and tidy up", "restart", "yes", ""],
 ["Close all eleven, they are no longer needed", "restart", "yes", ""],
 ["Yes, close these eleven open changes that are replaced or no-longer-needed and tidy up the branches behind them as well today please", "restart", "yes", ""],

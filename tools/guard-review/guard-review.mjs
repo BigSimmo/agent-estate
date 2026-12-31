@@ -92,7 +92,7 @@ export function grantsOverride(words, number) {
 // The words before the condition must be a full grant by themselves. `needs` lists what must be true ('checks', 'review'), or is
 // null for any other condition: this script can't see those, so they are never met here. Returns null when there is no condition.
 const CHECKS_COND_RE = /^(?:(?:it(?:'s| is)|they(?:'re| are)) )?(?:(?:all |the )*(?:ci|checks?|tests?|builds?) )?(?:(?:is|are|have|has) )?(?:all )?(?:green|pass(?:es|ed|ing)?)$/i;
-const REVIEW_COND_RE = /^(?:(?:it(?:'s| is| has been)) )?(?:(?:a|an|the|independent|outside) )*(?:review(?:ed)?|approval|approved)(?: (?:is done|passes|approves it|approves))?$/i;
+const REVIEW_COND_RE = /^(?:it (?:has been |is )|it's )?(?:(?:a|an|the|its|your|one|another|any|different|separate|independent|outside|adversarial|agent|other) )*(?:review(?:ed|ers?|s)?|approval|approved|agent)(?: review)?(?: (?:has |have |is |are )?(?:done|complete|pass(?:es|ed)?|approve[sd]?|shows? real problems are still caught))?(?: (?:it|them|each|each one|each of them|both|all|this|that|these))?$/i;
 export function conditionalGrant(words, number) {
   const text = withoutPoliteEnd(String(words || '')).replace(/\s+/g, ' ');
   const m = /^(.*?),? ((?:but )?(?:only )?(?:when|once|after|if|as soon as|provided|following|on|unless|until|before|subject to) (.+?))[.!]?$/i.exec(text);
@@ -370,9 +370,31 @@ export const refusalWord = (words) => {
   const text = withoutPoliteEnd(words);
   return REFUSAL_RE.exec(OPENS_WITH_YES_RE.test(text) ? text.replace(NAMED_THING_RE, '$1 it') : text)?.[0] || '';
 };
-const ownerWordsLine = (ls, postedAt) => ls.some((l) => {
+// On these files his words may be any plain sentence, so every condition in them is found and read by itself. One about the checks or
+// the review counts as met when this run has just seen it (`seen`), with no extra line. A backup before installing is about the
+// install, which a merge never does. Any other condition can't be seen here, so it is not met. Returns that condition, or ''.
+const CONDITION_START_RE = /\b(?:(?:but |and )?only (?=(?:when|once|if|after|with)\b)|when(?:ever)?\b|once(?= \w)(?! (?:only|now|please)\b)|if\b|unless\b|until\b|before\b|after\b|as (?:soon|long) as\b|provided\b|providing\b|assuming\b|subject to\b|pending\b|depending\b|on condition\b|on (?=(?:green|approval)\b)|following (?=(?:\w+ ){0,3}(?:reviews?|checks?|tests?|approval|merge)\b)|the (?:moment|minute) (?=\w)|(?:tomorrow|tonight|later)\b|next (?:week|month|time)\b|(?:on )?(?:mon|tues|wednes|thurs|fri|satur|sun)day\b|at \d{1,2}(?::\d\d)? ?(?:am|pm)\b)/gi;
+const NEW_STEP_RE = /^(?:then |also )?(?:i approve|approv(?:e|ing)|merg(?:e|ing)|install(?:ing)?|deploy(?:ing)?|updat(?:e|ing)|push(?:ing)?)\b(?!.*\b(?:is|are|has|have)\b)/i;
+export function unmetCondition(words, seen = {}) {
+  const text = withoutPoliteEnd(String(words || '')).replace(/\s+/g, ' ');
+  const starts = [...text.matchAll(CONDITION_START_RE)].filter((m, i, all) => !i || m.index >= all[i - 1].index + all[i - 1][0].length);
+  for (const [i, m] of starts.entries()) {
+    const phrase = text.slice(m.index, starts[i + 1]?.index).split(/[,;:()]|[.!](?:\s|$)/)[0].trim().replace(/ (?:and|but|or)$/i, '');
+    if (/^(?:(?:but |and )?only)$/i.test(phrase)) continue; // "only" belongs to the condition that follows it
+    const body = phrase.slice(m[0].trim().length).trim();
+    const word = m[0].trim().toLowerCase();
+    if (/^as soon as$/.test(word) && /^(?:possible|you can)$/i.test(body)) continue;
+    const parts = body.split(/ and (?:(?:when|once|after|if) )?/i).filter((x, n) => !n || !NEW_STEP_RE.test(x));
+    const backup = (x) => /^(?:after|once|following)$/.test(word) && /\binstall/i.test(text) && /^(?:(?:a|the|fresh|full|verified|checked|new) )*backups?$/i.test(x);
+    const kinds = parts.filter((x) => !backup(x)).map((x) => (CHECKS_COND_RE.test(x) ? 'checks' : REVIEW_COND_RE.test(x) ? 'review' : ''));
+    const canBeSeen = /^(?:when|once|if|after|as soon as|as long as|provided|providing|assuming|subject to|pending|on|following|the (?:moment|minute))$/.test(word);
+    if (!canBeSeen || !kinds.every((k) => seen[k] === true)) return phrase || m[0].trim();
+  }
+  return '';
+}
+const ownerWordsLine = (ls, postedAt, seen) => ls.some((l) => {
   const m = JOSH_WORDS_RE.exec(l);
-  if (!m || refusalWord(m[1])) return false;
+  if (!m || refusalWord(m[1]) || unmetCondition(m[1], seen)) return false;
   const spoken = spokenAt(m);
   if (Number.isNaN(spoken)) return false;
   const posted = Date.parse(postedAt || '');
@@ -422,7 +444,7 @@ export function appMayRecord(files, config) {
   return files.length > 0 && files.every((f) => listed.has(f.toLowerCase()) || needsNoWords(f) || (isDocOrTest(f) && !guarded.has(f)));
 }
 
-export function hasOwnerWords(comments, reviews, head, cutoff = '') {
+export function hasOwnerWords(comments, reviews, head, cutoff = '', seen = {}) {
   if (typeof head !== 'string' || !/^[0-9a-f]{40}$/i.test(head)) return false;
   // Owner authorization on hard safety paths must come directly from a human repository OWNER
   // (never bigsimmo-agents[bot] or any other bot, even if OWNER association is set)
@@ -438,7 +460,7 @@ export function hasOwnerWords(comments, reviews, head, cutoff = '') {
     if (requestsChanges(c.body)) return false;
     if (cutoff && !(effectiveAt(c) > cutoff)) return false;
     const ls = lines(c.body);
-    if (!ownerWordsLine(ls, c.created_at)) return false;
+    if (!ownerWordsLine(ls, c.created_at, seen)) return false;
     return ls.some((l) => {
       const m = OWNER_APPROVAL_RE.exec(l) || APPROVE_RE.exec(l);
       return Boolean(m) && shaMatches(m[1].toLowerCase(), head);
@@ -452,7 +474,7 @@ export function hasOwnerWords(comments, reviews, head, cutoff = '') {
     if (cutoff && !((r.submitted_at || '') > cutoff)) return false;
     if (r.commit_id && !shaMatches(r.commit_id.toLowerCase(), head)) return false;
     const ls = lines(r.body);
-    if (!ownerWordsLine(ls, r.submitted_at)) return false;
+    if (!ownerWordsLine(ls, r.submitted_at, seen)) return false;
     if (r.state === 'APPROVED' && shaMatches((r.commit_id || '').toLowerCase(), head)) return true;
     return ls.some((l) => {
       const m = OWNER_APPROVAL_RE.exec(l) || APPROVE_RE.exec(l);
@@ -920,9 +942,12 @@ export function evaluate({ pr, files, comments, reviews, config, sameDiff = [], 
     // every owner-words file byte for byte the same, it still counts. An edited document or test doesn't. Emergency stop and patient
     // filter files are excluded: those need his words on the exact version.
     const spokenFor = stopOrFilterPaths(files).length ? [headSha] : [headSha, ...cleanUpdate];
-    if (!spokenFor.some((sha) => hasOwnerWords(comments, reviews, sha, cutoff))) {
+    const seen = { checks: checksPassed, review: Boolean(reviewer) };
+    if (!spokenFor.some((sha) => hasOwnerWords(comments, reviews, sha, cutoff, seen))) {
       const bad = [...comments, ...reviews].flatMap((c) => lines(c.body)).map((l) => JOSH_WORDS_RE.exec(l)).filter(Boolean).map((m) => refusalWord(m[1])).find(Boolean);
       if (bad) return { state: 'failure', description: clip(`JOSH-WORDS for ${headSha.slice(0, 12)} not accepted: "${bad}" reads as a refusal or question. Ask Josh for a plain yes; never reword his`) };
+      const waits = [...comments, ...reviews].flatMap((c) => lines(c.body)).map((l) => JOSH_WORDS_RE.exec(l)).filter(Boolean).map((m) => unmetCondition(m[1], seen)).find(Boolean);
+      if (waits) return { state: 'failure', description: clip(`Josh's yes has a condition not met yet: "${waits}"`) };
       return { state: 'failure', description: clip(`owner-words path (${needsOwnerWords[0]}); needs column-0 JOSH-WORDS bound to ${headSha.slice(0, 12)}`) };
     }
     return { state: 'success', description: clip(`${reviewer ? `independent approval by ${reviewer}` : `own-agent review by ${authorAgent} (Josh's 24-hour rule)`} + JOSH-WORDS for ${headSha.slice(0, 12)}`) };
@@ -1129,9 +1154,9 @@ export async function processPr({ repo, number, token, config, api, onlyIfChange
     const { same: sameDiff, changed: changedSince, clean: cleanUpdate } = await compareHeads({ repo, token, api, pr, comments, reviews, config: cfg });
     const prCommits = citedShas(comments, reviews).length
       ? (await api.paged(`/repos/${repo}/pulls/${number}/commits`, token)).map((c) => c.sha || '') : [];
-    // The checks are looked up only when a note says a condition was met.
+    // The checks are looked up only when a note says a condition was met, or Josh's words name them.
     let checksPassed = false;
-    if (comments.some((c) => /^CONDITION-MET: /m.test(c.body || ''))) {
+    if ([...comments, ...reviews].some((c) => /^CONDITION-MET: |^JOSH-WORDS: .*\b(?:green|ci|checks?|tests?|builds?|pass)/im.test(c.body || ''))) {
       const runs = await api.call('GET', `/repos/${repo}/commits/${head}/check-runs?per_page=100`, token);
       const combined = await api.call('GET', `/repos/${repo}/commits/${head}/status?per_page=100`, token);
       checksPassed = runs.total_count === runs.check_runs.length && checksState(runs.check_runs, combined.statuses || []) === 'passed';
