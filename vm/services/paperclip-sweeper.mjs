@@ -23,7 +23,7 @@ import { notePcLife } from './paperclip-automation-direct-checks.mjs';
 import { missingReportOwner, titleKey } from './paperclip-b10-gate.mjs';
 import { assignmentCompletionEvidence, assignmentEvidencePlan } from './paperclip-completion-evidence.mjs';
 import { isPaidTask, paidAgentNames, autoHandoffNote, checkHandoff, evaluateRepair, handoffBySkillEnabled, handoffNoteMode, loungeEnabled, LOUNGE_DESCRIPTION, LOUNGE_PREFIX, nightShiftEnabled, nightShiftGate, nightWindow, onPlan, pickAgentBySkill, planHoldEnabled, planLounge, planSelfAssign, recordRepair, repairGraceMs, repairSelfcheckEnabled, selfAssignEnabled, selfAssignExclusion, selfAssignMax, skillReasonLine, unprovenRepairComment } from './paperclip-discipline.mjs';
-import { FRESHNESS_LIMITS, applyFreshness, backlogExempt, freshnessEnabled, pcRouteState, planFreshness, pruneFreshnessState, readPcHealth } from './paperclip-freshness.mjs';
+import { FRESHNESS_LIMITS, applyFreshness, backlogExempt, freshnessEnabled, notePcOff, pcIsOff, pcOffMsBetween, pcRouteState, planFreshness, pruneFreshnessState, readPcHealth } from './paperclip-freshness.mjs';
 import { humanReviewOnly, runReviewHandoverPass, usesReviewHandover } from './paperclip-review-handover.mjs';
 import { adapterRefusal, availabilityMode, availabilityBlocked, trialAgents, refreshAvailability, limited, low } from './paperclip-availability.mjs';
 import { availabilityAlerts, deliverAllowanceNotices, publishAllowanceStatus } from './paperclip-availability-alerts.mjs';
@@ -3656,6 +3656,15 @@ export async function sweepOnce(options = {}) {
     }
   }
 
+  if (!dryRun) {
+    // In every sweep, fast ones too, so a spell with the PC off has no gaps, and the freshness pass below sees this sweep's poll.
+    // Kept whether or not the worker is a registered job, and for a worker of any name: a poll proves the PC is on.
+    const life = { lastSeenAt: state.pcLife?.lastSeenAt };
+    notePcLife(life, workerStatus, nowMs);
+    state.pcLife = { lastSeenAt: life.lastSeenAt };
+    notePcOff(state, pcIsOff([...agentsById.values()], Object.hasOwn(options, 'pcHealth') ? options.pcHealth : readPcHealth(), nowMs, life.lastSeenAt), nowMs);
+  }
+
   if (fastPasses) {
     if (!dryRun) {
       state.lastFastSweepAt = new Date(nowMs).toISOString();
@@ -4160,6 +4169,7 @@ export async function sweepOnce(options = {}) {
       }
       const alertProject = projectId || (hubState.hub?.identifier === register.hubIssue ? hubState.hub?.projectId : undefined);
       report.automationCheck = await runAutomationCheck({
+        pcOffMs: (from) => pcOffMsBetween(state.pcOffSpells, from, nowMs),
         call, companyPath, issues: [...alerts.values()], agentsById, register, hubIssueId: hubId, projectId: alertProject, nowMs, dryRun,
         writerKey: Boolean(writerKey), registerCheck, unreadableSince: (state.automationUnreadableSince ??= {}),
         reported: (state.automationReported ??= {}),
