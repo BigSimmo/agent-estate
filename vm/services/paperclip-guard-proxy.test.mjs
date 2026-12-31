@@ -2692,6 +2692,10 @@ test('default PAPERCLIP_GUARD_ALLOW_AGENT_TASK_OPS lets any authenticated caller
   assert.equal(await call('PATCH', '/api/projects/personal', { name: 'Private', personalOwnerUserId: '' }), 'owner_mark_removal');
   assert.equal(await call('PATCH', '/api/projects/personal', { color: 'red' }), 200);
   const locked = { ...clinicalIssue, labels: [], kvLabels: {}, title: 'Tidy notes' };
+  for (const title of ['Fix sign-off gate', 'Tidy signoff cards']) {
+    clinicalIssue = { ...locked, title };
+    assert.equal(await send('issue-clinical', { status: 'done' }), 200, title);
+  }
   for (const [mark, unmark] of [
     [{ labels: [{ id: 'l1', name: 'Clinical' }] }, { labelIds: [] }],
     [{ kvLabels: { lane: 'clinical' } }, { kvLabels: { lane: 'code' } }],
@@ -2704,7 +2708,9 @@ test('default PAPERCLIP_GUARD_ALLOW_AGENT_TASK_OPS lets any authenticated caller
     [{ labels: [{ id: 'l1', name: 'Private' }] }, { labelIds: [] }],
     [{ labels: [{ id: 'l1', name: 'sign-off' }] }, { labelIds: [] }],
     [{ kvLabels: { signoff: 'josh' } }, { kvLabels: { signoff: null } }],
-    [{ title: 'Sign-off: leaflet' }, { title: 'Tidy notes' }],
+    [{ title: 'Clinical-sign-off: leaflet' }, { title: 'Tidy notes' }],
+    [{ title: 'clinical_sign  off for leaflet' }, { title: 'Tidy notes' }],
+    [{ title: 'Clinical signoff' }, { title: 'Tidy notes' }],
     [{ projectId: 'p', project: { id: 'p', name: 'Josh', personalOwnerUserId: 'josh' } }, { projectId: 'q' }],
   ]) {
     const fresh = { ...locked, ...mark };

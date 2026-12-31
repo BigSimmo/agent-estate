@@ -548,7 +548,7 @@ const SIGNOFF_RE = /(^|-)sign-?offs?(-|$)/;
 const NOT_SET = ['', 'false', '0', 'no', 'none', 'null'];
 /**
  * The marks no agent may close past or remove, whatever PAPERCLIP_GUARD_ALLOW_AGENT_TASK_OPS says: clinical (including
- * any sign-off) and private. The other owner marks (owner_only, needs josh, holds) are admin and follow the flag.
+ * a sign-off label or key) and private. In a title only "clinical sign-off" counts, so work on the sign-off tools stays open. The other owner marks (owner_only, needs josh, holds) are admin and follow the flag.
  */
 export function clinicalOrPrivateMarks(issue) {
   // ownerMarks lets kvLabels.lane hide metadata.lane, so the lane in metadata is read on its own.
@@ -565,7 +565,7 @@ export function clinicalOrPrivateMarks(issue) {
   if (issue?.visibility === 'private' || labels.some((label) => PRIVATE_RE.test(label)) ||
     pairs.some(([key, value]) => key === 'private' || value === 'private')) marks.push('private');
   if (labels.some((label) => SIGNOFF_RE.test(label)) || pairs.some(([key, value]) => SIGNOFF_RE.test(`${key}-${value}`))) marks.push('signoff');
-  if (!marks.includes('text') && SIGNOFF_RE.test(markWords(issue?.title))) marks.push('text');
+  if (!marks.includes('text') && /(^|-)clinical-sign-?offs?(-|$)/.test(markWords(issue?.title))) marks.push('text');
   return marks;
 }
 
