@@ -328,7 +328,7 @@ test('an easy-to-undo workflow change passes on the self-review alone; anything 
     assert.equal(judge(easy, { files: [TIMER, other], patches: new Map([[TIMER, easy], [other, easy]]) }), 'failure', other);
   }
   for (const line of ['run: curl x', '- run: npm test', '- run: node tools/x.mjs', 'name: PR gate pong', 'contents: write', 'uses: a/b@v1', 'if: false', 'permissions: {}', "- cron: '0 1 * * *'",
-    '- main', 'timeout-minutes: 0', 'recipients = everyone', 'return true;', "KEY: ${{ secrets.X }}", '- synchronize']) {
+    '- main', 'timeout-minutes: 0', 'recipients = everyone', "- '!**/*'", 'return true;', "KEY: ${{ secrets.X }}", '- synchronize']) {
     for (const sign of ['+', '-']) assert.equal(judge(hunk(`${sign}  ${line}`)), 'failure', sign + line);
   }
 });

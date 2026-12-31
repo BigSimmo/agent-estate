@@ -490,7 +490,7 @@ export function selfReviewed(comments, head, author, authorAgent) {
 // allowed, not of what is dangerous: in a listed workflow, only its times, time limits, cancelling, path filters and
 // comments may change, line for line, and never in the merge check or its trigger. Anything else listed still gets the
 // outside review, because a script can't tell a harmless edit from a harmful one in code.
-const EASY_LINE_RE = /^\s*(?:#.*|- cron: ['"]?[\d*/, -]+['"]?(?:\s+#.*)?|timeout-minutes: [1-9]\d*|cancel-in-progress: (?:true|false)|- ['"]?!?[\w.*-]*[\w*.][/*.][\w./*-]*['"]?)?\s*$/;
+const EASY_LINE_RE = /^\s*(?:#.*|- cron: ['"]?[\d*/, -]+['"]?(?:\s+#.*)?|timeout-minutes: [1-9]\d*|cancel-in-progress: (?:true|false)|- ['"]?[\w.*-]*[\w*.][/*.][\w./*-]*['"]?)?\s*$/;
 export function easyToUndo(files, patches, config) {
   const guarded = guardPaths(files, config);
   return guarded.length > 0 && !topPaths(files, config).length && !ownerWordsPaths(files, config).length && !stopOrFilterPaths(files).length
