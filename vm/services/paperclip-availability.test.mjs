@@ -114,6 +114,28 @@ test('adapter-only credit refusal requires the exact agent, issue, run and exit 
     assert.equal(adapterRefusal(r,agent,[{...c,...delta}]),null);
 });
 
+test('a Grok empty balance spread over several lines blocks only Grok, and look-alikes do not', () => {
+  const agent = {id:'gk',name:'grokbot'};
+  const r = {agentId:'gk',id:'run',issueId:'task',errorCode:'adapter_failed',status:'failed',exitCode:1,finishedAt:iso(-1000)};
+  const json = '{\n  "message": "API error (status 402 Payment Required): Grok Build usage balance exhausted",\n  "http_status": 402\n}';
+  const event = text => adapterRefusal(r,agent,[{issueId:'task',authorType:'agent',authorAgentId:'gk',createdByRunId:'run',
+    body:'[grokbot] Run exited 1:\n'+text}]);
+  const good = event('Error: Internal error: '+json);
+  const result = snapshot({agents:[agent,...agents],runs:[good],nowMs}).agents;
+  assert.equal(result[0].availability.reason,'no_credit');
+  assert.deepEqual(result.map(a => a.availability.blocked),[true,false,false,false]);
+  assert.ok(event(('Error: Internal error: '+json).replaceAll('\n','\r\n')));
+  for (const text of [
+    'Working on it\nError: Internal error: '+json,
+    'Error: Internal error: '+json+'\nthen carried on',
+    'Error: Internal error: '+json.replace('"http_status": 402','"http_status": 500'),
+    'Error: Internal error: '+json.replace('"http_status": 402','"http_status": "402"'),
+    'Error: Internal error: '+json.replace('API error (status 402 Payment Required)','The page quoted 402 Payment Required'),
+    'Error: Internal error: '+json.slice(0,-1),
+    'Error: Internal error: {\n  "message": null,\n  "http_status": 402\n}',
+  ]) assert.equal(event(text),null,text);
+});
+
 test('launcher blocks before dispatch, serializes trials, and recovers only from a matching receipt', async t => {
   const root=mkdtempSync(join(tmpdir(),'launcher-'));
   t.after(()=>rmSync(root,{recursive:true,force:true}));
