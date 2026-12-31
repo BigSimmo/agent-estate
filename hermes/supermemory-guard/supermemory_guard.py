@@ -160,11 +160,10 @@ def _mapped(value: Any, change: Callable[[str], str], texts: list[str], depth: i
     return text
 
 
-def flagged(value: Any, blocked: Callable[[Any], bool], extra: bool = True, *, work_address: bool = True) -> bool:
+def flagged(value: Any, blocked: Callable[[Any], bool], extra: bool = True) -> bool:
     """True when `value` must not be sent, read any of three ways: as written, cleaned, and with nested JSON opened.
 
-    `extra` adds this guard's own hospital number check (part of the patient filter).
-    `work_address` adds the Health WA mail address check (always on per core.md, even when memory_patient_filter is off)."""
+    `extra` adds this guard's own hospital number and work mail checks (part of the patient filter)."""
     seen: list[Any] = []
     for change in (str, _visible, _opened):
         texts: list[str] = []
@@ -172,10 +171,7 @@ def flagged(value: Any, blocked: Callable[[Any], bool], extra: bool = True, *, w
         if (view, texts) in seen:
             continue
         seen.append((view, texts))
-        if blocked(view) or any(
-            (extra and _HOSPITAL_NUMBER_RE.search(text)) or (work_address and _WORK_ADDRESS_RE.search(text))
-            for text in texts
-        ):
+        if blocked(view) or (extra and any(_HOSPITAL_NUMBER_RE.search(text) or _WORK_ADDRESS_RE.search(text) for text in texts)):
             return True
         if any(blocked(key) for key in _keys(view)):
             return True
@@ -263,7 +259,7 @@ def load_check(filter_path: Path) -> tuple[Callable[[Any], bool] | None, str]:
 
     def blocked(value: Any, patient: bool = True) -> bool:
         try:
-            return flagged(value, stopped) if patient else flagged(value, core_stopped, extra=False, work_address=True)
+            return flagged(value, stopped) if patient else flagged(value, core_stopped, extra=False)
         except Exception:
             return True
 

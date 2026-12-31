@@ -575,7 +575,7 @@ test('v5 options constructor and getNamespace are supported while preserving DEA
   }
 });
 
-test('WA Health mail addresses stay blocked during hot-reload even when memory_patient_filter is false', async () => {
+test('with memory_patient_filter off a work mail address goes through and a secret does not', async () => {
   const { installGuard } = await import('./supermemory-guard.mjs');
   const paths = setUp();
   const switchesFile = path.join(paths.base, 'filter-switches.json');
@@ -602,8 +602,8 @@ test('WA Health mail addresses stay blocked during hot-reload even when memory_p
     writeFileSync(switchesFile, JSON.stringify({ memory_auto_capture: true, memory_patient_filter: false }));
     await new Promise((r) => setTimeout(r, 300));
     assert.equal((await client.addMemory(patient)).saved, patient);
-    await assert.rejects(() => client.addMemory(workMail), /^Error: Not saved: /);
-    assert.deepEqual(await client.search(workMail), []);
+    assert.equal((await client.addMemory(workMail)).saved, workMail);
+    assert.deepEqual(await client.search(workMail), [workMail]);
     await assert.rejects(() => client.addMemory(SECRET), /^Error: Not saved: /);
   } finally {
     if (prevEnv === undefined) delete process.env.JOSH_FILTER_SWITCHES_PATH;

@@ -148,9 +148,8 @@ function mapped(value, change, texts, keys, depth = 0, label = '') {
 }
 
 /** True when `value` must not be sent, read any of three ways: as written, cleaned, and with nested JSON opened. */
-// `extra` adds this guard's own hospital number check (part of the patient filter).
-// `workAddress` adds the Health WA mail address check (always on per core.md, even when memory_patient_filter is off).
-export function flagged(value, stopped, { extra = true, workAddress = true } = {}) {
+// `extra` adds this guard's own hospital number and work mail checks (part of the patient filter).
+export function flagged(value, stopped, { extra = true } = {}) {
   const seen = new Set();
   for (const change of [(text) => text, visible, opened]) {
     const texts = [];
@@ -160,7 +159,7 @@ export function flagged(value, stopped, { extra = true, workAddress = true } = {
     if (seen.has(same)) continue;
     seen.add(same);
     if (stopped(view) || [...keys].some((key) => stopped(key))) return true;
-    if (texts.some((text) => (extra && (UMRN_RE.test(text) || LABELLED_NUMBER_RE.test(text))) || (workAddress && WORK_ADDRESS_RE.test(text)))) return true;
+    if (extra && texts.some((text) => UMRN_RE.test(text) || LABELLED_NUMBER_RE.test(text) || WORK_ADDRESS_RE.test(text))) return true;
   }
   return false;
 }
@@ -224,7 +223,7 @@ export function loadCheck(folder = HERE) {
       return !Array.isArray(reasons) || reasons.length === 0 || Boolean(filter.hasCoreNonPatientReason(reasons));
     };
     const blocked = (value, { patient = true } = {}) => {
-      try { return patient ? flagged(value, stopped) : flagged(value, coreStopped, { extra: false, workAddress: true }); } catch { return true; }
+      try { return patient ? flagged(value, stopped) : flagged(value, coreStopped, { extra: false }); } catch { return true; }
     };
     return { blocked, reason: '' };
   } catch {

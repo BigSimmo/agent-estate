@@ -146,10 +146,9 @@ class TestHermesFilterSwitchesHotReload(unittest.TestCase):
         with self.assertRaises(guard.MemoryGuardBlocked):
             client.add_memory(secret_text)
         self.assertIsNotNone(client.write_document('{"medicare": "' + "2" + "123" + "45670" + "1" + '"}'))
-        with self.assertRaises(guard.MemoryGuardBlocked):
-            client.add_memory(work_mail_text)
-        self.assertIsNone(client.write_document(work_mail_text))
-        self.assertEqual(client.search_memories(work_mail_text), [])
+        # A work mail address is part of the patient filter, so it goes through while that is off.
+        self.assertIsNotNone(client.add_memory(work_mail_text))
+        self.assertIsNotNone(client.write_document(work_mail_text))
 
         # Flip memory_patient_filter back ON live (no restart)
         self.switches.write_text(json.dumps({

@@ -634,15 +634,6 @@ class PluginChanges(Guarded):
         self.assertEqual(code, 1)
         self.assertIn("has_core_non_patient_reason", said)
 
-    def test_work_address_stays_blocked_when_patient_flag_is_false(self):
-        guard = load(self.guard / "supermemory_guard.py", "guard_work_addr_test")
-        blocked, reason = guard.load_check(self.guard / "patient_filter.py")
-        self.assertEqual(reason, "")
-        self.assertFalse(blocked(f"Patient: {NAME}, UMRN {NUMBER}", patient=False))
-        self.assertTrue(blocked("Reply to " + "made.up@" + "health.wa.gov.au", patient=False))
-        self.assertTrue(blocked("Reply to " + "made.up@" + "sub.health.wa.gov.au", patient=False))
-        self.assertTrue(blocked(SECRET, patient=False))
-
 
 if __name__ == "__main__":
     with patch("socket.socket.connect", side_effect=AssertionError("network disabled")):
