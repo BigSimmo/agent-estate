@@ -3328,7 +3328,10 @@ export async function sweepOnce(options = {}) {
     pcHealth = await readHubPcOff({ tokenFile: options.edgeHubTokenFile, fetchImpl: options.hubFetch, now: options.hubClock });
   }
   // The hub's "off" is a pause, so it must not make the pass below move waiting PC tasks or tell josh about them.
-  const pcState = pcRouteState([...agentsById.values()], pcRecord, nowMs);
+  // With no health record, a recent poll from the PC worker proves the PC is on. An idle agent's heartbeat is hours apart, so
+  // judging by that alone called the PC off and left tasks with an agent out of usage (JOSA-2512).
+  const pcState = !pcRecord && nowMs - pcLife.lastSeenAt <= FRESHNESS_LIMITS.pcHeartbeatFreshMs ? 'healthy'
+    : pcRouteState([...agentsById.values()], pcRecord, nowMs);
   const latestRunByAgent = new Map();
   for (const r of Array.isArray(companyRuns) ? companyRuns : []) if (r?.agentId && !latestRunByAgent.has(r.agentId)) latestRunByAgent.set(r.agentId, r);
   const outOfUsage = (agent) => reviewerOutOfUsage(agent, latestRunByAgent.get(agent.id), nowMs);

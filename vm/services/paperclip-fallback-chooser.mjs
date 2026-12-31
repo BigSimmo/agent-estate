@@ -104,7 +104,9 @@ export function chooseFallback({ issue, agentsById, pcState, seatUnclaimed = fal
     if (!owner?.availability?.blocked && claw && pick?.agent?.status !== 'idle') return { agent: claw };
     if (pick?.agent) return pick;
   }
-  return null;
+  // Better than leaving a short job with an agent that is out of usage.
+  const spare = owner?.availability?.blocked && lower(kvOf(issue).size) === 'small' ? cloud.find((a) => lower(a.name) === 'openclaw-cloud') : null;
+  return spare ? { agent: spare } : null;
 }
 
 const neverStarted = (run) => run?.status === 'queued' && run.startedAt === null;
