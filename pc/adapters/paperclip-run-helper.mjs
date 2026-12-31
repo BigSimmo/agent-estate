@@ -10,10 +10,10 @@ import path from "node:path";
 import { pathToFileURL } from "node:url";
 
 const localEvidence = new URL("./paperclip-completion-evidence.mjs", import.meta.url);
-const { assignmentCompletionEvidence, assignmentEvidencePlan, isNonFinalEvidence, isNonFinalResult, PROOF_LINE } = await import(
+const { assignmentCompletionEvidence, assignmentEvidencePlan, isNonFinalEvidence, isNonFinalResult, reviewVerdict, PROOF_LINE } = await import(
   existsSync(localEvidence) ? localEvidence.href : new URL("../../vm/services/paperclip-completion-evidence.mjs", import.meta.url).href
 );
-export { isNonFinalEvidence };
+export { isNonFinalEvidence, reviewVerdict };
 
 // JOSA-560: the same file also runs on the Linux cloud VM (paperclip-cloud-worker). The Windows defaults below are
 // unchanged; on Linux the telemetry log and the emergency stop come from the VM's own paths / environment.

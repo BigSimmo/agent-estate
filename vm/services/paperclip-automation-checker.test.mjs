@@ -81,6 +81,15 @@ test('time with the PC off does not make a PC job late, but cloud jobs, failures
   assert.equal(run(0, new Map(), { late: NOW - 300 * 60000 }).late, 'stale');
 });
 
+test('time with the PC off moves the first-evidence deadline of a PC job, but not of a cloud job or a failed one', () => {
+  const due = NOW - 60 * 60000;
+  const jobs = ['waiting', 'broken', 'cloudy'].map((id) => ({ ...job(id), host: id === 'cloudy' ? 'cloud' : 'pc', firstEvidenceDueAt: new Date(due).toISOString() }));
+  const run = (offMinutes) => Object.fromEntries(evaluateJobs({ jobs }, new Map(), NOW, { broken: { failed: true } },
+    { pcOffMs: () => offMinutes * 60000 }).map((r) => [r.id, r.state]));
+  assert.deepEqual(run(90), { waiting: 'held', broken: 'stale', cloudy: 'stale' });
+  assert.deepEqual(run(30), { waiting: 'stale', broken: 'stale', cloudy: 'stale' });
+});
+
 function fakePaperclip({ directory, issues = [] }) {
   const calls = [];
   const call = async (method, route, body) => {

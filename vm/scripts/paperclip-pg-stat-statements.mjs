@@ -8,7 +8,7 @@
 import { spawnSync } from 'node:child_process';
 import { pathToFileURL } from 'node:url';
 
-export const RESTART_WINDOW = 'Outside 20:30-03:30 AWST, and only when no Paperclip job is running.';
+export const RESTART_WINDOW = 'Only when no Paperclip job or backup is running.';
 
 export function preloadHasStatStatements(setting) {
   return String(setting ?? '').split(',').map((part) => part.trim()).includes('pg_stat_statements');

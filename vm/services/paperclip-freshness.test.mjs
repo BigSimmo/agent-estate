@@ -129,6 +129,42 @@ test('blocked again within 6 h of a PC resume escalates once instead of resuming
   assert.deepEqual(plan([pcBlock()], { state }), []);
 });
 
+test('with no health record, a fresh worker poll resumes PC work; an old or missing one only reports it', () => {
+  const resume = (lastPollAt, over) => plan([pcBlock(over)], { pcHealth: null, state: { pcLife: { lastSeenAt: NOW, lastPollAt } } })[0];
+  const back = resume(NOW - 60_000);
+  assert.deepEqual([back.kind, back.reportOnly], ['pc_resume', undefined]);
+  assert.match(back.patch.comment, /PC worker is asking for work again/);
+  for (const at of [undefined, NOW - 3600_000, NOW + 3600_000]) assert.equal(resume(at).reportOnly, 'no_pc_health_check');
+  const block = (action) => ({ kvLabels: { requires: 'pc' }, unblockDescriptor: { owner: 'board', action } });
+  for (const other of ['Hold until the maintenance is finished.', 'PC is online, but hold until maintenance finishes.', 'PC was offline earlier; now hold for the licence renewal.',
+    "Waiting on Josh's PC online for maintenance to finish.", 'Waiting for the PC online for approval to continue.', "Waiting on Josh's PC online. Then ask Josh."]) assert.equal(resume(NOW - 60_000, block(other)).reportOnly, 'no_pc_health_check', other);
+  const [stopped] = planFreshness({ issues: [pcBlock()], agents: AGENTS, nowMs: NOW, state: { pcLife: { lastPollAt: NOW - 60_000 } }, pcHealth: null, estopActive: true });
+  assert.equal(stopped.reportOnly, 'no_pc_health_check', 'nothing new is resumed under the emergency stop');
+  assert.equal(resume(NOW - 60_000, block('Resume when the PC is online.')).reportOnly, undefined);
+  assert.equal(resume(NOW - 60_000, block('Resume when the PC route is healthy.')).reportOnly, 'no_pc_health_check', 'older sweeps wrote this over any reason');
+});
+
+test('moving a PC block off the board keeps a reason of its own, so the PC coming back never lifts it', () => {
+  const quiet = AGENTS.map((a) => (a.name === 'hermes-local' ? { ...a, lastHeartbeatAt: ago(5) } : a));
+  const poll = { pcHealth: null, state: { pcLife: { lastPollAt: NOW - 60_000 } } };
+  for (const [action, held] of [['Hold until maintenance is finished.', 'no_pc_health_check'], ["Waiting on Josh's PC online.", undefined]]) {
+    const task = pcBlock({ kvLabels: { requires: 'pc' }, unblockDescriptor: { owner: 'board', action } });
+    const [moved] = plan([task], { agents: quiet, pcHealth: { ok: false, checkedAt: ago(0.05) } });
+    assert.equal(moved.kind, 'pc_owner');
+    if (held) assert.match(moved.patch.unblockDescriptor.action, /Hold until maintenance is finished/);
+    const [back] = plan([{ ...task, ...moved.patch }], poll);
+    assert.deepEqual([back.kind, back.reportOnly], ['pc_resume', held], action);
+  }
+});
+
+test('tasks that are only reported leave room for one that waits just for the PC', () => {
+  const other = { kvLabels: { requires: 'pc' }, unblockDescriptor: { owner: 'board', action: 'Hold until maintenance is finished.' } };
+  const actions = plan([1, 2, 3].map((n) => pcBlock({ id: `p${n}`, identifier: `JOSA-P${n}`, ...other })).concat(pcBlock({ id: 'p4', identifier: 'JOSA-P4' })),
+    { pcHealth: null, state: { pcLife: { lastPollAt: NOW - 60_000 } } });
+  assert.deepEqual(actions.map((a) => a.reportOnly), ['no_pc_health_check', 'no_pc_health_check', 'no_pc_health_check', undefined]);
+  assert.equal(actions[3].kind, 'pc_resume');
+});
+
 test('blocked again because the PC went off again just waits; a quiet agent alone still escalates', () => {
   const state = () => ({ freshness: { i1: { pc_resume: NOW - 3600_000 } } });
   const quiet = AGENTS.map((a) => (a.name === 'hermes-local' ? { ...a, lastHeartbeatAt: ago(5) } : a));
@@ -147,6 +183,8 @@ test('pcIsOff needs a recent failed check and a silent agent and worker', () => 
   assert.equal(pcIsOff(silent, { ok: false, checkedAt: ago(48) }, NOW), false);
   assert.equal(pcIsOff(silent, { ok: true, checkedAt: ago(0.05) }, NOW), false);
   assert.equal(pcIsOff(silent, null, NOW), false);
+  assert.equal(pcIsOff(silent, { ok: false, checkedAt: ago(-24) }, NOW), false, 'a failure dated in the future proves nothing');
+  assert.equal(pcRouteState(AGENTS, { ok: true, checkedAt: ago(-24) }, NOW), 'down');
 });
 
 test('time with the PC off is remembered across sweeps, and only that time', () => {
@@ -489,4 +527,17 @@ test('the hub can say the PC is off, and any doubt says nothing', async () => {
     assert.equal(await ask(body, status, file), null);
   }
   rmSync(dir, { recursive: true });
+});
+
+test('an emergency stop set after planning stops a resume that rests only on the worker poll', async () => {
+  const i = pcBlock();
+  const poll = { pcHealth: null, state: { pcLife: { lastPollAt: NOW - 60_000 } } };
+  const actions = plan([i], poll);
+  for (const on of [true, false]) {
+    const api = fakeApi({ [i.id]: { ...i } });
+    const r = await applyFreshness({ actions, call: api.call, nowMs: NOW, state: {}, dryRun: false, replan: (x) => plan([x], poll)[0], estopNow: () => on });
+    assert.equal(r.applied.length, on ? 0 : 1);
+    assert.equal(api.calls.some(([m]) => m === 'PATCH'), !on);
+    if (on) assert.match(r.skipped[0], /estop_active/);
+  }
 });
