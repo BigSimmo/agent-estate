@@ -200,6 +200,34 @@ test("--check verifies the live hash and reports gates this patch does not cover
   }
 });
 
+test("--apply on an already-patched file needs the same matching install record as --check", () => {
+  const { root, runtimeDir, backupDir, target } = createTempRuntime(makeFixtureIssuesJs());
+  const cli = (...args) => runPatchCli(["--runtime-dir", runtimeDir, "--backup-dir", backupDir, ...args]);
+  const recordPath = path.join(backupDir, "active-install.json");
+  try {
+    cli("--apply", "--allow-unverified-sha");
+    const record = JSON.parse(fs.readFileSync(recordPath, "utf8"));
+    const live = fs.readFileSync(target, "utf8");
+    assert.equal(cli("--apply").status, "already_applied");
+
+    const { patchedSha256, ...unhashed } = record;
+    const states = [
+      [null, /no install record/],
+      [unhashed, /no patchedSha256/],
+      [{ ...record, patchedSha256: "0".repeat(64) }, /patched file drifted/],
+    ];
+    for (const [state, refusal] of states) {
+      if (state) fs.writeFileSync(recordPath, JSON.stringify(state)); else fs.rmSync(recordPath, { force: true });
+      assert.throws(() => cli("--check"), refusal);
+      assert.throws(() => cli("--apply"), refusal);
+      assert.equal(cli("--apply", "--allow-unverified-sha").status, "already_applied");
+      assert.equal(fs.readFileSync(target, "utf8"), live);
+    }
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test("--undo refuses to overwrite a live file that is no longer the one this patch wrote", () => {
   const original = makeFixtureIssuesJs();
   const { root, runtimeDir, backupDir, target } = createTempRuntime(original);
