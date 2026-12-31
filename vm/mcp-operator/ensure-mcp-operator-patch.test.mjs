@@ -298,6 +298,26 @@ test('ESTOP: never over here while the shared reader says it is active', async (
   assert.equal(estopActive(), false);
 });
 
+test('ESTOP: a broken link counts as a stop, for the marker and for one being lifted', async (t) => {
+  const f = fixture(t);
+  f.run();
+  const { operatorSettings, estopActive } = await import(pathToFileURL(path.join(f.dir, 'operator-capabilities.js')));
+  const stop = path.join(f.root, 'ESTOP');
+  operatorSettings.estopFile = stop;
+  for (const marker of [stop, `${stop}.releasing`]) {
+    assert.equal(estopActive(), false);
+    try {
+      fs.symlinkSync(path.join(f.root, 'gone'), marker);
+    } catch (error) {
+      if (error.code === 'EPERM') return t.skip('this account cannot create links');
+      throw error;
+    }
+    assert.equal(estopActive(), true, path.basename(marker));
+    fs.unlinkSync(marker);
+  }
+  assert.equal(estopActive(), false);
+});
+
 test('service status and logs: listed services, line cap, filtering, and nothing without the filter', async (t) => {
   const f = fixture(t);
   f.run();
