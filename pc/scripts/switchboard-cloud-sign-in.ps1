@@ -1,16 +1,20 @@
-# Signs the Paperclip server in to the owner's Claude or Antigravity plan for the Switchboard line. Run as the owner, in a normal window.
+# Signs the Paperclip server in to the owner's Claude, Antigravity or ChatGPT plan for the Switchboard line. Run as the owner, in a normal window.
+# ChatGPT works the other way round: the server makes the short code, and the owner pastes it on ChatGPT's page.
 # It opens the sign-in page in the owner's browser and sends the short code the owner copies there straight to the server.
 # The code goes from the clipboard to the server only: it is never shown, saved or logged, and the clipboard is cleared after. Clipboard history can keep it, but it works once.
-param([Parameter(Mandatory)][ValidateSet('claude','antigravity')][string]$Agent,
+param([Parameter(Mandatory)][ValidateSet('claude','antigravity','chatgpt')][string]$Agent,
     [string]$Server='paperclip-cloud',
-    [Parameter(Mandatory)][ValidatePattern('\A/[A-Za-z0-9._/-]+/cloud-plans-install\.sh\z')][string]$Installer,
+    [Parameter(Mandatory)][ValidatePattern('\A/[A-Za-z0-9._/-]+/cloud-(plans|chatgpt)-install\.sh\z')][string]$Installer,
     [string]$Ssh="$env:SystemRoot\System32\OpenSSH\ssh.exe",
     # Tests only: what stands in for the owner's browser, key press and clipboard.
     [scriptblock]$Open={ param($link) Start-Process $link },
     [scriptblock]$Ask={ param($text) Read-Host $text },
+    [scriptblock]$Put={ param($text) Set-Clipboard -Value $text },
     [scriptblock]$Clip={ Get-Clipboard -Raw },
     [scriptblock]$Wipe={ Set-Clipboard -Value ' ' })
 $ErrorActionPreference='Stop'
+if (($Agent -eq 'chatgpt') -ne ($Installer -clike '*/cloud-chatgpt-install.sh')) { throw 'That installer is for another agent' }
+$command=if ($Agent -eq 'chatgpt') { 'sign-in' } else { "sign-in $Agent" }
 $shape=if ($Agent -eq 'claude') { '\A[\w-]{20,500}#[\w-]{20,500}\z' } else { '\A[\x21-\x7e]{10,4000}\z' }
 $site=if ($Agent -eq 'claude') { '\Ahttps://claude\.(ai|com)/\S+\z' } else { '\Ahttps://accounts\.google\.com/\S+\z' }
 
@@ -33,7 +37,7 @@ function Send-Plan($Process) {
 }
 
 try { [Console]::InputEncoding=[Text.Encoding]::ASCII } catch { } # A UTF-8 console would put a mark in front of the code.
-$start=[Diagnostics.ProcessStartInfo]::new($Ssh,"-T -o BatchMode=yes $Server `"sudo -n bash $Installer sign-in $Agent`"")
+$start=[Diagnostics.ProcessStartInfo]::new($Ssh,"-T -o BatchMode=yes $Server `"sudo -n bash $Installer $command`"")
 $start.UseShellExecute=$false
 $start.RedirectStandardInput=$true
 $start.RedirectStandardOutput=$true
@@ -48,6 +52,16 @@ try {
             if ($link -cnotmatch $site) { throw 'Unexpected sign-in page' }
             Write-Host "If no page opens, open this link: $link"
             & $Open $link
+        }
+        elseif ($Agent -eq 'chatgpt' -and $line -cmatch '\AOpen (https://auth\.openai\.com/codex/device) and enter this code: ([A-Z0-9-]{6,20})\z') {
+            $link=$Matches[1]
+            $short=$Matches[2]
+            Write-Host "The code is: $short" -ForegroundColor Cyan
+            try { & $Put $short; Write-Host 'It is copied. Paste it on the page that opens, then press Continue. Never send it to anyone.' }
+            catch { Write-Host 'Type it on the page that opens, then press Continue. Never send it to anyone.' }
+            Write-Host "If no page opens, open this link: $link"
+            & $Open $link
+            Write-Host 'Waiting for you to finish on the page. The code lasts 15 minutes.'
         }
         elseif ($line -ceq 'CODE' -or $line -clike 'Then paste the code*') { Send-Code $process }
         elseif ($line -ceq 'AGAIN' -or $line -clike 'That was not it.*') {

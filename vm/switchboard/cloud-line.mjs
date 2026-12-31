@@ -9,6 +9,7 @@ import { dirname } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { readEstop } from '../services/paperclip-ops-common.mjs';
 import { wakeRecipe } from './agents.mjs';
+import { hasChatgpt } from './cloud-chatgpt.mjs';
 import { PAGE_REFUSED, readSecret } from './cloud-openclaw.mjs';
 import { runLine } from './host.mjs';
 import { createDial, createPressure } from './pc-line.mjs';
@@ -16,11 +17,12 @@ import { clearPlanRuns, signedIn } from './cloud-plans.mjs';
 
 export const CLOUD_AGENTS = Object.freeze(['antigravity', 'claude-cli', 'codex', 'hermes-cloud', 'hermes-local', 'openclaw-cloud', 'openclaw-local', 'paperclip']);
 const EXCHANGE = 'https://switchboard-test.joshsimpson.workers.dev';
-const PROGRAMS = { antigravity: 'cloud-plans.mjs', claude: 'cloud-plans.mjs', 'hermes-cloud': 'cloud-hermes.mjs', openclaw: 'cloud-openclaw.mjs', paperclip: 'cloud-paperclip.mjs' };
-// The PC gives Codex and Hermes Local the Hermes model on its own login. Here Hermes Cloud runs that same model and code on its login.
+const PROGRAMS = { antigravity: 'cloud-plans.mjs', chatgpt: 'cloud-chatgpt.mjs', claude: 'cloud-plans.mjs', 'hermes-cloud': 'cloud-hermes.mjs', openclaw: 'cloud-openclaw.mjs', paperclip: 'cloud-paperclip.mjs' };
+// The PC gives Codex and Hermes Local the Hermes model on its own login. Here that same model and code
+// runs on this server's own login (cloud-chatgpt.mjs), or on Hermes Cloud's while this server has none.
 const VIA_HERMES_CLOUD = ['codex', 'hermes-local'];
 // These programs answer for more than one agent, so they are told which.
-const NAMED = ['antigravity', 'claude-cli', 'hermes-local'];
+const NAMED = ['antigravity', 'claude-cli', 'codex', 'hermes-local'];
 // The board isn't an agent, so the PC's list of agents doesn't have it.
 const kindOf = agent => agent === 'paperclip' ? agent : VIA_HERMES_CLOUD.includes(agent) ? 'hermes-cloud' : wakeRecipe(agent);
 // OpenClaw runs one answer at a time under both its names. Each Hermes answer is a run of its own, so one agent can't hold up another.
@@ -40,7 +42,7 @@ export function createCloudRecipes(source, launch = spawn, programs = PROGRAMS, 
     // So is every question for half an hour after the agent's own hosting page turned this server away. Then one tries again.
     // So is every question for Claude or Antigravity until this server has its own login for that one.
     start(agent) {
-      const kind = CLOUD_AGENTS.includes(agent) && kindOf(agent);
+      const kind = CLOUD_AGENTS.includes(agent) && (VIA_HERMES_CLOUD.includes(agent) && hasChatgpt(env) ? 'chatgpt' : kindOf(agent));
       const slot = slotOf(agent);
       if (!kind || busy.has(slot) || now() < refused.get(kind) || !signedIn(kind, env)) throw new Error('unavailable');
       const child = launch(process.execPath, [fileURLToPath(new URL(programs[kind], import.meta.url)), ...(NAMED.includes(agent) ? [agent] : [])], {
