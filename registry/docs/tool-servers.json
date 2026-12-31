@@ -8,10 +8,7 @@
   {
    "repo": "agent-estate",
    "path": "docs/tool-servers-inventory.md",
-   "kind": "guide",
-   "watches": [
-    "servers"
-   ]
+   "kind": "guide"
   },
   {
    "repo": "agent-estate",
@@ -37,6 +34,21 @@
     "bin",
     "scripts"
    ]
+  },
+  {
+   "repo": "mcp-servers",
+   "path": "servers/README.md",
+   "kind": "guide",
+   "watches": [
+    "servers"
+   ]
+  },
+  {
+   "repo": "mcp-servers",
+   "path": "AGENTS.md",
+   "kind": "agent-instructions",
+   "checkedOn": "2027-01-01",
+   "partly": true
   }
  ]
 }

@@ -22,6 +22,11 @@
     "registry/agents",
     "registry/build.py"
    ]
+  },
+  {
+   "repo": "ai-rules",
+   "path": "docs/WHICH-AGENT.md",
+   "kind": "guide"
   }
  ]
 }

@@ -1,5 +1,7 @@
 # Hermes memory patient mask (JOSA-985)
 
+_Last updated: 2026-12-19 by an agent. Last checked: 2027-01-01 by Claude (partly: installed copies)._
+
 This is a source-only install step for Windows and Linux. It neither installs Hermes dependencies nor starts, stops, or configures any service. Do not apply to a running checkout. Keep the current installation unchanged until review and host rollout are separately authorized.
 
 ## Provenance and scope

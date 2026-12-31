@@ -1,5 +1,7 @@
 # Estate Monitoring, Backups, Filter Health, Renewals & Orphan-Run Drain
 
+_Last updated: 2026-12-30 by an agent. Last checked: 2027-01-01 by Claude (partly: timers and live state)._
+
 Runbook covering the five Milestone M4 operational checks (F9–F13). All systemd unit examples below are **templates only** and are not enabled live by this repository.
 
 ## 1. Backup SHA-256 sidecars & freshness verifier (F9)

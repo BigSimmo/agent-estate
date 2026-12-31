@@ -1,5 +1,7 @@
 # Automation register
 
+_Last updated: 2027-01-01 by Claude. Last checked: 2027-01-01 by Claude (partly: newest cloud jobs)._
+
 The [estate registry](../registry/README.md) is the reviewed source. Update one item in
 `registry/automations/` and regenerate this checker's input with
 `python registry/build.py automation-register`. The checked-in
@@ -57,6 +59,8 @@ Refresh Local Chats runs every four hours. The checker uses the server timestamp
 
 ## Cloud census of real schedules
 
+**Retired 31 Dec 2026:** the register marks `cloud-schedule-census` retired, so this census no longer runs daily. The rest of this section records how it worked.
+
 A Claude scheduled task runs `registry/census.py` daily at 09:10 AWST, with no PC involved. It reads every scheduled GitHub workflow and Claude task, compares them with `registry/automations/`, and writes the private JOSA-770 document `schedule-census`. The checker then:
 
 - uses each job's real last run as evidence, matched by the census id (`gha-<repo>-<workflow>` or `claude-routine-<id>`), which can be a record's id or alias;
@@ -81,7 +85,7 @@ A Claude scheduled task makes one harmless read through every connector whose `r
 
 After repairing a connector, run the task by hand so its alert closes without waiting a week. Connectors that exist only on the PC stay "could not test".
 
-**Switching it on:** the record starts `paused`. Install `paperclip-connector-signins.mjs`, then the checker, run the task once (`build --first-run`; every later run passes the last document with `--previous`), check the document, and only then set `registry/automations/connector-signin-tests.json` to `active`. Undo: set it back to `paused`.
+**Switching it on** (done: the record is now `active`)**:** the record started `paused`. Install `paperclip-connector-signins.mjs`, then the checker, run the task once (`build --first-run`; every later run passes the last document with `--previous`), check the document, and only then set `registry/automations/connector-signin-tests.json` to `active`. Undo: set it back to `paused`.
 
 ## Server timers and cron
 

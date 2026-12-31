@@ -1,5 +1,7 @@
 # Backup gate
 
+_Last updated: 2027-01-01 by Claude. Last checked: 2027-01-01 by Claude._
+
 Proves each backup **format** can be restored and opened. Uses only made-up data and throwaway keys created in a
 temp folder; never reads real backups, keys, secrets or the network.
 
@@ -31,6 +33,9 @@ export async function check({ tmpDir })  // -> { kind, ok, files, msElapsed, ski
   real `openclaw-backup.mjs` (found via `OCENC_PRODUCER`, else `~/agent-backups/tools/openclaw-backup.mjs`, `/home/user/agent-backups/tools/openclaw-backup.mjs`, or legacy `openclaw-backups-enc/tools/openclaw-backup.mjs`) with a throwaway RSA key and
   restores with `lib/ocenc-decrypt.mjs`; also checks that a tampered byte is rejected.
 - `git-bundle` (reports as `wardflow-bundle`) — `git bundle create/verify`, clone, compare heads and file hashes.
+- `paperclip-age` (reports as `paperclip`) — synthetic `.tar.gz` -> age backup: header, decrypt with both recipient keys, file hashes, tamper and wrong-key rejection.
+- `browsernode` — synthetic BrowserNode `.ocbackup`: restore, hash and SQLite checks, tamper and wrong-key rejection.
+- `edgehub` — synthetic Edge Hub configuration backup made from fixture files.
 
 ## Real-backup drill (`real-drill.mjs`)
 

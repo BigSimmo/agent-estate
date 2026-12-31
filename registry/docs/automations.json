@@ -18,6 +18,11 @@
    "repo": "ai-rules",
    "path": "scripts/handbook-weekly-routine.md",
    "kind": "runbook"
+  },
+  {
+   "repo": "agent-estate",
+   "path": "docs/estate-monitoring.md",
+   "kind": "guide"
   }
  ]
 }

@@ -90,7 +90,7 @@ class RegisterTests(unittest.TestCase):
         self.assertEqual([a["id"] for a in areas], ["hub", "money"])
 
 
-class ReportTests(unittest.TestCase):
+class RepoCase(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.root = Path(self.tmp.name)
@@ -105,6 +105,8 @@ class ReportTests(unittest.TestCase):
         loaded = [{"id": f"a{i}", **a} for i, a in enumerate(areas)]
         return docs_check.report(loaded, self.root, date.fromisoformat(as_of))
 
+
+class ReportTests(RepoCase):
     def test_behind_when_watched_code_changes_after_doc_and_check(self):
         commit(self.repo, {"HUB.md": "# hub\n", "src/a.ts": "1"}, "2026-12-01")
         commit(self.repo, {"src/a.ts": "2"}, "2026-12-10")
@@ -203,6 +205,76 @@ class ReportTests(unittest.TestCase):
         text = docs_check.docs_map([{"id": "hub", **area(docs=docs)}])
         self.assertIn("- [Notion: Atlas home](https://app.notion.com/p/4387889e8a228148adf1ef72be3b782d) - guide", text)
         self.assertIn("- [Notion: 4387889e8a228136990ac557ceca5650](https://app.notion.com/p/4387889e8a228136990ac557ceca5650) - guide", text)
+
+
+class DatedTests(RepoCase):
+    """Dates written in the document, cross-repository watches and the hub rows."""
+    LINE = "_Last updated: {} by Claude. Last checked: {}._"
+
+    def doc(self, updated, checked):
+        return "# Hub guide\n\n" + self.LINE.format(updated, checked) + "\n"
+
+    def one(self, areas=None, as_of="2026-12-20"):
+        return self.run_report(areas or [area()], as_of)["areas"][0]["docs"][0]
+
+    def test_stamp_reads_dates_partly_and_not_yet(self):
+        d = date
+        self.assertEqual(docs_check.stamp(self.doc("2026-12-01", "2026-12-02 by josh (partly: live install)")),
+                         (d(2026, 12, 1), d(2026, 12, 2), True))
+        self.assertEqual(docs_check.stamp(self.doc("2026-12-01", "not yet")), (d(2026, 12, 1), None, False))
+        self.assertEqual(docs_check.stamp("---\nid: hub\nchecked: 2026-12-05\n---\n# Hub\n"), (None, d(2026, 12, 5), False))
+        for bad in ("# Hub\n", self.doc("2026-13-01", "not yet"), "---\nid: hub\n---\nchecked: 2026-12-05\n"):
+            self.assertEqual(docs_check.stamp(bad), (None, None, False))
+
+    def test_moving_only_the_dates_forward_does_not_hide_a_change(self):
+        commit(self.repo, {"HUB.md": self.doc("2026-12-01", "2026-12-01 by Claude")}, "2026-12-01")
+        commit(self.repo, {"src/a.ts": "2"}, "2026-12-10")
+        self.assertEqual(self.one()["status"], "behind")
+        self.assertEqual(self.one()["behindSince"], "2026-12-10")
+        commit(self.repo, {"HUB.md": self.doc("2026-12-01", "2026-12-12 by Claude")}, "2026-12-12")
+        self.assertEqual(self.one()["status"], "ok")
+
+    def test_contents_changed_without_the_date_and_future_dates_are_flagged(self):
+        commit(self.repo, {"HUB.md": self.doc("2026-12-01", "2026-12-01 by Claude") + "new\n"}, "2026-12-15")
+        plain = [area(docs=[{"repo": "agent-estate", "path": "HUB.md", "kind": "guide"}])]
+        self.assertIn("says last updated", " ".join(self.one(plain)["reasons"]))
+        commit(self.repo, {"HUB.md": self.doc("2027-02-01", "2027-02-01 by Claude")}, "2026-12-16")
+        self.assertEqual(self.one(plain)["status"], "review-due")
+
+    def test_part_check_is_due_again_within_30_days(self):
+        commit(self.repo, {"HUB.md": self.doc("2026-12-01", "2026-12-01 by Claude (partly: the live install)")}, "2026-12-01")
+        self.assertEqual(self.one([area(maxAgeDays=90)])["reviewDue"], "2026-12-31")
+
+    def test_register_date_covers_files_without_a_line(self):
+        commit(self.repo, {"HUB.md": "# hub\n"}, "2026-12-01")
+        docs = [{"repo": "agent-estate", "path": "HUB.md", "kind": "rules", "checkedOn": "2026-12-18"}]
+        self.assertEqual(self.one([area(docs=docs)])["checkedOn"], "2026-12-18")
+
+    def test_watch_in_another_repository(self):
+        other = self.root / "ai-rules"
+        other.mkdir()
+        subprocess.run(["git", "-C", str(other), "init", "-q"], check=True)
+        commit(other, {"rules.json": "1"}, "2026-12-10")
+        commit(self.repo, {"HUB.md": self.doc("2026-12-01", "2026-12-01 by Claude")}, "2026-12-01")
+        docs = [{"repo": "agent-estate", "path": "HUB.md", "kind": "guide", "watches": ["ai-rules//rules.json"]}]
+        self.assertEqual(self.one([area(docs=docs)])["status"], "behind")
+        docs[0]["watches"] = ["edge-platform//src"]
+        self.assertEqual(self.one([area(docs=docs)])["status"], "unchecked")
+
+    def test_hub_rows_never_show_undated_or_missing_as_fine(self):
+        commit(self.repo, {"HUB.md": "# The `hub`\n"}, "2026-12-01")
+        docs = [{"repo": "agent-estate", "path": "HUB.md", "kind": "guide"},
+                {"repo": "agent-estate", "path": "GONE.md", "kind": "guide", "checkedOn": "2026-12-19"}]
+        rows = {r["source_path"]: r for r in docs_check.hub_rows(self.run_report([area(docs=docs)]))}
+        self.assertEqual(rows["agent-estate/HUB.md"]["title"], "The hub")
+        self.assertIsNone(rows["agent-estate/HUB.md"]["last_verified"])
+        self.assertEqual(rows["agent-estate/HUB.md"]["review_by"], "2026-12-20")
+        self.assertEqual(rows["agent-estate/GONE.md"]["review_by"], "2026-12-19")
+
+    def test_a_behind_document_goes_out_of_date_after_a_week(self):
+        commit(self.repo, {"HUB.md": self.doc("2026-12-01", "2026-12-01 by Claude")}, "2026-12-01")
+        commit(self.repo, {"src/a.ts": "2"}, "2026-12-10")
+        self.assertEqual(docs_check.hub_rows(self.run_report([area(maxAgeDays=90)]))[0]["review_by"], "2026-12-17")
 
 
 class PrTests(unittest.TestCase):

@@ -1,5 +1,7 @@
 # Daily rhythm
 
+_Last updated: 2027-01-01 by Claude. Last checked: 2027-01-01 by Claude (partly: PC and cloud job times)._
+
 What is prepared each day and week, and what runs when. All times are Perth (AWST). Last read 20 Dec 2026.
 
 ## The morning brief
@@ -8,7 +10,7 @@ Josh's decision (20 Dec 2026, decision card): **one morning brief, at 07:30, in 
 
 | Step | Time | Where |
 | --- | --- | --- |
-| Paperclip sweeper (`vm/services/paperclip-sweeper.mjs`, register id `paperclip-morning-brief`) prepares the data | 07:00, with same-day catch-up | Document `morning-brief-YYYY-MM-DD` on the standing "Daily brief" issue in Paperclip (a data source, not a second brief) |
+| Codex's Paperclip routine "Agent Ops · Daily brief" prepares the data (register: the sweeper's own `paperclip-morning-brief` job was retired 20 Dec 2026) | 07:00 | Document `morning-brief-YYYY-MM-DD` on the standing "Daily brief" issue in Paperclip (a data source, not a second brief) |
 | The brief Josh reads | 07:30 | Josh's Claude project chat, plus a one-line Telegram pointer |
 
 Also seen in the register seed, not confirmed: a Hermes Cloud "Daily Morning Brief" (estimated daily 07:30) and a ChatGPT "Systems Desk one-way sync" (daily 07:30). Their jobs are not recorded in detail (`registry/automations/`).
@@ -17,7 +19,7 @@ Also seen in the register seed, not confirmed: a Hermes Cloud "Daily Morning Bri
 
 Handbook list: calendars (work items as times and titles only), Needs you (at most 5, with recommended answers, numbered), drafts waiting to send, Todoist due today, what agents could not fix (at most 3 lines), done since yesterday.
 
-The sweeper's saved brief has these sections: Needs you; Spend meter; Deferred due; What broke that agents could not fix (first 3); Held for review; Done since yesterday.
+The sweeper's brief code has these sections: Needs you; Spend meter; Deferred due; What broke that agents could not fix (first 3); Held for review; Done since yesterday.
 
 ### Sources
 
@@ -55,9 +57,9 @@ The Sunday review in the handbook also lists deferred items due, money against c
 | Every 15 minutes | Retry for the agent-approved merge workflow (ai-rules) | GitHub Actions |
 | Every 30 minutes | Automation register checker | Paperclip VM |
 | Every 4 hours | Refresh Local Chats | Codex |
-| 07:00 | Brief data prepared; spend meter | Paperclip VM |
+| 07:00 | Brief data prepared (Codex routine); spend meter (Paperclip VM) | Paperclip |
 | 07:30 | Morning brief in the Claude project chat (Telegram pointer) | Claude scheduled task |
-| 07:30 | Saved alerts (SearchEverywhere) | PC |
+| 07:30 | Saved alerts (SearchEverywhere): PC task paused 31 Dec 2026, now a cloud job | Cloud |
 | 08:50 | PC rules freshness check (hourly guard tripwire runs separately) | PC |
 | 09:00 | OpenClaw local and hosted checks, with deduplicated desktop alerts | PC |
 | 09:35 | Codex fills the Automation Hub documents | Codex |

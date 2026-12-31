@@ -1,5 +1,7 @@
 # Hub emergency stop relay
 
+_Last updated: 2026-12-24 by Claude. Last checked: 2027-01-01 by Claude (partly: live install)._
+
 Every 60 seconds the Paperclip VM reads `GET https://edge.joshsimpson.me/api/estop/state` (public, no credentials) and mirrors the global emergency stop onto `/var/lib/paperclip-control/ESTOP`. This remains the only poll until the authenticated read below is configured.
 
 ## Individual stops

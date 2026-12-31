@@ -8,12 +8,15 @@
   {
    "repo": "hermes-agent",
    "path": "SOUL.md",
-   "kind": "agent-instructions"
+   "kind": "agent-instructions",
+   "checkedOn": "2027-01-01"
   },
   {
    "repo": "ai-rules",
    "path": "hermes-profile.md",
-   "kind": "guide"
+   "kind": "guide",
+   "checkedOn": "2027-01-01",
+   "partly": true
   },
   {
    "repo": "agent-estate",

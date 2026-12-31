@@ -1,5 +1,7 @@
 # Paperclip cloud worker: install, verify, roll back (JOSA-560, phase 1)
 
+_Last updated: 2027-01-01 by Claude. Last checked: 2027-01-01 by Claude (partly: installed copies)._
+
 Scope: the cloud worker runs the `hermes-cloud` and `openclaw-cloud` seats on the Paperclip VM, so those two agents keep working when Josh's laptop sleeps. Every other agent stays on the PC worker. This change adds code only.
 
 **Cutover status: DONE** (recorded in JOSA-1679, 22 Dec 2026: the 4-hour PC-off test passed and the cutover is closed). The two cloud seats no longer depend on the PC being awake. The code default is unchanged, so the switch in the live env file must stay set; the steps below are kept as the record and for any reinstall. Before changing anything, read the live state with `cutover.sh ... status`. Under the 19 Dec rule an agent may carry out an install or cutover without asking Josh, with a backup, a one-step undo and verification, and after an independent `REVIEW: APPROVE <sha>`. The hard lines still need Josh: any secret outside 1Password, billing beyond caps, and any Hermes Cloud change that is not a signed bundle.
@@ -65,7 +67,8 @@ The VM sidecar deployed before 19 Dec has no `/worker-leases/drain-readiness` (H
 ## Install (after approval)
 
 0. Pass all drain checks above before step 1. Keep intake held through step 6 and health verification.
-1. `sudo bash vm/worker/install-worker.sh --dry-run`, read it, then run it without the flag (the file is also executable: `sudo vm/worker/install-worker.sh`). It also installs `openclaw-rewake.mjs`, which `run-openclaw.mjs` imports, and `paperclip-completion-evidence.mjs`, which `paperclip-run-helper.mjs` imports from its own folder. It creates the `paperclip-worker` user, copies the worker, adapters and unit, and installs the example env file. It does not start anything.
+1. **Compare first (31 Dec 2026):** the server's own copies of `paperclip-run-helper.mjs` and `run-hermes-cloud.mjs` were newer than this repository's, and the installer copies the repository's over them. Compare both files with the installed ones and stop if they differ.
+   `sudo bash vm/worker/install-worker.sh --dry-run`, read it, then run it without the flag (the file is also executable: `sudo vm/worker/install-worker.sh`). It also installs `openclaw-rewake.mjs`, which `run-openclaw.mjs` imports, and `paperclip-completion-evidence.mjs`, which `paperclip-run-helper.mjs` imports from its own folder. It creates the `paperclip-worker` user, copies the worker, adapters and unit, and installs the example env file. It does not start anything.
 2. Copy the origin-rules module from ai-rules into `/opt/paperclip/worker/` beside the worker (the worker loads it from there).
 3. Edit `/etc/paperclip/cloud-worker.env` (no secrets): set `HERMES_CLOUD_SSH_HOST` to Hermes Cloud's full MagicDNS name (`*.ts.net`; the short name `hermes-cloud` does not resolve on the VM), `HERMES_CLOUD_SSH_USER=hermes`, and `OPENCLAW_UPSTREAM_HOST`. Leave `HERMES_CLOUD_SSH_KEY_FILE` unset.
 4. Install the 1Password CLI (`op`) on the VM first; `fetch-cloud-secrets.sh` needs it. Then create `/etc/paperclip/cloud-secrets.map` from `cloud-secrets.map.example` (root, 0600) with the real vault references, and the root-only 1Password service-account token file `/etc/paperclip/op-service-account.token`. Pin the Hermes Cloud host key in `/etc/paperclip/hermes-cloud.known_hosts`.

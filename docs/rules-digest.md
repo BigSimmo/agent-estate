@@ -1,5 +1,7 @@
 # Shared rules digest
 
+_Last updated: 2026-12-20 by Claude. Last checked: 2027-01-01 by Claude (partly: live install)._
+
 Some agents cannot load the ai-rules repo: Dot, Claude Duet and the cloud Grok bot. They all read Paperclip. This small service copies the current shared rules (`core.md`) into one Paperclip document called `shared-rules`, every 30 minutes, so those agents can read the latest rules each run.
 
 ## What it does

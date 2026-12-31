@@ -1,5 +1,7 @@
 # Estate registry
 
+_Last updated: 2027-01-01 by Claude. Last checked: 2027-01-01 by Claude._
+
 This is the GitHub inventory for the central hub (JOSA-930). Each JSON file in a category describes one item. The relative path is its stable identity. Add or update the item through a pull request. Keep runtime health, run history, account addresses, credentials and any mail or patient content out of these records.
 
 Run from the repository root with Python 3.10 or later. For fingerprints, point at a clean checkout of the exact published ai-rules revision.
@@ -172,24 +174,36 @@ Offline restore drill (JOSA-1281): run `node --test registry/test-cloudflare-res
 
 ## Documentation register (plan F113, F15)
 
-`registry/docs/` holds one JSON record per documentation area (rules, approvals, Paperclip, hub, backups, mail and so on): `name`, `source`, `owner`, `purpose`, `maxAgeDays`, an optional `checkedOn` and `docs`. Each doc names its `repo` (one of `docs_check.REPOS`), a relative `path`, a `kind` (`rules`, `guide`, `runbook`, `agent-instructions` or `generated`) and optional `watches`: paths in the same repository that the doc describes. An area with no documents must say what is missing in `gap`. Record places only: no private paths, people, account names or secrets (this repository may be public).
+`registry/docs/` holds one JSON record per documentation area (rules, approvals, Paperclip, hub, backups, mail and so on): `name`, `source`, `owner`, `purpose`, `maxAgeDays`, an optional `checkedOn` and `docs`. A doc can carry its own `checkedOn` (with `"partly": true` for a part check). Each doc names its `repo` (one of `docs_check.REPOS`), a relative `path`, a `kind` (`rules`, `guide`, `runbook`, `agent-instructions` or `generated`) and optional `watches`: paths in the same repository that the doc describes, or `repo//path` in another registered repository. An area with no documents must say what is missing in `gap`. Record places only: no private paths, people, account names or secrets (this repository may be public).
 
 | Command | Output |
 | --- | --- |
-| `python registry/docs_check.py report --repos-root DIR [--as-of YYYY-MM-DD]` | JSON freshness report across every repository checked out under `DIR`. An area is `missing` (a listed file is gone), `gap` (no doc yet), `behind` (a watched path changed after both the doc and `checkedOn`), `broken-links`, `review-due` (never checked, or older than `maxAgeDays`), `unchecked` (repository not available to the run) or `ok`. `nudges` lists one stable key per area that needs its owner. |
+| `python registry/docs_check.py report --repos-root DIR [--as-of YYYY-MM-DD] [--extra DIR]` | JSON freshness report across every repository checked out under `DIR`. An area is `missing` (a listed file is gone), `gap` (no doc yet), `behind` (a watched path changed after both the doc and `checkedOn`), `broken-links`, `review-due` (never checked, or older than `maxAgeDays`), `unchecked` (repository not available to the run) or `ok`. `nudges` lists one stable key per area that needs its owner. |
 | `python registry/docs_check.py map --output registry/views/docs-map.md` | The start-here documentation map, generated from the register only. A test fails if the committed copy is out of date. |
+| `python registry/docs_check.py hub-rows --report FILE` | One row per document (title, dates, link) for the hub's Documents page. Run privately: `--extra` adds area records that don't belong in a public repository, such as the private blueprint and Notion pages. |
 | `python registry/docs_check.py pr --changed FILE ...` | Pull request warning (workflow `docs-freshness.yml`): a watched path in this repository changed but its doc did not. It warns and never blocks. |
+
+### Dates in each document
+
+One line sits under the title of each guide and runbook:
+
+`_Last updated: 2027-01-01 by Claude. Last checked: 2027-01-01 by Claude (partly: live settings)._`
+
+- **Last updated** moves only when the contents change.
+- **Last checked** moves only when someone has compared the contents with what the document describes. A part check says what was not checked and is due again within 30 days. "Not yet" means nobody has recorded a check.
+- Never move either date to look fresh, and never by a script on its own. The report flags a document whose contents changed after the date written in it, and one whose date is in the future.
+- Files that agents load as instructions (`AGENTS.md`, `core.md` and similar), fingerprinted files and generated files carry no line, so nothing extra is loaded and no fingerprint breaks. Their check date is the doc's own `checkedOn` in the area record.
 
 How it stays current:
 
-1. **When code changes:** whoever changes a watched path updates the doc in the same pull request, or, if the doc is still right, sets `checkedOn` to today in the area record. The PR workflow warns when neither happened.
+1. **When code changes:** whoever changes a watched path updates the doc in the same pull request, or, if the doc is still right, moves its "Last checked" date. The PR workflow warns when neither happened.
 2. **Every day:** `registry/docs_run.sh` (daily from `docs-freshness.yml` at 07:30 AWST, and inside the weekly run) clones each registered repository it can read, writes `docs_report.json` and, when the check-in-only secret `HUB_CHECKIN_KEY_DOCS_REGISTER` is set, posts a counts-only check-in (agent `docs-register`) to the hub. Public repositories need no token; private ones are read only when the optional read-only secret `DOCS_READ_TOKEN` is set, and are otherwise reported as `unchecked`, never as healthy.
-3. **Rechecks:** an area owner reads the docs against what they describe, fixes what is wrong, and sets `checkedOn`. A new area starts without `checkedOn`, so it shows as due until someone has really checked it.
+3. **Rechecks:** an area owner reads the docs against what they describe, fixes what is wrong, and moves the "Last checked" date (or the doc's `checkedOn`). A new document starts without a check date, so it shows as due until someone has really checked it.
 4. **Installed rule copies** on each agent are checked by the rules canary (ai-rules B9), not here: this register covers the source documents.
 
 Note: editing an area record in a pull request silences that area's PR warning on purpose (it is the explicit "I checked this" signal); reviewers should see `checkedOn` move in the diff.
 
-Notion pages can be listed with `"repo": "notion"`, the 32-character page id as `path` and an optional `title`. They are outside Git, so their freshness rests on the area's `checkedOn` alone (doc status `external`). The Notion guides are copies: where they differ from the GitHub docs, GitHub wins, and the weekly Atlas review (Codex, Monday 08:00 AWST) refreshes them from `registry/views/docs-map.md` and the docs it lists, then sets `checkedOn`.
+Notion pages can be listed with `"repo": "notion"`, the 32-character page id as `path` and an optional `title`. They are outside Git, so their freshness rests on `checkedOn` alone (doc status `external`). The three Atlas guides listed here until 31 Dec 2026 are replaced: their weekly refresh is retired and the pages are marked out of date.
 
 ## Archive candidates (plan F114)
 

@@ -11,7 +11,9 @@
    "kind": "guide",
    "watches": [
     "openclaw"
-   ]
+   ],
+   "checkedOn": "2027-01-01",
+   "partly": true
   },
   {
    "repo": "agent-estate",
@@ -25,7 +27,9 @@
   {
    "repo": "agent-backups",
    "path": "hermes-config/README.md",
-   "kind": "guide"
+   "kind": "guide",
+   "checkedOn": "2027-01-01",
+   "partly": true
   }
  ]
 }
