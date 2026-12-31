@@ -17,7 +17,9 @@
   {
    "repo": "ai-rules",
    "path": "scripts/handbook-weekly-routine.md",
-   "kind": "runbook"
+   "kind": "runbook",
+   "checkedOn": "2027-01-01",
+   "partly": true
   },
   {
    "repo": "agent-estate",

@@ -27,15 +27,6 @@
    ]
   },
   {
-   "repo": "outlook-local-mcp",
-   "path": "README.md",
-   "kind": "guide",
-   "watches": [
-    "bin",
-    "scripts"
-   ]
-  },
-  {
    "repo": "mcp-servers",
    "path": "servers/README.md",
    "kind": "guide",

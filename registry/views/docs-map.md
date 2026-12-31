@@ -133,8 +133,6 @@ The central hub: check-ins, health lights, Needs-you, inbox and the dashboard.
 The clinical library index, its cloud copy, document conversion and Zotero search.
 
 - [clinical-rag-mcp/README.md](https://github.com/BigSimmo/clinical-rag-mcp/blob/HEAD/README.md) - guide (describes: `pipeline`)
-- [cloud-docling-mcp/README.md](https://github.com/BigSimmo/cloud-docling-mcp/blob/HEAD/README.md) - guide (describes: `src`)
-- [zotero-local-mcp/README.md](https://github.com/BigSimmo/zotero-local-mcp/blob/HEAD/README.md) - guide (describes: `zotero_mcp_http.py`, `zotero_search.py`)
 
 ## Mail gateway
 <a id="mail"></a>
@@ -175,7 +173,6 @@ How the notary signs approvals relayed from Telegram and how to switch it on or 
 OpenClaw's managed rules, health checks and PC integrations.
 
 - [ai-rules/openclaw/README.md](https://github.com/BigSimmo/ai-rules/blob/HEAD/openclaw/README.md) - guide (describes: `openclaw`)
-- [agent-estate/pc/adapters/tests/openclaw-pc-fixture/README.md](https://github.com/BigSimmo/agent-estate/blob/HEAD/pc/adapters/tests/openclaw-pc-fixture/README.md) - guide (describes: `pc/adapters/tests/openclaw-pc-fixture/pc_workflow.py`, `pc/adapters/tests/openclaw-pc-fixture/test_pc_workflow.py`)
 - [agent-backups/hermes-config/README.md](https://github.com/BigSimmo/agent-backups/blob/HEAD/hermes-config/README.md) - guide
 
 ## Paperclip task tracker
@@ -257,6 +254,5 @@ Every tool server, where it runs, who uses it and how it is managed.
 - [agent-estate/docs/tool-servers-inventory.md](https://github.com/BigSimmo/agent-estate/blob/HEAD/docs/tool-servers-inventory.md) - guide
 - [agent-estate/servers/README.md](https://github.com/BigSimmo/agent-estate/blob/HEAD/servers/README.md) - guide (describes: `servers`)
 - [agent-estate/vm/mcp-management/README.md](https://github.com/BigSimmo/agent-estate/blob/HEAD/vm/mcp-management/README.md) - guide (describes: `vm/mcp-management`)
-- [outlook-local-mcp/README.md](https://github.com/BigSimmo/outlook-local-mcp/blob/HEAD/README.md) - guide (describes: `bin`, `scripts`)
 - [mcp-servers/servers/README.md](https://github.com/BigSimmo/mcp-servers/blob/HEAD/servers/README.md) - guide (describes: `servers`)
 - [mcp-servers/AGENTS.md](https://github.com/BigSimmo/mcp-servers/blob/HEAD/AGENTS.md) - agent-instructions

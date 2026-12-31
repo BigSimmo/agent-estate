@@ -238,6 +238,9 @@ class DatedTests(RepoCase):
         commit(self.repo, {"HUB.md": self.doc("2026-12-01", "2026-12-01 by Claude") + "new\n"}, "2026-12-15")
         plain = [area(docs=[{"repo": "agent-estate", "path": "HUB.md", "kind": "guide"}])]
         self.assertIn("says last updated", " ".join(self.one(plain)["reasons"]))
+        commit(self.repo, {"HUB.md": "# x\n\ntext\n"}, "2026-11-01")
+        commit(self.repo, {"HUB.md": "# x\n\n" + self.LINE.format("2026-11-01", "not yet") + "\n\ntext\n"}, "2026-12-15")
+        self.assertEqual(self.one(plain)["reasons"], [])  # adding only the dates line is not a change of contents
         commit(self.repo, {"HUB.md": self.doc("2027-02-01", "2027-02-01 by Claude")}, "2026-12-16")
         self.assertEqual(self.one(plain)["status"], "review-due")
 

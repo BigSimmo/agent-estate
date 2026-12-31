@@ -159,6 +159,20 @@ def git_time(repo_dir, paths):
     return datetime.fromtimestamp(int(value), timezone.utc) if out.returncode == 0 and value.isdigit() else None
 
 
+def contents_changed(repo_dir, path):
+    """Perth date of the newest commit that changed more than the dates line, or None if none of the last 20 did."""
+    log = subprocess.run(["git", "-C", str(repo_dir), "log", "-20", "--format=%ct %H", "--", path],
+                         capture_output=True, text=True, check=False).stdout.split("\n")
+    for line in filter(None, log):
+        when, sha = line.split()
+        diff = subprocess.run(["git", "-C", str(repo_dir), "show", "--format=", "--unified=0", sha, "--", path],
+                              capture_output=True, text=True, check=False).stdout
+        lines = [x[1:].strip() for x in diff.splitlines() if x[:1] in "+-" and x[:3] not in ("+++", "---")]
+        if any(x and not STAMP.match(x) for x in lines):
+            return datetime.fromtimestamp(int(when), timezone.utc).astimezone(PERTH).date()
+    return None
+
+
 def broken_links(repo_dir, doc_path):
     text = (repo_dir / doc_path).read_text(encoding="utf-8", errors="replace")
     text = re.sub(r"(?ms)^\s*(```|~~~).*?^\s*\1[^\n]*$", "", text)  # links inside fenced code are examples
@@ -243,8 +257,11 @@ def check_doc(area, doc, repos_root, checked_on, as_of=None):
     if bad:
         status = status if status == "behind" else "broken-links"
         reasons.append("broken links: " + ", ".join(bad[:5]) + (" ..." if len(bad) > 5 else ""))
-    if updated and changed.astimezone(PERTH).date() > max(updated, checked_on) + timedelta(days=GRACE_DAYS):
-        late.append(f"changed on {changed.astimezone(PERTH).date().isoformat()} but says last updated {updated.isoformat()}")
+    limit = max(updated, checked_on) + timedelta(days=GRACE_DAYS) if updated else None
+    if updated and changed.astimezone(PERTH).date() > limit:
+        edited = contents_changed(repo_dir, doc["path"])
+        if edited and edited > limit:
+            late.append(f"changed on {edited.isoformat()} but says last updated {updated.isoformat()}")
     if late:
         status = "review-due" if status == "ok" else status
         reasons += late

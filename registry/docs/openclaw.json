@@ -16,15 +16,6 @@
    "partly": true
   },
   {
-   "repo": "agent-estate",
-   "path": "pc/adapters/tests/openclaw-pc-fixture/README.md",
-   "kind": "guide",
-   "watches": [
-    "pc/adapters/tests/openclaw-pc-fixture/pc_workflow.py",
-    "pc/adapters/tests/openclaw-pc-fixture/test_pc_workflow.py"
-   ]
-  },
-  {
    "repo": "agent-backups",
    "path": "hermes-config/README.md",
    "kind": "guide",
