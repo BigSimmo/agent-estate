@@ -53,6 +53,7 @@ const PROBE_TIMEOUT_MS = 4000;
 const WATCHDOG_TIMEOUT_MS = 5000;
 const AGENTVAULT_TIMEOUT_MS = 5000;
 const DRIVE_DOCTOR_TIMEOUT_MS = 12000;
+const OPENCLAW_GATEWAY_TIMEOUT_MS = 16000;
 const SEND_TIMEOUT_MS = 20000;
 const SEND_CONCURRENCY = 8;
 const SEND_OVERALL_BUDGET_MS = 75000;
@@ -127,9 +128,10 @@ export function buildCheckin({
   return body;
 }
 
-export function execBounded(file, args, timeoutMs) {
+export function execBounded(file, args, timeoutMs, { env } = {}) {
   return new Promise((resolvePromise) => {
     const child = execFile(file, args, {
+      env,
       timeout: timeoutMs,
       windowsHide: true,
       shell: false,
@@ -150,6 +152,47 @@ export function execBounded(file, args, timeoutMs) {
     });
     child.stdin?.end?.();
   });
+}
+
+const OPENCLAW_HEALTH_SCRIPT = `
+  import { readFileSync } from 'node:fs';
+  let client;
+  let verdict = 'unknown';
+  try {
+    const moduleUrl = process.argv[1];
+    const config = JSON.parse(readFileSync(new URL('../../CloudConnection/config.json', moduleUrl), 'utf8').replace(/^\uFEFF/, ''));
+    if (config.upstream_host?.toLowerCase() === 'joshsimpson.me') {
+      const { connectOpenClawGateway, loadGatewayIdentityOptions } = await import(moduleUrl);
+      const options = { sharedStateMode: 'read-only', connectTimeoutMs: 8000, requestTimeoutMs: 5000, attempts: 1 };
+      if (new URL(loadGatewayIdentityOptions(options).url).href === 'ws://127.0.0.1:18889/') {
+        client = await connectOpenClawGateway(options);
+        const health = await client.request('health', {});
+        if (health?.ok === true) verdict = 'ok';
+        if (health?.ok === false) verdict = 'fail';
+      }
+    }
+  } catch {
+    // A local or transport error cannot establish the hosted Gateway's verdict.
+  } finally {
+    client?.stop();
+    console.log(verdict);
+  }
+`;
+
+async function probeOpenClawGateway(gatewayIdentity, exec, env) {
+  // The child needs the Windows identity, never the Hub writer credential.
+  const windowsEnv = Object.fromEntries(
+    ['APPDATA', 'LOCALAPPDATA', 'PATH', 'PATHEXT', 'SYSTEMDRIVE', 'SYSTEMROOT', 'TEMP', 'TMP', 'USERPROFILE', 'WINDIR']
+      .filter((key) => env[key] !== undefined)
+      .map((key) => [key, env[key]]),
+  );
+  const result = await exec(
+    process.execPath,
+    ['--input-type=module', '--eval', OPENCLAW_HEALTH_SCRIPT, pathToFileURL(gatewayIdentity).href],
+    OPENCLAW_GATEWAY_TIMEOUT_MS,
+    { env: windowsEnv },
+  );
+  return result.ok ? result.stdout.trim() : 'unknown';
 }
 
 function defaultPython(exists = existsSync, platform = process.platform) {
@@ -401,6 +444,7 @@ export function defaultPaths(env = process.env, home = os.homedir()) {
     traySupervisorDisabled: join(localAppData, 'hermes', 'healthwa', 'tray_supervisor.disabled'),
     browserUseWrapper: 'C:\\Users\\joshs\\Tools\\browser-use-shared\\bu_mcp_wrapper.py',
     driveStorePy: 'C:\\Users\\joshs\\Tools\\drive-store\\drive_store.py',
+    openClawGatewayIdentity: join(home, 'Tools', 'OpenClaw', 'Integrations', 'gateway', 'gateway_identity.mjs'),
   };
 }
 
@@ -441,6 +485,7 @@ export async function gatherEstateCheckins(deps = {}) {
     paperclipWatchdogRes,
     driveDoctorRes,
     agentvaultExecRes,
+    openClawGatewayVerdict,
   ] = await Promise.all([
     fetchJson('http://127.0.0.1:8746/health', fetchImpl, PROBE_TIMEOUT_MS),
     fetchJson('http://127.0.0.1:8742/health', fetchImpl, PROBE_TIMEOUT_MS),
@@ -459,6 +504,9 @@ export async function gatherEstateCheckins(deps = {}) {
       ? exec(defaultPython(exists, platform), ['-B', paths.driveStorePy, 'doctor', '--no-api'], DRIVE_DOCTOR_TIMEOUT_MS)
       : Promise.resolve(null),
     exec('op', ['--version'], AGENTVAULT_TIMEOUT_MS),
+    platform === 'win32' && paths.openClawGatewayIdentity && exists(paths.openClawGatewayIdentity)
+      ? probeOpenClawGateway(paths.openClawGatewayIdentity, exec, env)
+      : 'unknown',
   ]);
 
   const hubOk = hubRes.ok && hubRes.data?.ok === true;
@@ -571,6 +619,19 @@ export async function gatherEstateCheckins(deps = {}) {
       note: `8765 down (${trayRes.error ?? trayRes.status}); route missing`,
     });
   }
+
+  const openClawGatewayStatus = openClawGatewayVerdict === 'ok' || openClawGatewayVerdict === 'fail'
+    ? openClawGatewayVerdict
+    : 'warn';
+  const openClawGatewayNotes = {
+    ok: 'Signed hosted OpenClaw Gateway health RPC passed.',
+    fail: 'Signed hosted OpenClaw Gateway health RPC reported failure.',
+    warn: 'Signed hosted OpenClaw Gateway health could not be verified.',
+  };
+  add({
+    agent: 'openclaw-gateway', kind: 'connection', host: 'windows-pc', interval_min: 15,
+    status: openClawGatewayStatus, note: openClawGatewayNotes[openClawGatewayStatus],
+  });
 
   // 10. pc-monitor (:8752/health)
   const pcMonOk = pcMonRes.ok && pcMonRes.data?.ok === true;
