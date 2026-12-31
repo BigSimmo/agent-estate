@@ -1,6 +1,7 @@
 """Unit tests for paperclip-review-autoclose review and proof guards."""
 from __future__ import annotations
 
+import json
 import contextlib
 import importlib.util
 import io
