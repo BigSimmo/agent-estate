@@ -49,6 +49,16 @@ test('OpenClaw Cloud takes short jobs when Hermes Cloud is busy or away', () => 
   assert.equal(choose({}, { 'hermes-cloud': { status: 'paused' } }, { pcState: 'down' }), null);
 });
 
+test('OpenClaw Cloud is the last resort for a short job whose agent is out of usage', () => {
+  const out = { 'codex': { availability: { blocked: true } }, 'hermes-cloud': { status: 'paused' } };
+  const small = { kvLabels: { size: 'small' } };
+  assert.equal(choose(small, out, { pcState: 'down' }), 'openclaw-cloud');
+  assert.equal(choose(small, out), 'claude-cli');
+  assert.equal(choose({}, out, { pcState: 'down' }), null);
+  assert.equal(choose({ kvLabels: { size: 'small', requires: 'pc' } }, out, { pcState: 'down' }), null);
+  assert.equal(choose(small, out, { pcState: 'down', outOfUsage: (a) => a.name === 'openclaw-cloud' }), null);
+});
+
 test('one move per task, counted across every mover', () => {
   assert.equal(movesSoFar(task()), 0);
   for (const [issue, state] of [[{ kvLabels: { handovers: '1' } }, {}], [{ kvLabels: { handovers: 'x' } }, {}], [{ kvLabels: { handoff_reassigned: 'true' } }, {}],
