@@ -27,6 +27,11 @@ function Send-Code($Process) {
     Write-Host 'Code sent. Checking...'
 }
 
+function Send-Plan($Process) {
+    $Process.StandardInput.Write("$("$(& $Ask 'Type the number of your personal plan and press Enter')".Trim())`n")
+    $Process.StandardInput.Flush()
+}
+
 try { [Console]::InputEncoding=[Text.Encoding]::ASCII } catch { } # A UTF-8 console would put a mark in front of the code.
 $start=[Diagnostics.ProcessStartInfo]::new($Ssh,"-T -o BatchMode=yes $Server `"sudo -n bash $Installer sign-in $Agent`"")
 $start.UseShellExecute=$false
@@ -34,6 +39,7 @@ $start.RedirectStandardInput=$true
 $start.RedirectStandardOutput=$true
 $process=[Diagnostics.Process]::Start($start)
 $done=$false
+$choosing=$false
 try {
     Write-Host "Starting the $Agent sign-in on the server. The page opens by itself in a few seconds."
     while ($null -ne ($line=$process.StandardOutput.ReadLine())) {
@@ -46,11 +52,11 @@ try {
         elseif ($line -ceq 'CODE' -or $line -clike 'Then paste the code*') { Send-Code $process }
         elseif ($line -ceq 'AGAIN' -or $line -clike 'That was not it.*') {
             Write-Host 'That was not accepted.' -ForegroundColor Yellow
-            Send-Code $process
+            if ($choosing) { Send-Plan $process } else { Send-Code $process }
         }
         elseif ($line -clike 'Type the number of the personal plan*') {
-            $process.StandardInput.Write("$((& $Ask 'Type the number of your personal plan and press Enter').Trim())`n")
-            $process.StandardInput.Flush()
+            $choosing=$true
+            Send-Plan $process
         }
         elseif ($line -ceq "${Agent}: signed in on this server") { $done=$true }
         elseif ($line -cmatch '\A {2}\d{1,2}\. ') { Write-Host $line }
