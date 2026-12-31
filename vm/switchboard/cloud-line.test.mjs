@@ -65,7 +65,7 @@ function line(t, { stopped = () => false, programs, readLoad, recipes } = {}) {
 }
 const ready = () => delay(2200); // Two calm one-second readings, as on the PC.
 
-test('answers for the three cloud agents together, and for no other', { skip }, async t => {
+test('answers for the cloud agents together, and for no other', { skip }, async t => {
   const { programs } = standIns(t);
   const { ask, frames } = line(t, { programs });
   await ready();
@@ -76,7 +76,7 @@ test('answers for the three cloud agents together, and for no other', { skip }, 
   // The programs get only the settings they use.
   assert.doesNotMatch((await ask('openclaw-cloud', 'env').end()).text, /ANTHROPIC/);
   const before = frames.length;
-  for (const agent of ['hermes-local', 'codex', 'dot', 'claude-cli', 'pc']) ask(agent);
+  for (const agent of ['antigravity', 'claude-cli', 'dot', 'grok-bot', 'pc']) ask(agent);
   await delay(200);
   assert.equal(frames.length, before);
 });
@@ -89,6 +89,19 @@ test('refuses a second OpenClaw answer before it starts, so the PC may take it',
   await settled(() => log());
   assert.equal((await ask('openclaw-local').end()).reason, 'did not start');
   assert.match((await ask('hermes-cloud').end()).text, /four/);
+});
+
+test('Codex and Hermes Local answer through Hermes Cloud, say so, and never hold each other up', { skip }, async t => {
+  const { programs, log } = standIns(t);
+  const { ask } = line(t, { programs });
+  await ready();
+  assert.equal((await ask('codex').end()).text, '[Codex, answered by Hermes Cloud, text only] four');
+  ask('codex', 'wait');
+  await settled(() => log());
+  assert.equal((await ask('codex').end()).reason, 'did not start');
+  const [local, cloud] = await Promise.all([ask('hermes-local').end(), ask('hermes-cloud').end()]);
+  assert.equal(local.text, '[Hermes Local, answered by Hermes Cloud, text only] four');
+  assert.match(cloud.text, /^\[Hermes Cloud, .*\] four$/);
 });
 
 test('a stop refuses new questions, and cancels a running one within two seconds, even one that ignores it', { skip }, async t => {
@@ -117,12 +130,12 @@ test('a busy or unreadable server refuses as full', { skip }, async t => {
   }
 });
 
-test('the server emergency stop covers all three, and anything unclear means stopped', t => {
+test('the server emergency stop covers every agent here, and anything unclear means stopped', t => {
   const dir = folder(t);
   const file = join(dir, 'ESTOP');
   const stopped = cloudStop(file);
   for (const agent of CLOUD_AGENTS) assert.equal(stopped(agent), false);
-  assert.equal(stopped('hermes-local'), true);
+  assert.equal(stopped('claude-cli'), true);
   for (const marker of ['', 'stop', '{"reason":"test"}', '{broken', JSON.stringify({ expires_at: new Date(Date.now() + 60_000).toISOString() })]) {
     writeFileSync(file, marker);
     for (const agent of CLOUD_AGENTS) assert.equal(stopped(agent), true, marker);

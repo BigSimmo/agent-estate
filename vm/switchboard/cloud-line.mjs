@@ -1,5 +1,5 @@
-// The always-on server's answering line. It answers for the cloud agents and for the Paperclip board only, so they reply with the
-// PC busy, asleep or off.
+// The always-on server's answering line. It answers for the cloud agents, for Codex and Hermes Local, and for the Paperclip board,
+// so they reply with the PC busy, asleep or off.
 // host.mjs applies the same patient filter, limits and answer rules here as on the PC, which stays the backup.
 import { spawn } from 'node:child_process';
 import { statSync } from 'node:fs';
@@ -7,16 +7,26 @@ import { cpus, freemem } from 'node:os';
 import { dirname } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { readEstop } from '../services/paperclip-ops-common.mjs';
-import { wakeRecipe } from './agents.mjs';
+import { answerLabel, wakeRecipe } from './agents.mjs';
 import { readSecret } from './cloud-openclaw.mjs';
 import { runLine } from './host.mjs';
 import { createDial, createPressure } from './pc-line.mjs';
 
-export const CLOUD_AGENTS = Object.freeze(['hermes-cloud', 'openclaw-cloud', 'openclaw-local', 'paperclip']);
+export const CLOUD_AGENTS = Object.freeze(['codex', 'hermes-cloud', 'hermes-local', 'openclaw-cloud', 'openclaw-local', 'paperclip']);
 const EXCHANGE = 'https://switchboard-test.joshsimpson.workers.dev';
 const PROGRAMS = { 'hermes-cloud': 'cloud-hermes.mjs', openclaw: 'cloud-openclaw.mjs', paperclip: 'cloud-paperclip.mjs' };
+// The PC gives Codex and Hermes Local the Hermes model on its own login. Here Hermes Cloud runs that same model and code on its login.
+const VIA_HERMES_CLOUD = ['codex', 'hermes-local'];
 // The board isn't an agent, so the PC's list of agents doesn't have it.
-const kindOf = agent => agent === 'paperclip' ? agent : wakeRecipe(agent);
+const kindOf = agent => agent === 'paperclip' ? agent : VIA_HERMES_CLOUD.includes(agent) ? 'hermes-cloud' : wakeRecipe(agent);
+// OpenClaw runs one answer at a time under both its names. Each Hermes answer is a run of its own, so one agent can't hold up another.
+const slotOf = agent => kindOf(agent) === 'openclaw' ? 'openclaw' : agent;
+// Every reply given by another agent's login says whose it was.
+const LABELS = {
+  codex: '[Codex, answered by Hermes Cloud, text only] ',
+  'hermes-local': '[Hermes Local, answered by Hermes Cloud, text only] ',
+};
+export const cloudLabel = agent => Object.hasOwn(LABELS, agent) ? LABELS[agent] : answerLabel(agent);
 const PASSED = /^(PATH|LANG|HOME|SWITCHBOARD_(STATE|RUN|PAPERCLIP_KEY_FILE)|HERMES_CLOUD_SSH_\w+|OPENCLAW_(UPSTREAM_HOST|CLOUD_CONFIG|CLOUD_TOKEN_FILE))$/;
 const CANCEL_MS = 1500;
 
@@ -28,12 +38,13 @@ export function createCloudRecipes(source, launch = spawn, programs = PROGRAMS) 
     // One answer at a time for each real agent. A second one is refused before it starts, so the PC may take it.
     start(agent) {
       const kind = CLOUD_AGENTS.includes(agent) && kindOf(agent);
-      if (!kind || busy.has(kind)) throw new Error('unavailable');
+      const slot = slotOf(agent);
+      if (!kind || busy.has(slot)) throw new Error('unavailable');
       const child = launch(process.execPath, [fileURLToPath(new URL(programs[kind], import.meta.url))], {
         env, shell: false, detached: true, stdio: ['pipe', 'pipe', 'ignore'],
       });
-      busy.set(kind, child);
-      const free = () => { if (busy.get(kind) === child) busy.delete(kind); };
+      busy.set(slot, child);
+      const free = () => { if (busy.get(slot) === child) busy.delete(slot); };
       child.once('close', free);
       child.once('error', () => { if (!child.pid) free(); });
       return child;
@@ -77,7 +88,7 @@ export function startCloudLine({
   const timer = setInterval(sample, 1000);
   const line = runLine({
     ...createCloudRecipes(env), dial, stopped, agents: [...CLOUD_AGENTS], loaded: pressure.loaded, load: pressure.load, onRecord,
-    safe: text => text.isWellFormed(), maxRuns: 3, ...options,
+    safe: text => text.isWellFormed(), label: cloudLabel, maxRuns: 3, ...options,
     onRefused(reason) { clearInterval(timer); onRefused(reason); },
   });
   return { close() { clearInterval(timer); line.close(); } };

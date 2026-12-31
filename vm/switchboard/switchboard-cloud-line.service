@@ -1,5 +1,5 @@
 [Unit]
-Description=Switchboard answering line for Hermes Cloud and OpenClaw Cloud, and for the Paperclip board
+Description=Switchboard answering line for Hermes, Codex, OpenClaw and the Paperclip board
 After=network-online.target tailscaled.service paperclip-cloud-worker.service
 Wants=network-online.target tailscaled.service
 # A line that keeps failing stops and leaves the work to the PC, rather than using up the day's 1Password reads.
