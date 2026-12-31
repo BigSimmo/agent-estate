@@ -68,7 +68,7 @@ $SourcePins=[ordered]@{
     'release1\pc\worker\vendor\patient-filter.mjs'='1E93FAE3B163D05A17BFFD72A5E9CAFAA2C7D813D2D00731627495A441495B29'
     'release1\pc\worker\vendor\sensitive-patterns.json'='239560081FA3505E54B12ED05B603EE0D8E4618177E355D00F5FCD8538ECB6AA'
     'release1\vm\switchboard\openclaw-line.mjs'='5D3205ADE298CEFC78D9BF4879555DFC5082C8113BCD29339A47055B6624F0FD'
-    'release1\vm\switchboard\openclaw-pair.mjs'='49F173C111EB1E8016462BBE84320BEE618E3817F53D1A63BDE905475A805ED9'
+    'release1\vm\switchboard\openclaw-pair.mjs'='FDCD09FEE8CF03A3E3045393451E8FAAE928482E08C37A5CD28055F0C3081F04'
     'release1\vm\switchboard\hermes-signin.mjs'='999E43F6E8D62114E244209E9FB4D04F6DB3AFE1DC1C2E28D582042EA1810BDE'
     'release1\vm\switchboard\agy-answer.mjs'='07562BC88F6E1A9BA3D96C3C71D9753524552329645EE0DEC36CA2AEF92F2705'
     'release1\vm\switchboard\agy-signin.mjs'='CBFB57CFE168DE9906A0C91D25C8EBA8F9E02A76B4CEDCC11084721869DA1CC7'
@@ -419,10 +419,38 @@ function Add-StandingLogin([string]$Script,[string]$Name,[string]$Text,[string[]
     $null=New-Item -ItemType Directory -Force -Path $folder
     Assert-TrialPath $folder
     Invoke-StandingIcacls @($folder,'/setowner','*S-1-5-32-544')
-    if ($Text) { $Text | & $ProbeNode --no-addons "$release\$Script" $file } else { & $ProbeNode --no-addons "$release\$Script" $file @More }
+    if ($Text) { $Text | & $ProbeNode --no-addons "$release\$Script" $file @More } else { & $ProbeNode --no-addons "$release\$Script" $file @More }
     if ($LASTEXITCODE) { throw 'No login was made' }
     Invoke-StandingIcacls @($file,'/reset')
     Invoke-StandingIcacls @($file,'/setowner','*S-1-5-32-544')
+}
+
+# The programs that a connection to this PC's own OpenClaw port could reach. Another address can't take that connection.
+function Get-RelayHolder {
+    Get-NetTCPConnection -State Listen -LocalPort 18889 -ErrorAction SilentlyContinue | Where-Object { $_.LocalAddress -in '127.0.0.1','0.0.0.0','::' } |
+        ForEach-Object { [int]$_.OwningProcess } | Sort-Object -Unique
+}
+
+# The relay is the owner's own program. This service neither installs nor starts it, so it is known only by what it does:
+# it alone holds the port, in the owner's account, where the code was made, or as Windows itself. The pairing step then
+# checks that this same process is at the far end of each connection before it sends anything.
+# The caller keeps the returned process open until pairing ends, so Windows can't give its number to another program.
+function Assert-Relay([string]$Owner) {
+    $holders=@(Get-RelayHolder)
+    if (!$holders.Count) { throw 'The line to OpenClaw is not open' }
+    if ($holders.Count -ne 1) { throw 'More than one program holds the line to OpenClaw' }
+    $relay=[Diagnostics.Process]::GetProcessById($holders[0])
+    try {
+        # PowerShell hides a failure to open the process and gives nothing.
+        if ($null -eq $relay.Handle) { throw 'The program that holds the line to OpenClaw could not be checked' }
+        $found=Get-CimInstance Win32_Process -Filter "ProcessId=$($holders[0])" -ErrorAction Stop
+        $sid=if ($found) { (Invoke-CimMethod -InputObject $found -MethodName GetOwnerSid -ErrorAction Stop).Sid }
+        if (!$sid) { throw 'The program that holds the line to OpenClaw could not be checked' }
+        if ($sid -notin $Owner,'S-1-5-18') { throw 'Another account holds the line to OpenClaw' }
+        # The number was read before the process was opened, so read it once more.
+        if ("$(Get-RelayHolder)" -cne "$($holders[0])") { throw 'The line to OpenClaw has just changed hands. Try again' }
+        $relay
+    } catch { $relay.Dispose(); throw }
 }
 
 # What is left to cancel by hand after an undo. A removed device or a signed-out login stops working at once.
@@ -698,7 +726,18 @@ try {
         Write-Host 'Paste the one-time OpenClaw code, then press Enter:'
         $code="$([Console]::In.ReadLine())".Trim()
         if ($code -cnotmatch '\A[A-Za-z0-9_-]{40,4000}\z') { throw 'That is not a pairing code' }
-        "OpenClaw is paired for this account. Device: $(Add-StandingLogin 'openclaw-pair.mjs' 'switchboard\openclaw-device.json' $code)"
+        $relay=Assert-Relay (Read-StandingConfig).owner
+        try {
+            Write-Host "Line to OpenClaw: $($relay.ProcessName)"
+            # The gateway's owner may have to approve the device first. The last line is the device's name. It is kept
+            # until the login also has its owner and access.
+            $device=$null
+            Add-StandingLogin 'openclaw-pair.mjs' 'switchboard\openclaw-device.json' $code -More "$($relay.Id)" | ForEach-Object {
+                if ($_ -cmatch '\A[0-9a-f]{64}\z') { $device=$_ } else { $_ }
+            }
+            if (!$device) { throw 'No login was made' }
+            "OpenClaw is paired for this account. Device: $device"
+        } finally { $relay.Dispose() }
     }
     else {
         Stop-StandingService

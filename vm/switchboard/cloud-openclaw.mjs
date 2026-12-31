@@ -9,11 +9,19 @@ import { pathToFileURL } from 'node:url';
 import { createPrivateKey } from 'node:crypto';
 import { answerOpenClaw, runHold } from './openclaw-answer.mjs';
 import { connectGateway } from './openclaw-line.mjs';
-import { pair } from './openclaw-pair.mjs';
+import { pair, reason } from './openclaw-pair.mjs';
 
 const MAX_BYTES = 4096;
 // The page often takes over 12 seconds. The Paperclip worker allows it 25 too. The limit covers both of its steps together.
 const PAGE_TIMEOUT_MS = 25_000;
+const DROPPED = ['Gateway closed', 'Gateway timeout', 'Gateway unavailable'];
+const CLOUD_KNOWN = ['Unsafe secret file', 'Invalid gateway host', 'Gateway page refused', 'Invalid message'];
+
+// Only fixed reason codes or texts. Anything else could quote a token, URL, or gateway frame.
+export function pairReason(error) {
+  const text = reason(error);
+  return text !== 'unexpected error' ? text : CLOUD_KNOWN.includes(error?.message) ? error.message : 'unexpected error';
+}
 
 // Refuses a secret that another user could read.
 export function readSecret(file) {
@@ -30,7 +38,7 @@ export function gatewayOrigin(env) {
 }
 
 // The hosting page swaps the token for a cookie, then asks once to go on without its own AI keys.
-async function pageCookie(origin, token, get) {
+async function pageCookie(origin, token, get, timeoutMs) {
   const jar = new Map();
   const keep = response => {
     for (const line of response.headers.getSetCookie()) {
@@ -39,11 +47,18 @@ async function pageCookie(origin, token, get) {
     }
     return [...jar].map(([name, value]) => `${name}=${value}`).join('; ');
   };
-  const options = { redirect: 'manual', signal: AbortSignal.timeout(PAGE_TIMEOUT_MS) };
-  const first = await get(`${origin}/?token=${encodeURIComponent(token)}`, options);
+  const options = { redirect: 'manual', signal: AbortSignal.timeout(timeoutMs) };
+  let first;
+  try {
+    first = await get(`${origin}/?token=${encodeURIComponent(token)}`, options);
+  } catch (error) {
+    if (options.signal.aborted || error?.name === 'TimeoutError') throw new Error('Gateway timeout');
+    throw new Error('Gateway unavailable');
+  }
   const cookie = keep(first);
-  await first.body?.cancel();
+  await first.body?.cancel().catch(() => {});
   if (![200, 302, 303].includes(first.status) || !cookie) throw new Error('Gateway page refused');
+  if (options.signal.aborted) throw new Error('Gateway timeout');
   try {
     const second = await get(`${origin}/confirm-no-model-keys`, {
       ...options, method: 'POST', headers: { Cookie: cookie, Origin: origin }, body: new URLSearchParams({ next: '/' }),
@@ -69,26 +84,34 @@ export function cookieStore(folder) {
 export function openGateway({ origin, token, get = fetch, store = cookieStore() }) {
   let cookie = store.read(origin);
   let fresh = false;
-  const sign = async () => {
-    cookie = await pageCookie(origin, token, get);
+  const sign = async (timeoutMs = PAGE_TIMEOUT_MS) => {
+    cookie = await pageCookie(origin, token, get, timeoutMs);
     fresh = true;
     store.save(origin, cookie);
   };
   return async (device, options = {}) => {
-    if (!cookie) await sign();
+    const remaining = cap => {
+      const ms = Math.min(cap, (options.deadline ?? Infinity) - Date.now());
+      if (!(ms > 0)) throw new Error('Gateway timeout');
+      return ms;
+    };
+    if (!cookie) await sign(remaining(PAGE_TIMEOUT_MS));
     const connect = () => {
       const Cookie = cookie;
       class Socket extends WebSocket {
         constructor(url) { super(url, { headers: { Cookie, Origin: origin } }); }
       }
-      return connectGateway(device, { ...options, Socket });
+      return connectGateway(device, { ...options, Socket, connectTimeoutMs: remaining(options.connectTimeoutMs ?? 15_000) });
     };
     try { return await connect(); }
     catch (error) {
       // The gateway's own refusal stands. Otherwise a kept cookie may have run out, so get a new one and try once more.
       // Nothing has been asked yet, and a one-time code is never sent twice.
-      if (fresh || error.code || error.details || device.bootstrapToken) throw error;
-      await sign();
+      if (fresh || error.code || error.details || device.bootstrapToken) {
+        if (!error.code && !error.details && DROPPED.includes(error?.message)) { cookie = undefined; fresh = false; }
+        throw error;
+      }
+      await sign(remaining(PAGE_TIMEOUT_MS));
       return connect();
     }
   };
@@ -113,14 +136,21 @@ async function readInput() {
 
 async function main(mode, env = process.env) {
   const origin = gatewayOrigin(env);
-  const open = openGateway({ origin, token: readSecret(env.OPENCLAW_CLOUD_TOKEN_FILE || '/run/paperclip-secrets/openclaw-cloud.token'), store: cookieStore(env.SWITCHBOARD_RUN) });
+  const open = openGateway({
+    origin,
+    token: readSecret(env.OPENCLAW_CLOUD_TOKEN_FILE || '/run/paperclip-secrets/openclaw-cloud.token'),
+    store: mode === 'pair' ? cookieStore() : cookieStore(env.SWITCHBOARD_RUN),
+  });
   const file = join(env.SWITCHBOARD_STATE, 'openclaw-device.json');
   if (mode === 'pair') {
     // Both sign-ins share one page cookie. The second only proves the new login, so it may be tried again.
-    const connect = async device => {
-      for (let left = device.token ? 3 : 1; ; left--) try { return await open(device); } catch (error) { if (left < 2 || error.code || error.details) throw error; }
+    const connect = async (device, options) => {
+      for (let left = device.token ? 3 : 1; ; left--) {
+        try { return await open(device, options); }
+        catch (error) { if (left < 2 || error.code || error.details || !DROPPED.includes(error?.message)) throw error; }
+      }
     };
-    return process.stdout.write(`${await pair(await readInput(), file, { url: origin.replace(/^http/, 'ws'), connect })}\n`);
+    return process.stdout.write(`${await pair(await readInput(), file, { url: origin.replace(/^http/, 'ws'), connect, tell: text => process.stderr.write(`${text}\n`) })}\n`);
   }
 
   const controller = new AbortController();
@@ -152,8 +182,8 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   const mode = process.argv[2];
   if (process.argv.length > 3 || (mode !== undefined && mode !== 'pair')) process.exitCode = 1;
   else await main(mode).catch(error => {
-    // Pairing says why, by reason code only. Never the code, a key, a token or a message.
-    if (mode === 'pair') process.stderr.write(`Not paired: ${error?.details?.code ?? error?.message ?? 'unknown'}\n`);
+    // Pairing says why, by fixed reason code or text only. Never the code, a key, a token or a message.
+    if (mode === 'pair') process.stderr.write(`Not paired: ${pairReason(error)}\n`);
     process.exitCode = [75, 77].includes(error?.exitCode) ? error.exitCode : 1;
   });
 }

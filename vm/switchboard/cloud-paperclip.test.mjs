@@ -56,6 +56,15 @@ test('an agent makes a task and checks it, always under its own name', async () 
   assert.match(await ask('openclaw-cloud', 'status josa-101'), /No comments yet/);
   issues.get('JOSA-101').comments.push({ body: 'Done: four.', authorAgentId: ids['hermes-cloud'], createdAt: '2026-12-27T01:00:00Z' });
   assert.match(await ask('openclaw-cloud', 'status JOSA-101'), /Latest comment, by hermes-cloud at .*:\nDone: four\.$/);
+  Object.assign(issues.get('JOSA-101'), { status: 'blocked', unblockDescriptor: { action: 'Needs a reviewer: assign one or give a review path before resuming.' } });
+  assert.match(await ask('openclaw-cloud', 'status JOSA-101'), /^JOSA-101 \| waiting for a reviewer \(it may or may not be done\) \|[^]+Done: four\.$/);
+  const kept = issues.get('JOSA-101').comments.splice(0);
+  const silent = await ask('openclaw-cloud', 'status JOSA-101');
+  assert.match(silent, /^JOSA-101 \| waiting for a reviewer [^]+No comments yet/);
+  assert.doesNotMatch(silent, /replied/, 'an agent that said nothing is not said to have replied');
+  issues.get('JOSA-101').comments.push(...kept);
+  issues.get('JOSA-101').unblockDescriptor.action = 'Waiting for a key.';
+  assert.match(await ask('openclaw-cloud', 'status JOSA-101'), /^JOSA-101 \| blocked \|/, 'any other block stays a block');
   for (const agent of ['openclaw-cloud', 'hermes-cloud']) assert.match(await ask(agent, 'tasks'), /JOSA-101/);
   assert.match(await ask('codex', 'tasks'), /no open tasks/);
   issues.get('JOSA-101').status = 'done';
