@@ -11,7 +11,9 @@
 //   exit 0           -> no active stop (none, released, or lapsed): the frame passes unchanged
 //   exit 10          -> active stop: refused
 //   exit 3           -> corrupt or tampered ESTOP: refused
-//   anything else    -> (missing script, crash, timeout, unknown exit): refused (fail closed)
+//   anything else    -> (crash, timeout, unknown exit): asked once more, then refused (fail closed). A busy PC can
+//                       take over 15 s to start node. Both tries together never take longer than 30 s.
+//   missing script   -> refused (fail closed)
 // A refused request is answered with `node.invoke.result` ok:false, code ESTOP_ACTIVE, and the
 // frame is renamed to `node.invoke.estop_refused` (same seq, so the client sees no sequence gap)
 // which the node host ignores. If the guard cannot attach to the WebSocket class it exits the
@@ -29,7 +31,8 @@ const path = require('node:path');
 const DEFAULT_CHECK_SCRIPT = 'C:\\Users\\joshs\\ai-rules\\scripts\\estop.mjs';
 const REFUSED_EVENT = 'node.invoke.estop_refused';
 const ERROR_CODE = 'ESTOP_ACTIVE';
-const CHECK_TIMEOUT_MS = 15000;
+const CHECK_TIMEOUT_MS = 10000; // first try
+const CHECK_TOTAL_MS = 30000; // both tries
 const GUARD_MARK = Symbol.for('agent-estate.openclaw.estopGuard');
 
 function resolveCheckScript(env = process.env) {
@@ -58,23 +61,37 @@ function checkEstop({
   script = resolveCheckScript(env),
   nodePath = process.execPath,
   timeoutMs = CHECK_TIMEOUT_MS,
+  totalMs = CHECK_TOTAL_MS,
   spawn = spawnSync,
 } = {}) {
   let exists = false;
   try { exists = fs.statSync(script).isFile(); } catch { exists = false; }
   if (!exists) return { blocked: true, reason: `ESTOP check script not found (${script}); failing closed` };
+  const startedMs = performance.now();
+  const first = askOnce({ env, script, nodePath, timeoutMs, spawn });
+  if (!first.unanswered) return first;
+  const leftMs = Math.floor(totalMs - (performance.now() - startedMs));
+  if (leftMs < 1) return { blocked: true, reason: first.reason };
+  const { blocked, reason } = askOnce({ env, script, nodePath, timeoutMs: leftMs, spawn });
+  return { blocked, reason };
+}
+
+/** One question to the parser. `unanswered` marks a check that ended without a clear yes or no. */
+function askOnce({ env, script, nodePath, timeoutMs, spawn }) {
+  const unanswered = (reason) => ({ blocked: true, reason, unanswered: true });
   let res;
   try {
     res = spawn(nodePath, [script, 'check', '--json'], {
       env: childEnv(env),
       encoding: 'utf8',
       timeout: timeoutMs,
+      killSignal: 'SIGKILL',
       windowsHide: true,
     });
   } catch (error) {
-    return { blocked: true, reason: `ESTOP check could not start (${shortReason(error?.message)}); failing closed` };
+    return unanswered(`ESTOP check could not start (${shortReason(error?.message)}); failing closed`);
   }
-  if (res.error) return { blocked: true, reason: `ESTOP check failed (${shortReason(res.error.message)}); failing closed` };
+  if (res.error) return unanswered(`ESTOP check failed (${shortReason(res.error.message)}); failing closed`);
   let parsed = null;
   try { parsed = JSON.parse(String(res.stdout ?? '').trim().split(/\r?\n/).pop() || 'null'); } catch { parsed = null; }
   const detail = shortReason(parsed?.reason);
@@ -82,7 +99,8 @@ function checkEstop({
   if (res.status === 10) return { blocked: true, reason: detail || 'Emergency stop is active' };
   if (res.status === 3) return { blocked: true, reason: detail || 'ESTOP file is corrupt or tampered' };
   const how = res.signal ? `signal ${res.signal}` : `exit ${res.status}`;
-  return { blocked: true, reason: `ESTOP check gave no clear answer (${how}); failing closed` };
+  const reason = `ESTOP check gave no clear answer (${how}); failing closed`;
+  return parsed?.blocked === true ? { blocked: true, reason } : unanswered(reason);
 }
 
 function frameText(data) {
@@ -169,6 +187,7 @@ function isOpenClawEntrypoint(argv = process.argv) {
 
 module.exports = {
   CHECK_TIMEOUT_MS,
+  CHECK_TOTAL_MS,
   DEFAULT_CHECK_SCRIPT,
   ERROR_CODE,
   REFUSED_EVENT,

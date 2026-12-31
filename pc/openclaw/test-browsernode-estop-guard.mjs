@@ -81,7 +81,7 @@ test("checkEstop fails closed on unknown exit, bad output, missing script, crash
   assert.equal(missing.blocked, true);
   assert.match(missing.reason, /not found/);
   const slow = stubScript(dir, "setTimeout(() => {}, 20000);");
-  const timedOut = guard.checkEstop({ script: slow, env: {}, timeoutMs: 300 });
+  const timedOut = guard.checkEstop({ script: slow, env: {}, timeoutMs: 300, totalMs: 600 });
   assert.equal(timedOut.blocked, true);
   assert.match(timedOut.reason, /failing closed/);
   const throwingSpawn = guard.checkEstop({ script: cases.unknownExit, env: {}, spawn: () => { throw new Error("EPERM"); } });
@@ -95,6 +95,43 @@ test("checkEstop strips NODE_OPTIONS from the child and honours HERMES_ESTOP_CHE
   assert.equal(guard.resolveCheckScript(env), script);
   assert.equal(guard.resolveCheckScript({}), guard.DEFAULT_CHECK_SCRIPT);
   assert.deepEqual(guard.checkEstop({ env }), { blocked: false, reason: "" });
+});
+
+test("checkEstop asks once more when the first try gets no answer, and believes the second", () => {
+  const slow = { error: new Error("spawnSync ETIMEDOUT"), status: null };
+  const say = (status, body) => ({ status, stdout: JSON.stringify(body) });
+  const clear = say(0, { blocked: false });
+  const ask = (...answers) => {
+    const waits = [];
+    const spawn = (_node, _args, options) => {
+      waits.push(options.timeout);
+      const answer = answers[waits.length - 1];
+      if (answer instanceof Error) throw answer;
+      return answer;
+    };
+    const { blocked } = guard.checkEstop({ script: guardPath, env: {}, spawn });
+    return { blocked, waits };
+  };
+  assert.deepEqual([guard.CHECK_TIMEOUT_MS, guard.CHECK_TOTAL_MS], [10000, 30000]);
+  for (const none of [slow, new Error("EAGAIN"), { status: 2, stdout: "" }, { status: 0, stdout: "not json" }]) {
+    const passed = ask(none, clear);
+    assert.deepEqual([passed.blocked, passed.waits.length], [false, 2]);
+    assert.ok(passed.waits[1] > 29000 && passed.waits[1] <= 30000, "the second try gets what is left of 30 s");
+    assert.equal(ask(none, none).blocked, true, "no answer twice");
+    assert.equal(ask(none, none).waits.length, 2, "never a third try");
+    assert.equal(ask(none, say(10, { blocked: true })).blocked, true);
+  }
+  for (const no of [say(10, { blocked: true }), say(3, { blocked: true }), say(0, { blocked: true }), say(2, { blocked: true })]) {
+    assert.deepEqual(ask(no, clear), { blocked: true, waits: [10000] }, "a clear no is not asked again");
+  }
+});
+
+test("checkEstop: both tries together stay inside the total time", (t) => {
+  const slow = stubScript(tempDir(t), "process.on('SIGTERM', () => {}); setTimeout(() => {}, 20000);");
+  const started = performance.now();
+  assert.equal(guard.checkEstop({ script: slow, env: {}, timeoutMs: 500, totalMs: 1200 }).blocked, true);
+  const took = performance.now() - started;
+  assert.ok(took >= 1000 && took < 3000, `${took} ms`);
 });
 
 // ---- checkEstop against the shared ai-rules parser (temp ESTOP files only) ----

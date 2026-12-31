@@ -30,6 +30,18 @@ export function shouldRetryStartFailure(res, runId) {
   return UUID_RE.test(runId) && res?.spawnFailed === true && res.exitCode !== 0 && !res.timedOut;
 }
 
+/** Runs Hermes, and once more after a wait if it never started, unless a stop was set during that wait. */
+export async function runWithOneRetry(run, runId, { delayMs = HERMES_START_RETRY_DELAY_MS, stopped = checkFreezeMarker } = {}) {
+  const first = await run();
+  if (!shouldRetryStartFailure(first, runId)) return first;
+  process.stderr.write("[run-hermes-local] Failed to launch Hermes. Retrying once.\n");
+  await new Promise((resolve) => setTimeout(resolve, delayMs));
+  const stop = stopped();
+  if (!stop.frozen) return run();
+  process.stderr.write(`[run-hermes-local] Not retried: ${stop.reason}\n`);
+  return first;
+}
+
 // Process success is not the outcome of the assignment. The shared helper
 // still checks ownership, pending reviews and the server's proof policy.
 export function localOutcome(output, issueId) {
@@ -362,12 +374,7 @@ async function main() {
       cwd: brief.projectCwd,
       ...limits,
     });
-    res = await runHermes();
-    if (shouldRetryStartFailure(res, childEnv.PAPERCLIP_RUN_ID)) {
-      process.stderr.write("[run-hermes-local] Failed to launch Hermes. Retrying once.\n");
-      await new Promise((resolve) => setTimeout(resolve, HERMES_START_RETRY_DELAY_MS));
-      res = await runHermes();
-    }
+    res = await runWithOneRetry(runHermes, childEnv.PAPERCLIP_RUN_ID);
     ({ res, note: keepGoingNote } = await keepHermesGoing({ res, brief, task, startedAt, send: (text, timeoutMs) => {
       writeFileSync(queryFile, text + taskDeadlineNote(brief, HERMES_TIMEOUT_MS), "utf8");
       return runHermes({ defaultTimeoutMs: timeoutMs, allowEnvTimeoutOverride: false });
