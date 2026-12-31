@@ -5,8 +5,9 @@ it really loaded. (Its PYTHONPATH is no proof: the worker runs with Python's -I,
 repairs anything. The only file it writes is its small state file, so one fault alerts once a day.
 
 The folder's name proves nothing, because a Hermes update can rewrite the folder. A folder holds the fixes when its
-history contains FIXES_COMMIT and every SAFETY_FILES entry is there, unedited since the last commit. An update that merges
-keeps that history; one that resets to the new version drops it.
+history contains FIXES_COMMIT and every SAFETY_FILES entry is still exactly as in that commit. An update that merges keeps
+that history; one that resets to the new version drops it. After an approved change to a safety file, set FIXES_COMMIT to
+the commit that made it.
 
   exit 0  fixes in place (or the gateway is not running: the other watchdogs own that)
   exit 1  fixes missing, or the folder is: the email, patient filter and stop fixes are not in use, or won't be after a restart
@@ -71,10 +72,10 @@ def fixes_missing(folder: str, fixes: str) -> str | None:
     # A folder that never had the fixes doesn't know the commit (128); one that was reset past them does (1).
     if git(folder, "cat-file", "-e", fixes + "^{commit}") or git(folder, "merge-base", "--is-ancestor", fixes, "HEAD"):
         return "its code no longer includes the fixes"
-    changed = git(folder, "diff", "--quiet", "HEAD", "--", *SAFETY_FILES)
+    changed = git(folder, "diff", "--quiet", fixes, "--", *SAFETY_FILES)
     if changed > 1:
         raise OSError("git can't compare the safety files")
-    return "safety files were edited" if changed else None
+    return "safety files differ from the approved ones" if changed else None
 
 
 def start_time(pid: int) -> int | None:

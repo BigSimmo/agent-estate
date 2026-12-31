@@ -98,6 +98,11 @@ class FolderCheck(unittest.TestCase):
                     self.assertEqual(self.run_check()[0], 1)
                     git(self.first, "checkout", "-q", "--", ".")
 
+    def test_committed_edit_is_caught(self):
+        self.write(check.SAFETY_FILES[0], "off")
+        self.commit("gutted")
+        self.assertEqual(self.run_check()[0], 1)
+
     def test_deletion_committed_by_an_update_is_caught(self):
         git(self.first, "rm", "-q", check.SAFETY_FILES[0])
         git(self.first, "commit", "-qm", "upstream drops it")
