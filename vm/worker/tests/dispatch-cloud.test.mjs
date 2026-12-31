@@ -128,7 +128,6 @@ test("signing: fails closed on a missing, revoked, expired or wrong-sender key",
     assert.throws(() => loadSigningKey("paperclip", { keyFile: ring(dir, { expires_at: "2026-12-01T00:00:00Z" }), nowMs }), (e) => e.reason === "sender_key_not_found");
     assert.throws(() => loadSigningKey("paperclip", { keyFile: ring(dir, { expires_at: "not-a-date" }), nowMs }), (e) => e.reason === "sender_key_not_found");
     assert.throws(() => loadSigningKey("paperclip", { keyFile: ring(dir, { expires_at: "2026-02-31T00:00:00Z" }), nowMs }), (e) => e.reason === "sender_key_not_found");
-    assert.throws(() => loadSigningKey("paperclip", { keyFile: ring(dir, { expires_at: "2027-01-10 12:00" }), nowMs }), (e) => e.reason === "sender_key_not_found");
     assert.throws(() => loadSigningKey("paperclip", { keyFile: ring(dir, { expires_at: "Dec 27, 2027" }), nowMs }), (e) => e.reason === "sender_key_not_found");
     assert.throws(() => loadSigningKey("paperclip", { keyFile: ring(dir, { expires_at: "2027-01-10T25:00:00Z" }), nowMs }), (e) => e.reason === "sender_key_not_found");
     assert.throws(() => loadSigningKey("paperclip", { keyFile: ring(dir, { expires_at: "2027-01-10T12:00:00+25:00" }), nowMs }), (e) => e.reason === "sender_key_not_found");
@@ -136,6 +135,14 @@ test("signing: fails closed on a missing, revoked, expired or wrong-sender key",
     assert.equal(loadSigningKey("paperclip", { keyFile: ring(dir, { expires_at: "2027-01-10 12:00+08:00" }), nowMs }).keyId, "paperclip-cloud-test");
     assert.equal(loadSigningKey("paperclip", { keyFile: ring(dir, { expires_at: "2027-01-10T00:00:00Z" }), nowMs }).keyId, "paperclip-cloud-test");
     assert.equal(loadSigningKey("paperclip", { keyFile: ring(dir, { expires_at: Math.floor(nowMs / 1000) + 60 }), nowMs }).keyId, "paperclip-cloud-test");
+    // No timezone means Perth time: usable until then, refused from that moment (UTC would keep it 8 hours longer).
+    for (const [expires_at, end] of [["2027-01-10 12:00", "2027-01-10T04:00:00Z"], ["2027-01-10T12:00:30", "2027-01-10T04:00:30Z"], ["2027-01-10", "2027-01-09T16:00:00Z"]]) {
+      const keyFile = ring(dir, { expires_at });
+      assert.equal(loadSigningKey("paperclip", { keyFile, nowMs: Date.parse(end) - 1 }).keyId, "paperclip-cloud-test", expires_at);
+      assert.throws(() => loadSigningKey("paperclip", { keyFile, nowMs: Date.parse(end) }), (e) => e.reason === "sender_key_not_found" && !/could not be read/.test(e.message), expires_at);
+    }
+    // A value that cannot be read is still refused, and the error says why.
+    assert.throws(() => loadSigningKey("paperclip", { keyFile: ring(dir, { expires_at: "not-a-date" }), nowMs }), /expires_at could not be read/);
     assert.throws(() => loadSigningKey("paperclip", { keyFile: ring(dir, { secret_hex: "abcd" }) }), (e) => e.reason === "invalid_key_format");
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });

@@ -281,6 +281,8 @@ export function canonicalSigningBytes(fields) {
   return Buffer.from(DOMAIN_SEPARATOR + asciiJson(sorted), "utf8");
 }
 
+// A date, or a date and time, with no timezone is read as Perth time (+08:00). That is 8 hours earlier than UTC, so
+// whichever of the two was meant, the key never outlives it. Anything else that cannot be read gives NaN (expired).
 function parseExpiryEpochSec(value) {
   if (typeof value === "number") return Number.isFinite(value) ? value : NaN;
   if (typeof value !== "string") return NaN;
@@ -290,7 +292,6 @@ function parseExpiryEpochSec(value) {
   const iso = /^(\d{4})-(\d{2})-(\d{2})(?:[T ](\d{2}):(\d{2})(?::(\d{2})(?:\.\d+)?)?(Z|([+-])(\d{2}):?(\d{2}))?)?$/.exec(s);
   if (!iso) return NaN;
   const [, y, mo, d, h, mi, sec = "00", tz, , tzh, tzm] = iso;
-  if (h !== undefined && tz === undefined) return NaN;
   const year = Number(y), month = Number(mo), day = Number(d);
   const hour = Number(h ?? "00"), minute = Number(mi ?? "00"), second = Number(sec);
   if (month < 1 || month > 12 || day < 1 || day > 31 || hour > 23 || minute > 59 || second > 59) return NaN;
@@ -299,7 +300,7 @@ function parseExpiryEpochSec(value) {
   if (probe.getUTCFullYear() !== year || probe.getUTCMonth() !== month - 1 || probe.getUTCDate() !== day) return NaN;
   const normalized = tz !== undefined
     ? s.replace(" ", "T").replace(/([+-]\d{2})(\d{2})$/, "$1:$2")
-    : `${y}-${mo}-${d}T00:00:00Z`;
+    : `${h === undefined ? `${s}T00:00` : s.replace(" ", "T")}+08:00`;
   const ms = Date.parse(normalized);
   return Number.isFinite(ms) ? ms / 1000 : NaN;
 }
@@ -316,15 +317,17 @@ export function loadSigningKey(sender, { keyFile, env = process.env, nowMs = Dat
     throw new CallerIdentityError(401, existsSync(file) ? "malformed_keyring" : "missing_keyring_file", "Caller keyring unreadable");
   }
   const ring = data && typeof data === "object" ? (data.keys && typeof data.keys === "object" ? data.keys : data) : {};
+  let unreadableExpiry = false;
   for (const [kid, entry] of Object.entries(ring)) {
     if (!entry || typeof entry !== "object") continue;
     if (entry.active === false) continue;
-    if (entry.expires_at != null) {
-      const expSec = parseExpiryEpochSec(entry.expires_at);
-      if (!Number.isFinite(expSec) || nowMs >= expSec * 1000) continue;
-    }
     const senders = Array.isArray(entry.allowed_senders) ? entry.allowed_senders : entry.sender ? [entry.sender] : [];
     if (!senders.map(normalizeAgentId).includes(norm)) continue;
+    if (entry.expires_at != null) {
+      const expSec = parseExpiryEpochSec(entry.expires_at);
+      if (!Number.isFinite(expSec)) { unreadableExpiry = true; continue; }
+      if (nowMs >= expSec * 1000) continue;
+    }
     let secret;
     if (typeof entry.secret_hex === "string") {
       if (!HEX_SECRET_RE.test(entry.secret_hex.trim())) throw new CallerIdentityError(401, "invalid_key_format", "Malformed hex key");
@@ -335,7 +338,8 @@ export function loadSigningKey(sender, { keyFile, env = process.env, nowMs = Dat
     if (secret.length < 16) throw new CallerIdentityError(401, "weak_or_empty_key", "Caller HMAC key must be at least 16 bytes");
     return { keyId: String(kid).trim(), secret };
   }
-  throw new CallerIdentityError(403, "sender_key_not_found", `No active signing key bound to sender ${JSON.stringify(norm)}`);
+  throw new CallerIdentityError(403, "sender_key_not_found", `No active signing key bound to sender ${JSON.stringify(norm)}${
+    unreadableExpiry ? "; a key for it was refused because its expires_at could not be read" : ""}`);
 }
 
 export function signDispatchPayload({ sender, promptText, correlationId = "", idempotencyKey = "", target = "hermes-cloud",
