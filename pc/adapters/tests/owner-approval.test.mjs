@@ -173,6 +173,16 @@ test("missing, ambiguous, mismatched and owner-only requests fail closed", () =>
   assert.equal(checkComment(comment({ body: body({ allow, said_at: "2026-02-31T10:00:00+08:00" }) }), opts).ok, false);
 });
 
+test("a script name that sounds like a delay does not undo a typed yes", () => {
+  for (const words of ["yes run revert", "yes run pause script", "yes run delay", "yes run defer it", "ok run exclude tests", "yes run pending",
+    "I give permission to run revert", "yes run clean t"]) {
+    assert.equal(typedOwnerYes(words), true, words);
+  }
+  for (const words of ["yes run it later", "yes run nothing if red", "yes, do not run revert", "yes run tests unless red", "yes tomorrow", "approve but pause"]) {
+    assert.equal(typedOwnerYes(words), false, words);
+  }
+});
+
 test("typed permission counts even when Josh does not say yes or approve (harmonized with #542)", () => {
   for (const words of ["I give explicit permission", "I give explicit permission to post", "I approve posting",
     "go ahead and post", "please proceed", "I confirm", "you have my explicit permission", "permission granted"]) {

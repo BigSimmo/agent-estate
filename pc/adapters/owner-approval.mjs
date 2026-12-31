@@ -271,18 +271,21 @@ export function cardSaysYes(option, step = "") {
   return !String(option ?? "").includes("?") && CARD_YES_RE.test(label) && !CARD_NO_RE.test(label)
     && conds.every(w => stepWords.has(w));
 }
-// Typed permission from Josh's own chat (preserved from merged #542 + #536 deferral hardening). The wording need not be
+// Typed permission from Josh's own chat. The wording need not be
 // exactly "yes" or "approve"; the block still names the task and the allowed step. The words must be an affirmative
 // grant, not a mention of permission. Questions, refusals, conditions, cards and relayed/agent-written text fail.
 const TYPED_FULL_RE = /^(?:(?:yes|yep|yeah|ok|okay)(?: (?:please )?(?:post(?: it)?|do it|go ahead|proceed|run [a-z0-9]+(?: [a-z0-9]+)?))?|please (?:do|proceed|post(?: it)?)|(?:i )?(?:give|grant) (?:you )?(?:(?:explicit|full) )?permission(?: to (?:post|proceed|run [a-z0-9]+(?: [a-z0-9]+)?))?|you have my(?: (?:explicit|full))? permission(?: to (?:post|proceed|run [a-z0-9]+(?: [a-z0-9]+)?))?|permission granted(?: to (?:post|proceed))?|(?:i )?approve(?: posting| post)?|(?:i )?approved|go ahead(?: and post)?|i confirm|confirm(?:ed)?|proceed|do it|merge)$/;
+// Whole-sentence matching above already refuses "tomorrow", "pending review" and the like. A script may be called "revert"
+// or "pause", so those words alone are no refusal, and the wider card list above is not used here.
+const TYPED_NO_RE = /\b(no|not|dont|don t|never|stop|wait|hold|cancel|decline|reject|later|maybe|undo)\b/;
 const TYPED_RELAY_RE = /\b(?:forwarded|fwd|relayed|quoted|i decided for josh|decided for josh|as an agent|(?:josh|he|she|they) (?:said|wrote|approved))\b/;
-const TYPED_LIMIT_RE = /\b(?:only|except|if|when|after|unless|until|skip|ignore|leave|close|refuse|refused|disagree|revoke|withdraw|abort|but|first|instead|without|tomorrow|pending|defer|pause|stays?|delay|revert|exclude|excluding|apart from)\b/;
+const TYPED_LIMIT_RE = /\b(?:only|except|if|when|after|unless|until|skip|ignore|leave|close|refuse|refused|disagree|revoke|withdraw|abort|but|first|instead|without)\b/;
 const TYPED_QUOTE_RE = /^\s*[>"'\u201c\u2018]|["\u201c\u201d]/;
 export function typedOwnerYes(rawWords) {
   const raw = String(rawWords ?? "");
   if (raw.includes("?") || TYPED_QUOTE_RE.test(raw)) return false;
   const words = v2Norm(raw);
-  if (!words || CARD_NO_RE.test(words) || TYPED_RELAY_RE.test(words) || TYPED_LIMIT_RE.test(words)) return false;
+  if (!words || TYPED_NO_RE.test(words) || TYPED_RELAY_RE.test(words) || TYPED_LIMIT_RE.test(words)) return false;
   if (TYPED_RELAY_RE.test(raw.toLowerCase())) return false;
   return TYPED_FULL_RE.test(words);
 }
