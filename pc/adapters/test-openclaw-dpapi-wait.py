@@ -435,6 +435,16 @@ class WaitModeTests(unittest.TestCase):
             with self.subTest(changed=changed), mock.patch.multiple(FakeGW, **changed):
                 self.assertTrue(run(self.mod, args)[1]["pending"])
 
+    def test_reattach_says_whether_the_run_was_really_read(self):
+        import time
+        args = ["wait", "--session", "josa-1", "--token", "abc123", "--wait", "10", "--started-at", str(int(time.time()))]
+        FakeGW.history = [user("[run:abc123] task", 1)]
+        for session, seen in ((None, True), ("agent:main:peer-other", False)):
+            with self.subTest(seen=seen), mock.patch.multiple(FakeGW, history_session=session, history_active=True):
+                out = run(self.mod, args)[1]
+                self.assertTrue(out["pending"])
+                self.assertIs(out["historyRead"], seen)
+
     def test_send_moves_to_follow_on_chat_when_task_chat_is_archived(self):
         FakeGW.archived = {"agent:main:peer-josa-9"}
         code, out = run(self.mod, ["send", "do it", "--session", "josa-9", "--token", "t1", "--fresh-dispatch", "--wait", "10"])
