@@ -367,7 +367,7 @@ export function appRecordedYes(c, now = Date.now()) {
   return spoken.length > 0 && spoken.every((at) => at <= posted && now - at <= OWNER_WORDS_MS);
 }
 // Wide on purpose: a match only means the note must come from Josh's own account, as before.
-const STOP_OR_FILTER_RE = /stop|filter|phi|patient|u?mrn|medicare|sensitive|upload[-_]?scan|guard[-_]?proxy|memory[-_]?guard|security|privacy|redact|client[-_]?policy|text[-_]?key|share[-_]?check|ops[-_]?common/i;
+const STOP_OR_FILTER_RE = /stop|filter|phi|patient|u?mrn|medicare|sensitive|upload[-_]?scan|guard[-_]?proxy|memory[-_]?guard|security|privacy|redact|client[-_]?policy|text[-_]?key|share[-_]?check|ops[-_]?common|item8-save-path/i;
 export const stopOrFilterPaths = (files) => files.filter((f) => STOP_OR_FILTER_RE.test(f));
 // Every protected file in the change must also be on the short `appYesPaths` list, so a stop or filter file under any other
 // name (the guard proxy, a security module) is left out too. A missing list means none.

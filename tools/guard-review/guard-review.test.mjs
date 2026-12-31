@@ -1338,7 +1338,7 @@ test('31 Dec: the agents App can record a yes with a link to his message, for 24
 });
 test('31 Dec: the App never records a yes for the emergency stop or the patient filter', () => {
   const ok = comment(APPROVE_BY_TWO);
-  for (const f of ['vm/services/paperclip-phi.mjs', 'pc/estop.mjs', 'pc/hardstops.mjs', 'pc/worker/patient-filter.mjs', 'vm/services/paperclip-upload-scan.mjs', 'x/sensitive-patterns.json', 'vm/services/paperclip-guard-proxy.mjs', 'pc/supermemory_guard.py', 'pc/PHIFilter.mjs']) {
+  for (const f of ['vm/services/paperclip-phi.mjs', 'pc/estop.mjs', 'pc/hardstops.mjs', 'pc/worker/patient-filter.mjs', 'vm/services/paperclip-upload-scan.mjs', 'x/sensitive-patterns.json', 'vm/services/paperclip-guard-proxy.mjs', 'pc/supermemory_guard.py', 'pc/PHIFilter.mjs', 'pc/worker/tests/item8-save-path.test.mjs']) {
     assert.deepEqual(stopOrFilterPaths([f]), [f], f);
     assert.equal(judged([f, RULES_FILE], [ok, appNote()]), 'failure', f);
     assert.equal(judged([f, RULES_FILE], [ok, comment(`OWNER-APPROVAL: ${HEAD}\n${WORDS}`, { ...OWNER_LOGIN })]), 'success', `${f}: his own post still counts`);
