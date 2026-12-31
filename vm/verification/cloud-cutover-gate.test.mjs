@@ -3,7 +3,8 @@ import { runGate, parseArgs, PROBE_DESCRIPTION, cloudTelemetryMatch, strictIsoMs
 import { assignmentEvidencePlan, assignmentCompletionEvidence } from "../services/paperclip-completion-evidence.mjs";
 import assert from "node:assert/strict";
 import http from "node:http";
-import { execFile } from "node:child_process";
+import { execFile, fork } from "node:child_process";
+import { once } from "node:events";
 import { fileURLToPath } from "node:url";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -68,6 +69,7 @@ before(async () => {
     if ((m = url.pathname.match(/^\/api\/issues\/([^/]+)$/)) && req.method === "GET") {
       const i = issues.get(m[1]);
       if (!i) return json(res, 404, {});
+      cfg.onPoll?.();
       const done = Date.now() - i.born >= cfg.doneAfterMs;
       return json(res, 200, { ...i, status: done ? "done" : "in_progress", completedAt: done ? new Date().toISOString() : null });
     }
@@ -529,21 +531,36 @@ test("a worker log line written after the probe deadline never counts (Codex rev
   assert.match(r.stdout, /no matching cloud worker log line/);
 });
 
-test("SIGTERM writes a partial report naming live probes", async () => {
+test("SIGTERM writes a partial report naming live probes", { timeout: 10000 }, async (t) => {
   resetFixture({ doneAfterMs: 1e9 });
   const dir = mkdtempSync(join(tmpdir(), "gate-sig-"));
   const out = join(dir, "r.json");
-  const child = execFile(process.execPath, [SCRIPT, "--company-id", COMPANY, "--poll-sec", "0.05", "--out", out], {
-    env: { PATH: process.env.PATH, PAPERCLIP_API_URL: base, PAPERCLIP_API_KEY: KEY } });
-  await new Promise((r) => setTimeout(r, 1000));
-  const code = await new Promise((r) => { child.on("exit", (c) => r(c)); child.kill("SIGTERM"); });
+  const windows = process.platform === "win32";
+  // Windows terminates the child without delivering SIGTERM. Use IPC to invoke the same registered handler.
+  const signalRelay = 'process.once("message", () => process.emit("SIGTERM"));';
+  const child = fork(SCRIPT, ["--company-id", COMPANY, "--poll-sec", "0.05", "--out", out], {
+    env: { PATH: process.env.PATH, PAPERCLIP_API_URL: base, PAPERCLIP_API_KEY: KEY },
+    execArgv: windows ? ["--import", `data:text/javascript,${encodeURIComponent(signalRelay)}`] : [],
+    stdio: ["ignore", "ignore", "ignore", "ipc"],
+  });
+  t.after(() => {
+    cfg.onPoll = undefined;
+    if (child.exitCode === null && child.signalCode === null) child.kill();
+    rmSync(dir, { recursive: true, force: true });
+  });
+  // Polling starts after the gate has recorded both probe IDs in its partial report.
+  cfg.onPoll = () => {
+    cfg.onPoll = undefined;
+    if (windows) child.send("SIGTERM");
+    else child.kill("SIGTERM");
+  };
+  const [code] = await once(child, "exit");
   assert.equal(code, 1);
   const rep = JSON.parse(readFileSync(out, "utf8"));
   assert.equal(rep.pass, false);
   assert.match(rep.abortReason, /SIGTERM/);
   assert.equal(rep.liveProbeIssues.length, 2);
   assert.ok(!readFileSync(out, "utf8").includes(KEY));
-  rmSync(dir, { recursive: true, force: true });
 });
 
 test("the probe closes on the one proof line it asks for", async () => {
