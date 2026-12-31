@@ -71,7 +71,7 @@ const PC_WAIT = /\bPC (?:is )?online\b|\bPC route\b|requires=pc|Josh's PC|PC wor
 // The whole block is "the PC is off" and nothing else. Any other wording may be held for another reason, so it is only reported.
 const PC_WAS_OFF = new RegExp('^\\s*(?:' + [
   "(?:waiting|wait|blocked) (?:on|for|until) (?:josh's |the )?pc (?:to (?:be|come) |is )?(?:back )?online(?: for (?:hermes|codex|claude|openclaw|antigravity|grokbot|cursor)(?:[- ](?:local|cloud))? to (?:finish|continue|resume))?",
-  'resume when the pc (?:route is healthy|is (?:back )?online)',
+  'resume when the pc is (?:back )?online',
   "(?:josh's |the )?pc (?:is )?(?:off|offline|asleep|unavailable|unreachable)",
 ].join('|') + ')\\.?\\s*$', 'i');
 const CLOSED = new Set(['done', 'cancelled']);
@@ -323,7 +323,7 @@ export function planFreshness({ issues, agents, nowMs, state = {}, pcHealth = nu
   const workerAge = nowMs - ms(state.pcLife?.lastPollAt);
   const workerBack = !pcHealth && workerAge >= -60_000 && workerAge <= limits.pcHeartbeatFreshMs;
   const actions = [];
-  let pcResumes = 0;
+  let pcResumes = 0, pcReports = 0;
 
   for (const issue of issues) {
     if (!OPEN.has(issue.status) || isHeld(issue) || parkedUntilLater(issue, nowMs) || isLocked(issue)) continue;
@@ -419,19 +419,23 @@ export function planFreshness({ issues, agents, nowMs, state = {}, pcHealth = nu
           }
           continue;
         }
-        if (pcState !== 'down' && pcResumes < limits.maxPcResumesPerSweep && agentRunnable(owner, nowMs, limits)) {
-          pcResumes += 1;
-          const byWorker = pcState === 'unknown' && workerBack && !estopActive && PC_WAS_OFF.test(text);
+        const byWorker = pcState === 'unknown' && workerBack && !estopActive && PC_WAS_OFF.test(text);
+        const resumes = pcState === 'healthy' || byWorker;
+        // Tasks that are only reported have a count of their own, so they can't use up the places of tasks that can resume.
+        if (pcState !== 'down' && (resumes ? pcResumes : pcReports) < limits.maxPcResumesPerSweep && agentRunnable(owner, nowMs, limits)) {
+          if (resumes) pcResumes += 1; else pcReports += 1;
           push('pc_resume', { status: 'todo', unblockDescriptor: null,
             comment: `Sweeper: ${byWorker ? 'the PC worker is asking for work again' : 'PC health check ok and hermes-local heartbeating'} at ${new Date(nowMs).toISOString()}; resumed.` },
-          { verify: { depsClosed: deps }, ...(pcState === 'healthy' || byWorker ? {} : { reportOnly: 'no_pc_health_check' }) });
+          { verify: { depsClosed: deps }, ...(resumes ? {} : { reportOnly: 'no_pc_health_check' }) });
           continue;
         }
         if (ownerIsBoard(issue) && !recently(id, 'pc_owner', 24 * HOUR_MS)) {
           const local = agentsByName.get('hermes-local');
           if (local) {
             push('pc_owner', { kvLabels: { ...kv, requires: 'pc' },
-              unblockDescriptor: { owner: { agentId: local.id }, action: 'Resume when the PC route is healthy.' } });
+              unblockDescriptor: { owner: { agentId: local.id }, action: PC_WAS_OFF.test(text) ? 'Resume when the PC is online.'
+                // The first reason is kept: without it the task would look as if it waited only for the PC.
+                : `Resume when the PC route is healthy. First reason: ${text.trim().slice(0, 300) || 'none given'}` } });
             continue;
           }
         }

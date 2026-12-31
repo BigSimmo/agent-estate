@@ -140,7 +140,28 @@ test('with no health record, a fresh worker poll resumes PC work; an old or miss
     "Waiting on Josh's PC online for maintenance to finish.", 'Waiting for the PC online for approval to continue.', "Waiting on Josh's PC online. Then ask Josh."]) assert.equal(resume(NOW - 60_000, block(other)).reportOnly, 'no_pc_health_check', other);
   const [stopped] = planFreshness({ issues: [pcBlock()], agents: AGENTS, nowMs: NOW, state: { pcLife: { lastPollAt: NOW - 60_000 } }, pcHealth: null, estopActive: true });
   assert.equal(stopped.reportOnly, 'no_pc_health_check', 'nothing new is resumed under the emergency stop');
-  assert.equal(resume(NOW - 60_000, block('Resume when the PC route is healthy.')).reportOnly, undefined);
+  assert.equal(resume(NOW - 60_000, block('Resume when the PC is online.')).reportOnly, undefined);
+  assert.equal(resume(NOW - 60_000, block('Resume when the PC route is healthy.')).reportOnly, 'no_pc_health_check', 'older sweeps wrote this over any reason');
+});
+
+test('moving a PC block off the board keeps a reason of its own, so the PC coming back never lifts it', () => {
+  const quiet = AGENTS.map((a) => (a.name === 'hermes-local' ? { ...a, lastHeartbeatAt: ago(5) } : a));
+  const poll = { pcHealth: null, state: { pcLife: { lastPollAt: NOW - 60_000 } } };
+  for (const [action, held] of [['Hold until maintenance is finished.', 'no_pc_health_check'], ["Waiting on Josh's PC online.", undefined]]) {
+    const task = pcBlock({ kvLabels: { requires: 'pc' }, unblockDescriptor: { owner: 'board', action } });
+    const [moved] = plan([task], { agents: quiet, pcHealth: { ok: false, checkedAt: ago(0.05) } });
+    assert.equal(moved.kind, 'pc_owner');
+    if (held) assert.match(moved.patch.unblockDescriptor.action, /Hold until maintenance is finished/);
+    const [back] = plan([{ ...task, ...moved.patch }], poll);
+    assert.deepEqual([back.kind, back.reportOnly], ['pc_resume', held], action);
+  }
+});
+
+test('tasks that are only reported leave room for one that waits just for the PC', () => {
+  const other = { kvLabels: { requires: 'pc' }, unblockDescriptor: { owner: 'board', action: 'Hold until maintenance is finished.' } };
+  const actions = plan([1, 2, 3].map((n) => pcBlock({ id: `p${n}`, identifier: `JOSA-P${n}`, ...other })).concat(pcBlock({ id: 'p4', identifier: 'JOSA-P4' })),
+    { pcHealth: null, state: { pcLife: { lastPollAt: NOW - 60_000 } } });
+  assert.deepEqual(actions.map((a) => a.reportOnly), ['no_pc_health_check', 'no_pc_health_check', 'no_pc_health_check', undefined]);
 });
 
 test('blocked again because the PC went off again just waits; a quiet agent alone still escalates', () => {
