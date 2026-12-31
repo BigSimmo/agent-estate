@@ -44,6 +44,7 @@ function board(t, { issue = job(), runs = [], comments = [], agents = allAgents(
     const report = {};
     await runReviewHandoverPass({ report, issues: [structuredClone(b.issue)], call, readLeases: async () => b.leases, dryRun: false, writerKey: 'k',
       estopFile: b.estop, nowMs: b.now, state: b.state, agentsById: new Map(agents.map((a) => [a.id, a])), companyRuns: b.runs,
+      atomicReviewWrite: ({ method, route, body }) => call(method, route, body),
       outOfUsage, newEscalations: b.alerts, options, ...extra });
     return report.reviewHandover;
   };
@@ -177,13 +178,16 @@ test('a reviewer that says it cannot review is replaced at once', async (t) => {
 });
 
 test('when nobody else is available the job stays put, its run is left alone, and it is reported once', async (t) => {
-  const b = board(t, { runs: [run('running', 0)], agents: [agent('hermes-cloud'), agent('openclaw-cloud', { status: 'paused' })] });
+  const spare = agent('openclaw-cloud', { status: 'paused' });
+  const b = board(t, { runs: [run('running', 0)], agents: [agent('hermes-cloud'), spare] });
   await b.sweep(0);
-  assert.equal((await b.sweep(50)).stuck[0].reason, 'no_reviewer_available');
-  assert.deepEqual(b.writes.map(([m]) => m), ['PATCH']);
+  assert.equal((await b.sweep(50)).held[0].reason, 'no_reviewer_available');
+  assert.deepEqual(b.writes, []);
   assert.equal(b.issue.assigneeAgentId, 'id-hermes-cloud');
   await b.sweep(55);
   assert.equal(b.alerts.length, 1);
+  spare.status = 'idle';
+  assert.equal((await b.sweep(60)).moved[0].to, spare.name);
 });
 
 test('jobs limited to one agent or mentioning private material never move or get cancelled', async (t) => {
@@ -282,6 +286,38 @@ test('a new recovery hold on an unassigned issue prevents cancellation before as
     } });
   assert.equal((await b.sweep(120)).held[0].reason, 'changed');
   assert.deepEqual(b.writes, []);
+});
+
+test('conflicting title, abbreviated verdict and named review stages stop dispatch', async t => {
+  for (const extra of [{ title: 'Review ' + OLD }, { description: `Check ${HEAD}\nREVIEW: APPROVE aaaaaaa` },
+    { executionPolicy: { stages: [{ type: 'review', participants: [{ type: 'agent', agentId: 'id-codex' }] }] } }]) {
+    const b = board(t, { issue: job({}, { assigneeAgentId: null, ...extra }) });
+    assert.equal((await b.sweep(0)).held.length, 1);
+    assert.deepEqual(b.writes, []);
+  }
+});
+
+test('CHANGES survives later approval and reopening on the same commit', () => {
+  const objection = note(`VERDICT ${HEAD}: CHANGES`);
+  const approval = note(`VERDICT ${HEAD}: APPROVE`, { createdAt: iso(T0 + 8 * MIN) });
+  for (const rows of [[objection, approval], [approval, objection]]) {
+    assert.equal(findVerdict(rows, { reviewerId: objection.authorAgentId, head: HEAD, since: T0 + 7 * MIN }).verdict, 'changes');
+  }
+});
+
+test('write conflicts never retry as ordinary requests', async t => {
+  for (const setup of [{ issue: job({}, { assigneeAgentId: null }) }, { comments: [note(`VERDICT ${HEAD}: APPROVE`)] },
+    { runs: [run('running', 0)] }, {}]) {
+    const b = board(t, setup);
+    const atomicReviewWrite = ({ expected }) => {
+      assert.equal(expected.id, b.issue.id);
+      return { statusCode: 409 };
+    };
+    await b.sweep(0, undefined, { atomicReviewWrite });
+    const result = await b.sweep(120, undefined, { atomicReviewWrite });
+    assert.equal(result.failures[0].reason, 'HTTP 409');
+    assert.deepEqual(b.writes, []);
+  }
 });
 
 test('report mode and dry runs change nothing', async (t) => {

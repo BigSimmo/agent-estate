@@ -66,6 +66,13 @@ function recoveryPending(issue) {
   return Boolean(issue.executionBlocker || issue.activeRecoveryAction || (monitor && !monitor.clearedAt));
 }
 
+function commitConflict(issue, head) {
+  const text = lower(`${issue.title ?? ''}\n${issue.description ?? ''}`);
+  const targets = text.matchAll(/\b(?:review:\s*(?:<[^>\n]+>|approve|changes)|verdict|sha|commit|at)\s+[`]?([a-f0-9]{7,40})\b/g);
+  return [...targets].some(m => !head.startsWith(m[1]) || (/^(review:|verdict)/.test(m[0]) && m[1] !== head)) ||
+    (text.match(/\b[a-f0-9]{40}\b/g) ?? []).some(id => id !== head);
+}
+
 function enrolmentProblem(issue, agentsByName) {
   if (recoveryPending(issue)) return 'recovery_pending';
   const kv = labelsOf(issue);
@@ -74,7 +81,8 @@ function enrolmentProblem(issue, agentsByName) {
   if (!agentsByName.has(lower(kv.author)) && lower(kv.author) !== 'claude-code') return 'author_unknown';
   // The task text must name the commit it asks about, so a reviewer never works from an out-of-date request.
   const heads = lower(issue.description).match(/\b[a-f0-9]{40}\b/g) ?? [];
-  if (!heads.length || heads.some((head) => head !== lower(kv.head))) return 'text_out_of_date';
+  if (!heads.length || commitConflict(issue, lower(kv.head))) return 'text_out_of_date';
+  if (issue.executionPolicy?.stages?.some(st => st?.type === 'review') && !humanReviewOnly(issue)) return 'review_stage_decides';
   if (!/^\d*$/.test(String(kv.handovers ?? '')) || !/^\d*$/.test(String(kv.round ?? ''))) return 'bad_counter';
   if (Number(kv.round || 1) > MAX_ROUNDS) return 'round_limit';
   if (issue.visibility === 'private' || issue.assigneeUserId || lower(kv.needs) === 'josh' || lower(kv.owner_only) === 'true' || humanReviewOnly(issue)) return 'owner_only';
@@ -89,19 +97,20 @@ export function moveLimit(issue) {
   return null;
 }
 
-/** Newest verdict by the assigned reviewer for this exact commit. */
+/** A later approval cannot silently clear a same-commit objection. */
 export function findVerdict(comments, { reviewerId, head, since = 0 }) {
   let best = null;
   for (const c of comments) {
     const at = time(c?.createdAt);
-    if (c?.deletedAt || c?.authorAgentId !== reviewerId || !(at >= since)) continue;
+    if (c?.deletedAt || c?.authorAgentId !== reviewerId || !Number.isFinite(at)) continue;
     // Column 0 only: quoted or indented verdicts do not count. An optional [agent] prefix is the adapters' own.
     const re = /^(?:\[[\w-]+\] )?(?:VERDICT ([a-f0-9]{40}): (APPROVE|CHANGES)|REVIEW: (APPROVE|CHANGES) ([a-f0-9]{40}))[ \t]*\r?$/gim;
     const found = [...String(c.body ?? '').matchAll(re)]
       .filter((m) => lower(m[1] ?? m[4]) === head).map((m) => lower(m[2] ?? m[3]));
     if (!found.length) continue;
     // Two different verdicts in one comment: take the cautious one.
-    if (!best || at >= best.at) best = { verdict: found.includes('changes') ? 'changes' : 'approve', at, commentId: c.id };
+    if (found.includes('changes')) return { verdict: 'changes', at, commentId: c.id };
+    if (at >= since && (!best || at >= best.at)) best = { verdict: 'approve', at, commentId: c.id };
   }
   return best;
 }
@@ -121,6 +130,7 @@ export function unlabelledReview(issue, reviewer, nowMs) {
   const author = lower(kv.author || /^AUTHOR-AGENT:\s*([\w-]+)/im.exec(text)?.[1]);
   const reason = handsOff(issue, nowMs) ?? (humanReviewOnly(issue) ? 'owner_only' : null) ??
     (heads.size > 1 ? 'several_commits_named' : null) ??
+    (commitConflict(issue, head) ? 'text_out_of_date' : null) ??
     (!reviewer ? 'reviewer_unknown' : issue.createdByAgentId === reviewer.id || lower(reviewer.name) === author ? 'reviewer_is_author' : null) ??
     ((issue.executionPolicy?.stages || []).some((st) => st?.type === 'review') ? 'review_stage_decides' : null) ??
     (lower(kv.verdict_head) === head ? 'verdict_already_recorded' : null);
@@ -167,7 +177,7 @@ export function chooseReviewer({ issue, agentsByName, outOfUsage, liveRuns, nowM
 }
 
 export async function runReviewHandoverPass({ report, issues, call, readLeases, dryRun, writerKey, estopFile, nowMs, state,
-  agentsById, companyRuns, outOfUsage = () => false, newEscalations = [], options = {} }) {
+  agentsById, companyRuns, outOfUsage = () => false, newEscalations = [], options = {}, atomicReviewWrite }) {
   const mode = reviewHandoverMode(options);
   if (mode === 'off') return;
   const out = report.reviewHandover = { mode, onTime: [], assigned: [], moved: [], verdicts: [], stuck: [], held: [], notEnrolled: [], failures: [] };
@@ -186,9 +196,13 @@ export async function runReviewHandoverPass({ report, issues, call, readLeases, 
     .map((i) => i.identifier ?? i.id);
 
   let moves = 0;
-  const send = async (method, route, body) => {
+  // An ordinary PATCH cannot bind a prior read to the write. Never downgrade to call().
+  // The server must check ownership, head, policy, holds, comments, leases and target
+  // availability/capacity in the same transaction that accepts the operation.
+  const send = async (expected, method, route, body) => {
     if (readEstop(estopFile).active) throw new Error('estop_active');
-    const res = await call(method, route, body);
+    if (typeof atomicReviewWrite !== 'function') throw new Error('atomic_review_write_unavailable');
+    const res = await atomicReviewWrite({ expected, method, route, body });
     if (!(res?.statusCode >= 200 && res.statusCode < 300)) throw new Error(`HTTP ${res?.statusCode ?? 'none'}`);
     return res;
   };
@@ -205,7 +219,7 @@ export async function runReviewHandoverPass({ report, issues, call, readLeases, 
   const clear = async (issue, route) => {
     const live = (await read(`${route}/runs`, 'runs')).filter((r) => !ENDED.has(r.status));
     if (live.some((r) => typeof runId(r) !== 'string')) return 'run_id_missing';
-    for (const r of live) await send('POST', `/api/heartbeat-runs/${encodeURIComponent(runId(r))}/cancel`);
+    for (const r of live) await send(issue, 'POST', `/api/heartbeat-runs/${encodeURIComponent(runId(r))}/cancel`);
     if (live.length && (await read(`${route}/runs`, 'runs')).some((r) => !ENDED.has(r.status))) return 'old_run_not_ended';
     const leases = await readLeases();
     if (!leases) return 'lease_state_unavailable';
@@ -230,7 +244,7 @@ export async function runReviewHandoverPass({ report, issues, call, readLeases, 
       if (ownerMarks(fresh).length > 0 || (enforceOwnerHold && ownerClosesOnly(fresh))) return 'josh_or_clinical';
       if (!sameJob(issue, fresh)) return 'changed';
       if (enforceOwnerHold && takenFromOwner(fresh, await read(`${route}/activity`, 'activity'))) return 'josh_or_clinical';
-      await send('PATCH', route, { status: 'done', kvLabels: { ...labelsOf(fresh), verdict: verdict.verdict, verdict_head: head },
+      await send(fresh, 'PATCH', route, { status: 'done', kvLabels: { ...labelsOf(fresh), verdict: verdict.verdict, verdict_head: head },
         comment: `Review verdict recorded: ${verdict.verdict} for ${head}, by ${by} (comment ${verdict.commentId}).${extra}\n` +
           `[PROOF] command=review-handover-verdict-check verified_at=${new Date(nowMs).toISOString()}` });
     }
@@ -252,7 +266,8 @@ export async function runReviewHandoverPass({ report, issues, call, readLeases, 
     const earlier = labelsOf(fresh).earlier_reviewer;
     const labels = { ...labelsOf(fresh) };
     for (const key of ['for', 'reviewer']) if (labels[key]) labels[key] = lower(next.name);
-    await send('PATCH', route, { assigneeAgentId: next.id, assigneeUserId: null, status: 'todo', kvLabels: labels,
+    if (UNUSABLE.has(lower(next.status)) || outOfUsage(next) || liveRuns.get(next.id) >= 2) return 'no_reviewer_available';
+    await send(fresh, 'PATCH', route, { assigneeAgentId: next.id, assigneeUserId: null, status: 'todo', kvLabels: labels,
       ...(earlier && { comment: `Review moved from ${nameOf(earlier)} to ${next.name} (${due}; only move allowed). The earlier run was stopped ` +
         `and an approval from ${nameOf(earlier)} no longer counts. Review ${head} from the start.` }) });
     attempts[issue.id] = { agentId: next.id, head, at: nowMs, since: nowMs, from: since };
@@ -264,7 +279,7 @@ export async function runReviewHandoverPass({ report, issues, call, readLeases, 
     if (recoveryPending(assigned)) return 'recovery_pending';
     // Last look: a run of anyone else on this job is stopped at once.
     for (const r of await read(`${route}/runs`, 'runs')) {
-      if (!ENDED.has(r.status) && r.agentId !== next.id) await send('POST', `/api/heartbeat-runs/${encodeURIComponent(runId(r))}/cancel`);
+      if (!ENDED.has(r.status) && r.agentId !== next.id) await send(assigned, 'POST', `/api/heartbeat-runs/${encodeURIComponent(runId(r))}/cancel`);
     }
     return null;
   };
@@ -327,7 +342,7 @@ export async function runReviewHandoverPass({ report, issues, call, readLeases, 
         if (runs.some((r) => r.agentId === kv.earlier_reviewer && !ENDED.has(r.status)) &&
             !sameJob(issue, await read(route, 'issue'))) { hold('changed'); continue; }
         for (const r of runs.filter((x) => x.agentId === kv.earlier_reviewer && !ENDED.has(x.status))) {
-          try { await send('POST', `/api/heartbeat-runs/${encodeURIComponent(runId(r))}/cancel`); } catch (error) {
+          try { await send(issue, 'POST', `/api/heartbeat-runs/${encodeURIComponent(runId(r))}/cancel`); } catch (error) {
             if (error.message === 'estop_active') throw error;
             out.failures.push({ id, reason: 'earlier_run_not_stopped' });
           }
@@ -364,11 +379,19 @@ export async function runReviewHandoverPass({ report, issues, call, readLeases, 
         : chooseReviewer({ issue, agentsByName, outOfUsage, liveRuns, nowMs, notId: reviewer.id });
       if (!next) {
         const reason = limit ?? (used >= MAX_HANDOVERS ? 'already_moved_once' : 'no_reviewer_available');
+        if (reason === 'no_reviewer_available') {
+          if (write && !attempt.waitingReported) {
+            attempt.waitingReported = true;
+            newEscalations.push({ identifier: id, title: 'Review waiting for capacity', reason, firstAt: nowMs });
+          }
+          hold(reason);
+          continue;
+        }
         if (write) {
           const fresh = await read(route, 'issue');
           if (!sameJob(issue, fresh)) { hold('changed'); continue; }
           // The current reviewer keeps the job, and a late verdict from it is still recorded.
-          await send('PATCH', route, { kvLabels: { ...labelsOf(fresh), handover: 'stuck', handover_reason: `${due}:${reason}` } });
+          await send(fresh, 'PATCH', route, { kvLabels: { ...labelsOf(fresh), handover: 'stuck', handover_reason: `${due}:${reason}` } });
           newEscalations.push({ identifier: id, title: 'Review stalled', reason: `${due}, ${reason}`, firstAt: nowMs });
         }
         out.stuck.push({ id, with: reviewer.name, due, reason });
@@ -397,7 +420,7 @@ export async function runReviewHandoverPass({ report, issues, call, readLeases, 
       for (const key of ['for', 'reviewer']) if (labels[key]) labels[key] = lower(next.name);
       const parked = { assigneeAgentId: null, assigneeUserId: null, status: 'blocked', kvLabels: labels,
         unblockDescriptor: { owner: 'board', action: `Assign the next reviewer (${lower(next.name)}).` } };
-      await send('PATCH', route, parked);
+      await send(fresh, 'PATCH', route, parked);
       const entry = attempts[issue.id] = { agentId: null, head, at: nowMs, from: attempt.at, due };
       const reason = await assign({ issue: { ...fresh, ...parked }, route, head, next, entry, due });
       if (reason) hold(reason);
@@ -434,7 +457,7 @@ export async function runReviewHandoverPass({ report, issues, call, readLeases, 
 
 /** The task still asks for the same review of the same commit by the same agent. */
 function sameJob(before, now) {
-  if (recoveryPending(now)) return false;
+  if (recoveryPending(now) || before.title !== now.title || now.executionPolicy?.stages?.some(st => st?.type === 'review')) return false;
   const a = labelsOf(before);
   const b = labelsOf(now);
   return before.id === now.id && OPEN.has(now.status) && now.visibility !== 'private' && lower(b.needs) !== 'josh' && !now.assigneeUserId && !humanReviewOnly(now) &&

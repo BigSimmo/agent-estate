@@ -1,5 +1,7 @@
 # Review handover
 
+**Do not deploy this revision yet.** The sweeper lacks a transactional review writer. In write mode this proposal refuses mutations with `atomic_review_write_unavailable`. A server implementation must check issue identity, assignment, version, commit, policy, outstanding comments, recovery, runs, leases and destination eligibility including quota and capacity in the same transaction as each mutation. Reject conflicts and re-evaluate on the next sweep. The simulated writer in tests does not establish this production guarantee.
+
 `vm/services/paperclip-review-handover.mjs` runs inside the 5-minute sweeper. When a reviewer does not start, dies or runs out of time, it stops that run and gives the job to one other agent, once. It records verdicts on the task so they cannot be lost. It never posts to GitHub, approves or merges.
 
 Merging this repository installs nothing. Once installed it only reports, until `SWEEPER_REVIEW_HANDOVER=on`.

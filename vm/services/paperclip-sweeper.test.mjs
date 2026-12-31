@@ -4873,7 +4873,7 @@ test('test expiry never counts a stopped run with a blank runId as a clean expir
   });
 });
 
-test('review handover: the sweeper moves an opted-in job, and the older router leaves it alone', async (t) => {
+test('review handover: no ordinary writes without atomic support, and the older router leaves it alone', async (t) => {
   const head = 'c'.repeat(40);
   const issue = rrIssue({ status: 'todo', assigneeAgentId: 'id-hermes-cloud', description: `Check ${head}. AUTHOR-AGENT: codex\nhttps://github.com/example/repo/pull/1`,
     kvLabels: { kind: 'review', handover: 'auto', author: 'codex', head, size: 'small', reviewer: 'hermes-cloud', risk: 'high' } });
@@ -4883,10 +4883,9 @@ test('review handover: the sweeper moves an opted-in job, and the older router l
   assert.deepEqual(first.reviewHandover.onTime, ['JOSA-1']);
   assert.deepEqual([first.reviewRouter.pending, first.reviewRouter.asked], [[], []]);
   const later = await m.sweep(31 * RR_MIN);
-  assert.deepEqual(later.reviewHandover.held.concat(later.reviewHandover.failures), []);
-  assert.equal(later.reviewHandover.moved[0].to, 'openclaw-cloud');
-  assert.equal(m.issue().assigneeAgentId, 'id-openclaw-cloud');
-  assert.equal(m.reviewerName(), 'openclaw-cloud');
+  assert.equal(later.reviewHandover.failures[0].reason, 'atomic_review_write_unavailable');
+  assert.deepEqual(later.reviewHandover.moved, []);
+  assert.equal(m.issue().assigneeAgentId, 'id-hermes-cloud');
 });
 
 test('worker keys: warned at 14, 7, 3 and 1 days and once when run out, without showing key details', async (t) => {
