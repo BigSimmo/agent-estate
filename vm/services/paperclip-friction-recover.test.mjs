@@ -85,7 +85,7 @@ test('retry recover: after backoff a stranded blocked task is requeued once, unr
   raced.cleanup();
 });
 
-test('retry recover: assignment-scoped proof closes; preflight proof does not; the flag off holds a clinical task', async () => {
+test('retry recover: assignment-scoped proof closes; preflight proof does not; clinical and private tasks stay held, admin marks only with the flag off', async () => {
   const proved = harness({ comments: [exhausted(), { id: 'p', authorAgentId: 'a1', createdAt: ago(2), body: PROOF }] });
   await proved.recover();
   assert.equal(proved.report.retryRecover.closed.length, 1);
@@ -104,11 +104,15 @@ test('retry recover: assignment-scoped proof closes; preflight proof does not; t
   assert.equal(unfinished.writes[0][2].status, 'todo', 'a proof line beside unfinished work is not completion');
   unfinished.cleanup();
 
-  // With agent task ops allowed (the default) no owner mark keeps a stranded clinical task blocked.
-  const clinical = harness({ issue: blocked({ labels: [{ name: 'Clinical' }], kvLabels: { needs: 'josh' } }) });
-  await clinical.recover();
-  assert.deepEqual(clinical.report.retryRecover.held, []);
-  clinical.cleanup();
+  // With agent task ops allowed (the default) an admin mark holds nothing, but a clinical or private one always does.
+  for (const [extra, held] of [[{ kvLabels: { owner_only: 'true' } }, []], [{ labels: [{ name: 'Clinical' }] }, ['owner_closes_only']],
+    [{ visibility: 'private' }, ['owner_closes_only']]]) {
+    const b = harness({ issue: blocked(extra), comments: [exhausted(), { id: 'p', authorAgentId: 'a1', createdAt: ago(2), body: PROOF }] });
+    await b.recover();
+    assert.deepEqual(b.report.retryRecover.held.map((h) => h.reason), held, JSON.stringify(extra));
+    assert.equal(b.writes.length, held.length ? 0 : 1, JSON.stringify(extra));
+    b.cleanup();
+  }
 
   // PAPERCLIP_GUARD_ALLOW_AGENT_TASK_OPS=0 restores the legacy hold.
   const strict = harness({ issue: blocked({ labels: [{ name: 'Clinical' }], kvLabels: { needs: 'josh' } }), options: { allowAgentTaskOps: false } });

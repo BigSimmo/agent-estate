@@ -5212,12 +5212,17 @@ test('agent drift: an agent out of credits is logged instead of announced, a bro
   }
 });
 
-test('default allowAgentTaskOps: closes clinical and non-clinical close requests alike; the flag off holds the clinical one', async (t) => {
+test('default allowAgentTaskOps: closes ordinary and owner-marked admin close requests, and holds a clinical one in both modes', async (t) => {
   const clinIssue = { ...crIssue, labels: [{ name: 'Clinical' }], kvLabels: { needs: 'josh' } };
   const byClin = await closeSweep(t, { issue: clinIssue, comments: [crNote(`CLOSE-REQUEST: done\n${PROOF}`, { authorUserId: null, authorAgentId: 'a2' })] });
   const clinRes = await sweepOnce({ ...byClin.options, closeRequestAgentIds: 'a2' });
-  assert.deepEqual(clinRes.closeRequests.held, []);
-  assert.equal(clinRes.closeRequests.closed.length, 1);
+  assert.deepEqual(clinRes.closeRequests.held, [{ issueId: 'C1', reason: 'owner_closes_only' }]);
+  assert.equal(clinRes.closeRequests.closed.length, 0);
+
+  const byAdmin = await closeSweep(t, { issue: { ...crIssue, kvLabels: { needs: 'josh', owner_only: 'true' } }, comments: [crNote(`CLOSE-REQUEST: done\n${PROOF}`, { authorUserId: null, authorAgentId: 'a2' })] });
+  const adminRes = await sweepOnce({ ...byAdmin.options, closeRequestAgentIds: 'a2' });
+  assert.deepEqual(adminRes.closeRequests.held, []);
+  assert.equal(adminRes.closeRequests.closed.length, 1);
 
   // PAPERCLIP_GUARD_ALLOW_AGENT_TASK_OPS=0 restores the legacy hold.
   const strictClin = await closeSweep(t, { issue: clinIssue, comments: [crNote(`CLOSE-REQUEST: done\n${PROOF}`, { authorUserId: null, authorAgentId: 'a2' })] });
@@ -5278,14 +5283,17 @@ test('retry cap (P1): assignment-scoped completion proof closes the task as done
   assert.deepEqual(patches.map((b) => b.status), ['done']);
   assert.equal(report.retryCap.closed.length, 1);
 });
-test('retry cap (P1): a clinical/waiting-on-Josh task with valid proof closes when agent task ops are allowed and is held when they are not', async () => {
+test('retry cap (P1): a clinical task with valid proof is held in both modes, and without proof is parked, not requeued', async () => {
   const clinIssue = { ...rcIssue, labels: [{ name: 'Clinical' }], kvLabels: { needs: 'josh' } };
   const comments = [...rcRecent, nb28Proof('[PROOF] command=npm-test exit_code=0 scope=assignment')];
   const { call, patches } = nb28RetryCall(clinIssue, comments);
   const report = {};
   await nb28.runRetryCapPass({ report, issues: [clinIssue], call, dryRun: false, writerKey: 'synthetic', estopFile: '/nonexistent-nb28', nowMs: at('05:20:00'), options: { retryCap: 'apply', allowAgentTaskOps: true } });
-  assert.deepEqual(patches.map((b) => b.status), ['done']);
-  assert.equal(report.retryCap.closed.length, 1);
+  assert.deepEqual(patches, []);
+  assert.deepEqual(report.retryCap.held, [{ issueId: clinIssue.id, reason: 'owner_closes_only' }]);
+  const unproven = nb28RetryCall(clinIssue, rcRecent);
+  await nb28.runRetryCapPass({ report: {}, issues: [clinIssue], call: unproven.call, dryRun: false, writerKey: 'synthetic', estopFile: '/nonexistent-nb28', nowMs: at('05:20:00'), options: { retryCap: 'apply', allowAgentTaskOps: true } });
+  assert.deepEqual(unproven.patches.map((b) => b.status), ['blocked']);
 
   const strict = nb28RetryCall(clinIssue, comments);
   const strictReport = {};

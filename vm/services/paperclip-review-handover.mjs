@@ -14,7 +14,7 @@
 // A verdict counts only when the agent currently assigned wrote it, for the exact commit.
 // A verdict never closes a clinical task or one of Josh's: that is held, with the reason in the report.
 // It never posts to GitHub, approves, merges, or moves a job marked for one agent or mentioning private material.
-import { allowAgentTaskOps, ownerClosesOnly, ownerMarks, readEstop, takenFromOwner } from './paperclip-ops-common.mjs';
+import { allowAgentTaskOps, clinicalOrPrivateMarks, ownerClosesOnly, ownerMarks, readEstop, takenFromOwner } from './paperclip-ops-common.mjs';
 import { handsOff } from './paperclip-recovery-guards.mjs';
 
 const MIN = 60_000;
@@ -229,12 +229,14 @@ export async function runReviewHandoverPass({ report, issues, call, readLeases, 
   /** Write the verdict on the task and close it. Returns why not, or null. */
   const record = async ({ issue, route, head, verdict, by, extra = '' }) => {
     const enforceOwnerHold = !allowAgentTaskOps(options);
-    // With agent task ops allowed (the default) no owner/clinical/project hold stands in the way of recording
-    // a verdict and closing the task. PAPERCLIP_GUARD_ALLOW_AGENT_TASK_OPS=0 restores the legacy holds.
+    // Clinical and private tasks always wait for Josh. With agent task ops allowed (the default) no other owner hold
+    // stops the verdict closing the task. PAPERCLIP_GUARD_ALLOW_AGENT_TASK_OPS=0 restores the legacy holds.
+    if (clinicalOrPrivateMarks(issue).length > 0) return 'josh_or_clinical';
     if (enforceOwnerHold && (ownerMarks(issue).length > 0 || ownerClosesOnly(issue))) return 'josh_or_clinical';
     if (write) {
       const fresh = await read(route, 'issue');
-      if (enforceOwnerHold && fresh.projectId && !fresh.project?.name) return 'project_unavailable';
+      if (fresh.projectId && !fresh.project?.name) return 'project_unavailable'; // it could be a clinical or private one
+      if (clinicalOrPrivateMarks(fresh).length > 0) return 'josh_or_clinical';
       if (enforceOwnerHold && (ownerMarks(fresh).length > 0 || ownerClosesOnly(fresh))) return 'josh_or_clinical';
       // The identity fence stays: the job must still be the same job when the verdict is written.
       if (!sameJob(issue, fresh, { enforceOwnerHold })) return 'changed';
@@ -448,9 +450,10 @@ function sameJob(before, now, { enforceOwnerHold = true } = {}) {
   const same = before.id === now.id && OPEN.has(now.status) &&
     (before.assigneeAgentId ?? null) === (now.assigneeAgentId ?? null) && (before.description ?? '') === (now.description ?? '') &&
     ['head', 'author', 'handover', 'handovers', 'round', 'only', 'private', 'owner_only', 'size', 'pc'].every((k) => (a[k] ?? null) === (b[k] ?? null));
-  // The person/private conditions are an owner hold, not an identity check; with agent task ops allowed they
-  // no longer stop a verdict being recorded on the task it was given for.
-  return same && (enforceOwnerHold
-    ? now.visibility !== 'private' && lower(b.needs) !== 'josh' && !now.assigneeUserId && !humanReviewOnly(now)
+  // The person conditions are an owner hold, not an identity check; with agent task ops allowed they no longer stop a
+  // verdict being recorded on the task it was given for. A task that became clinical or private is never moved on.
+  const locked = (issue) => clinicalOrPrivateMarks(issue).length > 0;
+  return same && (locked(before) || !locked(now)) && now.visibility !== 'private' && (enforceOwnerHold
+    ? lower(b.needs) !== 'josh' && !now.assigneeUserId && !humanReviewOnly(now)
     : true);
 }

@@ -1,5 +1,5 @@
 // What automatic recovery (repeat blocks, moves, failed-run notes) must leave alone. Pure: no reads, no writes.
-import { ownerClosesOnly } from './paperclip-ops-common.mjs';
+import { clinicalOrPrivateMarks, ownerClosesOnly } from './paperclip-ops-common.mjs';
 import { selfAssignExclusion } from './paperclip-discipline.mjs';
 
 export const lower = (value) => String(value ?? '').trim().toLowerCase();
@@ -29,10 +29,11 @@ function parked(issue, nowMs) {
 /** Why automatic recovery must not touch this task, or null. */
 export function handsOff(issue, nowMs, { enforceOwnerHold = true } = {}) {
   const kv = kvOf(issue);
-  // The person/clinical/private/hold reasons are owner holds, not safety guards: with agent task ops allowed a
-  // caller passes enforceOwnerHold:false so a stranded task is not left blocked. Tracking-only and parked stay.
+  // With agent task ops allowed a caller passes enforceOwnerHold:false, so a stranded admin task is not left blocked on
+  // an owner mark. Clinical, private, tracking-only and parked tasks stay held either way.
+  if (issue?.visibility === 'private' || lower(kv.private) === 'true') return 'private';
+  if (clinicalOrPrivateMarks(issue).length > 0) return 'josh_or_clinical';
   if (enforceOwnerHold) {
-    if (issue?.visibility === 'private' || lower(kv.private) === 'true') return 'private';
     if (ownerClosesOnly(issue) || issue?.assigneeUserId || lower(kv.owner_only) === 'true') return 'josh_or_clinical';
   }
   // Order matters and is the same as before this flag existed: a tracking-only brief must report tracking_only even

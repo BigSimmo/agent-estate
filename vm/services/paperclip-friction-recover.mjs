@@ -2,7 +2,7 @@
 // replies that finished without accepted completion proof. Never closes without assignment-scoped proof,
 // never touches clinical / waiting-on-Josh / tracking-only / locked / ESTOP tasks, and never requeues a
 // task a person marked needs=josh.
-import { allowAgentTaskOps, commentsSinceCheckout, completeProofList, ownerMarks, readEstop } from './paperclip-ops-common.mjs';
+import { allowAgentTaskOps, clinicalOrPrivateMarks, commentsSinceCheckout, completeProofList, ownerMarks, readEstop } from './paperclip-ops-common.mjs';
 import { assignmentCompletionEvidence } from './paperclip-completion-evidence.mjs';
 import { redactForStoreSend } from './paperclip-phi.mjs';
 
@@ -97,7 +97,8 @@ function revisionChanged(issue, current) {
 }
 
 function ownerHoldReason(issue, { enforceOwnerHold = true } = {}) {
-  // With agent task ops allowed (the default) no owner/clinical hold keeps a stranded task blocked.
+  // With agent task ops allowed (the default) only a clinical or private mark keeps a stranded task blocked.
+  if (clinicalOrPrivateMarks(issue).length > 0) return 'owner_closes_only';
   if (!enforceOwnerHold) return null;
   if (ownerMarks(issue).length > 0) return 'owner_closes_only';
   if (String(issue?.kvLabels?.needs ?? '').toLowerCase() === 'josh') return 'owner_closes_only';
@@ -162,9 +163,9 @@ function joshResolvedWait(issue, comments, boardUserId) {
 
 /** Josh / board-user waits stay blocked, same as owner-closes-only. Mechanical retry-cap text is not a Josh wait. */
 export function boardUserHold(issue, comments = [], boardUserId = '', { enforceOwnerHold = true } = {}) {
-  // With agent task ops allowed (the default) no owner mark keeps a stranded task blocked. A task that is
+  // With agent task ops allowed (the default) no admin owner mark keeps a stranded task blocked. A task that is
   // genuinely waiting on the board user, or on another open task, is not an owner-mark hold and still waits.
-  if (enforceOwnerHold && ownerHoldReason(issue)) return 'owner_closes_only';
+  if (ownerHoldReason(issue, { enforceOwnerHold })) return 'owner_closes_only';
   if (unblockOwnerIsBoardUser(issue)) return 'owner_closes_only';
   const currentFields = [issue?.unblockDescriptor?.action, issue?.title, issue?.description].filter(Boolean).join('\n');
   if (BOARD_WAIT_RE.test(currentFields)) return 'owner_closes_only';

@@ -14,7 +14,7 @@ import https from 'node:https';
 import fs from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { allowAgentTaskOps, commentsSinceCheckout, completeProofList, isCompletionProof, findStoredAssigneeProof, hasStalledClosure, latestHumanStatusChange, ownerClosesOnly, ownerMarks, readEstop, storedAssigneeProofRefusal, takenFromOwner, textHasValidProof, WorkerKeyStore } from './paperclip-ops-common.mjs';
+import { allowAgentTaskOps, clinicalOrPrivateMarks, commentsSinceCheckout, completeProofList, isCompletionProof, findStoredAssigneeProof, hasStalledClosure, latestHumanStatusChange, ownerClosesOnly, ownerMarks, readEstop, storedAssigneeProofRefusal, takenFromOwner, textHasValidProof, WorkerKeyStore } from './paperclip-ops-common.mjs';
 import { loadPaperclipConfig } from './paperclip-config-schema.mjs';
 import { redactForStoreSend } from './paperclip-phi.mjs';
 import { reconcileShadow } from './paperclip-shadow.mjs';
@@ -1232,10 +1232,11 @@ export function latestCloseRequest(comments, allowedAgents = new Set()) {
  */
 const markedOrHeldByPerson = (issue) => ownerMarks(issue).length > 0 || Boolean(issue.assigneeUserId && !issue.assigneeAgentId);
 async function ownerCloseHold(fresh, call, his = markedOrHeldByPerson, options = {}) {
-  // With agent task ops allowed (the default) the sweeper closes any task: no owner mark, no project lookup and
-  // no takenFromOwner hold. Set PAPERCLIP_GUARD_ALLOW_AGENT_TASK_OPS=0 to restore the legacy holds below.
-  if (allowAgentTaskOps(options)) return null;
+  // Clinical and private tasks are always Josh's to close, and an unread project could be one of those. With agent task
+  // ops allowed (the default) the sweeper closes any other task. PAPERCLIP_GUARD_ALLOW_AGENT_TASK_OPS=0 restores the rest.
   if (fresh.projectId && !fresh.project?.name) return 'project_unavailable';
+  if (clinicalOrPrivateMarks(fresh).length > 0) return 'owner_closes_only';
+  if (allowAgentTaskOps(options)) return null;
   if (ownerMarks(fresh).length > 0) return 'owner_closes_only';
   if (his(fresh)) return 'owner_closes_only';
   const activity = completeProofList(
@@ -1554,7 +1555,7 @@ export async function runRetryCapPass({ report, issues, call, dryRun, writerKey,
       // 'board', not the agent: naming the agent wakes it again, which is the loop this ends.
       // With agent task ops allowed (the default) the sweeper never parks a task as blocked: a task it cannot
       // prove finished goes back to todo so the assigned agent can finish it or name a real blocker.
-      const requeue = allowAgentTaskOps(options);
+      const requeue = allowAgentTaskOps(options) && clinicalOrPrivateMarks(current).length === 0;
       const parkBody = requeue
         ? { status: 'todo', unblockDescriptor: null,
             comment: retryCapComment(events.length, latest.metadata?.recovery?.reason, current.status, 'todo') }

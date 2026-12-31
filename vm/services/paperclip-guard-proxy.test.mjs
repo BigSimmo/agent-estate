@@ -2545,7 +2545,7 @@ test('XPAR-22: fails closed with explicit diagnostic when ./vendor/patient-filte
   }
 });
 
-test('default PAPERCLIP_GUARD_ALLOW_AGENT_TASK_OPS lets any authenticated caller edit, reassign, reopen and close any task while keeping the hard safety guards', {
+test('default PAPERCLIP_GUARD_ALLOW_AGENT_TASK_OPS lets any authenticated caller edit, reassign, reopen and close ordinary and admin tasks, while clinical tasks and the hard safety guards stay locked', {
   skip: vendorStaged ? false : 'vendor patient filter not staged',
 }, async (t) => {
   const { createGuardProxyServer } = await import('./paperclip-guard-proxy.mjs');
@@ -2651,16 +2651,38 @@ test('default PAPERCLIP_GUARD_ALLOW_AGENT_TASK_OPS lets any authenticated caller
   const close = await fetch(`${base}/api/issues/issue-1`, { method: 'PATCH', headers: agentHeaders, body: JSON.stringify({ status: 'done' }) });
   assert.equal(close.status, 200);
 
-  // 5. Clinical/waiting-on-Josh tasks are no longer a gate either: the owner asked for no task-op gate to stand
-  //    between an authenticated caller and a task.
-  const clinClose = await fetch(`${base}/api/issues/issue-clinical`, { method: 'PATCH', headers: agentHeaders, body: JSON.stringify({ status: 'done' }) });
-  assert.equal(clinClose.status, 200);
-
-  const clinUnmark = await fetch(`${base}/api/issues/issue-clinical`, { method: 'PATCH', headers: agentHeaders, body: JSON.stringify({ labels: [], kvLabels: {} }) });
-  assert.equal(clinUnmark.status, 200);
-
-  const clinTreeCancel = await fetch(`${base}/api/issues/issue-clinical/tree-holds`, { method: 'POST', headers: agentHeaders, body: JSON.stringify({ mode: 'cancel' }) });
-  assert.equal(clinTreeCancel.status, 200);
+  // 5. An owner-marked admin task can be closed, reopened and unmarked. A clinical or private one can be edited, but
+  //    only Josh closes it, and no agent can take off the mark that locks it.
+  const send = async (id, body, tail = '', method = 'PATCH') => {
+    const r = await fetch(`${base}/api/issues/${id}${tail}`, { method, headers: agentHeaders, body: JSON.stringify(body) });
+    return (await r.json()).error || r.status;
+  };
+  const admin1 = { ...issue, labels: [{ id: 'l1', name: 'josh' }], kvLabels: { needs: 'josh', owner_only: 'true' }, needsJosh: true };
+  issue = admin1;
+  for (const change of [{ status: 'done' }, { status: 'todo' }, { labels: [], kvLabels: {}, needsJosh: false }]) {
+    assert.equal(await send('issue-1', change), 200, JSON.stringify(change));
+  }
+  const locked = { ...clinicalIssue, labels: [], kvLabels: {}, title: 'Tidy notes' };
+  for (const [mark, unmark] of [
+    [{ labels: [{ id: 'l1', name: 'Clinical' }] }, { labelIds: [] }],
+    [{ kvLabels: { lane: 'clinical' } }, { kvLabels: { lane: 'code' } }],
+    [{ metadata: { lane: 'clinical' }, kvLabels: { lane: 'code' } }, { metadata: {} }],
+    [{ title: 'Clinical sign-off for the leaflet' }, { title: 'Tidy notes' }],
+    [{ visibility: 'private' }, { visibility: 'company' }],
+    [{ kvLabels: { private: 'true' } }, { kvLabels: { private: null } }],
+    [{ projectId: 'p', project: { id: 'p', name: 'Josh', personalOwnerUserId: 'josh' } }, { projectId: 'q' }],
+  ]) {
+    const fresh = { ...locked, ...mark };
+    const where = JSON.stringify(mark);
+    clinicalIssue = fresh;
+    assert.equal(await send('issue-clinical', { status: 'done' }), 'owner_closes_only', where);
+    assert.equal(await send('issue-clinical', { status: 'cancelled' }), 'owner_closes_only', where);
+    assert.equal(await send('issue-clinical', { mode: 'cancel' }, '/tree-holds', 'POST'), 'owner_closes_only', where);
+    assert.equal(await send('issue-clinical', { message: 'x' }, '/claim/complete', 'POST'), 'owner_closes_only', where);
+    assert.equal(await send('issue-clinical', { outcome: 'resolved' }, '/recovery-actions/resolve', 'POST'), 'owner_closes_only', where);
+    assert.equal(await send('issue-clinical', unmark), 'owner_mark_removal', where);
+    assert.equal(await send('issue-clinical', { priority: 'high' }), 200, where);
+  }
 
   // 6. paperclip-automation can edit description and close non-clinical task without stored assignee proof or forbidden_automation_scope
   const autoEdit = await fetch(`${base}/api/issues/issue-1`, { method: 'PATCH', headers: autoHeaders, body: JSON.stringify({ description: 'updated by automation', status: 'done' }) });
@@ -3138,7 +3160,7 @@ test('canonical v2 signed owner approval closes non-clinical owner tasks once ac
   activityLog = [];
 });
 
-test('allowAgentTaskOps forwards an unverifiable close to upstream; the flag off still fails closed (422 issue_lookup_failed)', {
+test('an unverifiable close fails closed in both modes, because the task could be clinical or private (422 issue_lookup_failed)', {
   skip: vendorStaged ? false : 'vendor patient filter not staged',
 }, async (t) => {
   const { createGuardProxyServer } = await import('./paperclip-guard-proxy.mjs');
@@ -3180,16 +3202,13 @@ test('allowAgentTaskOps forwards an unverifiable close to upstream; the flag off
     }),
   });
 
-  // With the flag on the proxy does not refuse an unverifiable close: upstream decides (404 here).
   const missingIssue = await fetch(`${base}/api/issues/missing-issue`, {
     method: 'PATCH', headers, body: JSON.stringify({ status: 'done' }),
   });
-  assert.notEqual(missingIssue.status, 422);
-  assert.notEqual((await missingIssue.clone().json()).error, 'issue_lookup_failed');
-  const missingRun = await finish(base);
-  assert.notEqual(missingRun.status, 422);
+  assert.equal(missingIssue.status, 422);
+  assert.equal((await missingIssue.json()).error, 'issue_lookup_failed');
+  assert.equal((await (await finish(base)).json()).error, 'issue_lookup_failed');
 
-  // PAPERCLIP_GUARD_ALLOW_AGENT_TASK_OPS=0 still fails closed.
   const strictIssue = await fetch(`${strictBase}/api/issues/missing-issue`, {
     method: 'PATCH', headers, body: JSON.stringify({ status: 'done' }),
   });
@@ -3495,7 +3514,7 @@ test('interactive chat close-door, strict runless guards, and runaway write limi
   assert.ok(!events.some((e) => e.method !== 'GET' && e.auth === `Bearer ${operatorKey}`));
   // A locked task reaches the privileged door, which still refuses without the signed interruption approval.
   assert.equal((await call(proxyOpen, 'allowed-tok', 'PATCH', '/api/issues/iss-with-child', { status: 'done' })).status, 409);
-  assert.equal((await call(proxyOpen, 'allowed-tok', 'PATCH', '/api/issues/iss-clinical', { status: 'done' })).status, 409);
+  assert.equal((await call(proxyOpen, 'allowed-tok', 'PATCH', '/api/issues/iss-clinical', { status: 'done' })).status, 422);
   assert.equal((await call(proxyOpen, 'allowed-tok', 'PATCH', '/api/issues/iss-human-woken', { status: 'done' })).status, 409);
   // An unlocked task is an ordinary close on the caller's own credentials and is allowed.
   assert.equal((await call(proxyOpen, 'allowed-tok', 'PATCH', '/api/issues/iss-human-closed', { status: 'todo', reason: 'reopen' })).status, 200);
@@ -3712,7 +3731,7 @@ test('connector completion routes refuse a forged proof carried in message or no
   }
 });
 
-test('F18 allowAgentTaskOpsFor: the flag off is always false; with the flag on no owner mark fails closed and the allow/deny lists still scope the fast path', {
+test('F18 allowAgentTaskOpsFor: the flag off is always false; with the flag on only clinical and private tasks fail closed, and the allow/deny lists still scope the fast path', {
   skip: vendorStaged ? false : 'vendor patient filter not staged',
 }, async () => {
   const { allowAgentTaskOpsFor } = await import('./paperclip-guard-proxy.mjs');
@@ -3726,10 +3745,11 @@ test('F18 allowAgentTaskOpsFor: the flag off is always false; with the flag on n
 
   // Global flag off always returns false.
   assert.equal(allowAgentTaskOpsFor(codex, routine, { allowAgentTaskOps: false }), false);
-  // With the flag on and empty lists every authenticated caller gets the fast path on every task, clinical included.
+  // With the flag on and empty lists every authenticated caller gets the fast path on every task but a clinical or private one.
   assert.equal(allowAgentTaskOpsFor(codex, routine, { allowAgentTaskOps: true }), true);
   assert.equal(allowAgentTaskOpsFor(other, routine, { allowAgentTaskOps: true }), true);
-  assert.equal(allowAgentTaskOpsFor(codex, clinical, { allowAgentTaskOps: true }), true);
+  assert.equal(allowAgentTaskOpsFor(codex, { ...routine, kvLabels: { needs: 'josh' } }, { allowAgentTaskOps: true }), true);
+  assert.equal(allowAgentTaskOpsFor(codex, clinical, { allowAgentTaskOps: true }), false);
 
   // An operator who configures the lists still scopes the fast path by agent and project.
   const scoped = {
@@ -3738,7 +3758,7 @@ test('F18 allowAgentTaskOpsFor: the flag off is always false; with the flag on n
     taskOpsProjectAllowlist: new Set(['agent-ops']),
     taskOpsProjectDenylist: new Set(['security']),
   };
-  assert.equal(allowAgentTaskOpsFor(codex, clinical, scoped), true);
+  assert.equal(allowAgentTaskOpsFor(codex, clinical, scoped), false);
   assert.equal(allowAgentTaskOpsFor(codex, routine, scoped), true);
   assert.equal(allowAgentTaskOpsFor(other, routine, scoped), false);
   assert.equal(allowAgentTaskOpsFor(codex, otherProj, scoped), false);
@@ -3759,7 +3779,7 @@ test('F18 allowAgentTaskOpsFor: the flag off is always false; with the flag on n
   }), false);
 });
 
-test('F18 guard proxy HTTP: with the flag on no task-op gate blocks a close; the flag off restores the owner hold', {
+test('F18 guard proxy HTTP: with the flag on only a clinical close is refused; the flag off restores the owner hold', {
   skip: vendorStaged ? false : 'vendor patient filter not staged',
 }, async (t) => {
   const { createGuardProxyServer } = await import('./paperclip-guard-proxy.mjs');
@@ -3815,10 +3835,10 @@ test('F18 guard proxy HTTP: with the flag on no task-op gate blocks a close; the
     body: JSON.stringify({ status: 'done' }),
   });
 
-  // With the flag on no task-op gate stands between an authenticated caller and a close: no proof, no
-  // open-children check, no owner mark, and the F18 lists no longer scope it either.
+  // With the flag on no task-op gate stands between an authenticated caller and an ordinary close: no proof, no
+  // open-children check, no admin mark, and the F18 lists no longer scope it either.
   assert.equal((await closeWithoutProof('ops-routine', 'codex-tok')).status, 200);
-  assert.equal((await closeWithoutProof('ops-clinical', 'codex-tok')).status, 200);
+  assert.equal((await closeWithoutProof('ops-clinical', 'codex-tok')).status, 422);
   assert.equal((await closeWithoutProof('ops-routine', 'grok-tok')).status, 200);
   assert.equal((await closeWithoutProof('deny-routine', 'codex-tok')).status, 200);
   assert.equal((await closeWithoutProof('other-routine', 'codex-tok')).status, 200);

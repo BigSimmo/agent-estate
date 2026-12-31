@@ -542,6 +542,23 @@ export function ownerMarks(issue) {
   return marks;
 }
 
+const CLINICAL_RE = /(^|-)clinical(-|$)/;
+/**
+ * The marks no agent may close past or remove, whatever PAPERCLIP_GUARD_ALLOW_AGENT_TASK_OPS says: clinical (including
+ * clinical sign-off) and private. The other owner marks (owner_only, needs josh, holds) are admin and follow the flag.
+ */
+export function clinicalOrPrivateMarks(issue) {
+  // ownerMarks lets kvLabels.lane hide metadata.lane, so the lane in metadata is read on its own.
+  const lane = CLINICAL_RE.test(markWords(issue?.metadata?.lane));
+  const kv = issue?.kvLabels && typeof issue.kvLabels === 'object' ? issue.kvLabels : {};
+  const marks = ownerMarks(issue).filter((mark) => mark === 'project' || mark === 'text' ||
+    (mark.startsWith('label:') && CLINICAL_RE.test(mark.slice(6))) ||
+    (mark.startsWith('kv:') && CLINICAL_RE.test(markWords(`${mark.slice(3)}-${kv[mark.slice(3)] ?? ''}`))));
+  if (lane && !marks.includes('kv:lane')) marks.push('kv:lane');
+  if (issue?.visibility === 'private' || String(kv.private ?? '').trim().toLowerCase() === 'true') marks.push('private');
+  return marks;
+}
+
 /**
  * True when an agent took a task off a person, whoever made it, and no person has since given it to an agent. An
  * agent that handed over its own task may take it back once a person has commented. A task made with nobody on it
@@ -573,7 +590,8 @@ export function ownerClosesOnly(issue) {
 
 // Default-on flag (PAPERCLIP_GUARD_ALLOW_AGENT_TASK_OPS) allowing any authenticated agent,
 // MCP connector, automation caller, or board caller to edit, update, reassign, checkout,
-// reopen, resolve, and close Paperclip tasks without owner/proof/terminal/assignee holds.
+// reopen, resolve, and close Paperclip tasks without owner/proof/terminal/assignee holds, except clinical and
+// private tasks (clinicalOrPrivateMarks), which stay Josh's to close.
 // Set PAPERCLIP_GUARD_ALLOW_AGENT_TASK_OPS=0 (or false/off/no) to restore legacy strict holds.
 export function allowAgentTaskOps(options = {}, env = process.env) {
   if (typeof options === 'boolean') return options;
