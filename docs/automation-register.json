@@ -741,6 +741,51 @@
       "status": "paused",
       "undo": "Disable paperclip-inbox-drain.timer and set this record to paused",
       "source": "vm/services/paperclip-inbox-drain.timer"
+    },
+    {
+      "id": "vm-paperclip-credit-balance",
+      "owner": "paperclip-ops",
+      "host": "paperclip-vm",
+      "schedule": {
+        "cron": "4-59/10 * * * *",
+        "tz": "UTC"
+      },
+      "purpose": "Read the latest ChatGPT credit balance so jobs skip agents that are out of credits; pauses nobody",
+      "maxGapMinutes": "unknown",
+      "evidence": "Journal of paperclip-credit-balance.service on the server",
+      "status": "active",
+      "undo": "Disable paperclip-credit-balance.timer and set this record to paused",
+      "source": "vm/services/paperclip-credit-balance.timer"
+    },
+    {
+      "id": "vm-paperclip-drive-copy",
+      "owner": "paperclip-ops",
+      "host": "paperclip-vm",
+      "schedule": {
+        "cron": "15 5 * * *",
+        "tz": "Australia/Perth"
+      },
+      "purpose": "Fallback for the gateway's 04:45 copy: finds the newest backup already in Drive, or copies it",
+      "maxGapMinutes": "unknown",
+      "evidence": "Journal of paperclip-drive-copy.service on the server",
+      "status": "active",
+      "undo": "Disable paperclip-drive-copy.timer and set this record to paused",
+      "source": "vm/services/paperclip-drive-copy.timer"
+    },
+    {
+      "id": "cloudflare-paperclip-drive-copy",
+      "owner": "paperclip-ops",
+      "host": "cloudflare",
+      "schedule": {
+        "cron": "45 4 * * *",
+        "tz": "Australia/Perth"
+      },
+      "purpose": "Copy the newest encrypted Paperclip backup from R2 to the owner's private Drive, with no PC or Hermes Cloud",
+      "maxGapMinutes": "unknown",
+      "evidence": "Gateway KV key paperclip_drive_copy:last (time, file name, result)",
+      "status": "active",
+      "undo": "Remove the gateway's 45 20 * * * schedule and set this record to paused",
+      "source": "josh-mcp-gateway src/paperclipDriveCopy.ts"
     }
   ],
   "known": {
@@ -800,6 +845,22 @@
         ],
         "name": "hourly list of server timers and cron jobs (not installed yet)",
         "expected": false,
+        "checked": true
+      },
+      {
+        "labels": [
+          "vm-paperclip-credit-balance"
+        ],
+        "name": "chatgpt credit balance reader",
+        "expected": true,
+        "checked": true
+      },
+      {
+        "labels": [
+          "vm-paperclip-drive-copy"
+        ],
+        "name": "daily drive copy of the paperclip backup (server fallback)",
+        "expected": true,
         "checked": true
       },
       {

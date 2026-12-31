@@ -95,6 +95,7 @@ Credentials and renewals are shown as counts only.
 | Daily cloud census of scheduled jobs | claude | not checked |
 | 10-minute review in the private Agent Ops Daily brief for Claude retrieval | - | not checked |
 | openclaw-crosswalk-relay (retired: no longer on Cloudflare) | claude | 2026-12-22 |
+| Daily Drive copy of the Paperclip backup (gateway) | - | not checked |
 | josh-edge-hub worker timers | - | 2026-12-22 |
 | josh-telegram-bots worker timers | - | 2026-12-25 |
 | switchboard-test worker timers | - | 2026-12-22 |
@@ -340,6 +341,8 @@ Credentials and renewals are shown as counts only.
 | purge-teaching-audit-events | - | not checked |
 | worker-auto-toggle-by-backlog | - | not checked |
 | purge-rag-answer-feedback-notes | - | not checked |
+| ChatGPT credit balance reader | - | not checked |
+| Daily Drive copy of the Paperclip backup (server fallback) | - | not checked |
 | VM backup drain of the Edge Hub inbox | - | not checked |
 | Monthly Paperclip R2 restore drill | - | not checked |
 | Weekly shared memory check | claude | not checked |

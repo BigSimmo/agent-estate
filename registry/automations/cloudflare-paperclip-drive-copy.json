@@ -1,0 +1,20 @@
+{
+  "name": "Daily Drive copy of the Paperclip backup (gateway)",
+  "source": "https://github.com/BigSimmo/josh-mcp-gateway/pull/127",
+  "checker": {
+    "id": "cloudflare-paperclip-drive-copy",
+    "owner": "paperclip-ops",
+    "host": "cloudflare",
+    "schedule": {
+      "cron": "45 4 * * *",
+      "tz": "Australia/Perth"
+    },
+    "purpose": "Copy the newest encrypted Paperclip backup from R2 to the owner's private Drive, with no PC or Hermes Cloud",
+    "maxGapMinutes": "unknown",
+    "evidence": "Gateway KV key paperclip_drive_copy:last (time, file name, result)",
+    "status": "active",
+    "undo": "Remove the gateway's 45 20 * * * schedule and set this record to paused",
+    "source": "josh-mcp-gateway src/paperclipDriveCopy.ts"
+  },
+  "checkerOrder": 45
+}
