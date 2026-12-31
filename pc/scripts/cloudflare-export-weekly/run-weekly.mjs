@@ -137,6 +137,8 @@ async function main() {
     const count = checkExport(partial, secrets);
     fs.renameSync(partial, final);
     log(`OK ${name} files=${count}`);
+    // Loaded here, not at the top: a fault or a missing file must not turn a good backup into a failed one.
+    try { log(await (await import("./compare-exports.mjs")).reportDifferences(ROOT, name)); } catch (e) { log(`COMPARE FAILED ${e.message}`); }
     const gone = process.argv.includes("--no-prune") ? [] : prune(ROOT);
     if (gone.length) log(`PRUNED ${gone.join(",")}`);
     console.log(`OK ${name} files=${count} pruned=${gone.length}`);

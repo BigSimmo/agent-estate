@@ -73,3 +73,9 @@ test("retry gives up after the last try and returns the first success", async ()
   assert.equal(await retry(async () => { if (++n < 3) throw new Error("busy"); return "ok"; }, { tries: 3, waitMs: 1 }), "ok");
   await assert.rejects(retry(async () => { throw new Error("busy"); }, { tries: 2, waitMs: 1 }), /busy/);
 });
+
+test("the backup script loads without the comparison file beside it", async () => {
+  const dir = tmp();
+  fs.copyFileSync(new URL("./run-weekly.mjs", import.meta.url), path.join(dir, "run-weekly.mjs"));
+  assert.ok((await import(path.join(dir, "run-weekly.mjs"))).CORE.length);
+});
