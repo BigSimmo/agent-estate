@@ -460,7 +460,9 @@ export async function reportCloudResult(brief, {
         (stale ? "Collected from an earlier or unknown version of this assignment; not completion evidence for this wake.\n" : "") +
         withoutCompletionProof(reply))
     : `[hermes-cloud] ${reference} did not return a verified result via ${transport}${diagnostic}${diagnostic.endsWith(".") ? "" : "."} ` +
-      "Check the existing run or inbox receipt before dispatching again.";
+      (useApi && !runId && /^[A-Za-z0-9-]+$/.test(planId ?? "")
+        ? `Look up the Hermes Cloud admission receipt for plan ${planId}. Do not resend until the earlier dispatch is reconciled.`
+        : "Check the existing run or inbox receipt before dispatching again.");
   // A missing dispatch script is retried on the next poll. It does not block the issue.
   const scriptMissing = dispatchAvailable === false && !received && !useApi;
   // A finished run always settles the task. A comment alone left it in progress with nothing queued, and Paperclip's
@@ -523,6 +525,46 @@ export function finalCloudExit({ parked, reportExitCode, outcome, provedReceipt,
   const recheckLater = outcome === "recheck_next_poll" && (!res || !transportFailed);
   const failed = !parked && !recheckLater && (transportFailed || !(provedReceipt || receivedPending));
   return { failed, exitCode: failed ? 1 : reportExitCode };
+}
+
+export function localDispatchFailure({ res, receipt, localReceipt, planId, isWindows = IS_WINDOWS }) {
+  if (res?.timedOut !== false || res?.exitCode === 0 || receipt?.run_id) return null;
+  if (res.spawnFailed === true && !receipt && !localReceipt) return "launcher_spawn_failed";
+  if (!isWindows && localReceipt?.local_failure === "ssh_spawn_failed" && localReceipt.plan_id === planId && !localReceipt.run_id) {
+    return "ssh_spawn_failed";
+  }
+  return null;
+}
+
+export async function confirmFreshDispatch(issue, request = paperclipFetch) {
+  if (!issue?.id || !Number.isSafeInteger(issue.statusVersion)) return false;
+  const current = await request(`/issues/${encodeURIComponent(issue.id)}`).catch(() => null);
+  return Boolean(current?.ok && current.body?.id === issue.id &&
+    current.body.statusVersion === issue.statusVersion && ownsActiveIssue(current.body));
+}
+
+export async function confirmUnsentBlock({ issue, wakeReason, planId, reason, runStartedAtMs,
+  report = reportRunResult, request = paperclipFetch,
+}) {
+  if (!issue?.id || !issue.assigneeAgentId || !Number.isSafeInteger(issue.statusVersion) ||
+      !/^[A-Za-z0-9-]+$/.test(planId ?? "") || isMentionWakeReason(wakeReason)) return false;
+  const launcher = reason === "ssh_spawn_failed" ? "the local SSH process" : "the local dispatch launcher";
+  const action = `Restore ${launcher}, then resume the Paperclip issue. Unsent plan reference: ${planId}.`;
+  // Include decisions since the earlier board run start, keeping the process-start guard on missing data.
+  const runStartedAt = Number.isFinite(runStartedAtMs) && runStartedAtMs > 0
+    ? Math.min(runStartedAtMs, Date.now() - Math.ceil(process.uptime() * 1000)) : undefined;
+  const recorded = await report(issue,
+    `[hermes-cloud] Plan ${planId} was not sent because ${launcher} could not start. ${action}`,
+    "blocked", { wakeReason, runStartedAt, agentName: "hermes-cloud", unblockAction: action, suppressFallbackComment: true });
+  if (!recorded) return false;
+
+  // The reporter can return success after a comment-only or skipped write. Verify the board kept this block.
+  const saved = await request(`/issues/${encodeURIComponent(issue.id)}`).catch(() => null);
+  const current = saved?.body;
+  return Boolean(saved?.ok && current?.id === issue.id && current.status === "blocked" &&
+    current.assigneeAgentId === issue.assigneeAgentId && !current.assigneeUserId &&
+    [issue.statusVersion + 1, issue.statusVersion + 3].includes(current.statusVersion) &&
+    current.unblockDescriptor?.owner?.agentId === issue.assigneeAgentId && current.unblockDescriptor.action === action);
 }
 
 // Headers can block a new send across seats, but only the originating seat's
@@ -912,6 +954,12 @@ export async function runHermesCloud() {
           process.stderr.write("[run-hermes-cloud] Cloud dispatch parked; check prior Cloud work on the next wake.\n");
           process.exit(1);
         }
+        if (transport !== "evidence" && !isMentionWakeReason(brief.wakeReason) &&
+            !(await confirmFreshDispatch(brief.issue))) {
+          releaseReservation();
+          process.stderr.write("[run-hermes-cloud] Cloud dispatch parked; this wake no longer owns the current issue state.\n");
+          process.exit(1);
+        }
       }
     } catch { park(); }
   };
@@ -1057,6 +1105,7 @@ export async function runHermesCloud() {
 
   let res;
   let receipt;
+  let unsentReason;
   const readCloudStatus = (runId, timeout) => execChecked({
     executable: POWERSHELL_EXE,
     args: [...POWERSHELL_ARGS, DISPATCH_CLOUD_SCRIPT, "-Status", runId, "-Json"],
@@ -1089,13 +1138,16 @@ export async function runHermesCloud() {
         streamOutput: false,
       });
       receipt = parseReceipt(res.stdout);
-      if (!receipt && existsSync(receiptFile)) {
+      let localReceipt;
+      if (existsSync(receiptFile)) {
         try {
-          receipt = JSON.parse(readFileSync(receiptFile, "utf8"));
+          localReceipt = JSON.parse(readFileSync(receiptFile, "utf8"));
         } catch {
-          receipt = null;
+          localReceipt = null;
         }
       }
+      unsentReason = localDispatchFailure({ res, receipt, localReceipt, planId });
+      receipt ??= localReceipt;
     } finally {
       rmSync(taskDir, { recursive: true, force: true });
     }
@@ -1119,6 +1171,21 @@ export async function runHermesCloud() {
         streamOutput: false,
       });
     }
+  }
+
+  if (unsentReason) {
+    const confirmed = !reviewWake && brief.issue?.id && releaseReservation &&
+      await confirmUnsentBlock({ issue: brief.issue, wakeReason: brief.wakeReason, planId, reason: unsentReason, runStartedAtMs: brief.runStartedAtMs });
+    if (confirmed) {
+      try { releaseReservation(); } catch { park(); }
+    } else {
+      process.stderr.write(`[run-hermes-cloud] Plan ${planId} was not sent. Confirm its Paperclip block and reconcile the reservation before resuming.\n`);
+    }
+    const exitCode = confirmed ? 0 : 1;
+    recordBridgeTelemetry({ adapter: "run-hermes-cloud", model: "hermes-cloud", transport: "local-launcher",
+      outcome: confirmed ? unsentReason : "report_failed", exitCode, durationMs: Date.now() - startedAt,
+      issueIdentifier: brief.issue?.identifier || brief.issue?.id || null, worker: "hermes-cloud" });
+    process.exit(exitCode);
   }
 
   // JOSA-306: HTTP 409 with no run id means this plan key already admitted a run. Read that run (named by this seat's
