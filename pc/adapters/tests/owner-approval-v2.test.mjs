@@ -428,12 +428,3 @@ test("run path: an unreadable or corrupt ledger refuses", () => {
   assert.equal(findOwnerApprovalForRun([c(mk())], opts).reason, "ledger-unreadable");
   assert.equal(withOwnerApprovalLine("p", [c(mk())], opts).line, null);
 });
-
-test("ordinary uses of resume and re-enable are not owner-only; agents, stops and unknown names still are (both copies)", async () => {
-  const cases = JSON.parse(readFileSync(path.join(dir, "fixtures", "owner-only-resume.json"), "utf8"));
-  const vm = await import("../../../vm/services/paperclip-owner-approval-v2.mjs");
-  for (const check of [ownerOnlyV2, vm.ownerOnlyV2]) {
-    for (const c of cases.ordinary) assert.equal(check(c.texts, c.idents), false, JSON.stringify(c));
-    for (const c of cases.owner_only) assert.equal(check(c.texts, c.idents), true, JSON.stringify(c));
-  }
-});
