@@ -554,7 +554,7 @@ def emit_scrolled_out_reply(state, session_key, run_id, token, history, msgs):
         return "known"
     # The gateway caps this reply at 4,096 UTF-16 units; a shorter one ending in "…" is the agent's own text.
     cut = text.endswith("…") and len(text.encode("utf-16-le", "surrogatepass")) // 2 >= 4095
-    reply, stop, model = text, "stop", None
+    reply, stop, row = text, "stop", None
     for msg in reversed([m for m in msgs if isinstance(m, dict) and m.get("role") == "assistant"]):
         full = extract_text(msg).strip()
         longer = (cut and full.startswith(text[:-1].lstrip())
@@ -563,13 +563,14 @@ def emit_scrolled_out_reply(state, session_key, run_id, token, history, msgs):
             msg_stop = str(msg.get("stopReason") or msg.get("stop_reason") or "").strip().lower()
             if "tool" in msg_stop:
                 continue
-            reply, stop, model, cut = full, msg_stop or "stop", msg.get("model"), False
+            reply, stop, row, cut = full, msg_stop or "stop", msg, False
             break
     # The gateway shortens long replies. Without the full text, never let the shortened one close a task.
     reply_capped, reply_truncated = cap_reply_utf8(reply)
-    payload = {"ok": True, "sessionKey": session_key, "runToken": token, "model": model,
-               "status": "incomplete" if cut else classify_reply_status(reply, stop_reason=stop),
-               "stopReason": "length" if cut else stop, "reply": reply_capped}
+    failed = bool(row and (row.get("error") or row.get("errorMessage")))
+    payload = {"ok": True, "sessionKey": session_key, "runToken": token, "model": row.get("model") if row else None,
+               "status": "incomplete" if cut else classify_reply_status(reply, stop_reason=stop, msg=row),
+               "stopReason": "length" if cut else "error" if failed else stop, "reply": reply_capped}
     if cut or reply_truncated:
         payload["truncated"] = True
     emit(payload, 0, state["redact"])

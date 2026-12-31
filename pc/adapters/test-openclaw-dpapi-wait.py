@@ -396,6 +396,13 @@ class WaitModeTests(unittest.TestCase):
         code, out = self.long_run("another run's reply", "x" * 4095 + "…")
         self.assertEqual((code, out["status"], out["stopReason"], out["truncated"]), (0, "incomplete", "length", True))
 
+    def test_collected_reply_that_came_with_an_error_does_not_close_the_task(self):
+        with mock.patch.object(sys.modules[__name__], "assistant", lambda text, i: {
+                "role": "assistant", "content": text, "stopReason": "stop", "errorMessage": "refused by the provider"}):
+            _, out = self.long_run("Applied the change.", "Applied the change.")
+        self.assertEqual(out["stopReason"], "error")
+        self.assertNotEqual(out["status"], "done")
+
     def test_long_run_that_failed_is_still_going_or_is_not_ours(self):
         code, out = self.long_run("Progress.", "Progress.", status="error")
         self.assertEqual((code, out["gatewayError"], out["status"]), (1, True, "blocked"))
