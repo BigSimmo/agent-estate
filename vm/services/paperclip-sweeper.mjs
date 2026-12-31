@@ -424,7 +424,7 @@ export function agentDriftChanges(agents, prev = {}, nowMs = Date.now(), outOfCr
   return { changes, next };
 }
 
-const USAGE_LIMIT_ERROR = /\b(?:usage|rate|quota)[_\s-]+limit(?:s|ed)?(?=\W|_|$)|\b(?:insufficient|exceeded|exhausted)[_\s-]+quota\b|\bquota\b.{0,40}\b(?:exceeded|exhausted|reached)\b|\btoo many requests\b|\bhit your limit\b|\b(?:http|status(?: code)?)\s*[:=]?\s*429\b/i;
+const USAGE_LIMIT_ERROR = /\b(?:usage|rate|quota)[_\s-]+limit(?:s|ed)?(?=\W|_|$)|\b(?:insufficient|exceeded|exhausted)[_\s-]+quota\b|\bquota\b.{0,40}\b(?:exceeded|exhausted|reached)\b|\btoo many requests\b|\bhit your limit\b|\b(?:http|status(?: code)?)\s*[:=]?\s*(?:429\b|402 payment required\b)|\busage balance (?:is )?exhausted\b/i;
 const TIMEOUT = /(?:^|[^a-z0-9])(?:time[_\s-]*out|timed[_\s-]*out|etimedout|deadline[_\s-]*exceeded)(?![a-z0-9])/i;
 
 function runError(run) {
