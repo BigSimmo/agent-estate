@@ -24,27 +24,6 @@
    "repo": "ai-rules",
    "path": "docs/routine-approvals.md",
    "kind": "guide"
-  },
-  {
-   "repo": "agent-estate",
-   "path": "docs/guard-review.md",
-   "kind": "guide",
-   "watches": [
-    "tools/guard-review"
-   ]
-  },
-  {
-   "repo": "agent-estate",
-   "path": "docs/maintenance-approval.md",
-   "kind": "guide"
-  },
-  {
-   "repo": "edge-platform",
-   "path": "docs/approval-claims.md",
-   "kind": "guide",
-   "watches": [
-    "src/approvals.ts"
-   ]
   }
  ]
 }

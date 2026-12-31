@@ -63,9 +63,6 @@ How josh's approvals are given, recorded and checked (chat words, signed records
 - [ai-rules/docs/approval-records.md](https://github.com/BigSimmo/ai-rules/blob/HEAD/docs/approval-records.md) - guide (describes: `approval_record.py`, `approval_provenance.py`, `channel_approval.py`)
 - [ai-rules/docs/remote-approval.md](https://github.com/BigSimmo/ai-rules/blob/HEAD/docs/remote-approval.md) - guide
 - [ai-rules/docs/routine-approvals.md](https://github.com/BigSimmo/ai-rules/blob/HEAD/docs/routine-approvals.md) - guide
-- [agent-estate/docs/guard-review.md](https://github.com/BigSimmo/agent-estate/blob/HEAD/docs/guard-review.md) - guide (describes: `tools/guard-review`)
-- [agent-estate/docs/maintenance-approval.md](https://github.com/BigSimmo/agent-estate/blob/HEAD/docs/maintenance-approval.md) - guide
-- [edge-platform/docs/approval-claims.md](https://github.com/BigSimmo/edge-platform/blob/HEAD/docs/approval-claims.md) - guide (describes: `src/approvals.ts`)
 
 ## Scheduled jobs and automations
 <a id="automations"></a>
