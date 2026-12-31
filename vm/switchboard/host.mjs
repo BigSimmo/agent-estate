@@ -29,7 +29,7 @@ export function createHost({
   agents, send, stopped, loaded, safe, limited = () => false, signedIn = () => true,
   start = startStub, terminate = stopStub,
   now = Date.now, maxRuns = 2, timeoutMs = 90000, onDrop = () => {}, connected = () => true,
-  load = () => null, onRecord = () => {}, label = answerLabel,
+  load = () => null, onRecord = () => {},
 }) {
   if (!Array.isArray(agents) || !agents.length || agents.some(a => typeof a !== 'string' || !/^[a-z][a-z0-9-]{0,63}$/.test(a)) ||
       !Number.isSafeInteger(maxRuns) || maxRuns < 1 || !Number.isSafeInteger(timeoutMs) ||
@@ -149,7 +149,7 @@ export function createHost({
       if (!Array.isArray(result?.tools) || result.tools.length || typeof result.text !== 'string' ||
           Object.keys(result).length !== 2) return failed()
       if (!clean(result.text)) return finish('unresolved', 'refused by filter')
-      if (poll()) finish('answered', null, label(agent) + result.text)
+      if (poll()) finish('answered', null, answerLabel(agent) + result.text)
     }
     child.once('error', () => failed())
     // An unavailable runtime can exit before consuming stdin. Prefer its explicit exit status.
