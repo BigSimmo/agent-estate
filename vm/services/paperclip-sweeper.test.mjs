@@ -1218,7 +1218,7 @@ test('a failed task-list read saves an unknown brief, and a later sweep replaces
 
 test('open-issues read retries a transient startup failure and then succeeds', async (t) => {
   assert.equal(OPEN_ISSUES_RETRY_WINDOW_MS, 60_000);
-  assert.equal(OPEN_ISSUES_RETRY_INTERVAL_MS, 5_000);
+  assert.equal(OPEN_ISSUES_RETRY_INTERVAL_MS, 20_000);
   let companyReads = 0;
   const { options } = await mockSweep(t, {
     '/api/companies/company/issues': () => (++companyReads < 3
@@ -1234,7 +1234,7 @@ test('open-issues read retries a transient startup failure and then succeeds', a
     openIssuesRetrySleep: async (ms) => { waits.push(ms); },
   });
   assert.ok(companyReads >= 3);
-  assert.deepEqual(waits, [5_000, 5_000]);
+  assert.deepEqual(waits, [20_000, 20_000]);
   assert.deepEqual(report.stale48h, []);
 });
 
@@ -1269,10 +1269,12 @@ test('open-issues read retries a connection error and a non-JSON reply, then suc
   assert.ok(reads >= 3);
 });
 
-test('open-issues read still fails after the retry window when Paperclip stays unavailable', async (t) => {
+test('open-issues read stops after three attempts when Paperclip stays unavailable', async (t) => {
+  let primaryReads = 0;
+  let compatibilityReads = 0;
   const { options } = await mockSweep(t, {
-    '/api/companies/company/issues': { statusCode: 502, error: 'upstream_error' },
-    '/api/issues': { statusCode: 502, error: 'upstream_error' },
+    '/api/companies/company/issues': () => { primaryReads++; return { statusCode: 502, error: 'upstream_error' }; },
+    '/api/issues': () => { compatibilityReads++; return { statusCode: 502, error: 'upstream_error' }; },
   });
   let now = 0;
   const waits = [];
@@ -1284,11 +1286,33 @@ test('open-issues read still fails after the retry window when Paperclip stays u
     openIssuesRetryClock: () => now,
     openIssuesRetrySleep: async (ms) => { waits.push(ms); now += ms; },
   }), /Could not read open Paperclip issues/);
-  assert.ok(waits.length >= 1);
-  assert.ok(now >= 60_000);
+  assert.equal(primaryReads, 3);
+  assert.equal(compatibilityReads, 0);
+  assert.deepEqual(waits, [5_000, 5_000]);
 });
 
-test('open-issues read fails immediately on HTTP 4xx without retrying', async (t) => {
+test('open-issues read counts the legacy endpoint against the same three attempts', async (t) => {
+  const reads = [];
+  const { options } = await mockSweep(t, {
+    '/api/companies/company/issues': () => {
+      reads.push('company');
+      return { statusCode: 404, error: 'not_found' };
+    },
+    '/api/issues': () => {
+      reads.push('legacy');
+      return { statusCode: 502, error: 'upstream_error' };
+    },
+  });
+  await assert.rejects(sweepOnce({
+    ...options,
+    automationCheck: false,
+    openIssuesRetryWindowMs: 60_000,
+    openIssuesRetrySleep: async () => {},
+  }), /Could not read open Paperclip issues/);
+  assert.deepEqual(reads, ['company', 'legacy', 'legacy']);
+});
+
+test('open-issues read fails immediately on HTTP 401 without retrying', async (t) => {
   let reads = 0;
   const refuse = () => {
     reads += 1;
@@ -1307,7 +1331,7 @@ test('open-issues read fails immediately on HTTP 4xx without retrying', async (t
     openIssuesRetrySleep: async (ms) => { waits.push(ms); },
   }), /Could not read open Paperclip issues/);
   assert.deepEqual(waits, []);
-  assert.equal(reads, 2);
+  assert.equal(reads, 1);
 });
 
 test('the 07:00 brief lists assignment evidence and usage retries held for review, by identifier only', () => {
@@ -1614,12 +1638,13 @@ test('auto-closes "Agent in error" alerts only after the agent is non-error for 
   });
   const nowMs = at('05:20:00');
   const input = { ...options, writerKey: 'synthetic', notify: async () => ({ sent: true }) };
+  const recoverWrites = () => writes().filter(([method, url]) => method === 'POST' && /\/clear-error$/.test(url));
   assert.deepEqual((await sweepOnce({ ...input, nowMs })).alertAutoClosed, []);
-  assert.deepEqual(writes(), []);
+  assert.deepEqual(recoverWrites().map(([, url]) => url), ['/api/agents/a2/clear-error']);
   assert.deepEqual((await sweepOnce({ ...input, nowMs: nowMs + 29 * 60 * 1000 })).alertAutoClosed, []);
-  assert.deepEqual(writes(), []);
   assert.deepEqual((await sweepOnce({ ...input, nowMs: nowMs + 31 * 60 * 1000 })).alertAutoClosed, ['ok']);
-  assert.deepEqual(writes().map(([method, url, body]) => [method, url, body.status, /non|not error/.test(body.comment)]),
+  assert.deepEqual(writes().filter(([method, url]) => method === 'PATCH' && url === '/api/issues/ok')
+    .map(([method, url, body]) => [method, url, body.status, /non|not error/.test(body.comment)]),
     [['PATCH', '/api/issues/ok', 'done', true]]);
 });
 
@@ -2119,7 +2144,7 @@ const LIVE_AGENTS = [
 const agentsMap = (list = LIVE_AGENTS) => new Map(list.map((a) => [a.id, a]));
 
 test('the default review rota leaves out grokbot, which is out of credit; a setting can still name it', () => {
-  assert.deepEqual(reviewRota({}, {}), ['hermes-cloud', 'codex', 'claude-cli', 'antigravity', 'openclaw-cloud', 'claude-duet']);
+  assert.deepEqual(reviewRota({}, {}), ['hermes-cloud', 'codex', 'claude-cli', 'antigravity', 'openclaw-cloud']);
   assert.deepEqual(reviewRota({}, { SWEEPER_REVIEW_ROTA: 'grokbot,codex' }), ['grokbot', 'codex']);
 });
 
@@ -2285,6 +2310,9 @@ test('stuck reassignment defaults to dry-run (reports candidate, writes nothing)
   assert.deepEqual(JSON.parse(readFileSync(mock.options.stateFile, 'utf8')).reassignments, {});
 
   // 2. Second setting on: PATCHes assigneeAgentId, confirms readback, posts sanitized hand-off comment, increments state.
+  const limited = await sweepOnce({ ...mock.options, nowMs: now, stuckReassign:'allowance-only', stuckReassignApply:true });
+  assert.equal(limited.stuckReassign.candidates[0].dryRun,true);
+  assert.deepEqual(mock.writes(),[]);
   const writeReport = await sweepOnce({ ...mock.options, nowMs: now, stuckReassignApply: true });
   assert.equal(writeReport.stuckReassign.write, true);
   assert.equal(writeReport.stuckReassign.reassigned.length, 1);
@@ -2356,6 +2384,19 @@ test('a read-only job the PC never started goes to a cloud agent once its queued
   const preview = await b.sweep({ stuckReassignApply: undefined });
   assert.deepEqual(preview.stuckReassign.candidates.map((c) => [c.toAgentName, c.reason]), [['hermes-cloud', 'pc_route_down']]);
   assert.deepEqual(b.mock.writes(), []);
+  // The hub saying the PC is off is a pause: the same waiting job is neither moved nor raised.
+  const { pcHealth: _none, ...noRecord } = { ...b.mock.options, nowMs: now, staleLockRelease: 'off', queuedHoldRelease: 'off' };
+  const tokenFile = `${b.mock.options.stateFile}.token`;
+  writeFileSync(tokenFile, 'synthetic');
+  let asked = 0;
+  const paused = await sweepOnce({ ...noRecord, edgeHubTokenFile: tokenFile, hubClock: () => now, hubFetch: async (url) => {
+    if (!String(url).endsWith('/api/health')) return new Response('{}', { status: 404 });
+    asked++;
+    return new Response(JSON.stringify({ pcOff: true, pc: { status: 'down' }, generatedAt: new Date(now).toISOString() }));
+  } });
+  assert.equal(asked, 1);
+  assert.deepEqual(paused.stuckReassign?.candidates ?? [], []);
+  assert.deepEqual(paused.escalated.filter((e) => e.reason === 'pc_route_down'), []);
   const moved = await b.sweep();
   assert.equal(moved.stuckReassign.reassigned.length, 1);
   assert.deepEqual(b.mock.writes().slice(0, 2).map(([m, u]) => [m, u]), [['POST', '/api/heartbeat-runs/q1/cancel'], ['PATCH', '/api/issues/pc-1']]);
@@ -4150,7 +4191,7 @@ test('review router: no reassignment inside 30 minutes, reassignment to the next
   assert.equal(m.reviewerName(), 'claude-cli', 'codex is the author so the rota moves on to claude-cli');
   assert.equal(late.reviewRouter.reassigned[0].from, 'hermes-cloud');
   assert.equal(late.reviewRouter.reassigned[0].to, 'claude-cli');
-  assert.match(m.comments.at(-1).body, /Sweeper hand-off \(reassignment 2\/6\): reassigned from hermes-cloud to claude-cli/);
+  assert.match(m.comments.at(-1).body, /Sweeper hand-off \(reassignment 2\/5\): reassigned from hermes-cloud to claude-cli/);
   // The replaced reviewer's stage participant is swapped, not duplicated.
   assert.deepEqual(m.issue().executionPolicy.stages.map((s) => s.participants.map((p) => p.agentId)), [['id-claude-cli']]);
 });
@@ -4213,7 +4254,7 @@ test('review router: a busy first fallback is skipped for the next idle agent', 
   await m.sweep();
   await m.sweep(31 * RR_MIN);
   const exhausted = await m.sweep(62 * RR_MIN);
-  assert.equal(m.reviewerName(), 'claude-duet', 'busy antigravity is skipped; next idle fallback A–Z is claude-duet');
+  assert.equal(m.reviewerName(), 'hermes-cloud', 'busy antigravity is skipped; next idle fallback A–Z is hermes-cloud');
   assert.equal(exhausted.reviewRouter.reassigned.length, 1);
 });
 
@@ -4362,7 +4403,9 @@ test('review router: an accepted reviewer who goes paused is replaced', async (t
 test('review router: no author on record, human-only issue policy: left alone', async (t) => {
   const unknown = await routerSweep(t, { issue: rrIssue({ assigneeAgentId: null }) });
   await unknown.sweep();
-  assert.deepEqual(unknown.routerWrites(), []);
+  // Hygiene may give an unowned in_review task an owner. The review router still posts no request without an author.
+  assert.equal(unknown.comments.length, 0);
+  assert.equal(unknown.routerWrites().some(([, , body]) => body?.kvLabels?.reviewer), false);
   const human = await routerSweep(t, { issue: rrIssue({ reviewPolicy: 'human_only' }) });
   await human.sweep();
   assert.deepEqual(human.routerWrites(), []);
@@ -4427,12 +4470,22 @@ test('review router: a new round starts when the only unasked agents are unavail
   assert.equal(m.reviewerName(), 'claude-cli');
   agents.find((a) => a.id === 'id-antigravity').status = 'paused';
   await m.sweep(62 * RR_MIN); // antigravity is unasked but paused
-  assert.equal(m.reviewerName(), 'claude-duet', 'unavailable remaining rota agent falls back to the next active non-author');
+  assert.equal(m.reviewerName(), 'hermes-cloud', 'unavailable remaining rota agent falls back to the next active non-author');
   const patches = m.patches().length;
   await m.sweep(6 * 60 * RR_MIN + RR_MIN);
   await m.sweep(6 * 60 * RR_MIN + 2 * RR_MIN);
   assert.equal(m.patches().length, patches, 'fallback lock stops another hand-off');
-  assert.equal(m.reviewerName(), 'claude-duet');
+  assert.equal(m.reviewerName(), 'hermes-cloud');
+});
+
+test('review router never assigns wake-based review work to self-polling claude-duet', async (t) => {
+  const agents = [...rrAgents(), rrAgent('claude-duet')];
+  const m = await routerSweep(t, { agents, routerOptions: { reviewRota: 'hermes-cloud,claude-cli,claude-duet' } });
+  await m.sweep();
+  await m.sweep(31 * RR_MIN);
+  const exhausted = await m.sweep(62 * RR_MIN);
+  assert.notEqual(m.reviewerName(), 'claude-duet');
+  assert.equal(exhausted.reviewRouter.reassigned.length >= 1, true);
 });
 
 test('review router: the fresh assignee is never asked to review (fresh author check)', async (t) => {
@@ -4785,6 +4838,52 @@ test('the sweeper passes worker status to the PC check and saves signs of life b
   const second = await sweepOnce({ ...input, nowMs: nowMs + 120_000 });
   assert.equal(second.automationCheck, undefined);
   assert.equal(JSON.parse(readFileSync(input.stateFile, 'utf8')).automationDirect.pc.lastSeenAt, polledAt);
+});
+
+test('a PC job is late while the PC worker polls, and waits only while the PC is really off, with the real register', async (t) => {
+  const register = JSON.parse(readFileSync(new URL('../../docs/automation-register.json', import.meta.url), 'utf8'));
+  const start = at('05:20:00');
+  const hub = { id: 'hub', identifier: register.hubIssue, status: 'backlog', projectId: 'ops' };
+  for (const [polling, expected] of [[true, 'stale'], [false, 'held']]) {
+    let nowMs = start;
+    const { options } = await mockSweep(t, {
+      '/api/companies/company/issues': ({ url }) => url.includes('?q=') ? [] : [hub],
+      '/api/issues/hub/documents/schedule': { body: `| pc-leak-alarm | ${new Date(start - 25 * 3_600_000).toISOString()} |` },
+      '/worker-leases/status': () => ({ activeLeases: [], lastPoll: polling ? { pc: { at: nowMs - 60_000, workerId: 'desk' } } : {} }),
+    });
+    const input = { ...options, dryRun: false, writerKey: 'synthetic-writer', automationHubIssueId: 'hub', automationDocKeys: ['schedule'],
+      automationRegister: { ...register, jobs: register.jobs.filter((j) => j.id === 'pc-leak-alarm') }, automationCheckIntervalMs: 1 };
+    let report;
+    for (let m = 0; m <= 120; m += 30) { // the full sweep's own timer
+      nowMs = start + m * 60_000;
+      report = await sweepOnce({ ...input, nowMs, pcHealth: { ok: false, checkedAt: new Date(nowMs).toISOString() } });
+    }
+    assert.equal(report.automationCheck.results[0].state, expected, `worker polling: ${polling}`);
+    nowMs += 5 * 60_000;
+    await sweepOnce({ ...input, nowMs, fastPasses: true, pcHealth: { ok: false, checkedAt: new Date(nowMs).toISOString() } });
+    const saved = JSON.parse(readFileSync(input.stateFile, 'utf8'));
+    assert.equal(saved.pcOn, polling);
+    if (!polling) assert.equal(saved.pcOffSpells.at(-1)[1], nowMs, 'the fast sweep extends the spell');
+  }
+});
+
+test('with no health record, the hub is asked only once the worker goes quiet, and its answer starts the pause', async (t) => {
+  for (const [polling, pcOff, asked, off] of [[true, true, 0, false], [false, true, 1, true], [false, false, 1, false]]) {
+    const nowMs = at('05:20:00');
+    let asks = 0;
+    const { options } = await mockSweep(t, { '/worker-leases/status': () => ({ activeLeases: [], lastPoll: polling ? { pc: { at: nowMs - 60_000, workerId: 'desk' } } : {} }) });
+    delete options.pcHealth;
+    const tokenFile = `${options.stateFile}.token`;
+    writeFileSync(tokenFile, 'synthetic');
+    await sweepOnce({ ...options, dryRun: false, nowMs, fastPasses: true, edgeHubTokenFile: tokenFile, hubClock: () => nowMs,
+      hubFetch: async (url) => {
+        if (!String(url).endsWith('/api/health')) return new Response('{}', { status: 404 });
+        asks++;
+        return new Response(JSON.stringify({ pcOff, pc: { status: pcOff ? 'down' : 'ok' }, generatedAt: new Date(nowMs).toISOString() }));
+      } });
+    assert.equal(asks, asked);
+    assert.equal(JSON.parse(readFileSync(options.stateFile, 'utf8')).pcOn, !off);
+  }
 });
 
 test('test expiry never claims or clears a stop that happened close to its own write', async (t) => {
@@ -5344,4 +5443,80 @@ test('fast-passes (F17): parseSweeperArgs and sweepOnce run recovery passes and 
   assert.equal(state.lastSweepAt, undefined);
   assert.ok(state.lastFastSweepAt);
   assert.equal(hits.some((h) => h.includes('/I-blocked/activity')), false);
+});
+
+test('cancelled retry cannot mask an earlier routed adapter credit refusal on first sweep', async t => {
+  const now = at('06:00:00');
+  const runs = [
+    {id:'retry',agentId:'ag-codex',status:'cancelled',finishedAt:new Date(now-1000).toISOString()},
+    {id:'refused',issueId:'old-job',agentId:'ag-codex',status:'failed',errorCode:'adapter_failed',
+      finishedAt:new Date(now-7200000).toISOString()},
+  ];
+  const mock = await reassignSweep(t,{issues:[],runs});
+  mock.routes['/api/issues/old-job/comments'] = [{authorType:'agent',authorAgentId:'ag-codex',
+    createdByRunId:'refused',issueId:'old-job',
+    body:'[HERMES_ROUTE cid=c1 hops=1 visited=codex mode=dispatch]\n[codex] Run exited 1:\nerror: Your AI credits balance is too low to continue.'}];
+  for (const [k,v] of Object.entries({PAPERCLIP_AVAILABILITY:'report',PAPERCLIP_AVAILABILITY_FILE:join(mock.estopDir,'snapshot')})) {
+    const before = process.env[k];
+    t.after(() => { if (before == null) delete process.env[k]; else process.env[k] = before; });
+    process.env[k] = v;
+  }
+  const report = await sweepOnce({...mock.options,nowMs:now});
+  assert.equal(report.availability.find(a => a.name === 'codex').reason,'no_credit');
+  assert.equal(mock.writes().length,0);
+});
+
+test('allowance hold moves only unstarted, unpinned, automated work and persists across a missing feed', async t => {
+  const now = at('06:00:00');
+  const issue = { id:'quota-task', identifier:'JOSA-11111', title:'Read public notes', status:'todo',
+    projectId:'ops', assigneeAgentId:'ag-codex', updatedAt:new Date(now - 60000).toISOString() };
+  const runs = [{ id:'refused', agentId:'ag-codex', status:'failed', errorCode:'provider_quota',
+    finishedAt:new Date(now - 10000).toISOString() }];
+  const mock = await reassignSweep(t, { issues:[issue], runs });
+  const env = { PAPERCLIP_WORKING_AGENTS:'on', PAPERCLIP_STUCK_REASSIGN:'allowance-only', PAPERCLIP_AVAILABILITY:'report',
+    PAPERCLIP_AVAILABILITY_FILE:join(mock.estopDir, 'availability.json') };
+  for (const [k,v] of Object.entries(env)) {
+    const before = process.env[k];
+    t.after(() => { if (before == null) delete process.env[k]; else process.env[k] = before; });
+    process.env[k] = v;
+  }
+  const sweep = () => sweepOnce({...mock.options, nowMs:now, stuckReassignApply:true,
+    pcHealth:{ok:true,checkedAt:new Date(now).toISOString()}});
+  mock.routes['/api/issues/quota-task/runs'] = [];
+  mock.routes['/api/issues/quota-task/activity'] = [];
+  const preview = await sweep();
+  assert.equal(preview.availability.find(a => a.name === 'codex').blocked,true);
+  assert.equal(mock.writes().length,0);
+  process.env.PAPERCLIP_AVAILABILITY = 'on';
+  runs.length = 0;
+  const current = mock.current[issue.id];
+  current.kvLabels.pinned = 'true';
+  await sweep();
+  delete current.kvLabels.pinned;
+  current.createdByUserId = 'person';
+  await sweep();
+  delete current.createdByUserId;
+  current.startedAt = issue.updatedAt;
+  await sweep();
+  delete current.startedAt;
+  current.metadata = {skills:['unavailable-skill']};
+  await sweep();
+  delete current.metadata;
+  assert.equal(mock.writes().length,0);
+  const result = await sweep();
+  assert.equal(result.stuckReassign.reassigned.length,1,JSON.stringify(result.stuckReassign));
+  assert.notEqual(mock.current[issue.id].assigneeAgentId,issue.assigneeAgentId);
+});
+
+test('shared allowance exhaustion alone cannot replace an accepted reviewer', async t => {
+  const agents = rrAgents();
+  const m = await routerSweep(t,{agents});
+  await m.sweep();
+  m.comments.push({authorAgentId:'id-hermes-cloud',body:'Looking now.',createdAt:new Date(m.options.nowMs+5*RR_MIN).toISOString()});
+  await m.sweep(10*RR_MIN);
+  const before = m.writes().length;
+  agents.find(a=>a.name==='hermes-cloud').availability = {blocked:true,reason:'plan_limit'};
+  const r = await m.sweep(45*RR_MIN);
+  assert.deepEqual(r.reviewRouter.accepted,['JOSA-1']);
+  assert.equal(m.writes().length,before);
 });

@@ -509,11 +509,16 @@ export class PaperclipCloudWorker {
       if (this.estopActive().active) fence("estop");
       else if (Date.now() >= expiresAt) fence("lease_expired");
     } finally {
+      // Heartbeats stay up through completion so a slow ownership proof cannot expire the lease.
+    }
+
+    const stopRenewal = () => {
       clearInterval(hbTimer);
       clearTimeout(expiryTimer);
       abortController.abort();
       this.active.delete(leaseId);
-    }
+    };
+    try {
 
     // Stopped by shutdown (systemd stop): hand the lease back now so the shim fails fast instead of waiting out the TTL.
     if (this.stopping && !fencedStatus) return this._releaseForShutdown(lease, runDir);
@@ -542,8 +547,14 @@ export class PaperclipCloudWorker {
       body = JSON.stringify(completion);
     }
     const bodyTooLarge = withheldForSize && Buffer.byteLength(body) > MAX_COMPLETION_BYTES;
-    // Heartbeats have stopped. A retry must fit inside the last confirmed lease.
-    const retryUntil = Math.min(expiresAt, Date.now() + this.completionRetryForMs);
+    if (!bodyTooLarge) {
+      const renewed = await this.sendHeartbeat(leaseId, abortController.signal);
+      if (renewed.expiresAt > Date.now()) {
+        expiresAt = renewed.expiresAt;
+        armExpiry();
+      }
+    }
+    const retryUntil = Date.now() + this.completionRetryForMs;
     const completed = bodyTooLarge ? null : await this._leaseClient().complete(leaseId, body, {
       expectedRunId: lease.runId,
       expectedIssueId: lease.issueId,
@@ -577,11 +588,17 @@ export class PaperclipCloudWorker {
     if (receipt.lateAfterCancel === true) {
       this.logFn(`[cloud-worker] Lease ${leaseId}: completion accepted after Paperclip cancelled the run (the task was already closed by this run)`);
     }
+    if (receipt.lateAfterExpiry === true) {
+      this.logFn(`[cloud-worker] Lease ${leaseId}: completion accepted after the lease expired`);
+    }
     if (exitCode === 0 && !withheldForSize && !this.keepRuns) rmSync(runDir, { recursive: true, force: true });
     return {
       status: phi.blocked || withheldForSize ? "withheld" : exitCode === 0 ? "completed" : "failed",
       leaseId, runDir, exitCode, closed: true,
     };
+    } finally {
+      stopRenewal();
+    }
   }
 
   /** Stop claiming, kill running children, and give the loops a moment to hand their leases back. */

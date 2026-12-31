@@ -6,7 +6,8 @@
    .\install-monthly-drill.ps1 -Undo           # removes only that task
 
  The task runs on day 1 of each month at 10:00 (this PC's local time, so the PC must be on Perth time), as the
- current user, not elevated. If the PC was off at 10:00 it runs when next available. With -AlertOnFailure it routes a generic AMBER via notify-josh. It writes receipts to
+ current user, not elevated. If the PC was off at 10:00 it runs when next available. A failed run routes one generic RED note via notify-josh;
+ -NoAlert turns that off. It writes receipts to
  -ReceiptDir; with -Post it also posts counts to the hub (off by default). No secrets are stored in the task or in
  these scripts. The config and receipts default to %USERPROFILE%\.estate-drill, not AppData: a folder that a packaged
  desktop app creates under AppData is private to that app, so Task Scheduler would not see it.
@@ -18,6 +19,7 @@ param(
   [switch]$Undo,
   [switch]$Post,
   [switch]$AlertOnFailure,
+  [switch]$NoAlert,
   [string]$HubUrl = 'https://edge.joshsimpson.me/api/backup-gate',
   [string]$ConfigPath,
   [string]$ReceiptDir,
@@ -51,7 +53,7 @@ function Q([string]$s) { '"' + ($s -replace '"', '\"') + '"' }
 
 $arguments = '-NoProfile -ExecutionPolicy Bypass -File {0} -RepoPath {1} -ConfigPath {2} -ReceiptDir {3}' -f (Q $Wrapper), (Q $RepoPath), (Q $ConfigPath), (Q $ReceiptDir)
 if ($Post) { $arguments += ' -Post -HubUrl {0}' -f (Q $HubUrl) }
-if ($AlertOnFailure) { $arguments += ' -AlertOnFailure' }
+if ($NoAlert) { $arguments += ' -NoAlert' }
 $user = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
 $now = Get-Date
 $first = (Get-Date -Year $now.Year -Month $now.Month -Day 1 -Hour 10 -Minute 0 -Second 0 -Millisecond 0).AddMonths(1)
@@ -104,6 +106,7 @@ if ($WhatIf) {
   Write-Host "  Command   : powershell.exe $arguments"
   Write-Host "  Wrapper   : fetches the newest backups, then runs real-drill.mjs once per kind through agentvault"
   Write-Host "  Hub post  : $(if ($Post) { "ON, to $HubUrl" } else { 'off' })"
+  Write-Host "  Fail alert: $(if ($NoAlert) { 'off' } else { 'ON, one RED note via the installed notify-josh' })"
   Write-Host "  Config    : $ConfigPath (exists: $(Test-Path -LiteralPath $ConfigPath)); see monthly-drill.example.json"
   Write-Host "  Receipts  : $ReceiptDir"
   Write-Host "  Task exists already: $([bool]$existing)"

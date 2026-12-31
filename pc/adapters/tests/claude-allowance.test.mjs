@@ -228,6 +228,15 @@ test("run-claude: 0.89, no reading and switch off all run the job", linux, async
   }
 });
 
+test("run-claude records the allowance exit before the process ends", () => {
+  const src = readFileSync(wrapper, "utf8");
+  const finish = src.indexOf("recordAdapterFinish({");
+  const decided = src.indexOf("const adapterExit = pausedUntil || quotaReset !== null ? CLAUDE_QUOTA_EXIT : effectiveExitCode;");
+  assert.ok(decided >= 0 && decided < finish, "the final exit is chosen before telemetry");
+  assert.match(src.slice(finish, finish + 280), /cliExitCode: adapterExit/);
+  assert.match(src, /process\.exitCode = finalExit;/);
+});
+
 test("run-claude: crossing 90% mid-run tells the job, then exits 75", linux, async (t) => {
   // The first tick's reading must be newer than the cached start reading.
   const run = await runWrapper(t, "0.5,0.95", { PAPERCLIP_CLAUDE_ALLOWANCE_CHECK_MS: "200" });

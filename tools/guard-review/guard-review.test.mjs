@@ -127,6 +127,15 @@ test('valid independent approval for head -> success naming reviewer', () => {
   assert.equal(r.state, 'success');
   assert.match(r.description, /agent-two/);
 });
+test('independent approval of the same head needs no SELF-REVIEW', () => {
+  const approve = comment(`REVIEW: APPROVE ${HEAD}\nREVIEWER: agent-two`);
+  const r = run({ comments: [approve] });
+  assert.equal(r.state, 'success');
+  assert.match(r.description, /independent approval/);
+  assert.equal(run({ comments: [approve, SELF] }).state, 'success');
+  const otherLogin = comment(`REVIEW: APPROVE ${HEAD}`, { user: { login: 'other-human', type: 'User' }, author_association: 'COLLABORATOR' });
+  assert.equal(run({ comments: [otherLogin] }).state, 'success');
+});
 test('short sha approval -> failure (full 40-char sha required)', () => {
   assert.equal(run({ comments: [comment(`REVIEW: APPROVE ${HEAD.slice(0, 8)}\nREVIEWER: agent-two`)] }).state, 'failure');
   assert.equal(run({ comments: [comment(`REVIEW: APPROVE ${HEAD.slice(0, 39)}\nREVIEWER: agent-two`)] }).state, 'failure');
@@ -1269,4 +1278,27 @@ test('processPr: a hold posted while it was working is never covered by a succes
   const result = await processPr({ repo: 'o/r', number: 7, token: 't', config, api });
   assert.equal(result.state, 'failure');
   assert.deepEqual(posted, ['pending', 'pending', 'failure']);
+});
+
+test('JOSA-2139: writer App can report a tested fix only on its own PR under the same agent', () => {
+  const changes = (sha, n) => botComment(`REVIEW: CHANGES ${sha}\nREVIEWER: agent-two`, AGENTS_BOT, at(n));
+  const two = [changes(OLD, 1), changes(THIRD, 2)];
+  const note = botComment(closed(HEAD, 3).body, AGENTS_BOT, at(3));
+  const app = { login: AGENTS_BOT, type: 'Bot' };
+  const check = (receipt = note, user = app, rounds = two, extra = {}) => go2({
+    pr: { ...pr(), user }, comments: [...rounds, receipt], ...extra,
+  }).state;
+  assert.equal(check(), 'success');
+  assert.equal(check(note, app, two.slice(0, 1)), 'failure');
+  assert.equal(check(note, app, two, { changedSince: [] }), 'failure');
+  assert.equal(check(note, app, two, { files: ['tools/guard-review/guard-review.mjs'] }), 'failure');
+  assert.equal(check(note, { ...app, type: 'User' }), 'failure');
+  assert.equal(check({ ...note, user: { ...app, type: 'User' } }), 'failure');
+  assert.equal(check({ ...note, author_association: 'NONE' }), 'failure');
+  assert.equal(check({ ...note, body: note.body.replace('agent-one', 'agent-two') }), 'failure');
+  assert.equal(check({ ...note, body: note.body.replace(HEAD, OLD) }), 'failure');
+  assert.equal(check({ ...note, body: note.body.replace('TEST:', 'OMITTED:') }), 'failure');
+  for (const user of [{ ...app, login: 'other[bot]' }, { ...REVIEW_APP, type: 'Bot' }]) {
+    assert.equal(check({ ...note, user }, user), 'failure');
+  }
 });

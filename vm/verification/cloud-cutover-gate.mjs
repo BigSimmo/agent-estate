@@ -201,21 +201,25 @@ export const PROBE_DESCRIPTION =
   "[PROOF] command=\"date -u\" exit_code=0 scope=assignment\n" +
   "If it did not run, say so and leave that line out.";
 
-export async function runGate(flags, { log = console.log, fetchFn = fetch, now = () => Date.now(), sleepFn = realSleep, onReport = () => {} } = {}) {
+export async function runGate(flags, { log = console.log, fetchFn = fetch, now = () => Date.now(), sleepFn = realSleep, onReport = () => {}, stopSignal } = {}) {
   const redact = makeRedactor([flags.apiKey, flags.workerToken, flags.pcCheckinToken]);
   const life = new AbortController(); // aborted on every exit path so no request or timer outlives the gate
+  const signal = stopSignal ? AbortSignal.any([life.signal, stopSignal]) : life.signal;
   const httpMs = (flags.httpTimeoutSec ?? DEFAULT_HTTP_TIMEOUT_SEC) * 1000;
   const maxAgeMs = (flags.sidecarMaxAgeSec ?? DEFAULT_SIDECAR_MAX_AGE_SEC) * 1000;
   const minMs = (flags.minDurationMin ?? 0) * 60 * 1000;
   const intervalMs = (flags.probeIntervalMin ?? 60) * 60 * 1000;
-  const sleep = (ms) => sleepFn(ms, life.signal);
+  const sleep = async (ms) => {
+    await sleepFn(ms, signal);
+    if (signal.aborted) throw new GateAbort("aborted");
+  };
   const hdr = (token) => ({ authorization: `Bearer ${token}`, "content-type": "application/json", accept: "application/json" });
   async function call(method, url, body, token = flags.apiKey) {
     let res;
     try {
       res = await fetchFn(url, {
         method, headers: hdr(token), body: body ? JSON.stringify(body) : undefined, redirect: "error",
-        signal: AbortSignal.any([AbortSignal.timeout(httpMs), life.signal]),
+        signal: AbortSignal.any([AbortSignal.timeout(httpMs), signal]),
       });
     } catch (e) {
       const why = e?.name === "TimeoutError" ? `timed out after ${httpMs / 1000}s` : e?.name === "AbortError" ? "aborted" : e.message;
@@ -425,7 +429,6 @@ export async function runGate(flags, { log = console.log, fetchFn = fetch, now =
       const nextAt = Math.min(startedAt + intervalMs, minEnd);
       while (now() < nextAt) {
         await sleep(Math.max(10, Math.min(flags.pollSec * 1000, nextAt - now())));
-        if (life.signal.aborted) throw new GateAbort("aborted");
         await checkSidecar();
       }
     }
@@ -433,6 +436,7 @@ export async function runGate(flags, { log = console.log, fetchFn = fetch, now =
   }
 
   async function finalize() {
+    if (stopSignal?.aborted) return report;
     if (flags.sidecarUrl) report.sidecar.pass = report.sidecar.checks > 0 && !report.sidecar.reason;
     await cancelUnfinishedProbes();
     if (flags.pcUrl) return finalizePc().then(done);
@@ -502,6 +506,7 @@ async function main() {
   }
   // A stop signal (e.g. the wrapper's systemctl stop) must not leave the gate looking like a pass.
   let partial = null;
+  const stop = new AbortController();
   const signalHandlers = [];
   for (const sig of ["SIGTERM", "SIGINT"]) {
     const onSignal = () => {
@@ -511,15 +516,18 @@ async function main() {
         const out = { ...partial, pass: false, abortReason: `stopped by ${sig}`, liveProbeIssues: probes };
         try { writeFileSync(flags.out, redact(JSON.stringify(out, null, 2)) + "\n"); } catch { /* best effort */ }
       }
-      process.exit(1);
+      // Let Node drain the aborted fetch handles before exit. Forcing exit here crashes libuv on Windows.
+      process.exitCode = 1;
+      stop.abort();
     };
     signalHandlers.push([sig, onSignal]);
     process.once(sig, onSignal);
   }
   let report;
-  try { report = await runGate(flags, { onReport: (r) => { partial = r; } }); }
+  try { report = await runGate(flags, { onReport: (r) => { partial = r; }, stopSignal: stop.signal }); }
   catch (e) { report = { gate: "cloud_cutover_gate", pass: false, seats: [], error: redact(e.message) }; }
   finally { for (const [sig, fn] of signalHandlers) process.off(sig, fn); }
+  if (stop.signal.aborted) return; // Keep the interrupted report written by the signal handler.
   const out = redact(JSON.stringify(report, null, 2));
   console.log(out);
   for (const l of proofLines(report)) console.log(redact(l));

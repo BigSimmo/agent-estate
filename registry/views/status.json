@@ -1,17 +1,26 @@
 {
   "generatedAt": "2026-12-30",
   "counts": {
-    "total": 634,
+    "total": 636,
     "expiring30": 8,
     "expiring14": 6,
     "expired": 2,
     "retired": 1,
-    "stale": 568,
+    "stale": 570,
     "renewOverdue": 86,
     "renewDue14": 131,
     "renewDue30": 163
   },
   "items": [
+    {
+      "id": "automations:cloud-schedule-census",
+      "kind": "automations",
+      "owner": "claude",
+      "expectedVersion": null,
+      "expiresOn": null,
+      "checkedOn": null,
+      "stale": true
+    },
     {
       "id": "automations:cloudflare-c02b6c85bc7057ef",
       "kind": "automations",

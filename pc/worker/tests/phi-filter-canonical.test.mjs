@@ -59,11 +59,12 @@ test("canonical-only block reports canonicalReasons instead of umrn_and_name_det
   assert.equal(single.reason, "secret");
 
   // Multiple canonical-only reasons (made-up data only)
+  // 30 Dec 2026: a bank number is Josh's own detail, noticed and never blocked, so only the secret counts.
   const multi = checkPaperclipPhiTier(`${secretText} BSB 012-345`);
   assert.equal(multi.allowed, false);
   assert.equal(multi.canonicalBlocked, true);
-  assert.deepEqual(multi.canonicalReasons, ["secret", "bank_account"]);
-  assert.equal(multi.reason, "secret,bank_account");
+  assert.deepEqual(multi.canonicalReasons, ["secret"]);
+  assert.equal(multi.reason, "secret");
 
   // Canonical-only UMRN+name block (numeric mrn is skipped by local string collector)
   const numericMrn = checkPaperclipPhiTier({ mrn: 1234567, patient: { name: "Avery Example" } });
@@ -179,9 +180,6 @@ test("Item 8: 1 synthetic record across 5 callers — only listed signed-in own 
   const listed = { verified: true, verificationMethod: "bearer_token", agentId: "hermes-cloud", expiresAt: future };
   for (const blockedPayload of [
     { note: "api_key = sk-proj-AbCdEfGhIjKlMnOpQrStUvWx012345" },
-    { note: "Medicare: 2123 45678 1" },
-    { note: "Transfer BSB 012-345" },
-    { note: "TFN: 123 456 782" },
   ]) {
     const res = applyItem8RoutePolicy(blockedPayload, listed, { nowMs });
     assert.equal(res.allowed, false, JSON.stringify(blockedPayload));
@@ -220,17 +218,17 @@ test("Item 8: validatePaperclipWritePayload enforces route policy at active pc-w
     );
   }
 
-  // Secret and Medicare stay blocked even for verified allowlisted own-agent. With paperclip_secret_filter off (Josh #12,
+  // A secret stays blocked even for verified allowlisted own-agent. With paperclip_secret_filter off (Josh #12,
   // the default) the Paperclip secret scanner skips own agents, and the shared core filter refuses the key instead.
   const listed = buildLeaseVerifiedCallerAuth("hermes-cloud", future);
   assert.throws(
     () => validatePaperclipWritePayload({ title: "x", body: "api_key = sk-proj-AbCdEfGhIjKlMnOpQrStUvWx012345" }, { callerAuth: listed }),
     (err) => err.statusCode === 422 && err.phiCheck?.outcome === "blocked_core",
   );
-  assert.throws(
-    () => validatePaperclipWritePayload({ title: "x", body: "Medicare: 2123 45678 1" }, { callerAuth: listed }),
-    (err) => err.statusCode === 422 && err.phiCheck?.outcome === "blocked_core",
-  );
+  // 30 Dec 2026: a Medicare, tax file or bank number on its own is Josh's own detail and goes through.
+  for (const body of ["Medicare: 2123 45678 1", "TFN: 123 456 782", "Transfer BSB 012-345"]) {
+    assert.doesNotThrow(() => validatePaperclipWritePayload({ title: "x", body }, { callerAuth: listed }), body);
+  }
 });
 
 test("Item 8: touchLease refreshes verifiedCallerAuth.expiresAt within deadlineAt while unrenewed lease fails closed", async () => {

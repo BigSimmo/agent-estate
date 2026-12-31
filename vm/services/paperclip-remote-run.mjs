@@ -10,11 +10,12 @@
 // Exit code mirrors the PC adapter's exit code. SIGTERM (run cancelled/timed out) cancels
 // the PC lease. The run token is never logged.
 
+import { launchBlocked } from "./paperclip-availability.mjs";
 import { setTimeout as delay } from "node:timers/promises";
 
 const SIDECAR = (process.env.PAPERCLIP_REMOTE_RUN_SIDECAR || "http://127.0.0.1:3102").replace(/\/+$/, "");
 const POLL_MS = Number(process.env.PAPERCLIP_REMOTE_RUN_POLL_MS || 5000);
-// Must outlast the sidecar's registration (12 s token check + roster refresh, 2 x 5 s), or a slow check fails the run.
+// Must outlast the sidecar's registration (20 s token check + roster refresh, 2 x 5 s), or a slow check fails the run.
 const requestTimeout = Number(process.env.PAPERCLIP_REMOTE_RUN_REQUEST_TIMEOUT_MS || 30000);
 const REQUEST_MS = Number.isInteger(requestTimeout) && requestTimeout > 0 ? Math.min(requestTimeout, 30000) : 30000;
 const MAX_STATUS_FAILURES = 3;
@@ -23,6 +24,10 @@ const outageEnv = Number(process.env.PAPERCLIP_REMOTE_RUN_OUTAGE_MS || 90000);
 const OUTAGE_MS = Number.isFinite(outageEnv) ? Math.max(1000, outageEnv) : 90000;
 const BACKOFF_BASE_MS = Number(process.env.PAPERCLIP_REMOTE_RUN_BACKOFF_MS) > 0 ? Number(process.env.PAPERCLIP_REMOTE_RUN_BACKOFF_MS) : 1000;
 const BACKOFF_CAP_MS = Math.max(BACKOFF_BASE_MS, 15000);
+// A status poll can publish lease_lost at TTL expiry before the worker's proven success lands.
+// Keep reading for this window so a later done result can still become the launcher exit.
+const lateGraceEnv = Number(process.env.PAPERCLIP_REMOTE_RUN_LATE_GRACE_MS || 300000);
+const LATE_GRACE_MS = Number.isFinite(lateGraceEnv) && lateGraceEnv >= 0 ? lateGraceEnv : 300000;
 const REGISTER_ENV = /^PAPERCLIP_(TASK_ID|ISSUE_ID|AGENT_ID|COMPANY_ID|WAKE_[A-Z_]+|LINKED_ISSUE_IDS|APPROVAL_[A-Z_]+)$/;
 
 const runId = process.env.PAPERCLIP_RUN_ID || "";
@@ -62,10 +67,28 @@ async function register(signal) {
 
 async function main() {
   if (!runId || !token) { log("missing PAPERCLIP_RUN_ID or run token; refusing"); return 2; }
+  // Only a due recovery trial needs the authenticated run lookup. Pin it to
+  // the local board proxy and never forward this run's identity on redirects.
+  const blocked = await launchBlocked(process.env, async () => {
+    const res = await fetch("http://127.0.0.1:3101/api/heartbeat-runs/" + encodeURIComponent(runId), {
+      redirect: "error", signal: AbortSignal.timeout(15000),
+      headers: { authorization: "Bearer " + token, "X-Paperclip-Run-Id": runId },
+    });
+    return res.ok ? res.json() : null;
+  });
+  if (blocked) { log("availability_hold"); return 69; }
   const stop = new AbortController();
   const path = `/remote-runs/${encodeURIComponent(runId)}`;
   let cancellation;
-  const cancel = () => cancellation ??= call("POST", `${path}/cancel`).catch(() => {});
+  const cancel = () => cancellation ??= (async () => {
+    const result = await call("POST", `${path}/cancel`);
+    // Only the original process can collect its own cancellation. A concurrent
+    // completion is not ours to discard. Leave it for normal result handling.
+    if (result.status !== 200 || result.json?.ok !== true || result.json.status !== "cancelled") return;
+    const receipt = await call("GET", path);
+    if (receipt.status !== 200 || receipt.json?.runId !== runId || receipt.json?.status !== "cancelled" ||
+        receipt.json?.ok !== true) log("cancellation receipt unconfirmed");
+  })().catch(() => log("cancellation receipt unconfirmed"));
   const onStop = () => {
     if (stop.signal.aborted) return;
     log("stop signal: cancelling PC lease");
@@ -77,21 +100,30 @@ async function main() {
   try {
     let r;
     for (let attempt = 0, since = 0;; attempt++) {
-      try { r = await register(stop.signal); break; }
+      try { r = await register(stop.signal); }
       catch (err) {
         if (!transientError(err, stop.signal)) throw err;
         since ||= Date.now();
         if (Date.now() - since >= OUTAGE_MS) throw err;
         log("sidecar unreachable during registration; retrying");
         await delay(backoff(attempt), undefined, { signal: stop.signal });
+        continue;
       }
+      if (transientStatus(r.status)) {
+        since ||= Date.now();
+        if (Date.now() - since >= OUTAGE_MS) break;
+        log(`registration HTTP ${r.status}${r.json?.error ? ` ${r.json.error}` : ""}; retrying`);
+        await delay(backoff(attempt), undefined, { signal: stop.signal });
+        continue;
+      }
+      break;
     }
     if (r.status === 422) { log("agent is not PC-executable"); return 3; }
     const registrationConflict = r.status === 409;
     if (registrationConflict) {
       log("registration conflict; reading existing run status");
     } else if (![200, 202].includes(r.status) || r.json?.ok !== true) {
-      log(`registration not confirmed (HTTP ${r.status}); not resubmitting`);
+      log(`registration not confirmed (HTTP ${r.status}${r.json?.error ? ` ${r.json.error}` : ""}); not resubmitting`);
       if (r.status < 300 || r.status >= 500) await cancel();
       return 4;
     } else {
@@ -102,6 +134,7 @@ async function main() {
     let failures = 0;
     let outageSince = 0;
     let outageAttempt = 0;
+    let leaseLostSince = 0;
     for (;;) {
       await delay(POLL_MS, undefined, { signal: stop.signal });
       let s;
@@ -141,8 +174,13 @@ async function main() {
         log("invalid success result; reconciliation required");
         return 4;
       }
+      if (st === "failed" && s.json.outcomeKind === "lease_lost") {
+        leaseLostSince ||= Date.now();
+        if (Date.now() - leaseLostSince < LATE_GRACE_MS) continue;
+      }
       if (st === "done" || st === "failed" || st === "cancelled") {
         if (st === "failed" && code === 75 && ["queue_unclaimed", "queue_wait_exceeded"].includes(s.json.reason)) log("queue_unclaimed");
+        if (st === "failed" && code === 69 && s.json.reason === "availability_hold") log("availability_hold");
         // Process output becomes a durable log. Only the quota adapter's typed line belongs here.
         if (st === "failed" && code === 75 && !s.json.reason && typeof s.json.summary === "string") {
           const line = s.json.summary.trimEnd().split("\n").at(-1);

@@ -41,22 +41,148 @@ const HEX_SECRET_RE = /^(?:[0-9a-fA-F]{2}){16,}$/;
 // _dispatch-cloud-api.py SENSITIVE_PATTERNS, name for name.
 const PCP = "pcp" + "_";
 const BEARER = "Bear" + "er";
+// JSON arrays and nested objects sit between a field name and its value: {"umrn":{"value":"1234567"}}.
+const UMRN_SEP = /[\s"'\u201c\u201d\u2018\u2019|,:;=#><\[\]{})(\-_\/]/;
+const UMRN_KEY = /^[A-Za-z_][A-Za-z0-9_]*/;
+// Label abbreviations whose own period must not be read as a sentence boundary ("UMRN No.", "MRN Nr.").
+const UMRN_LABEL_ABBREV = /^(?:no|nos|nr|num|nbr)$/i;
+// Lowercase only, so a surname such as "Head" never counts as a git word.
+const GIT_WORD = /^(?:commit|commits|merge|merged|sha|head|hash|rev|revision)$/;
+const GIT_SHORT_SHA = /^[a-f]\d{7}(?![A-Za-z0-9])/;
+const UMRN_PATTERN = String.raw`\b(?:umrn|mrn|urn)(?![A-Za-z])`;
+
+function structuredFieldStart(text, from) {
+  return /^\s*[:=["'{}\[\]]/.test(String(text).slice(from));
+}
+
+function structuredUmrnValue(text, from) {
+  let i = from;
+  while (i < text.length && UMRN_SEP.test(text[i]) && text[i] !== "{" && text[i] !== "[") i += 1;
+  if (text[i] !== "{" && text[i] !== "[") return null;
+  const stack = [];
+  let quote = null;
+  for (let j = i; j < text.length; j += 1) {
+    const ch = text[j];
+    if (quote) {
+      if (ch === "\\") { j += 1; continue; }
+      if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === "\"" || ch === "'") { quote = ch; continue; }
+    if (ch === "{" || ch === "[") stack.push(ch);
+    else if (ch === "}" || ch === "]") {
+      const open = stack.pop();
+      if ((ch === "}" && open !== "{") || (ch === "]" && open !== "[")) return true;
+      if (!stack.length) return /[a-z]?\d{5,}/i.test(text.slice(i, j + 1));
+    }
+  }
+  // An unterminated structured value cannot be classified, so fail closed.
+  return true;
+}
+
+function umrnIdentifierAfter(text, from) {
+  const input = String(text);
+  const structured = structuredUmrnValue(input, from);
+  if (structured !== null) return structured;
+  const allowBreaks = structuredFieldStart(input, from);
+  let i = from;
+  let quote = null;
+  let lastKey = "";
+  while (i < input.length) {
+    // A short lowercase commit id straight after a git word ("commit e6836968") is not an identifier.
+    if (!quote && GIT_WORD.test(lastKey) && GIT_SHORT_SHA.test(input.slice(i))) {
+      i += 8;
+      lastKey = "";
+      continue;
+    }
+    if (quote) {
+      if (/^[a-z]?\d{5,}\b/i.test(input.slice(i))) return true;
+      if (input[i] === "\\") { i += 2; continue; }
+      if (input[i] === quote) quote = null;
+      i += 1;
+      continue;
+    }
+    if (/^[a-z]?\d{5,}\b/i.test(input.slice(i)) || UMRN_SPLIT_ID.test(input.slice(i))) return true;
+    if (input[i] === "\"" || input[i] === "'") { quote = input[i]; i += 1; continue; }
+    if (input[i] === "." || input[i] === "?" || input[i] === "!") return false;
+    if (input[i] === "\n" && !allowBreaks) return false;
+    if (UMRN_SEP.test(input[i])) { i += 1; continue; }
+    const key = input.slice(i).match(UMRN_KEY);
+    if (key) {
+      lastKey = key[0];
+      i += key[0].length;
+      // "UMRN No. A1234567": the period closes a label abbreviation, not the sentence.
+      if (UMRN_LABEL_ABBREV.test(key[0]) && input[i] === ".") i += 1;
+      continue;
+    }
+    return allowBreaks;
+  }
+  // An unclosed quoted field cannot be classified, so fail closed.
+  return Boolean(quote);
+}
+// Records that put the identifier somewhere other than straight after the label (tables, CSV/TSV rows, a label line
+// above its value, the value before the label, "A123-4567") still identify a patient. Prose that only names the
+// field still passes: a bare digit run near the label needs a record shape (header row or label line) to count.
+const UMRN_SPLIT_ID = /^[a-z]?\d{3}[- ]\d{4}(?![A-Za-z0-9])/i;
+const UMRN_UPPER_ID = /(?<![A-Za-z0-9])[A-Z]\d{3}[- ]?\d{4}(?![A-Za-z0-9])/;
+const UMRN_CELL_ID = /^["'\u201c\u201d]?[A-Za-z]?\d{3}[- ]?\d{4,5}["'\u201c\u201d]?$/;
+const UMRN_LABEL_LINE = /^\s*(?:\*\*)?(?:umrn|mrn|urn)(?:\*\*)?(?:\s*(?:no|nos|nr|num|nbr|number)\.?)?\s*[:#=\-]?\s*$/i;
+const UMRN_NEAR_CHARS = 160;
+const UMRN_ROW_LOOKAHEAD = 3;
+
+function splitRow(line, delim) {
+  return line.split(delim).map((c) => c.trim());
+}
+
+function umrnIdentifierNear(text, start, end) {
+  const input = String(text);
+  const before = input.slice(Math.max(0, start - UMRN_NEAR_CHARS), start);
+  const after = input.slice(end, end + UMRN_NEAR_CHARS);
+  if (UMRN_UPPER_ID.test(before) || UMRN_UPPER_ID.test(after)) return true;
+  // A lowercase value before the label ("jane citizen a1234567 (umrn)") counts too, unless a git word names it a commit.
+  for (const m of before.matchAll(/(?<![A-Za-z0-9])([a-z])(\d{3}[- ]?\d{4})(?![A-Za-z0-9])/g)) {
+    const word = before.slice(0, m.index).match(/([A-Za-z]+)[\s:#=@(]*$/)?.[1] || "";
+    if (!GIT_WORD.test(word)) return true;
+  }
+  const lineStart = input.lastIndexOf("\n", start - 1) + 1;
+  let lineEnd = input.indexOf("\n", end);
+  if (lineEnd < 0) lineEnd = input.length;
+  const line = input.slice(lineStart, lineEnd);
+  const next = input.slice(lineEnd + 1).split(/\r?\n/).filter((l) => l.trim() && !/^[\s|:\-+=]+$/.test(l)).slice(0, UMRN_ROW_LOOKAHEAD);
+  // A label on its own line, with the value on the next line.
+  if (UMRN_LABEL_LINE.test(line) && next.length && UMRN_CELL_ID.test(next[0].trim())) return true;
+  // A header row: the value sits in the same column of a following row.
+  for (const delim of ["|", "\t", ",", ";"]) {
+    if (!line.includes(delim)) continue;
+    const header = splitRow(line, delim);
+    const col = header.findIndex((c) => /^(?:\*\*)?(?:umrn|mrn|urn)(?:\*\*)?(?:\s*(?:no|nos|nr|num|nbr|number)\.?)?$/i.test(c));
+    if (col < 0) continue;
+    if (next.some((row) => row.includes(delim) && UMRN_CELL_ID.test(splitRow(row, delim)[col] || ""))) return true;
+  }
+  return false;
+}
+
+// Prose still needs a real-looking token. An explicit Authorization header is a credential even when the value is short or has no digit.
+const BEARER_TOKEN = String.raw`${BEARER}\s+(?=[A-Za-z0-9._~+/=-]*\d)[A-Za-z0-9._~+/=-]{20,}`;
+const AUTH_BEARER = String.raw`\b(?:proxy-)?authorization["']?\s*:\s*["']?${BEARER}\s+[A-Za-z0-9._~+/=-]{6,}`;
 export const SENSITIVE_PATTERNS = [
   ["paperclip_token", new RegExp(PCP, "i")],
-  ["bearer_literal", new RegExp(`${BEARER}\\s+[A-Za-z0-9._~+/=-]{6,}`, "i")],
+  // Same shape as pc/adapters/paperclip-run-helper.mjs for prose; explicit headers keep the older credential scan.
+  ["bearer_literal", new RegExp(`(?:${AUTH_BEARER})|(?:${BEARER_TOKEN})`, "i")],
   ["notion_token", /\bntn_[A-Za-z0-9_-]{12,}\b/],
   ["sk_token", /\bsk-(?:proj-|ant-|live-)?[A-Za-z0-9_-]{20,}\b/],
   ["github_pat", /\b(?:ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})\b/],
   ["pem_private_key", /-----BEGIN [A-Z ]*PRIVATE KEY-----/],
   ["wa_health_domain", /\bhealth\.wa\.gov\.au\b/i],
-  ["patient_umrn", /\bumrn\b/i],
+  // Only an identifier (UMRN followed by a number), not policy text that merely names the field.
+  ["patient_umrn", new RegExp(UMRN_PATTERN, "i")],
   ["patient_ihi", /\bihi\s*(?:number|id|#|:)/i],
 ];
 
 // ai-rules cloud_dispatch_labels.py DEFAULT_SPEC (13 Dec 2026): a guarded label may pass only inside an exclusion
 // rule ("never include a UMRN") whose clause carries no data. Every other mention, and every other pattern, blocks.
 export const LABEL_SPEC = {
-  patterns: { patient_umrn: String.raw`\bumrns?\b` },
+  patterns: { patient_umrn: String.raw`\b(?:umrn|mrn|urn)(?![A-Za-z])(?:[\s"'\u201c\u201d\u2018\u2019|,:;=#><\[\]{})(\-_\/]|[A-Za-z_][A-Za-z0-9_]*){0,24}[a-z]?\d{5,}\b` },
   patternFlags: "i",
   clauseBoundary: String.raw`[.;:!?\n]`,
   maxClauseChars: 240,
@@ -88,7 +214,8 @@ function isExclusionMention(ctx, text, start, end) {
   if (!clause.trim() || clause.length > ctx.maxClause) return false;
   let stripped = clause;
   for (const rx of ctx.patterns) stripped = stripped.replace(rx, " ");
-  if (ctx.dataVeto.test(stripped) || ctx.nameVeto.test(stripped)) return false;
+  // Identifier digits stay visible: stripping the match must not hide data that keeps the clause blocked.
+  if (ctx.dataVeto.test(clause) || ctx.dataVeto.test(stripped) || ctx.nameVeto.test(stripped)) return false;
   const words = clause.slice(0, start - left).match(/[\p{L}\p{N}_'’-]+/gu) || [];
   if (!words.length) return false;
   return ctx.cue.test(words.slice(-ctx.window).join(" "));
@@ -102,13 +229,21 @@ export function checkSensitive(text, patterns = SENSITIVE_PATTERNS) {
     for (const [name, rx] of patterns) {
       const g = new RegExp(rx.source, rx.flags.includes("g") ? rx.flags : `${rx.flags}g`);
       for (const m of input.matchAll(g)) {
+        if (name === "patient_umrn" && !umrnIdentifierAfter(input, m.index + m[0].length)
+          && !umrnIdentifierNear(input, m.index, m.index + m[0].length)) continue;
         if (ctx.names.has(name) && isExclusionMention(ctx, input, m.index, m.index + m[0].length)) continue;
         return name;
       }
     }
     return null;
   } catch {
-    for (const [name, rx] of patterns) if (new RegExp(rx.source, rx.flags.replace("g", "")).test(input)) return name;
+    for (const [name, rx] of patterns) {
+      const hit = new RegExp(rx.source, rx.flags.replace("g", "")).exec(input);
+      if (!hit) continue;
+      if (name === "patient_umrn" && !umrnIdentifierAfter(input, hit.index + hit[0].length)
+        && !umrnIdentifierNear(input, hit.index, hit.index + hit[0].length)) continue;
+      return name;
+    }
     return null;
   }
 }
@@ -295,7 +430,9 @@ export function sshRun(payload, { timeoutSec, env = process.env, spawnFn = spawn
       }
     });
     child.stderr.on("data", (c) => { stderr += c.toString("utf8"); });
-    child.on("error", (err) => finish({ rc: null, error: err }));
+    child.on("error", (err) => finish({ rc: null, error: err,
+      spawnFailed: child.pid == null && ["ENOENT", "EACCES", "EPERM"].includes(err.code),
+    }));
     child.on("close", (code) => {
       const tail = buf.trim();
       if (tail && !tail.startsWith("RUN_ACCEPTED:")) lines.push(tail);
@@ -416,6 +553,11 @@ export async function dispatch(args, {
   });
   const accepted = run.accepted;
   const remote = lastJson(run.lines);
+  if (payload.mode === "run" && run.spawnFailed && !accepted && !remote && !run.timedOut) {
+    // Only this local launcher writes the pre-send marker. Remote JSON is never copied into this file.
+    atomicWrite(args.receiptfile, { local_failure: "ssh_spawn_failed", plan_id: args.planid });
+    return finish({ ok: false, transport: "ssh-api-8642", error: "Local SSH process could not start" }, 1);
+  }
   const transportErr = run.timedOut ? `TimeoutExpired: ssh timed out after ${sshTimeout}s` : run.error ? `${run.error.name}: ${run.error.message}` : null;
 
   if (transportErr && accepted) {

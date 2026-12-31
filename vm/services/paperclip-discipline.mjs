@@ -95,12 +95,12 @@ export function pickAgentBySkill(issue, eligible, priorOwnerIds = []) {
   const prior = new Set(priorOwnerIds);
   const scored = [];
   for (const agent of eligible || []) {
-    if (!agent?.id || agent.id === issue?.assigneeAgentId) continue;
+    if (!agent?.id || agent.availability?.blocked || agent.id === issue?.assigneeAgentId) continue;
     const have = new Set(agentCapabilities(agent));
     if (!need.every((s) => have.has(s))) continue;
     scored.push({ agent, prior: prior.has(agent.id) ? 1 : 0, idle: agent.status === 'idle' ? 0 : 1 });
   }
-  scored.sort((a, b) => a.prior - b.prior || a.idle - b.idle || String(a.agent.name).localeCompare(String(b.agent.name)));
+  scored.sort((a, b) => Number(a.agent.availability?.reason === 'low') - Number(b.agent.availability?.reason === 'low') || a.prior - b.prior || a.idle - b.idle || String(a.agent.name).localeCompare(String(b.agent.name)));
   const best = scored[0]?.agent;
   if (!best) return null;
   return { agent: best, reason: `chose ${best.name}: has ${need.join(' + ')}` };

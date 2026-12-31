@@ -1,7 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import {
-  agentRunnable, applyFreshness, backlogExempt, freshnessEnabled, pcRouteState, pickReviewer, planFreshness,
+  agentRunnable, applyFreshness, backlogExempt, freshnessEnabled, notePcOff, pcIsOff, pcOffMsBetween, pcRouteState, pickReviewer, planFreshness, readHubPcOff,
   pruneFreshnessState, reviewPolicyFor,
 } from './paperclip-freshness.mjs';
 
@@ -63,6 +66,9 @@ test('reviewer routing never picks the author and skips silent reviewers', () =>
   assert.equal(pickReviewer('codex', byName, NOW).name, 'hermes-cloud');
   byName.set('hermes-cloud', agent('a-cloud', 'hermes-cloud', 30));
   assert.equal(pickReviewer('codex', byName, NOW).name, 'hermes-local', 'route exhausted: first other runnable agent A–Z');
+  byName.set('claude-duet', agent('a-duet', 'claude-duet'));
+  byName.set('hermes-local', agent('a-local', 'hermes-local', 30));
+  assert.equal(pickReviewer('codex', byName, NOW).name, 'openclaw-cloud', 'self-polling claude-duet is never a wake-based reviewer');
 });
 
 test('review policy keeps every existing field and stage', () => {
@@ -121,6 +127,39 @@ test('blocked again within 6 h of a PC resume escalates once instead of resuming
   assert.equal(a.escalate, 'pc_resume_did_not_hold');
   state.freshness.i1.pc_repeat = NOW - 3600_000;
   assert.deepEqual(plan([pcBlock()], { state }), []);
+});
+
+test('blocked again because the PC went off again just waits; a quiet agent alone still escalates', () => {
+  const state = () => ({ freshness: { i1: { pc_resume: NOW - 3600_000 } } });
+  const quiet = AGENTS.map((a) => (a.name === 'hermes-local' ? { ...a, lastHeartbeatAt: ago(5) } : a));
+  const off = { ok: false, checkedAt: ago(0.05) };
+  assert.deepEqual(plan([pcBlock()], { state: state(), agents: quiet, pcHealth: off }), []);
+  assert.equal(plan([pcBlock()], { state: state(), agents: quiet })[0].kind, 'pc_repeat');
+  assert.equal(plan([pcBlock()], { state: { ...state(), pcLife: { lastSeenAt: NOW - 60_000 } }, agents: quiet, pcHealth: off })[0].kind, 'pc_repeat');
+});
+
+test('pcIsOff needs a recent failed check and a silent agent and worker', () => {
+  const silent = [{ name: 'hermes-local', lastHeartbeatAt: ago(5) }];
+  const off = { ok: false, checkedAt: ago(0.05) };
+  assert.equal(pcIsOff(silent, off, NOW), true);
+  assert.equal(pcIsOff(silent, off, NOW, NOW - 60_000), false);
+  assert.equal(pcIsOff([{ name: 'hermes-local', lastHeartbeatAt: ago(0.01) }], off, NOW), false);
+  assert.equal(pcIsOff(silent, { ok: false, checkedAt: ago(48) }, NOW), false);
+  assert.equal(pcIsOff(silent, { ok: true, checkedAt: ago(0.05) }, NOW), false);
+  assert.equal(pcIsOff(silent, null, NOW), false);
+});
+
+test('time with the PC off is remembered across sweeps, and only that time', () => {
+  const state = {};
+  const MIN = 60_000;
+  for (let m = 0; m <= 240; m += 5) notePcOff(state, m >= 60 && m <= 120, NOW + m * MIN);
+  assert.equal(pcOffMsBetween(state.pcOffSpells, NOW, NOW + 240 * MIN), 60 * MIN);
+  assert.equal(pcOffMsBetween(state.pcOffSpells, NOW + 90 * MIN, NOW + 240 * MIN), 30 * MIN);
+  for (let m = 245; m <= 300; m += 5) notePcOff(state, m % 10 === 0, NOW + m * MIN); // a dropping link adds nothing
+  assert.equal(pcOffMsBetween(state.pcOffSpells, NOW, NOW + 300 * MIN), 60 * MIN);
+  notePcOff(state, false, NOW + 15 * 24 * 60 * MIN);
+  assert.deepEqual(state.pcOffSpells, []);
+  assert.equal(pcOffMsBetween(undefined, 0, NOW), 0);
 });
 
 test('dependency resume is planned only when blockers are out of the open view, and is verified', () => {
@@ -431,4 +470,23 @@ test('with the review router on, freshness never adds a review stage; human-only
   assert.equal(legacy.reportOnly, 'review_router_report');
   assert.deepEqual(legacy.patch, {});
   assert.deepEqual(plan([issue({ status: 'in_review', executionPolicy: null, reviewPolicy: 'human_only' })]), []);
+});
+
+test('the hub can say the PC is off, and any doubt says nothing', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'hub-pc-')); const tokenFile = join(dir, 'token');
+  writeFileSync(tokenFile, 'synthetic\n');
+  const at = new Date(NOW).toISOString();
+  const ask = (body, status = 200, file = tokenFile) => readHubPcOff({ tokenFile: file, now: () => NOW,
+    fetchImpl: async (url, init) => {
+      assert.equal(url, 'https://edge.joshsimpson.me/api/health'); assert.equal(init.redirect, 'manual');
+      if (body instanceof Error) throw body;
+      return new Response(JSON.stringify(body), { status });
+    } });
+  assert.deepEqual(await ask({ pcOff: true, pc: { status: 'down' }, generatedAt: at }), { ok: false, checkedAt: at });
+  for (const [body, status, file] of [[{ pcOff: false, generatedAt: at }], [{ generatedAt: at }], [{ pcOff: true, pc: { status: 'down' }, generatedAt: ago(1) }],
+    [{ pcOff: true, pc: { status: 'stale' }, generatedAt: at }], [{ pcOff: true, generatedAt: at }],
+    [{ pcOff: true }], [{ pcOff: true, pc: { status: 'down' }, generatedAt: at }, 403], [new Error('network')], [{ pcOff: true, pc: { status: 'down' }, generatedAt: at }, 200, join(dir, 'missing')], [null]]) {
+    assert.equal(await ask(body, status, file), null);
+  }
+  rmSync(dir, { recursive: true });
 });

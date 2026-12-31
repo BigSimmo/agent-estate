@@ -52,8 +52,9 @@ const LABELLED_UMRN_RE =
 
 // --- Name-like signals for Option A Paperclip tier ---
 // 1. Labelled names (case-insensitive, e.g. "patient: jane citizen", "Re: Jane Smith", "From: jane citizen")
+//    A hyphen glued to the label and then a letter is a word prefix ("Re-run the tests", "re-check"), not a label.
 const LABELLED_NAME_RE =
-  /\b(?:patient(?:\s*name)?|pt|name|client|surname|given\s+name|re|from|dear|attn)\s*[:#-]+\s*[A-Za-z\u00c0-\u024f][A-Za-z\u00c0-\u024f'’-]{1,24}(?:\s+[A-Za-z\u00c0-\u024f][A-Za-z\u00c0-\u024f'’-]{1,24}){1,2}\b/gi;
+  /\b(?:patient(?:\s*name)?|pt|name|client|surname|given\s+name|re|from|dear|attn)\s*(?!-[A-Za-z\u00c0-\u024f])[:#-]+\s*[A-Za-z\u00c0-\u024f][A-Za-z\u00c0-\u024f'’-]{1,24}(?:\s+[A-Za-z\u00c0-\u024f][A-Za-z\u00c0-\u024f'’-]{1,24}){1,2}\b/gi;
 
 // A Re: heading can introduce a task instead of a person. Match only the
 // heading's own candidate, leaving explicit name labels and other matches in play.
@@ -242,7 +243,16 @@ export function stripUuidIds(text) {
 const JOSA_ID_RE = /\bJOSA-\d{1,6}\b/g;
 // A short git commit id (letter + 7 digits) is NOT exempted: it cannot be told apart from a real lowercase UMRN next to a
 // name, so it stays blocked (review of PR 112). Write commit ids with more than 8 characters or in a code field.
-function hasUmrnSignal(text) {
+// A lowercase letter+7-digit token straight after a git word ("merge e6836968", "commit: a1234567", "head e6836968")
+// is a short commit id, not a UMRN. Only that exact shape is dropped. An uppercase token, or one with no git word
+// before it, still counts, and a labelled UMRN ("UMRN a1234567") is checked separately and never dropped.
+const GIT_SHA_CUE_RE = /\b(?:commit|commits|committed|merge|merged|sha|sha1|head|hash|rev|revision)(?:[ \t]+(?:commit|id|as|is|at|to))?[ \t]*[:#=@]?[ \t]*([A-Za-z]\d{7})(?![A-Za-z0-9])/gi;
+function stripGitShaIds(text) {
+  return text.replace(GIT_SHA_CUE_RE, (whole, id) => (/^[a-f]\d{7}$/.test(id) ? whole.slice(0, whole.length - id.length) + ' ' : whole));
+}
+
+function hasUmrnSignal(rawText) {
+  const text = stripGitShaIds(rawText);
   BARE_UMRN_RE.lastIndex = 0;
   LABELLED_UMRN_RE.lastIndex = 0;
   // Union, never narrower: the 291 behaviour (every UUID-shaped token stripped) OR the stricter text that keeps a
@@ -251,7 +261,7 @@ function hasUmrnSignal(text) {
   const strict = stripUuidIds(text).replace(JOSA_ID_RE, ' ');
   if (BARE_UMRN_RE.test(allStripped)) return true;
   BARE_UMRN_RE.lastIndex = 0;
-  return BARE_UMRN_RE.test(strict) || LABELLED_UMRN_RE.test(text);
+  return BARE_UMRN_RE.test(strict) || LABELLED_UMRN_RE.test(rawText);
 }
 
 // 5. Filename-style tokens carrying a UMRN plus two or more word segments in any case

@@ -13,6 +13,7 @@ import {
   isMentionWakeReason,
   ownerClosesOnly,
   ownsActiveIssue,
+  completeProofList,
   paperclipFetch,
   parseWrapperArgs,
   reportRunResult,
@@ -802,9 +803,14 @@ export function buildFollowUpArgs(sendArgs, baseArgCount, { text, usedSlug, wait
   return contArgs;
 }
 
+function refusedConnect(out) {
+  return out?.ok === false && [401, 403, 429].includes(out.upstreamStatus);
+}
+
 export function classifyRewait(res) {
   if (res.timedOut) return "retry_later";
   const out = parseLastJsonLine(res.stdout);
+  if (refusedConnect(out)) return "reconcile";
   if (out?.pending === true) return "pending";
   if (out?.lost === true) return ["gateway_restarted", "stale"].includes(out.reason) ? "reconcile" : "retry_later";
   if (out?.gatewayError === true) return "reconcile";
@@ -1119,9 +1125,13 @@ let prompt = await (async () => {
     if (!keys.size) return noRecord();
     // Only the newest 100 comments are read, and only the first marker in each comment.
     const res = await paperclipFetch(`/issues/${encodeURIComponent(brief.issue.id)}/comments?order=desc&limit=100`);
-    const list = res.ok ? (Array.isArray(res.body) ? res.body : res.body?.comments) : null;
+    const list = completeProofList({ statusCode: res?.ok ? 200 : (res?.status || 0), json: res?.body }, 'comments');
+    // Approvals no longer lapse by time, so the task's activity decides whether it changed since the approval.
+    // An unreadable or partial activity list is passed as missing, and the approval is refused.
+    const act = await paperclipFetch('/issues/' + encodeURIComponent(brief.issue.id) + '/activity').catch(() => null);
+    const activity = completeProofList({ statusCode: act?.ok ? 200 : (act?.status || 0), json: act?.body }, 'activity');
     const out = withOwnerApprovalLine(boardPrompt, list, {
-      issue: brief.issue, target, publicKeys: keys, heldCommandReason, hard_line,
+      issue: brief.issue, activity, target, publicKeys: keys, heldCommandReason, hard_line,
       onRefusal: (code, id) => process.stderr.write(`[run-openclaw] owner approval refused: ${code} (record ${id || "?"})${code === "ledger-unreadable"
         ? `; every approval on this computer is refused until this file is readable, one JSON object per line: ${defaultRunLedgerPath()}` : ""}\n`),
     });
@@ -1283,6 +1293,10 @@ if (pendingRun) {
       }
     }
     if (kind === "reconcile") {
+      if (refusedConnect(out)) {
+        recordTelemetry(waitRes, `openclaw-${target}`, { outcome: out.upstreamStatus === 429 ? "rewait_rate_limited" : "rewait_upstream_refused" });
+        await reconcile(`gateway connection refused (HTTP ${out.upstreamStatus}) while checking the original run`);
+      }
       recordTelemetry(waitRes, `openclaw-${target}`, { outcome: "rewait_needs_reconciliation" });
       await reconcile(`the gateway could not confirm the outcome of session ${pendingRun.sessionSlug}`, out?.gatewayError === true ? out.error : "");
     }
@@ -1414,7 +1428,7 @@ if (sendBudget.preExpired) {
   process.exit(124);
 }
 
-// OpenClaw starts even when a guard plugin fails to load. Say so, then carry on: this check never stops a job, and it
+// OpenClaw starts even when a guard plugin fails to load. Plugin warnings remain advisory. The probe
 // runs after the budget is set so its few seconds cannot expire one.
 const guardRes = hasDpapiRoute
   ? await execChecked({
@@ -1435,6 +1449,20 @@ if (!guardRes?.dryRun) {
 // A stop pressed while the check waited still holds this job.
 const stop = checkFreezeMarker();
 if (stop.frozen) await refuseRoute(stop.reason);
+// A transport refusal on the selected route is distinct from a missing plugin.
+const preflight = routeMode === "dpapi" && guardRes && !guardRes.timedOut && !guardRes.dryRun
+  ? parseLastJsonLine(guardRes.stdout) : null;
+if (refusedConnect(preflight)) {
+  const reason = `Gateway refused the connection (HTTP ${preflight.upstreamStatus}). Nothing was sent.`;
+  process.stderr.write(reason + "\n");
+  if (!brief.issue?.id) process.exit(1);
+  await requireCurrentOrigin();
+  const reported = await reportRunResult(brief.issue, `[openclaw-${target}] ${reason}`, "blocked", {
+    wakeReason: brief.wakeReason, agentName: `openclaw-${target}`,
+    unblockAction: "Verify gateway access before retrying.",
+  });
+  process.exit(reported ? 0 : 1);
+}
 
 const childEnv = route.routePresent ? { ...baseChildEnv, ...route.nextEnv } : baseChildEnv;
 const forwardedArgs = brief.prompt ? parsed.extraArgs : [];
@@ -1495,7 +1523,7 @@ const sendArgs = [
   sessionSlug,
   "--wait",
   String(sendBudget.waitSeconds),
-  ...(routeMode === "dpapi" ? ["--token", runToken, ...(sessionOutFile ? ["--session-out", sessionOutFile] : [])] : []),
+  ...(routeMode === "dpapi" ? ["--token", runToken, "--fresh-dispatch", ...(sessionOutFile ? ["--session-out", sessionOutFile] : [])] : []),
   ...forwardedArgs,
 ];
 if (issueId) await requireCurrentOrigin();
@@ -1533,7 +1561,7 @@ if (reservationFile && routeMode === "dpapi" && isDefiniteNotSent(res, sendOut, 
   const safeErr = redactGatewayError(sendOut?.error) || "pre-send failure";
   const reported = await reportRunResult(
     brief.issue,
-    `[openclaw-${target}] Nothing was sent (${safeErr}). The task can be tried again.`,
+    `[openclaw-${target}] Nothing was sent (${safeErr}). ${refusedConnect(sendOut) ? "Verify gateway access before retrying." : "The task can be tried again."}`,
     "blocked",
     {
       wakeReason: brief.wakeReason,
@@ -1545,6 +1573,7 @@ if (reservationFile && routeMode === "dpapi" && isDefiniteNotSent(res, sendOut, 
 }
 if (reservationFile && (sendKind === "reconcile" ||
     (routeMode === "tray" && (res.timedOut || res.exitCode !== 0 || sendOut?.pending || !res.stdout?.trim())))) {
+  if (refusedConnect(sendOut)) await reconcile(`gateway refused the connection (HTTP ${sendOut.upstreamStatus}) after dispatch`);
   await reconcile("the send did not return a confirmed reply", sendOut?.gatewayError === true ? sendOut.error : "");
 }
 if (reservationFile && routeMode === "dpapi" && sendKind !== "final") {

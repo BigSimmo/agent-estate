@@ -1,17 +1,20 @@
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import { generateKeyPairSync, randomUUID } from 'node:crypto';
-import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import test from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { BUILT_IN } from './claude-answer.mjs';
 import { hermesArgs, ask } from './cloud-hermes.mjs';
-import { CLOUD_AGENTS, cloudStop, createCloudRecipes, startCloudLine } from './cloud-line.mjs';
+import { CLOUD_AGENTS, averaged, cloudStop, createCloudRecipes, startCloudLine } from './cloud-line.mjs';
+import { hasPolicy } from './cloud-plans.mjs';
 import { cookieStore, gatewayOrigin, openGateway, readCloudDevice, readSecret } from './cloud-openclaw.mjs';
 import { REMOTE_COMMAND } from './hermes-cloud-ssh.mjs';
 import { pair } from './openclaw-pair.mjs';
+import { createPressure } from './pc-line.mjs';
 import { startGateway } from './test-gateway.mjs';
 
 const skip = process.platform === 'win32' && 'runs on the Linux server only';
@@ -35,7 +38,7 @@ function standIns(t) {
     if (q.includes('wait')) {
       process.on('SIGTERM', () => { if (q.includes('stubborn')) return; appendFileSync(process.argv[1] + '.log', 'cancelled'); process.exit(1) })
       appendFileSync(process.argv[1] + '.log', 'pid ' + process.pid + ' '); setInterval(() => {}, 1000)
-    } else process.stdout.write(JSON.stringify({ text: q.includes('env') ? Object.keys(process.env).join() : 'four', tools: [] }))`);
+    } else process.stdout.write(JSON.stringify({ text: q.includes('who') ? process.argv.slice(2).join() : q.includes('env') ? Object.keys(process.env).join() : 'four', tools: [] }))`);
   const url = pathToFileURL(join(dir, 'agent.mjs')).href;
   return { programs: { 'hermes-cloud': url, openclaw: url }, log: () => existsSync(join(dir, 'agent.mjs.log')) ? readFileSync(join(dir, 'agent.mjs.log'), 'utf8') : '' };
 }
@@ -65,7 +68,7 @@ function line(t, { stopped = () => false, programs, readLoad, recipes } = {}) {
 }
 const ready = () => delay(2200); // Two calm one-second readings, as on the PC.
 
-test('answers for the three cloud agents together, and for no other', { skip }, async t => {
+test('answers for the cloud agents together, and for no other', { skip }, async t => {
   const { programs } = standIns(t);
   const { ask, frames } = line(t, { programs });
   await ready();
@@ -76,7 +79,7 @@ test('answers for the three cloud agents together, and for no other', { skip }, 
   // The programs get only the settings they use.
   assert.doesNotMatch((await ask('openclaw-cloud', 'env').end()).text, /ANTHROPIC/);
   const before = frames.length;
-  for (const agent of ['hermes-local', 'codex', 'dot', 'claude-cli', 'pc']) ask(agent);
+  for (const agent of ['dot', 'grok-bot', 'pc']) ask(agent);
   await delay(200);
   assert.equal(frames.length, before);
 });
@@ -89,6 +92,75 @@ test('refuses a second OpenClaw answer before it starts, so the PC may take it',
   await settled(() => log());
   assert.equal((await ask('openclaw-local').end()).reason, 'did not start');
   assert.match((await ask('hermes-cloud').end()).text, /four/);
+});
+
+test('Codex and Hermes Local answer through Hermes Cloud, and every agent and the board can answer at once', { skip }, async t => {
+  const { programs, log } = standIns(t);
+  const { ask } = line(t, { programs: { ...programs, paperclip: programs.openclaw } });
+  await ready();
+  assert.equal((await ask('codex').end()).text, '[Codex, answered by the Hermes model, text only] four');
+  assert.equal((await ask('hermes-local', 'who').end()).text, 'hermes-local');
+  for (const agent of ['codex', 'hermes-local', 'hermes-cloud', 'openclaw-cloud']) ask(agent, 'wait');
+  await settled(() => log().match(/pid/g)?.length === 4);
+  assert.match((await ask('paperclip').end()).text, /four/);
+  assert.equal((await ask('codex').end()).reason, 'did not start');
+});
+
+test('Claude and Antigravity are left to the PC until this server has a login for them, then answer here', { skip }, async t => {
+  const { programs } = standIns(t);
+  const plans = folder(t);
+  const all = { ...programs, claude: programs.openclaw, antigravity: programs.openclaw };
+  const state = folder(t);
+  let cut;
+  // A copy of a login left by a run that was cut off goes when the line starts, and when a run ends.
+  const left = pid => { const dir = join(state, 'claude', 'runs', `${pid}-x`); mkdirSync(dir, { recursive: true }); return dir; };
+  const old = left(1);
+  const { ask } = line(t, { recipes: createCloudRecipes({ PATH: process.env.PATH, SWITCHBOARD_PLANS: plans, SWITCHBOARD_STATE: state },
+    (...args) => { const child = spawn(...args); cut = left(child.pid); return child; }, all) });
+  assert.equal(existsSync(old), false);
+  await ready();
+  for (const [agent, name, login] of [['claude-cli', 'claude', 'claude-login'], ['antigravity', 'antigravity', 'antigravity-oauth-token-unified']]) {
+    mkdirSync(join(plans, name));
+    writeFileSync(join(plans, name, name), '');
+    assert.equal((await ask(agent).end()).reason, 'did not start');
+    writeFileSync(join(plans, name, login), 'made up');
+    assert.match((await ask(agent, 'who').end()).text, new RegExp(`${agent}$`));
+    if (name === 'claude') await settled(() => !existsSync(cut));
+    rmSync(join(plans, name, login));
+    assert.equal((await ask(agent).end()).reason, 'did not start');
+  }
+});
+
+test('the real Claude program file answers with this server\'s login only, leaves nothing behind, and says when it is signed out', { skip }, async t => {
+  const root = folder(t);
+  mkdirSync(join(root, 'claude'));
+  writeFileSync(join(root, 'claude', 'claude'), `#!${process.execPath}
+    const say = event => console.log(JSON.stringify(event));
+    if (process.env.SECRET || !process.env.CLAUDE_CODE_OAUTH_TOKEN) process.exit(9);
+    say({ type: 'system', subtype: 'init', tools: [], mcp_servers: [], skills: [], slash_commands: [], plugins: ${JSON.stringify(BUILT_IN.map(source => ({ source })))} });
+    say({ type: 'assistant', message: { content: [{ type: 'text', text: 'four' }] } });
+    say({ type: 'result', subtype: 'success', is_error: false, num_turns: 1, permission_denials: [], result: 'four' });`, { mode: 0o755 });
+  const run = agent => spawnSync(process.execPath, [fileURLToPath(new URL('./cloud-plans.mjs', import.meta.url)), agent],
+    { env: { SWITCHBOARD_PLANS: root, SWITCHBOARD_STATE: root, SECRET: 'x' }, input: 'two plus two?', encoding: 'utf8' });
+  assert.equal(run('claude-cli').status, 77);
+  writeFileSync(join(root, 'claude', 'claude-login'), `sk-ant-oat01-${'synthetic-'.repeat(10)}`);
+  assert.deepEqual(JSON.parse(run('claude-cli').stdout), { text: 'four', tools: [] });
+  assert.deepEqual(readdirSync(join(root, 'claude', 'runs')), []);
+  assert.equal(run('antigravity').status, 77);
+  assert.equal(run('hermes-cloud').status, 1);
+  assert.equal(hasPolicy(file => file === '/etc/claude-code/managed-settings.json'), true);
+  assert.equal(hasPolicy(() => false), false);
+});
+
+test("a reply given for Hermes Local says that Hermes Cloud wrote it, and an unreadable one is no answer", { skip }, async t => {
+  const exe = join(folder(t), 'ssh');
+  const env = { HERMES_CLOUD_SSH_HOST: 'h', HERMES_CLOUD_SSH_KNOWN_HOSTS: '/k', HERMES_CLOUD_SSH_EXE: exe, PATH: process.env.PATH };
+  const run = output => {
+    writeFileSync(exe, `#!/bin/sh\ncat >/dev/null\nprintf '%s' '${output}'\n`, { mode: 0o755 });
+    return spawnSync(process.execPath, [fileURLToPath(new URL('./cloud-hermes.mjs', import.meta.url)), 'hermes-local'], { env, input: 'two plus two?', encoding: 'utf8' });
+  };
+  assert.deepEqual(JSON.parse(run('{"text":"four","tools":[]}').stdout), { text: '[Hermes Local, answered by Hermes Cloud, text only] four', tools: [] });
+  for (const bad of ['', 'four', '{"tools":[]}']) assert.deepEqual([run(bad).status, run(bad).stdout], [1, '']);
 });
 
 test('a stop refuses new questions, and cancels a running one within two seconds, even one that ignores it', { skip }, async t => {
@@ -117,12 +189,38 @@ test('a busy or unreadable server refuses as full', { skip }, async t => {
   }
 });
 
-test('the server emergency stop covers all three, and anything unclear means stopped', t => {
+test('a short burst on the server is not a full server, but a lasting one is, and so is low memory or an unreadable count', () => {
+  let time = 0, total = 0, idle = 0, now;
+  const pressure = createPressure(() => time);
+  const read = averaged(() => now);
+  const run = (seconds, share, more = {}) => {
+    const seen = [];
+    for (let i = 0; i < seconds; i++) {
+      time += 1000; total += 200; idle += 200 * (1 - share); now = { total, idle, cores: 2, free: 4 * 2 ** 30, ...more };
+      pressure.sample(read());
+      seen.push(pressure.loaded());
+    }
+    return seen;
+  };
+  assert.equal(run(20, 0.4).at(-1), false);
+  assert.ok(run(10, 1).every(loaded => !loaded));
+  assert.equal(run(15, 1).at(-1), true);
+  assert.equal(run(20, 0.4).at(-1), false);
+  assert.equal(run(1, 0.4, { free: 2 ** 29 }).at(-1), true);
+  assert.equal(run(20, 0.4).at(-1), false);
+  now = null;
+  time += 1000;
+  pressure.sample(read());
+  assert.equal(pressure.loaded(), true);
+  assert.equal(run(5, 0.4).at(-1), false);
+});
+
+test('the server emergency stop covers every agent here, and anything unclear means stopped', t => {
   const dir = folder(t);
   const file = join(dir, 'ESTOP');
   const stopped = cloudStop(file);
   for (const agent of CLOUD_AGENTS) assert.equal(stopped(agent), false);
-  assert.equal(stopped('hermes-local'), true);
+  assert.equal(stopped('grok-bot'), true);
   for (const marker of ['', 'stop', '{"reason":"test"}', '{broken', JSON.stringify({ expires_at: new Date(Date.now() + 60_000).toISOString() })]) {
     writeFileSync(file, marker);
     for (const agent of CLOUD_AGENTS) assert.equal(stopped(agent), true, marker);
@@ -218,7 +316,7 @@ test('Hermes Cloud is asked over the server\'s own pinned login, with no text on
 });
 
 // The real programs, with a made-up gateway in place of the internet address.
-async function realOpenClaw(t, answer) {
+async function realOpenClaw(t, answer, { page = 302, now } = {}) {
   const dir = folder(t);
   const gateway = await startGateway((method, params) => ({
     'config.get': { payload: { config: { agents: { defaults: { model: { primary: 'openai/gpt-6.2-sol' } } } } } },
@@ -232,14 +330,14 @@ async function realOpenClaw(t, answer) {
   }), { mode: 0o600 });
   writeFileSync(join(dir, 'page.token'), 'page\n', { mode: 0o600 });
   writeFileSync(join(dir, 'internet.mjs'), `
-    globalThis.fetch = async () => new Response(null, { status: 302, headers: { 'set-cookie': 'a=1' } })
+    globalThis.fetch = async () => new Response(null, { status: ${page}, headers: ${page === 302} ? { 'set-cookie': 'a=1' } : {} })
     const Real = WebSocket
     globalThis.WebSocket = class extends Real { constructor(url, options) { super(url === 'wss://claw.example.net' ? '${gateway.url}' : 'ws://0.0.0.0:1', options) } }`);
   const env = {
     PATH: process.env.PATH, SWITCHBOARD_STATE: dir, OPENCLAW_UPSTREAM_HOST: 'claw.example.net', OPENCLAW_CLOUD_TOKEN_FILE: join(dir, 'page.token'),
   };
   const launch = (file, args, options) => spawn(file, ['--import', pathToFileURL(join(dir, 'internet.mjs')).href, ...args], options);
-  return { ...createCloudRecipes(env, launch), held: () => existsSync(join(dir, 'switchboard', 'openclaw-run.json')) };
+  return { ...createCloudRecipes(env, launch, undefined, now), held: () => existsSync(join(dir, 'switchboard', 'openclaw-run.json')) };
 }
 const answered = text => ({ payload: { status: 'ok', result: {
   payloads: [{ text }], meta: { systemPromptReport: { tools: { entries: [] } }, agentMeta: { provider: 'openai', model: 'gpt-6.2-sol' } },
@@ -251,6 +349,21 @@ test('the real OpenClaw program answers, and leaves no record behind', { skip },
   await ready();
   assert.equal((await ask('openclaw-cloud').end()).text, 'from OpenClaw Cloud');
   assert.equal(held(), false);
+});
+
+test('a hosting page that turns the server away leaves OpenClaw to the PC for half an hour, then is tried again', { skip }, async t => {
+  for (const [page, next] of [[403, 'did not start'], [503, 'host unavailable']]) {
+    let time = 0;
+    const { held, ...recipes } = await realOpenClaw(t, () => assert.fail('nothing may be asked'), { page, now: () => time });
+    const { ask } = line(t, { recipes });
+    await ready();
+    assert.equal((await ask('openclaw-cloud').end()).reason, 'host unavailable');
+    assert.equal(held(), false);
+    // The exchange hands only 'did not start' to the PC.
+    for (const agent of ['openclaw-cloud', 'openclaw-local']) assert.equal((await ask(agent).end()).reason, next);
+    time = 30 * 60_000;
+    assert.equal((await ask('openclaw-cloud').end()).reason, 'host unavailable');
+  }
 });
 
 test('a stop cancels OpenClaw\'s run on its own server, and an unconfirmed one blocks the next until it has ended', { skip }, async t => {

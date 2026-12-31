@@ -193,7 +193,7 @@ test("adapter + Linux dispatcher: a reply with assignment-scoped proof completes
 
 test("adapter + Linux dispatcher: the dispatch guard refusal is reported and nothing is sent", linuxOnly, async () => {
   await withFixture(`echo '{"ok":true,"status":"completed","run_id":"${RUN_ID}","reply":"must not happen"}'`, async ({ env, dir }) => {
-    const res = await run(env, "Please check the UMRN for this patient and report back.");
+    const res = await run(env, "Please check UMRN 1234567 for this patient and report back.");
     assert.equal(res.status, 2);
     assert.match(res.stderr, /PC dispatch guard refused the brief: patient_umrn/);
     // The health preflight may legitimately reach ssh; the refused run and its brief must not.

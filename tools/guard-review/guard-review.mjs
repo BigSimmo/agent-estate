@@ -453,10 +453,15 @@ export const roundsUsed = (verdicts, prCommits = []) => {
 };
 
 // The author's own record, written after the last changes request, that every must-fix is fixed and tested.
-export function mustFixClosed(comments, head, author, authorAgent, cutoff) {
+export function mustFixClosed(comments, head, author, authorAgent, cutoff, authorType) {
   if (!author || !authorAgent || !cutoff) return false;
   return comments.some((c) => {
-    if (!TRUSTED_ASSOCIATIONS.has(c.author_association) || !(effectiveAt(c) > cutoff)) return false;
+    if (!(effectiveAt(c) > cutoff)) return false;
+    // Only the writing App can attest its own tested fix. The reviews-only App cannot.
+    const login = (c.user?.login || '').toLowerCase();
+    if (authorType === 'Bot' || c.user?.type === 'Bot' || login.endsWith('[bot]')) {
+      if (authorType !== 'Bot' || login !== 'bigsimmo-agents[bot]' || !trustedCommenter(c)) return false;
+    } else if (!TRUSTED_ASSOCIATIONS.has(c.author_association)) return false;
     if ((c.user?.login || '').toLowerCase() !== author.toLowerCase() || declared(c.body, REVIEWER_RE) !== authorAgent) return false;
     const ls = lines(c.body);
     return ls.some((l) => TEST_RE.test(l)) && ls.some((l) => shaMatches(CLOSED_RE.exec(l)?.[1].toLowerCase(), head));
@@ -715,14 +720,14 @@ export function evaluate({ pr, files, comments, reviews, config, sameDiff = [], 
   // Owner-words paths (ESTOP, PHI, secret scanner, approval rules) never pass on the author's closing note or an
   // agent-posted OWNER-OVERRIDE: they always need an independent approval plus a human OWNER's JOSH-WORDS (below).
   const ownerWordsHold = needsOwnerWords.length > 0;
-  if (!ownerWordsHold && !reviewer && fixed && (capped || lowRisk) && mustFixClosed(comments, head, author, authorAgent, cutoff)) {
+  if (!ownerWordsHold && !reviewer && fixed && (capped || lowRisk) && mustFixClosed(comments, head, author, authorAgent, cutoff, pr.user?.type)) {
     return { state: 'success', description: clip(`${capped ? 'two review rounds used' : 'low risk'}; must-fixes closed with a test by ${authorAgent} at ${headSha.slice(0, 12)}`) };
   }
   // Josh decides a disagreement: after two rounds his words, given after the last verdict, settle it, on any PR.
   if (!ownerWordsHold && !reviewer && (cutoff ? capped : !lowRisk)) {
     const lastVerdictAt = [cutoff, verdicts.at(-1)?.at || ''].sort().at(-1);
-    if (ownerOverride(comments, head, author, lastVerdictAt, pr.number) && selfReviewed(comments, head, author, authorAgent)) {
-      return { state: 'success', description: clip(`OWNER-OVERRIDE (Josh's words) + SELF-REVIEW by ${authorAgent} for ${headSha.slice(0, 12)}`) };
+    if (ownerOverride(comments, head, author, lastVerdictAt, pr.number) && (reviewer || selfReviewed(comments, head, author, authorAgent))) {
+      return { state: 'success', description: clip(`OWNER-OVERRIDE (Josh's words) + ${reviewer ? `independent approval by ${reviewer}` : `SELF-REVIEW by ${authorAgent}`} for ${headSha.slice(0, 12)}`) };
     }
   }
   // A trusted REVIEW: CHANGES holds even a low-risk PR (an exempt bot's included) until it is approved or closed.
@@ -746,6 +751,7 @@ export function evaluate({ pr, files, comments, reviews, config, sameDiff = [], 
     }
     return { state: 'success', description: clip(`independent approval by ${reviewer} + JOSH-WORDS for ${headSha.slice(0, 12)}`) };
   }
+  // An independent approval of this head is enough: SELF-REVIEW is only the fallback when no other reviewer approved.
   if (reviewer) return { state: 'success', description: clip(`independent approval for ${headSha.slice(0, 12)} by ${reviewer}`) };
   // A Codex state never carries over (its security review is per head): only the exact head's clean state counts.
   if (!topLevel && !all && !cutoff && codexClean(comments, headSha) && selfReviewed(comments, head, author, authorAgent)) {

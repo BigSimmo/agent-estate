@@ -349,6 +349,7 @@ async function runAdapterE2E(wrapper, { childStdout, issueOverrides = {}, wakeRe
     const helper = dataModule(`
       export * from ${JSON.stringify(new URL("../paperclip-run-helper.mjs", import.meta.url).href)};
       export const recordBridgeTelemetry = () => {};
+      export const recordAdapterFinish = ({ cliExitCode = 0, reported = true } = {}) => cliExitCode || (reported ? 0 : 1);
       export const checkAndAdvanceRoute = () => ({ allowed: true, routePresent: false });
       export const resolvePaperclipTaskBrief = async () => ({
         issue: ${JSON.stringify(baseIssue)},

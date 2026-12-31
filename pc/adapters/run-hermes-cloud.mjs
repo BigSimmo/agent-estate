@@ -17,6 +17,7 @@ import {
   ownsActiveIssue,
   isOwnReviewWake,
   reviewerPreamble,
+  completeProofList,
   paperclipFetch,
   parseWrapperArgs,
   postRunComment,
@@ -45,13 +46,6 @@ const MAX_RELAYED_APPROVALS = 3;
 
 const CLOUD_WAIT_SECONDS = 450;
 const CLOUD_WRAPPER_TIMEOUT_MS = 505_000;
-const MAX_WRAPPER_TIMEOUT_MS = 2 * 60 * 60 * 1000;
-export function cloudWrapperTimeoutMs(env = process.env) {
-  const raw = String(env?.PAPERCLIP_WRAPPER_TIMEOUT_MS ?? "").trim();
-  const parsed = Number(raw);
-  if (!raw || !Number.isFinite(parsed) || parsed <= 0) return CLOUD_WRAPPER_TIMEOUT_MS;
-  return Math.min(MAX_WRAPPER_TIMEOUT_MS, Math.floor(parsed));
-}
 // JOSA-306: after a slow preflight the full 450 s wait (plus the ssh margin) ran past the wrapper budget, so no status
 // check or report fitted before Paperclip's own timeout. The wait now gets only what the budget has left, keeping room
 // for one status check (the dispatcher's ssh call adds up to 20 s to the wait) and for the report.
@@ -125,18 +119,12 @@ const LOCAL_CODING_HINT_RE =
 const CEO_COORDINATION_MARKER_RE =
   /\[(?:notion-agent-dispatch|ceo-plan|ceo-coordination|ceo-dispatch|hermes-cloud-only|keep-on-hermes-cloud)\]|Coding\s*&\s*Estate\s+Controller\s+Task\s+for\s+Hermes\s+Cloud|Authorization\s*&\s*Full\s+Coding\s+Control\s+Scope\s*:/i;
 
-function buildPlanId(slug, issue, mentionWake = false, mentionTag = "", commentScoped = false) {
+function buildPlanId(slug, issue) {
   const explicit = process.env.PAPERCLIP_CLOUD_PLAN_ID?.trim();
   if (explicit && /^[A-Za-z0-9-]+$/.test(explicit)) {
     return explicit;
   }
   if (issue?.id && Number.isInteger(issue.statusVersion)) {
-    if (mentionWake) {
-      const suffix = mentionTag ? `-${mentionTag}` : "";
-      return commentScoped && mentionTag
-        ? `PAPERCLIP-MENTION-${issue.id}-${mentionTag}`
-        : `PAPERCLIP-MENTION-${issue.id}-${issue.statusVersion}${suffix}`;
-    }
     return `PAPERCLIP-${issue.id}-${issue.statusVersion}`;
   }
   const cleanSlug =
@@ -289,17 +277,6 @@ function successfulReceipt(receipt) {
     typeof receipt.reply === "string" && receipt.reply.trim() !== "";
 }
 
-function validReceiptRunId(receipt, expectedPlan = null) {
-  const runId = receipt?.run_id;
-  if (typeof runId !== "string" || !/^run_[a-f0-9]{32}$/i.test(runId)) return null;
-  if (expectedPlan != null && receipt.plan_id != null && receipt.plan_id !== expectedPlan) return null;
-  return runId;
-}
-
-function isTerminalFailureReceipt(receipt) {
-  return Boolean(receipt?.ok === false && ["failed", "cancelled", "canceled", "denied", "aborted"].includes(receipt.status));
-}
-
 function recheckableCloudRunId(receipt) {
   const runId = receipt?.run_id;
   if (typeof runId !== "string" || !/^run_[a-f0-9]{32}$/i.test(runId)) return null;
@@ -321,10 +298,10 @@ function matchesCloudDispatch(receipt, runId, planId) {
     (planId == null || receipt.plan_id == null || receipt.plan_id === planId));
 }
 
-function pendingDispatchMarker(planId, statusVersion, parkedSince, mentionWake = false) {
+function pendingDispatchMarker(planId, statusVersion, parkedSince) {
   const plan = typeof planId === "string" && /^[A-Za-z0-9-]+$/.test(planId) ? planId : "?";
   const version = Number.isSafeInteger(statusVersion) && statusVersion >= 0 ? statusVersion : "?";
-  return `[hermes-cloud-dispatch] plan=${plan} issueVersion=${version}${parkedSince ? ` parkedSince=${parkedSince}` : ""}${mentionWake ? " wake=mention" : ""}`;
+  return `[hermes-cloud-dispatch] plan=${plan} issueVersion=${version}${parkedSince ? ` parkedSince=${parkedSince}` : ""}`;
 }
 
 // The issue version does not move when only the title, description or acceptance criteria are edited, so each run note
@@ -426,10 +403,8 @@ export async function reportCloudResult(brief, {
   const stale = edited || textUnknown || versionMoved;
   const transport = useApi ? "ssh-api-8642" : "inbox-fallback";
   const reply = (useApi ? String(receipt?.reply || "") : String(res?.stdout || "")).trim();
-  const safeReply = hasSensitiveContent(reply).blocked ? "[paperclip-wrapper] Run output redacted by the secret/PHI guard." : withoutCompletionProof(reply);
   const received = verifiedCloudResult(res, receipt, useApi);
   const correlated = useApi && matchesCloudDispatch(receipt, runId, originalPlan);
-  const terminalFailed = Boolean(useApi && runId && correlated && isTerminalFailureReceipt(receipt));
   const outcomeLine = useApi ? statedOutcome(reply) : undefined;
   // Proof closes a task only when the same reply plainly says Status: done.
   const evidence = received && correlated && !stale && brief.issue && outcomeLine === "done" &&
@@ -455,14 +430,14 @@ export async function reportCloudResult(brief, {
       ? ` (HTTP ${receipt.http})`
       : inboxStale ? ` (not sent: ${apiReason} and the ${inboxStale})`
       : res?.timedOut ? " (wait deadline reached)" : "";
-  const pending = useApi && runId && !((received || terminalFailed) && correlated);
+  const pending = useApi && runId && !(received && correlated);
   const stillRunning = pending && correlated && ["running", "queued", "pending", "accepted"].includes(receipt.status);
   // Park only this wake's own assignment, while the task is still the version this run was sent for: a newer one needs
   // the blocked reconciliation path, and a mention must not replace the assignment's monitor. Edited text alone keeps the
   // monitor, so the run is still collected; its result then goes to the blocked comparison below, never to done.
   const parkable = (stillRunning || (waiting && !expired)) && !versionMoved && brief.issue?.id && Number.isSafeInteger(originalVersion) &&
     !isMentionWakeReason(brief.wakeReason);
-  const parkedSince = pendingDispatch?.parkedSince ?? ((stillRunning && parkable) || (pending && isMentionWakeReason(brief.wakeReason)) ? new Date().toISOString() : null);
+  const parkedSince = pendingDispatch?.parkedSince ?? (stillRunning && parkable ? new Date().toISOString() : null);
   const parkExpired = stillRunning && parkable && !(Date.now() - Date.parse(parkedSince) < cloudParkMaxHours() * 3_600_000);
   const note = expired
     ? `[hermes-cloud] Approval deadline reached for ${runId}.\nAutomatic checks stopped.` +
@@ -471,38 +446,33 @@ export async function reportCloudResult(brief, {
     ? `[hermes-cloud] ${reference} ${waiting ? "is waiting for approval on Hermes Cloud." :
       stillRunning ? "is still running on Hermes Cloud." :
       "is pending reconciliation on Hermes Cloud."}\n` +
-      `${pendingDispatchMarker(originalPlan, originalVersion, parkedSince, isMentionWakeReason(brief.wakeReason) || Boolean(pendingDispatch?.mentionWake))}\n${assignmentLine}Collect the existing run before retrying.` +
+      `${pendingDispatchMarker(originalPlan, originalVersion, parkedSince)}\n${assignmentLine}Collect the existing run before retrying.` +
       (edited ? "\nThe assignment was edited after this run was sent, so its result will not complete the task." : "") +
       (textUnknown ? "\nThe assignment text this run was sent was not recorded, so its result will not complete the task." : "") +
       (parkExpired ? `\nNo result within ${cloudParkMaxHours()} h, so automatic checks have stopped. Check this run on Hermes Cloud.` : "") +
       (waiting ? tag + waitingNote(event, brief.issue?.identifier, relayRefusal) : "")
     : received
     ? `[hermes-cloud] ${reference} returned ${evidence ? "work evidence" : "a diagnostic receipt (not task completion)"} via ${transport}${forPlan}` +
-      `${relayed ? ` (${relayed} approval(s) relayed from Josh's chat)` : ""}` +
-      `${isMentionWakeReason(brief.wakeReason) || Boolean(pendingDispatch?.mentionWake) ? " [wake=mention]" : ""}:\n${assignmentLine}` +
+      `${relayed ? ` (${relayed} approval(s) relayed from Josh's chat)` : ""}:\n${assignmentLine}` +
       // Above the reply, because a long reply is cut from the end.
       (untold ? `${UNTOLD}\n\n` : "") +
       (evidence ? reply :
         (stale ? "Collected from an earlier or unknown version of this assignment; not completion evidence for this wake.\n" : "") +
         withoutCompletionProof(reply))
-    : terminalFailed
-    ? `[hermes-cloud] ${reference} returned a diagnostic receipt (not task completion) via ${transport}${forPlan}` +
-      `${isMentionWakeReason(brief.wakeReason) || Boolean(pendingDispatch?.mentionWake) ? " [wake=mention]" : ""}:\n${assignmentLine}` +
-      `Cloud run ended with status ${String(receipt.status)}.` +
-      (safeReply ? `\n${safeReply}` : "")
     : `[hermes-cloud] ${reference} did not return a verified result via ${transport}${diagnostic}${diagnostic.endsWith(".") ? "" : "."} ` +
-      "Check the existing run or inbox receipt before dispatching again.";
+      (useApi && !runId && /^[A-Za-z0-9-]+$/.test(planId ?? "")
+        ? `Look up the Hermes Cloud admission receipt for plan ${planId}. Do not resend until the earlier dispatch is reconciled.`
+        : "Check the existing run or inbox receipt before dispatching again.");
   // A missing dispatch script is retried on the next poll. It does not block the issue.
-  const scriptMissing = dispatchAvailable === false && !received && !terminalFailed && !useApi;
+  const scriptMissing = dispatchAvailable === false && !received && !useApi;
   // A finished run always settles the task. A comment alone left it in progress with nothing queued, and Paperclip's
   // recovery then gave up without an outcome (JOSA-1684). An acknowledgement-only task still gets just the comment:
   // reportRunResult decides that from the task as it is now, because it can be edited while the run works.
-  const settled = (received || terminalFailed) && !pending;
+  const settled = received && !pending;
   const disposition = scriptMissing ? undefined : settled
     ? (evidence ? "done" : stated ?? (brief.issue ? "blocked" : undefined))
     : (pending || res || inboxStale) ? "blocked" : undefined;
   const unblockAction = waiting ? "Obtain Josh's decision on " + runId + " and collect that same run without resending."
-    : terminalFailed ? `${reference} ended with status ${String(receipt.status)} and did not complete the assignment. Check what failed before resuming.`
     : settled && stale ? `${reference} answered ${textUnknown && !versionMoved ? "an unknown" : "an earlier"} version of this assignment. Its reply is posted. ` +
       "Compare it with the current assignment, then resume the task only if the current version still needs a run."
     : stated === "blocked" ? "Clear the blocker Hermes Cloud named in its last comment, then resume."
@@ -519,7 +489,7 @@ export async function reportCloudResult(brief, {
   const silent = Boolean((wait?.blocked && quietWake) || (wait?.seen && !expired && !wait.blocked));
   if (untold && silent && brief.issue?.id) await postRunComment(brief.issue.id, `[hermes-cloud] ${UNTOLD}`).catch(() => {});
   if (wait?.blocked && quietWake) return { note, transport, reported: true, exitCode: 0, outcome: "unverified", parked: false };
-  const delay = waiting ? Math.max(30, Math.min(120, Math.ceil(wait.remaining / 1000))) : cloudRewakeDelaySeconds();
+  const delay = waiting ? Math.max(30, Math.ceil(wait.remaining / 1000)) : cloudRewakeDelaySeconds();
   const parked = parkable && !parkExpired
     ? await setIssueMonitor(brief.issue.id, wait?.seen ? null : comment, delay, {
       notes: CLOUD_MONITOR_NOTES,
@@ -557,6 +527,46 @@ export function finalCloudExit({ parked, reportExitCode, outcome, provedReceipt,
   return { failed, exitCode: failed ? 1 : reportExitCode };
 }
 
+export function localDispatchFailure({ res, receipt, localReceipt, planId, isWindows = IS_WINDOWS }) {
+  if (res?.timedOut !== false || res?.exitCode === 0 || receipt?.run_id) return null;
+  if (res.spawnFailed === true && !receipt && !localReceipt) return "launcher_spawn_failed";
+  if (!isWindows && localReceipt?.local_failure === "ssh_spawn_failed" && localReceipt.plan_id === planId && !localReceipt.run_id) {
+    return "ssh_spawn_failed";
+  }
+  return null;
+}
+
+export async function confirmFreshDispatch(issue, request = paperclipFetch) {
+  if (!issue?.id || !Number.isSafeInteger(issue.statusVersion)) return false;
+  const current = await request(`/issues/${encodeURIComponent(issue.id)}`).catch(() => null);
+  return Boolean(current?.ok && current.body?.id === issue.id &&
+    current.body.statusVersion === issue.statusVersion && ownsActiveIssue(current.body));
+}
+
+export async function confirmUnsentBlock({ issue, wakeReason, planId, reason, runStartedAtMs,
+  report = reportRunResult, request = paperclipFetch,
+}) {
+  if (!issue?.id || !issue.assigneeAgentId || !Number.isSafeInteger(issue.statusVersion) ||
+      !/^[A-Za-z0-9-]+$/.test(planId ?? "") || isMentionWakeReason(wakeReason)) return false;
+  const launcher = reason === "ssh_spawn_failed" ? "the local SSH process" : "the local dispatch launcher";
+  const action = `Restore ${launcher}, then resume the Paperclip issue. Unsent plan reference: ${planId}.`;
+  // Include decisions since the earlier board run start, keeping the process-start guard on missing data.
+  const runStartedAt = Number.isFinite(runStartedAtMs) && runStartedAtMs > 0
+    ? Math.min(runStartedAtMs, Date.now() - Math.ceil(process.uptime() * 1000)) : undefined;
+  const recorded = await report(issue,
+    `[hermes-cloud] Plan ${planId} was not sent because ${launcher} could not start. ${action}`,
+    "blocked", { wakeReason, runStartedAt, agentName: "hermes-cloud", unblockAction: action, suppressFallbackComment: true });
+  if (!recorded) return false;
+
+  // The reporter can return success after a comment-only or skipped write. Verify the board kept this block.
+  const saved = await request(`/issues/${encodeURIComponent(issue.id)}`).catch(() => null);
+  const current = saved?.body;
+  return Boolean(saved?.ok && current?.id === issue.id && current.status === "blocked" &&
+    current.assigneeAgentId === issue.assigneeAgentId && !current.assigneeUserId &&
+    [issue.statusVersion + 1, issue.statusVersion + 3].includes(current.statusVersion) &&
+    current.unblockDescriptor?.owner?.agentId === issue.assigneeAgentId && current.unblockDescriptor.action === action);
+}
+
 // Headers can block a new send across seats, but only the originating seat's
 // terminal header can clear its marker. Inspect history newest first.
 function findPendingCloudDispatch(comments, includeAuthor) {
@@ -569,7 +579,7 @@ function findPendingCloudDispatch(comments, includeAuthor) {
     const lines = String(c?.body ?? "").trimStart().split(/\r?\n/);
     if (/^(?:\[HERMES_ROUTE |\[route\] )/.test(lines[0])) lines.shift();
     const header = lines.shift();
-    const result = header?.match(/^\[hermes-cloud\] Cloud run (run_[a-f0-9]{32}) returned (?:a result|work evidence|a diagnostic receipt(?: \(not task completion\))?) via ssh-api-8642(?: for plan [A-Za-z0-9-]+)?(?: \([^\r\n]*\))?(?: \[wake=mention\])?:$/i);
+    const result = header?.match(/^\[hermes-cloud\] Cloud run (run_[a-f0-9]{32}) returned (?:a result|work evidence|a diagnostic receipt(?: \(not task completion\))?) via ssh-api-8642(?: for plan [A-Za-z0-9-]+)?(?: \([^\r\n]*\))?:$/i);
     if (result && lines[0] !== "The receipt could not be correlated to this dispatch.") closed.add(JSON.stringify([author, result[1]]));
     const marker = header?.match(/^\[hermes-cloud\] Cloud run (run_[a-f0-9]{32}) (?:is (?:still running|waiting for approval|pending reconciliation)(?:[ .]|$)|did not return a verified result via ssh-api-8642 \(waiting for approval\))/i);
     const unread = header?.match(/^\[hermes-cloud\] Could not read the status of Cloud run (run_[a-f0-9]{32}) \(/i);
@@ -577,13 +587,11 @@ function findPendingCloudDispatch(comments, includeAuthor) {
     if (!runId) continue;
     const key = JSON.stringify([author, runId]);
     if (closed.has(key) || (pending && pendingKey !== key)) continue;
-    const fields = lines[0]?.match(/^\[hermes-cloud-dispatch\] plan=([A-Za-z0-9-]+|\?) issueVersion=(\d+|\?)(?: parkedSince=(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z))?(?: wake=(mention))?$/);
+    const fields = lines[0]?.match(/^\[hermes-cloud-dispatch\] plan=([A-Za-z0-9-]+|\?) issueVersion=(\d+|\?)(?: parkedSince=(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z))?$/);
     const version = fields && fields[2] !== "?" ? Number(fields[2]) : null;
     const identity = { runId, planId: fields && fields[1] !== "?" ? fields[1] : null,
       statusVersion: Number.isSafeInteger(version) ? version : null,
-      ...(fields?.[3] ? { parkedSince: fields[3] } : {}),
-      ...(fields?.[4] === "mention" ? { mentionWake: true } : {}),
-      ...(c?.createdAt ? { createdAt: c.createdAt } : {}) };
+      ...(fields?.[3] ? { parkedSince: fields[3] } : {}) };
     if (fields) return identity;
     // An old-format status note can follow a structured marker for the same run.
     pending ??= identity;
@@ -600,6 +608,15 @@ export function pendingCloudDispatchFromComments(comments, agentId = currentClou
 
 // Overlap one comment: Paperclip returns an empty page for a lost cursor.
 // Incomplete history is not permission to submit the assignment again.
+// The issue's activity log, for checking whether the task changed after Josh approved it. Null when it cannot be read,
+// which refuses the approval (approvals no longer lapse by time).
+export async function readIssueActivity(issueId, request = paperclipFetch) {
+  try {
+    const res = await request('/issues/' + encodeURIComponent(issueId) + '/activity');
+    return completeProofList({ statusCode: res?.ok ? 200 : (res?.status || 0), json: res?.body }, 'activity');
+  } catch { return null; }
+}
+
 export async function readCloudHistory(issueId, request = paperclipFetch) {
   const path = `/issues/${encodeURIComponent(issueId)}/comments?order=desc&limit=100`;
   const history = [];
@@ -630,7 +647,7 @@ export function pendingCloudRunFromComments(comments, agentId) {
 // header line (after a route envelope) and, for a pending marker, the dispatch line under it are read.
 const PLAN_RESULT_RE = /^\[hermes-cloud\] Cloud run (run_[a-f0-9]{32}) returned (?:a result|work evidence|a diagnostic receipt(?: \(not task completion\))?) via ssh-api-8642 for plan ([A-Za-z0-9-]+)(?![A-Za-z0-9-])/i;
 const PLAN_MARKER_RE = /^\[hermes-cloud\] Cloud run (run_[a-f0-9]{32}) is (?:still running|waiting for approval|pending reconciliation)(?:[ .]|$)/i;
-export function admittedCloudRunFromComments(comments, planId, agentId = currentCloudSeat(), mentionWake = false) {
+export function admittedCloudRunFromComments(comments, planId, agentId = currentCloudSeat()) {
   if (!agentId || !/^[A-Za-z0-9-]+$/.test(String(planId || ""))) return null;
   for (const c of Array.isArray(comments) ? comments : []) {
     if (c?.deletedAt || c?.authorAgentId !== agentId) continue;
@@ -638,18 +655,12 @@ export function admittedCloudRunFromComments(comments, planId, agentId = current
     if (/^(?:\[HERMES_ROUTE |\[route\] )/.test(lines[0])) lines.shift();
     const result = lines[0]?.match(PLAN_RESULT_RE);
     if (result) {
-      if (result[2] === planId) {
-        const resultMention = /\s\[wake=mention\]:?$/.test(lines[0]);
-        if (resultMention === Boolean(mentionWake)) return result[1];
-      }
+      if (result[2] === planId) return result[1];
       continue;
     }
     const marker = lines[0]?.match(PLAN_MARKER_RE);
-    const fields = marker && lines[1]?.match(/^\[hermes-cloud-dispatch\] plan=([A-Za-z0-9-]+) issueVersion=(?:\d+|\?)(?: parkedSince=\S+)?(?: wake=(mention))?$/);
-    if (fields && fields[1] === planId) {
-      const markerMention = fields[2] === "mention";
-      if (markerMention === Boolean(mentionWake)) return marker[1];
-    }
+    const fields = marker && lines[1]?.match(/^\[hermes-cloud-dispatch\] plan=([A-Za-z0-9-]+) issueVersion=(?:\d+|\?)(?: parkedSince=\S+)?$/);
+    if (fields && fields[1] === planId) return marker[1];
   }
   return null;
 }
@@ -705,6 +716,7 @@ export async function relayApproval(receipt, issue, comments, env, {
   try {
     found = findCoveringApproval(comments, {
       issueId: issue.id, issueIdentifier: issue.identifier, event, used: loadUsed(ledger),
+      issue, activity: await readIssueActivity(issue.id),
     });
     if (!found.ok) return found;
     if (!recordUsed(ledger, { comment_id: found.approval.commentId, pair: found.pair, run_id: runId,
@@ -773,7 +785,6 @@ export async function runHermesCloud() {
     process.exit(0);
   }
 
-  const wrapperTimeoutMs = cloudWrapperTimeoutMs(process.env);
   const dispatchAvailable = existsSync(DISPATCH_CLOUD_SCRIPT);
   const fallbackAvailable = existsSync(ASK_CLOUD_SCRIPT);
 
@@ -782,9 +793,7 @@ export async function runHermesCloud() {
     process.stdout.write(`${JSON.stringify({
       ok,
       wrapper: "run-hermes-cloud",
-      preferredTransport: dispatchAvailable
-        ? (IS_WINDOWS ? "dispatch-cloud.ps1" : "dispatch-cloud.mjs")
-        : (IS_WINDOWS ? "ask-cloud.ps1" : "none"),
+      preferredTransport: dispatchAvailable ? "dispatch-cloud.ps1" : "ask-cloud.ps1",
       dispatchCloudPresent: dispatchAvailable,
       fallbackScriptPath: ASK_CLOUD_SCRIPT,
     })}\n`);
@@ -795,9 +804,9 @@ export async function runHermesCloud() {
     const res = await execChecked({
       executable: POWERSHELL_EXE,
       args: cloudArgs("<task-file>", "PAPERCLIP-DRY-RUN", parsed.session || "paperclip"),
-      defaultTimeoutMs: wrapperTimeoutMs,
+      defaultTimeoutMs: CLOUD_WRAPPER_TIMEOUT_MS,
       dryRun: true,
-      dryRunMeta: { wrapper: "run-hermes-cloud", preferredTransport: IS_WINDOWS ? "dispatch-cloud.ps1" : "dispatch-cloud.mjs" },
+      dryRunMeta: { wrapper: "run-hermes-cloud", preferredTransport: "dispatch-cloud.ps1" },
     });
     process.exit(res.exitCode);
   }
@@ -918,83 +927,10 @@ export async function runHermesCloud() {
     }
     park();
   };
-  const releaseReservationOrPark = () => {
-    if (!releaseReservation) return true;
-    let released = false;
-    try {
-      released = Boolean(releaseReservation());
-    } catch {
-      released = false;
-    }
-    if (!released) park();
-    return released;
-  };
-  let journalPending = null;
-  let recentComments = null;
   try {
     if (brief.issue?.id) {
       journal = cloudDispatchJournal(brief.issue, reviewWake);
-      if (journal.occupied()) {
-        const saved = journal.read();
-        const currentMentionWake = isMentionWakeReason(brief.wakeReason);
-        if (saved?.runId) {
-          const seat = currentCloudSeat();
-          if (saved.seat && seat && saved.seat !== seat) {
-            await parkOccupied();
-          }
-          if (!journal.claimAccepted(saved.runId)) {
-            park();
-          }
-          if (!reviewWake) {
-            recentComments = await readCloudHistory(brief.issue.id);
-            if (!recentComments) {
-              process.stderr.write('Prior Cloud work unknown; dispatch deferred.\n');
-              process.exit(1);
-            }
-            const seat = currentCloudSeat();
-            if (findPendingCloudDispatch(recentComments, author => author !== seat)) {
-              process.stderr.write("[run-hermes-cloud] Cloud dispatch parked; reconcile the prior Cloud seat's run before retrying.\n");
-              process.exit(1);
-            }
-            const returnedLine = recentComments
-              .map(c => {
-                if (c?.deletedAt || c?.authorAgentId !== seat) return null;
-                const lines = String(c?.body ?? "").trimStart().split(/\r?\n/);
-                if (/^(?:\[HERMES_ROUTE |\[route\] )/.test(lines[0])) lines.shift();
-                return lines[0]?.startsWith(`[hermes-cloud] Cloud run ${saved.runId} returned `) ? lines[0] : null;
-              })
-              .find(Boolean) ?? null;
-            if (returnedLine) {
-              const settledCompleted =
-                Boolean(saved.mentionWake) ||
-                returnedLine.startsWith(`[hermes-cloud] Cloud run ${saved.runId} returned work evidence `);
-              if (settledCompleted) {
-                if (!journal.releaseAccepted(saved.runId)) await parkOccupied();
-              } else {
-                await parkOccupied();
-              }
-            } else {
-              journalPending = {
-                runId: saved.runId,
-                planId: saved.planId,
-                statusVersion: saved.issueVersion,
-                fromJournal: true,
-                ...(saved.mentionWake ? { mentionWake: true } : {}),
-                ...(saved.reservedAt ? { reservedAt: saved.reservedAt } : {}),
-              };
-            }
-          } else {
-            journalPending = {
-              runId: saved.runId,
-              planId: saved.planId,
-              statusVersion: saved.issueVersion,
-              fromJournal: true,
-            };
-          }
-        } else {
-          await parkOccupied();
-        }
-      }
+      if (journal.occupied()) await parkOccupied();
       guardRetry = dispatchGuardRetry(brief.issue, reviewWake);
       await stopAtGuardCap();
     }
@@ -1002,11 +938,11 @@ export async function runHermesCloud() {
   const reserve = async (transport, planId) => {
     if (!journal) return;
     try {
-      releaseReservation = journal.reserve(transport, planId, isMentionWakeReason(brief.wakeReason));
+      releaseReservation = journal.reserve(transport, planId);
       if (!releaseReservation) park();
       // Check again under the same lock used to record definitive refusals.
       if (guardRetry?.capped()) {
-        if (!releaseReservation()) park();
+        releaseReservation();
         await stopAtGuardCap();
       }
       if (!reviewWake) {
@@ -1014,8 +950,14 @@ export async function runHermesCloud() {
         // wake was checking transport health. Recheck under our reservation.
         const currentHistory = await readCloudHistory(brief.issue.id);
         if (!currentHistory || findPendingCloudDispatch(currentHistory, () => true)) {
-          if (!releaseReservation()) park(); // This wake has not attempted submission.
+          releaseReservation(); // This wake has not attempted submission.
           process.stderr.write("[run-hermes-cloud] Cloud dispatch parked; check prior Cloud work on the next wake.\n");
+          process.exit(1);
+        }
+        if (transport !== "evidence" && !isMentionWakeReason(brief.wakeReason) &&
+            !(await confirmFreshDispatch(brief.issue))) {
+          releaseReservation();
+          process.stderr.write("[run-hermes-cloud] Cloud dispatch parked; this wake no longer owns the current issue state.\n");
           process.exit(1);
         }
       }
@@ -1023,7 +965,8 @@ export async function runHermesCloud() {
   };
 
   // Executor comments never pick the run for a reviewer.
-  if (brief.issue?.id && !reviewWake && recentComments === null) {
+  let recentComments = [];
+  if (brief.issue?.id && !reviewWake) {
     recentComments = await readCloudHistory(brief.issue.id);
     if (!recentComments) {
       process.stderr.write('Prior Cloud work unknown; dispatch deferred.\n');
@@ -1034,12 +977,9 @@ export async function runHermesCloud() {
       process.stderr.write("[run-hermes-cloud] Cloud dispatch parked; reconcile the prior Cloud seat's run before retrying.\n");
       process.exit(1);
     }
+
   }
-  recentComments ??= [];
-  const commentPending = pendingCloudDispatchFromComments(recentComments);
-  let pendingDispatch = commentPending
-    ? (journalPending && commentPending.runId === journalPending.runId ? { ...commentPending, fromJournal: true } : commentPending)
-    : journalPending;
+  const pendingDispatch = pendingCloudDispatchFromComments(recentComments);
   const {
     PAPERCLIP_API_KEY: _runKey,
     HERMES_ROUTE_HOPS: _rHops,
@@ -1047,84 +987,7 @@ export async function runHermesCloud() {
     HERMES_ROUTE_MODE: _rMode,
     ...cloudEnv
   } = process.env;
-  const isMention = isMentionWakeReason(brief.wakeReason);
-  const wakeCommentId = isMention ? (process.env.PAPERCLIP_WAKE_COMMENT_ID || "").trim() : "";
-  const mentionTag = isMention
-    ? (() => {
-        const scopeKey = wakeCommentId ? `wc:${wakeCommentId}` : `p:${String(prompt || "")}`;
-        return createHash("sha256").update(scopeKey).digest("hex").slice(0, 12);
-      })()
-    : "";
-  const expectedPlanId = buildPlanId(brief.sessionSlug, brief.issue, isMention, mentionTag, Boolean(wakeCommentId));
-  if (pendingDispatch && !reviewWake) {
-    if (pendingDispatch.mentionWake) {
-      const foreignMention = !isMention || Boolean(pendingDispatch.planId && pendingDispatch.planId !== expectedPlanId);
-      if (foreignMention) {
-        const forPlan = pendingDispatch.planId && /^[A-Za-z0-9-]+$/.test(pendingDispatch.planId)
-          ? ` for plan ${pendingDispatch.planId}` : "";
-        let settledBody = null;
-        let confirmedMentionRunning = false;
-        if (dispatchAvailable) {
-          const obs = await execChecked({
-            executable: POWERSHELL_EXE,
-            args: [...POWERSHELL_ARGS, DISPATCH_CLOUD_SCRIPT, "-Status", pendingDispatch.runId, "-Json"],
-            env: cloudEnv, defaultTimeoutMs: 15_000, allowEnvTimeoutOverride: false, streamOutput: false,
-          });
-          const reconciled = parseReceipt(obs.stdout);
-          const matched = !obs.timedOut &&
-            matchesCloudDispatch(reconciled, pendingDispatch.runId, pendingDispatch.planId);
-          confirmedMentionRunning = Boolean(
-            matched && ["accepted", "pending", "queued", "running", "waiting_for_approval"].includes(reconciled?.status),
-          );
-          if (matched && successfulReceipt(reconciled)) {
-            const rawReply = String(reconciled.reply ?? reconciled.message ?? reconciled.summary ?? "");
-            const cleanedReply = rawReply.replace(/\r\n/g, "\n").replace(/[\u0000-\u0008\u000B-\u001F\u007F-\u009F]/g, "").trim();
-            const isSensitive = hasSensitiveContent(rawReply).blocked || hasSensitiveContent(cleanedReply).blocked;
-            const replyText = isSensitive
-              ? "[paperclip-wrapper] Run output redacted by the secret/PHI guard."
-              : (withoutCompletionProof(cleanedReply) || "(empty reply)");
-            const candidateBody = `[hermes-cloud] Cloud run ${pendingDispatch.runId} returned a result via ssh-api-8642${forPlan} [wake=mention]:\n${replyText}`;
-            settledBody = hasSensitiveContent(candidateBody).blocked
-              ? `[hermes-cloud] Cloud run ${pendingDispatch.runId} returned a result via ssh-api-8642${forPlan} [wake=mention]:\n[paperclip-wrapper] Run output redacted by the secret/PHI guard.`
-              : candidateBody;
-          } else if (matched && reconciled?.ok === false && ["failed", "cancelled", "canceled", "denied", "aborted"].includes(reconciled.status)) {
-            settledBody = `[hermes-cloud] Cloud run ${pendingDispatch.runId} returned a diagnostic receipt (not task completion) via ssh-api-8642${forPlan} [wake=mention]:\nPrior Cloud mention run ended with status ${String(reconciled.status)}.`;
-          }
-        }
-        if (!settledBody) {
-          const parkedAtMs = Date.parse(pendingDispatch.parkedSince || "");
-          const createdAtMs = Date.parse(pendingDispatch.createdAt || "");
-          const mentionAgeMs = pendingDispatch.fromJournal
-            ? journal.ageMs()
-            : Number.isFinite(parkedAtMs) ? Math.max(0, Date.now() - parkedAtMs)
-            : Number.isFinite(createdAtMs) ? Math.max(0, Date.now() - createdAtMs)
-            : 0;
-          const expiryBoundMs = confirmedMentionRunning ? cloudParkMaxHours() * 3_600_000 : STALE_RESERVATION_MS;
-          if (mentionAgeMs >= expiryBoundMs) {
-            settledBody = `[hermes-cloud] Cloud run ${pendingDispatch.runId} returned a diagnostic receipt (not task completion) via ssh-api-8642${forPlan} [wake=mention]:\nAutomatic reconciliation for this mention timed out without a verified result.`;
-          } else {
-            park();
-          }
-        }
-        const posted = brief.issue?.id ? await postRunComment(brief.issue.id, settledBody) : null;
-        if (!posted?.ok) park();
-        recentComments.unshift({
-          id: posted.body?.id ?? `reconciled-${pendingDispatch.runId}`,
-          authorAgentId: currentCloudSeat(),
-          body: settledBody,
-        });
-        if (pendingDispatch.fromJournal && !journal.releaseAccepted(pendingDispatch.runId)) {
-          await parkOccupied();
-        }
-        pendingDispatch = null;
-      }
-    } else if (isMention) {
-      park();
-    }
-  }
-  const executionPlan = pendingDispatch
-    ? pendingDispatch.planId
-    : expectedPlanId;
+  const executionPlan = pendingDispatch ? pendingDispatch.planId : buildPlanId(brief.sessionSlug, brief.issue);
   if (brief.issue && !pendingDispatch && !reviewWake && !isMentionWakeReason(brief.wakeReason) &&
       !admittedCloudRunFromComments(recentComments, executionPlan)) {
     const content = await readHermesEvidence(brief.issue.identifier, { env: cloudEnv });
@@ -1132,41 +995,13 @@ export async function runHermesCloud() {
         content.toString().startsWith("issueVersion: " + brief.issue.statusVersion + "\n")) {
       const evidence = evidenceComment(content);
       if (!evidence) {
-        let failureClass = "check_failed";
-        if (!Buffer.isBuffer(content)) failureClass = "invalid_format";
-        else if (content.length > 2000) failureClass = "too_large";
-        else {
-          let decoded = null;
-          try { decoded = new TextDecoder("utf-8", { fatal: true }).decode(content).trim(); }
-          catch { failureClass = "invalid_utf8"; }
-          if (decoded !== null) {
-            if (!decoded) failureClass = "empty";
-            else if (/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F-\u009F\u202A-\u202E\u2066-\u2069]/u.test(decoded)) failureClass = "control_chars";
-            else if (unsafeEvidence(decoded)) failureClass = "unsafe_pattern";
-            else if (hasSensitiveContent(decoded).blocked) failureClass = "sensitive_content";
-            else failureClass = "comment_too_large";
-          }
-        }
-        process.stderr.write(`[run-hermes-cloud] Recorded evidence could not pass the output checks (${failureClass}). No work dispatched.\n`);
-        recordBridgeTelemetry({
-          adapter: "run-hermes-cloud",
-          model: "hermes-cloud",
-          transport: "evidence",
-          outcome: `blocked_bad_evidence_${failureClass}`,
-          exitCode: 2,
-          durationMs: Date.now() - startedAt,
-          issueIdentifier: brief.issue?.identifier || brief.issue?.id || null,
-          worker: "hermes-cloud",
-        });
-        await refuse(
-          `[hermes-cloud] Recorded evidence failed output checks (${failureClass}); no work was dispatched.`,
-          "Inspect and fix or remove the recorded Hermes Cloud evidence file for this issue before resuming.",
-        );
+        process.stderr.write("[run-hermes-cloud] Recorded evidence could not pass the output checks. No work dispatched.\n");
+        process.exit(1);
       }
       await reserve("evidence", brief.issue.id);
       const outcome = await reportHermesEvidence(brief.issue, evidence, readCloudHistory);
       if (outcome === "uncertain") park();
-      releaseReservationOrPark();
+      try { releaseReservation(); } catch { park(); }
       if (outcome === "recorded") {
         process.stdout.write("[hermes-cloud] Hermes Cloud's own recorded evidence is on the task.\n");
       } else {
@@ -1203,11 +1038,9 @@ export async function runHermesCloud() {
     process.exit(0);
   }
 
-  const planId = reviewWake && !(pendingDispatch?.fromJournal && pendingDispatch.planId)
-    ? `PAPERCLIP-REVIEW-${createHash("sha256")
-      .update(JSON.stringify([brief.issue.companyId, brief.issue.id, brief.issue.statusVersion, executionPlan]))
-      .digest("hex")}`
-    : executionPlan;
+  const planId = reviewWake ? `PAPERCLIP-REVIEW-${createHash("sha256")
+    .update(JSON.stringify([brief.issue.companyId, brief.issue.id, brief.issue.statusVersion, executionPlan]))
+    .digest("hex")}` : executionPlan;
   const handoff = brief.issue && !reviewWake
     ? "Return the result and evidence in this reply. The local adapter owns the Paperclip issue update. " +
       "Posting this reply and closing the task are the adapter's part, not part of the assignment you prove. A finished review or check counts as done whatever its verdict. " +
@@ -1235,7 +1068,7 @@ export async function runHermesCloud() {
       const preflight = await execChecked({
         executable: POWERSHELL_EXE,
         args: [...POWERSHELL_ARGS, DISPATCH_CLOUD_SCRIPT, "-Health", "-Json"],
-        env: cloudEnv, defaultTimeoutMs: attempt ? 45_000 : 35_000,
+        env: cloudEnv, defaultTimeoutMs: attempt ? 45_000 : 25_000,
         allowEnvTimeoutOverride: false, streamOutput: false,
       });
       useApi = preflight?.exitCode === 0 && parseReceipt(preflight.stdout)?.ok === true;
@@ -1272,6 +1105,7 @@ export async function runHermesCloud() {
 
   let res;
   let receipt;
+  let unsentReason;
   const readCloudStatus = (runId, timeout) => execChecked({
     executable: POWERSHELL_EXE,
     args: [...POWERSHELL_ARGS, DISPATCH_CLOUD_SCRIPT, "-Status", runId, "-Json"],
@@ -1280,146 +1114,48 @@ export async function runHermesCloud() {
     allowEnvTimeoutOverride: false,
     streamOutput: false,
   });
-  if (pendingDispatch) {
-    let terminalFail = false;
-    let confirmedMentionRunning = false;
-    if (!dispatchPoll.recheckNextPoll) {
-      // Status only, including on error: never send the plan again or try the inbox here.
-      res = await readCloudStatus(pendingDispatch.runId, 30_000);
-      const observed = parseReceipt(res.stdout);
-      const matched = !res.timedOut && matchesCloudDispatch(observed, pendingDispatch.runId, planId);
-      terminalFail = isTerminalFailureReceipt(observed);
-      confirmedMentionRunning = Boolean(
-        matched && ["accepted", "pending", "queued", "running", "waiting_for_approval"].includes(observed?.status),
-      );
-      if (matched && (res.exitCode === 0 || successfulReceipt(observed) || terminalFail)) {
-        receipt = observed;
-      }
-    }
-    if (isMention && brief.issue?.id) {
-      const forPlan = /^[A-Za-z0-9-]+$/.test(String(planId || "")) ? ` for plan ${planId}` : "";
-      let diag = null;
-      if (terminalFail && receipt) {
-        diag = `[hermes-cloud] Cloud run ${pendingDispatch.runId} returned a diagnostic receipt (not task completion) via ssh-api-8642${forPlan} [wake=mention]:\nCloud run ended with status ${String(receipt.status)}.`;
-      } else if (pendingDispatch.mentionWake && !successfulReceipt(receipt)) {
-        const parkedAtMs = Date.parse(pendingDispatch.parkedSince || "");
-        const createdAtMs = Date.parse(pendingDispatch.createdAt || "");
-        const mentionAgeMs = pendingDispatch.fromJournal
-          ? journal.ageMs()
-          : Number.isFinite(parkedAtMs) ? Math.max(0, Date.now() - parkedAtMs)
-          : Number.isFinite(createdAtMs) ? Math.max(0, Date.now() - createdAtMs)
-          : 0;
-        const expiryBoundMs = confirmedMentionRunning ? cloudParkMaxHours() * 3_600_000 : STALE_RESERVATION_MS;
-        if (mentionAgeMs >= expiryBoundMs) {
-          diag = `[hermes-cloud] Cloud run ${pendingDispatch.runId} returned a diagnostic receipt (not task completion) via ssh-api-8642${forPlan} [wake=mention]:\nAutomatic reconciliation for this mention timed out without a verified result.`;
-        }
-      }
-      if (diag) {
-        const posted = await postRunComment(brief.issue.id, diag);
-        if (!posted?.ok) park();
-        if (pendingDispatch.fromJournal && !journal.releaseAccepted(pendingDispatch.runId)) {
-          await parkOccupied();
-        }
-        recordBridgeTelemetry({
-          adapter: "run-hermes-cloud",
-          model: "hermes-cloud",
-          transport: "ssh-api-8642",
-          outcome: "transport_failed",
-          exitCode: 1,
-          durationMs: Date.now() - startedAt,
-          issueIdentifier: brief.issue?.identifier || brief.issue?.id || null,
-          worker: "hermes-cloud",
-        });
-        process.exit(1);
-      }
-    }
+  if (pendingDispatch && dispatchPoll.recheckNextPoll) {
+    // The script is not here. Do not call it, and do not send the plan by inbox.
+  } else if (pendingDispatch) {
+    // Status only, including on error: never send the plan again or try the inbox here.
+    res = await readCloudStatus(pendingDispatch.runId, 30_000);
+    const observed = parseReceipt(res.stdout);
+    if (res.exitCode === 0 && !res.timedOut && matchesCloudDispatch(observed, pendingDispatch.runId, planId)) receipt = observed;
   } else if (useApi) {
     await reserve("api", planId);
-    const expectedPlanHash = releaseReservation?.planHash ?? null;
-    const expectedReservedAt = releaseReservation?.reservedAt ?? null;
-    const expectedReservationId = releaseReservation?.reservationId ?? null;
     const taskDir = mkdtempSync(join(tmpdir(), "paperclip-cloud-"));
-    let fileReceipt = null;
     try {
       const taskFile = join(taskDir, "prompt.txt");
       const receiptFile = join(taskDir, "receipt.json");
       writeFileSync(taskFile, handoff, "utf8");
-      const budget = cloudWaitBudget(startedAt + wrapperTimeoutMs - Date.now());
-      let recordedRunId = null;
-      const syncReceiptToJournal = () => {
-        if (!journal || !expectedPlanHash || !expectedReservationId || !existsSync(receiptFile)) return;
-        try {
-          const early = JSON.parse(readFileSync(receiptFile, "utf8"));
-          const earlyRunId = recheckableCloudRunId(early) ?? validReceiptRunId(early, planId);
-          if (earlyRunId && earlyRunId !== recordedRunId &&
-              journal.recordAccepted(earlyRunId, planId, expectedPlanHash, expectedReservedAt, expectedReservationId, currentCloudSeat())) {
-            recordedRunId = earlyRunId;
-          }
-        } catch { /* partial write; retried on next tick or after exit */ }
-      };
-      const receiptWatcher = journal ? setInterval(syncReceiptToJournal, 250) : null;
-      receiptWatcher?.unref?.();
-      try {
-        res = await execChecked({
-          executable: POWERSHELL_EXE,
-          args: cloudArgs(taskFile, planId, brief.sessionSlug, receiptFile, cloudRouteOpts, budget.waitSeconds),
-          env: cloudEnv,
-          defaultTimeoutMs: budget.processTimeoutMs,
-          allowEnvTimeoutOverride: false,
-          streamOutput: false,
-        });
-      } finally {
-        if (receiptWatcher) clearInterval(receiptWatcher);
-      }
+      const budget = cloudWaitBudget(startedAt + CLOUD_WRAPPER_TIMEOUT_MS - Date.now());
+      res = await execChecked({
+        executable: POWERSHELL_EXE,
+        args: cloudArgs(taskFile, planId, brief.sessionSlug, receiptFile, cloudRouteOpts, budget.waitSeconds),
+        env: cloudEnv,
+        defaultTimeoutMs: budget.processTimeoutMs,
+        allowEnvTimeoutOverride: false,
+        streamOutput: false,
+      });
+      receipt = parseReceipt(res.stdout);
+      let localReceipt;
       if (existsSync(receiptFile)) {
         try {
-          fileReceipt = JSON.parse(readFileSync(receiptFile, "utf8"));
+          localReceipt = JSON.parse(readFileSync(receiptFile, "utf8"));
         } catch {
-          fileReceipt = null;
+          localReceipt = null;
         }
       }
-      receipt = parseReceipt(res.stdout) ?? fileReceipt;
-      const knownRunId = recheckableCloudRunId(receipt) ??
-        recheckableCloudRunId(fileReceipt) ??
-        validReceiptRunId(receipt, planId) ??
-        validReceiptRunId(fileReceipt, planId);
-      if (journal && expectedPlanHash && expectedReservationId && knownRunId && knownRunId !== recordedRunId) {
-        journal.recordAccepted(knownRunId, planId, expectedPlanHash, expectedReservedAt, expectedReservationId, currentCloudSeat());
-      }
-      var fastMentionFailRunId =
-        isMention && isTerminalFailureReceipt(receipt) && knownRunId && brief.issue?.id &&
-          (!receipt.plan_id || receipt.plan_id === planId)
-          ? knownRunId
-          : null;
-      var fastTerminalRunId = isTerminalFailureReceipt(receipt) ? knownRunId : null;
+      unsentReason = localDispatchFailure({ res, receipt, localReceipt, planId });
+      receipt ??= localReceipt;
     } finally {
       rmSync(taskDir, { recursive: true, force: true });
-    }
-    if (fastMentionFailRunId) {
-      const forPlan = /^[A-Za-z0-9-]+$/.test(String(planId || "")) ? ` for plan ${planId}` : "";
-      const diag = `[hermes-cloud] Cloud run ${fastMentionFailRunId} returned a diagnostic receipt (not task completion) via ssh-api-8642${forPlan} [wake=mention]:\nCloud run ended with status ${String(receipt.status)}.`;
-      const posted = await postRunComment(brief.issue.id, diag);
-      if (!posted?.ok) park();
-      if (journal && !journal.releaseAccepted(fastMentionFailRunId)) {
-        await parkOccupied();
-      }
-      recordBridgeTelemetry({
-        adapter: "run-hermes-cloud",
-        model: "hermes-cloud",
-        transport: "ssh-api-8642",
-        outcome: "transport_failed",
-        exitCode: 1,
-        durationMs: Date.now() - startedAt,
-        issueIdentifier: brief.issue?.identifier || brief.issue?.id || null,
-        worker: "hermes-cloud",
-      });
-      process.exit(1);
     }
   } else if (fallbackAvailable && !inboxStale) {
     // 13 Dec 2026: under 100% CPU the preflight and this fallback together ran past Paperclip's timeout and the
     // killed run locked its issue. Give the fallback only what is left of the wrapper budget (whole minutes for
     // ask-cloud, plus a short margin for the process kill), never more than the old 7 min / 445 s.
-    const fallbackMs = inboxFallbackBudget(startedAt + wrapperTimeoutMs - Date.now());
+    const fallbackMs = inboxFallbackBudget(startedAt + CLOUD_WRAPPER_TIMEOUT_MS - Date.now());
     if (fallbackMs) {
       const fallbackMin = Math.max(1, Math.min(7, Math.floor((fallbackMs - 25_000) / 60_000)));
       await reserve("inbox", planId);
@@ -1437,10 +1173,19 @@ export async function runHermesCloud() {
     }
   }
 
-  // If this wake recovered an accepted run_id from the durable journal and -Status could not confirm it,
-  // keep the reservation intact instead of overwriting the task or resubmitting.
-  if (pendingDispatch?.fromJournal && !receipt) {
-    await parkOccupied();
+  if (unsentReason) {
+    const confirmed = !reviewWake && brief.issue?.id && releaseReservation &&
+      await confirmUnsentBlock({ issue: brief.issue, wakeReason: brief.wakeReason, planId, reason: unsentReason, runStartedAtMs: brief.runStartedAtMs });
+    if (confirmed) {
+      try { releaseReservation(); } catch { park(); }
+    } else {
+      process.stderr.write(`[run-hermes-cloud] Plan ${planId} was not sent. Confirm its Paperclip block and reconcile the reservation before resuming.\n`);
+    }
+    const exitCode = confirmed ? 0 : 1;
+    recordBridgeTelemetry({ adapter: "run-hermes-cloud", model: "hermes-cloud", transport: "local-launcher",
+      outcome: confirmed ? unsentReason : "report_failed", exitCode, durationMs: Date.now() - startedAt,
+      issueIdentifier: brief.issue?.identifier || brief.issue?.id || null, worker: "hermes-cloud" });
+    process.exit(exitCode);
   }
 
   // JOSA-306: HTTP 409 with no run id means this plan key already admitted a run. Read that run (named by this seat's
@@ -1449,7 +1194,7 @@ export async function runHermesCloud() {
   // the 409 is reported and the issue blocked as before.
   let readBack = false;
   if (!pendingDispatch && !reviewWake && useApi && receipt?.http === 409 && !recheckableCloudRunId(receipt)) {
-    const admittedRunId = admittedCloudRunFromComments(recentComments, planId, currentCloudSeat(), isMentionWakeReason(brief.wakeReason));
+    const admittedRunId = admittedCloudRunFromComments(recentComments, planId);
     if (admittedRunId) {
       const observed = await readCloudStatus(admittedRunId, 30_000);
       const status = parseReceipt(observed.stdout);
@@ -1468,7 +1213,7 @@ export async function runHermesCloud() {
     // Explicit pre-submit refusal, not an ambiguous transport failure.
     try {
       guardRetry?.recordRefusal();
-      releaseReservationOrPark();
+      releaseReservation?.();
     } catch { park(); }
     const why = String(receipt.reason || "sensitive_marker").replace(/[^A-Za-z0-9_]/g, "").slice(0, 40) || "sensitive_marker";
     process.stderr.write(`[run-hermes-cloud] PC dispatch guard refused the brief: ${why}\n`);
@@ -1497,11 +1242,7 @@ export async function runHermesCloud() {
     process.exit(exitCode);
   }
 
-  const acceptedRunId = pendingDispatch
-    ? pendingDispatch.runId
-    : useApi
-      ? (recheckableCloudRunId(receipt) ?? (typeof fastTerminalRunId !== "undefined" ? fastTerminalRunId : null))
-      : null;
+  const acceptedRunId = pendingDispatch ? pendingDispatch.runId : useApi ? recheckableCloudRunId(receipt) : null;
   let relayed = 0;
   let relayRefusal = "";
   const notices = [];
@@ -1510,7 +1251,8 @@ export async function runHermesCloud() {
     const event = pendingApproval(receipt);
     if (!event || !matchesCloudDispatch(receipt, acceptedRunId, planId) || !brief.issue?.id || relayed >= MAX_RELAYED_APPROVALS) return false;
     const list = await paperclipFetch(`/issues/${encodeURIComponent(brief.issue.id)}/comments?order=desc&limit=50`);
-    const answer = await relayApproval(receipt, brief.issue, list?.body, cloudEnv);
+    const comments = completeProofList({ statusCode: list?.ok ? 200 : (list?.status || 0), json: list?.body }, 'comments');
+    const answer = await relayApproval(receipt, brief.issue, comments, cloudEnv);
     if (answer.notified) notices.push(answer.notified);
     if (!answer.ok) { relayRefusal = answer.reason; return false; }
     relayRefusal = "";
@@ -1518,20 +1260,16 @@ export async function runHermesCloud() {
     return true;
   };
   if (pendingApproval(receipt)) await relayIfCovered();
-  if (!dispatchPoll.recheckNextPoll && acceptedRunId && !verifiedCloudResult(res, receipt, useApi) && !isTerminalFailureReceipt(receipt)) {
+  if (!dispatchPoll.recheckNextPoll && acceptedRunId && !verifiedCloudResult(res, receipt, useApi)) {
     // A wait failure can leave a live cloud run. Read only that run rather than send again.
-    const deadline = Math.min(Date.now() + (relayed ? 240_000 : 45_000), startedAt + wrapperTimeoutMs - REPORT_RESERVE_MS);
+    const deadline = Math.min(Date.now() + (relayed ? 240_000 : 45_000), startedAt + CLOUD_WRAPPER_TIMEOUT_MS - REPORT_RESERVE_MS);
     for (let attempt = 0; attempt < (relayed ? 60 : 3) && Date.now() < deadline; attempt += 1) {
       if (attempt > 0) await new Promise(resolve => setTimeout(resolve, Math.min(4000, Math.max(0, deadline - Date.now()))));
       const remaining = deadline - Date.now();
       if (remaining <= 0) break;
       const observed = await readCloudStatus(acceptedRunId, Math.min(15_000, remaining));
       const reconciled = parseReceipt(observed.stdout);
-      const loopTerminalFail = isTerminalFailureReceipt(reconciled);
-      if (observed.timedOut || !matchesCloudDispatch(reconciled, acceptedRunId, planId) ||
-          (observed.exitCode !== 0 && !successfulReceipt(reconciled) && !loopTerminalFail)) {
-        continue;
-      }
+      if (observed.exitCode !== 0 || observed.timedOut || !matchesCloudDispatch(reconciled, acceptedRunId, planId)) continue;
       receipt = reconciled;
       if (successfulReceipt(receipt)) {
         res = observed;
@@ -1548,28 +1286,17 @@ export async function runHermesCloud() {
   });
   const provedReceipt = verifiedCloudResult(res, receipt, useApi) &&
     (!useApi || matchesCloudDispatch(receipt, acceptedRunId, planId));
-  const settledTerminalFailure = Boolean(useApi && acceptedRunId && isTerminalFailureReceipt(receipt) &&
-    matchesCloudDispatch(receipt, acceptedRunId, planId));
-  const canRelease = Boolean(releaseReservation || (pendingDispatch?.fromJournal && journal));
-  if (canRelease && reported) {
+  if (releaseReservation && reported) {
     let handedOff = false;
-    if (!provedReceipt && !settledTerminalFailure && acceptedRunId && !reviewWake && matchesCloudDispatch(receipt, acceptedRunId, planId)) {
+    if (!provedReceipt && acceptedRunId && !reviewWake && matchesCloudDispatch(receipt, acceptedRunId, planId)) {
       // Reporting may return success without writing if ownership changed.
       const history = await readCloudHistory(brief.issue.id);
       const observed = pendingCloudDispatchFromComments(history);
       handedOff = observed?.runId === acceptedRunId && observed.planId === planId &&
         observed.statusVersion === brief.issue.statusVersion;
     }
-    if (provedReceipt || handedOff || settledTerminalFailure) {
-      let released = false;
-      try {
-        released = releaseReservation
-          ? Boolean(releaseReservation())
-          : Boolean(journal.releaseAccepted(pendingDispatch.runId));
-      } catch {
-        released = false;
-      }
-      if (!released) park();
+    if (provedReceipt || handedOff) {
+      try { releaseReservation(); } catch { park(); }
     }
   }
   const receivedPending = useApi && matchesCloudDispatch(receipt, acceptedRunId, planId) &&

@@ -25,7 +25,8 @@ As recorded in [money-and-limits.md](money-and-limits.md) (20 Dec 2026), two sid
 | `PAPERCLIP_MAX_QUEUE_WAIT_MS` | `ms` | `1800000` (30 min) | `1000..86400000` | — | Cumulative per-task queue budget before `queue_wait_exceeded`. |
 | `PAPERCLIP_SIDECAR_HOST` | `string` | `127.0.0.1` | — | — | Loopback bind host. |
 | `PAPERCLIP_SIDECAR_PORT` | `int` | `3102` | `0..65535` | — | Loopback bind port (`0` for ephemeral test ports). |
-| `PAPERCLIP_SIDECAR_UPSTREAM_TIMEOUT_MS` | `ms` | `12000` | `500..120000` | — | Token check (`GET /api/agents/me`) timeout. |
+| `PAPERCLIP_SIDECAR_UPSTREAM_TIMEOUT_MS` | `ms` | `20000` | `500..120000` | — | Token check (`GET /api/agents/me`) timeout. |
+| `PAPERCLIP_SIDECAR_BOARD_READ_TIMEOUT_MS` | `ms` | `45000` | `500..120000` | — | Board-read timeout for sidecar Paperclip GETs. |
 | `PAPERCLIP_SIDECAR_REMOTE_RUNS_ONLY` | `boolean` | `false` | — | — | When `1`, disables legacy self-claiming from `todo`/wakeups. |
 | `PAPERCLIP_WORKER_TOKEN_DISABLED` | `boolean` | `false` | — | — | When `1`, disables legacy shared worker token. |
 | `PAPERCLIP_WORKER_TOKEN_EXPIRES_AT` | `string` | `""` | — | — | Optional ISO expiry for legacy shared worker token. |
@@ -55,6 +56,7 @@ As recorded in [money-and-limits.md](money-and-limits.md) (20 Dec 2026), two sid
 | `PAPERCLIP_NOTIFY_TELEGRAM_TOKEN` | `secret` | `""` | — | Always masked. |
 | `PAPERCLIP_AUTOMATION_CHECK` | `boolean` | `true` | — | Automation register check toggle. |
 | `PAPERCLIP_AUTOMATION_CHECK_INTERVAL_MS` | `ms` | `3600000` | `60000..86400000` | Minimum interval between register checks. |
+| `PAPERCLIP_AGENT_ERROR_RECOVER` | `enum` | `on` | `on/report/off` | Recover agents left in error. Config faults alert once and do not retry. Never changes instance settings. |
 
 ## Guard Proxy Task-Ops Settings (F18)
 

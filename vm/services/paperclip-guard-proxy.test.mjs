@@ -2012,10 +2012,10 @@ test('Item 8: active guard proxy REST and MCP routes mask verified allowlisted o
   const secretJson = await secretRes.json();
   assert.equal(secretJson.error, 'phi_blocked');
   assert.equal(secretJson.outcome, 'blocked_core');
-  const medRes = await send('/api/issues', { description: 'Medicare: 2123 45678 1' }, { authorization: 'Bearer own-agent-tok' });
-  assert.equal(medRes.status, 422);
-  assert.equal((await medRes.json()).error, 'phi_blocked');
   assert.equal(forwarded.length, before, 'refused writes must never reach upstream');
+  // Josh, 30 Dec 2026: a lone Medicare number is a notice only, so the own agent's write goes through.
+  const medRes = await send('/api/issues', { description: 'Medicare: 2123 45678 1' }, { authorization: 'Bearer own-agent-tok' });
+  assert.notEqual(medRes.status, 422);
 
   // 5. With paperclip_privacy_filter off (Josh #12, the default) an own agent's write is forwarded as written; an
   // unverified caller is still refused.
@@ -2030,7 +2030,7 @@ test('Item 8: active guard proxy REST and MCP routes mask verified allowlisted o
   assert.equal(offRest.headers.get('x-paperclip-patient-masked'), null);
   assert.deepEqual(JSON.parse(forwarded.at(-1).body), patientBody);
   assert.equal((await send('/api/issues', patientBody, { authorization: 'Bearer unlisted-tok' })).status, 422);
-  assert.equal(forwarded.length, before + 1);
+  assert.equal(forwarded.length, before + 2); // the lone Medicare write in step 4, and this one
 });
 
 test('Item 8: the static board key still gets masked writes through when PAPERCLIP_BOARD_USER_ID is set', { skip: !vendorStaged }, async (t) => {
@@ -2050,9 +2050,12 @@ test('Item 8: the static board key still gets masked writes through when PAPERCL
       assert.ok(sent.includes('Follow up plan unchanged.'));
       assert.ok(!sent.includes('Test Person') && !sent.includes('Z9999999'));
     }
-    // Identity numbers stay refused for the board key; a wrong key or another user's session (even one named
-    // "board") gets nothing through.
-    assert.equal((await send('/api/issues', { description: 'Medicare: 2123 45678 1' }, key)).status, 422);
+    // A name beside a Medicare number is masked for the board key like any patient detail; a wrong key or another
+    // user's session (even one named "board") gets nothing through.
+    const named = await send('/api/issues', { description: 'Patient: Avery Example Medicare: 2123 45678 1' }, key);
+    assert.equal(named.status, 200);
+    const maskedMedicare = forwarded.pop();
+    assert.ok(!maskedMedicare.includes('2123 45678') && !maskedMedicare.includes('Avery Example'));
     for (const headers of [{ authorization: `Bearer ${'c'.repeat(32)}` }, { cookie: 'someone-else' }, { cookie: 'board' }]) {
       assert.equal((await send('/api/issues', patient, headers)).status, 422, JSON.stringify(headers));
     }
@@ -2937,6 +2940,8 @@ test('canonical v2 signed owner approval closes non-clinical owner tasks once ac
     status: 'todo', assigneeUserId: 'josh', projectId: 'proj-ops', labels: [], kvLabels: {},
   };
   let currentProject = { id: 'proj-ops', name: 'Agent Ops' };
+  let activityLog = [];
+  let activityStatus = 200;
   const forwardedHeaders = [];
   const upstream = createServer(async (req, res) => {
     const url = new URL(req.url, 'http://127.0.0.1');
@@ -2950,7 +2955,10 @@ test('canonical v2 signed owner approval closes non-clinical owner tasks once ac
     if (url.pathname === `/api/issues/${currentIssue.id}` || url.pathname === `/api/issues/${currentIssue.identifier}`) {
       return res.end(JSON.stringify(currentIssue));
     }
-    if (url.pathname === `/api/issues/${currentIssue.id}/activity`) return res.end(JSON.stringify([]));
+    if (url.pathname === `/api/issues/${currentIssue.id}/activity`) {
+      if (activityStatus !== 200) { res.statusCode = activityStatus; return res.end('{}'); }
+      return res.end(JSON.stringify(activityLog));
+    }
     if (url.pathname === `/api/issues/${currentIssue.id}/comments`) return res.end(JSON.stringify([]));
     if (url.pathname === `/api/issues/${currentIssue.id}/children`) return res.end(JSON.stringify([]));
     if (url.pathname === `/api/companies/${currentIssue.companyId}/issues`) return res.end(JSON.stringify([]));
@@ -2996,11 +3004,7 @@ test('canonical v2 signed owner approval closes non-clinical owner tasks once ac
   assert.equal((await sendClose(makeApproval({ id: 'appr-unk-key', key_id: 'unknown-k' }))).status, 422);
   const otherKey = generateKeyPairSync('ed25519').privateKey;
   assert.equal((await sendClose(makeApproval({ id: 'appr-bad-sig' }, otherKey))).status, 422);
-  assert.equal((await sendClose(makeApproval({
-    id: 'appr-expired',
-    said_at: new Date(Date.now() - 3600_000).toISOString(),
-    expires_at: new Date(Date.now() - 10_000).toISOString(),
-  }))).status, 422);
+  // Elapsed expires_at is checked below, after this issue is still open: a successful close here would spend it.
   assert.equal((await sendClose(makeApproval({
     id: 'appr-future',
     said_at: new Date(Date.now() + 3600_000).toISOString(),
@@ -3096,6 +3100,44 @@ test('canonical v2 signed owner approval closes non-clinical owner tasks once ac
   };
   currentProject = { id: 'proj-ops', name: 'Agent Ops' };
   assert.equal((await sendClose(null)).status, 200);
+
+  // A signed close approval whose expires_at has passed still closes: validity follows the task, not the clock.
+  currentIssue = {
+    id: 'issue-owner-expired', identifier: 'JOSA-2135', companyId: 'company',
+    status: 'in_review', assigneeUserId: 'owner', projectId: 'proj-ops', labels: [], kvLabels: {},
+  };
+  assert.equal((await sendClose(makeApproval({
+    id: 'appr-expired-ok',
+    said_at: new Date(Date.now() - 3600_000).toISOString(),
+    expires_at: new Date(Date.now() - 10_000).toISOString(),
+    scope: { targets: ['JOSA-2135'], steps: ['done'] },
+  }))).status, 200);
+
+  // A signed close approval lapses when the task title or description changed after Josh signed it.
+  const ownerIssue = (id) => ({
+    id, identifier: 'JOSA-2135', companyId: 'company',
+    status: 'in_review', assigneeUserId: 'owner', projectId: 'proj-ops', labels: [], kvLabels: {},
+  });
+  const signedApproval = (id) => makeApproval({
+    id, said_at: new Date(Date.now() - 3600_000).toISOString(), scope: { targets: ['JOSA-2135'], steps: ['done'] },
+  });
+  for (const field of ['title', 'description']) {
+    currentIssue = ownerIssue('issue-owner-changed-' + field);
+    activityLog = [{ action: 'issue.updated', createdAt: new Date(Date.now() - 60_000).toISOString(),
+      details: { _previous: { [field]: 'before the approval' } } }];
+    assert.equal((await sendClose(signedApproval('appr-changed-' + field))).status, 422, field + ' changed after approval');
+  }
+  // An edit made before the approval does not lapse it.
+  currentIssue = ownerIssue('issue-owner-edited-before');
+  activityLog = [{ action: 'issue.updated', createdAt: new Date(Date.now() - 7200_000).toISOString(),
+    details: { _previous: { description: 'older text' } } }];
+  assert.equal((await sendClose(signedApproval('appr-edited-before'))).status, 200);
+  // An activity log that cannot be read cannot show the task is unchanged: refuse.
+  currentIssue = ownerIssue('issue-owner-activity-down');
+  activityStatus = 503;
+  assert.equal((await sendClose(signedApproval('appr-activity-down'))).status, 422);
+  activityStatus = 200;
+  activityLog = [];
 });
 
 test('default allowAgentTaskOps fails closed (422 issue_lookup_failed) when closing issue or run cannot be verified', {
@@ -3381,12 +3423,38 @@ test('interactive chat close-door, strict runless guards, and runaway write limi
   assert.equal(rUnlisted.headers.get('x-paperclip-chat-close-door'), null);
   assert.ok(!events.some((e) => e.auth === `Bearer ${operatorKey}`));
 
+  // No snapshot of a stale checkout can substitute for explicit authority.
+  const limited = await startProxy({ chatCloseAgentIds: [otherAgentId, allowedAgentId].join(',') });
+  t.after(() => limited.close());
+  const close = body => call(limited, 'other-tok', 'PATCH', '/api/issues/iss-inprog', body);
+  events.length = 0;
+  assert.equal((await close({ status: 'done' })).status, 422);
+  assert.equal((await close({ status: 'cancelled' })).status, 422);
+  assert.equal((await close({ status: 'cancelled', comment: 'withdrawn', title: 'extra' })).status, 422);
+  assert.equal((await close({ status: 'cancelled', comment: 'withdrawn' })).status, 409);
+  assert.equal((await call(limited, 'allowed-tok', 'PATCH', '/api/issues/iss-inprog',
+    { status: 'cancelled', comment: 'also an operator' })).status, 409);
+  await call(limited, 'other-tok', 'POST', '/api/agents/peer/pause', {});
+  await call(limited, 'other-tok', 'POST', '/api/heartbeat-runs/run-live-1/cancel', {});
+  const originalRuns = state.runs['iss-inprog'];
+  state.runs['iss-inprog'] = [{ id: 'run-live-1', status: 'succeeded' }];
+  assert.equal((await close({ status: 'done', comment: '[PROOF] command=verify exit_code=0' })).status, 409);
+  assert.ok(!events.some(e => e.method !== 'GET' && e.auth === `Bearer ${operatorKey}`));
+  state.runs['iss-inprog'] = originalRuns;
+
   // 9. chatCloseDoor: false -> door disabled, never uses operatorKey
   events.length = 0;
   const rOff = await call(proxyDisabled, 'allowed-tok', 'PATCH', '/api/issues/iss-blocked-cancel', { status: 'cancelled' });
   assert.equal(rOff.status, 200);
   assert.equal(rOff.headers.get('x-paperclip-chat-close-door'), null);
   assert.ok(!events.some((e) => e.auth === `Bearer ${operatorKey}`));
+
+  const fleet = await startProxy({ env: { PAPERCLIP_CHAT_WRITE_RATE_LIMIT: '60', PAPERCLIP_CHAT_WRITE_WINDOW_MS: '600000' } });
+  t.after(() => fleet.close());
+  const note = tok => call(fleet, tok, 'POST', '/api/issues/iss-todo/comments', { body: 'rate test' });
+  for (let i = 0; i < 60; i++) assert.equal((await note('other-tok')).status, 200);
+  assert.equal((await note('other-tok')).status, 429);
+  assert.equal((await note('allowed-tok')).status, 200);
 
   // 10. Rate limit: 3 runless writes succeed, 4th returns 429; run-scoped write is NOT counted
   assert.equal((await call(proxyCapped, 'allowed-tok', 'POST', '/api/issues/iss-todo/comments', { body: '1' })).status, 200);
@@ -3475,7 +3543,7 @@ test('interactive chat close-door consumes single-use signed owner approvals bef
     automationKey: 'a'.repeat(32),
     boardUserId: 'josh',
     operatorKey,
-    operatorAgentIds: allowedAgentId,
+    chatCloseAgentIds: allowedAgentId,
     allowAgentTaskOps: false,
     ownerApprovalPubkeysPath: pubkeysPath,
     ownerApprovalLedgerPath: ledgerPath,
@@ -3497,22 +3565,31 @@ test('interactive chat close-door consumes single-use signed owner approvals bef
     claude_msg_id: 'msg-chat-door-1',
     said_at: new Date(now - 5_000).toISOString(),
     expires_at: new Date(now + 30 * 60_000).toISOString(),
-    scope: { targets: ['JOSA-9999'], steps: ['done'] },
+    scope: { targets: ['JOSA-9999'], steps: ['done', 'interrupt-task-at-close'] },
     risk: 'low',
     key_id: 'josh-test-k1',
     words: 'yes, go ahead',
   };
   const approval = Buffer.from(JSON.stringify({ ...rec, sig: sign(null, canonicalV2(rec), privateKey).toString('base64') }), 'utf8').toString('base64');
-  const send = () => fetch(`http://127.0.0.1:${proxy.address().port}/api/issues/${issue.id}`, {
+  const send = (extra = {}, header = approval) => fetch(`http://127.0.0.1:${proxy.address().port}/api/issues/${issue.id}`, {
     method: 'PATCH',
     headers: {
       'content-type': 'application/json',
       authorization: 'Bearer allowed-tok',
-      'x-paperclip-owner-approval': approval,
+      'x-paperclip-owner-approval': header,
     },
-    body: JSON.stringify({ status: 'done', comment: '[PROOF] command=verify exit_code=0' }),
+    body: JSON.stringify({ status: 'done', comment: '[PROOF] command=verify exit_code=0', ...extra }),
   });
 
+  const ordinary = { ...rec, scope: { targets: ['JOSA-9999'], steps: ['done'] } };
+  const narrow = Buffer.from(JSON.stringify({ ...ordinary, sig: sign(null, canonicalV2(ordinary), privateKey).toString('base64') })).toString('base64');
+  assert.equal((await send({}, narrow)).status, 409);
+  const generic = { ...rec, scope: { targets: ['JOSA-9999'], steps: ['close', 'interrupt-task-at-close'] } };
+  const genericHeader = Buffer.from(JSON.stringify({ ...generic, sig: sign(null, canonicalV2(generic), privateKey).toString('base64') })).toString('base64');
+  assert.equal((await send({}, genericHeader)).status, 409);
+  assert.equal((await send({ title: 'not authorised' })).status, 422);
+  assert.ok(!events.some(e => e.method !== 'GET'));
+  events.length = 0;
   const first = await send();
   assert.equal(first.status, 200);
   assert.equal(first.headers.get('x-paperclip-chat-close-door'), '1');

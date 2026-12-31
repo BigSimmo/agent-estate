@@ -527,8 +527,8 @@
       "purpose": "Saved alerts (task SearchEverywhere_SavedAlerts)",
       "maxGapMinutes": 1560,
       "evidence": "unknown",
-      "status": "active",
-      "undo": "Unregister-ScheduledTask SearchEverywhere_SavedAlerts",
+      "status": "paused",
+      "undo": "Enable-ScheduledTask SearchEverywhere_SavedAlerts and set status active",
       "source": "ai-rules mcp/search-everywhere/install-saved-alerts.ps1; installed state unverified"
     },
     {
@@ -653,7 +653,7 @@
       "maxGapMinutes": 1800,
       "firstEvidenceDueAt": "2026-12-24T12:00:00+08:00",
       "evidence": "Read time inside the JOSA-770 schedule-census document, accepted only when its digest matches",
-      "status": "active",
+      "status": "retired",
       "undo": "Set this record to paused and switch off the Claude scheduled task",
       "source": "registry/census.py"
     },
@@ -711,6 +711,36 @@
       "status": "retired",
       "undo": "Delete the Claude scheduled task, then set this record to retired",
       "source": "ai-rules scripts/memory_recall_test.py"
+    },
+    {
+      "id": "vm-paperclip-r2-restore-drill",
+      "owner": "paperclip-ops",
+      "host": "paperclip-vm",
+      "schedule": {
+        "cron": "0 2 1 * *",
+        "tz": "UTC"
+      },
+      "purpose": "Fetch, decrypt and verify the latest Paperclip R2 backup, then report pass/fail to Edge Hub",
+      "maxGapMinutes": 44640,
+      "evidence": "Hub backup-gate kind real-paperclip-r2",
+      "status": "paused",
+      "undo": "Disable paperclip-r2-restore-drill.timer and set this record to paused",
+      "source": "vm/scripts/paperclip-r2-restore-drill.timer"
+    },
+    {
+      "id": "vm-paperclip-inbox-drain",
+      "owner": "paperclip-ops",
+      "host": "paperclip-vm",
+      "schedule": {
+        "cron": "*/10 * * * *",
+        "tz": "UTC"
+      },
+      "purpose": "If the hub inbox drain pulse is stale, flush the Edge Hub inbox from the VM without the PC",
+      "maxGapMinutes": 30,
+      "evidence": "Worker /health inboxDrainCompletedAt after a VM flush",
+      "status": "paused",
+      "undo": "Disable paperclip-inbox-drain.timer and set this record to paused",
+      "source": "vm/services/paperclip-inbox-drain.timer"
     }
   ],
   "known": {
@@ -769,6 +799,22 @@
           "server-timer-paperclip-schedule-list.timer"
         ],
         "name": "hourly list of server timers and cron jobs (not installed yet)",
+        "expected": false,
+        "checked": true
+      },
+      {
+        "labels": [
+          "vm-paperclip-inbox-drain"
+        ],
+        "name": "vm backup drain of the edge hub inbox",
+        "expected": false,
+        "checked": true
+      },
+      {
+        "labels": [
+          "vm-paperclip-r2-restore-drill"
+        ],
+        "name": "monthly paperclip r2 restore drill",
         "expected": false,
         "checked": true
       }
@@ -2121,7 +2167,7 @@
           "SearchEverywhere_SavedAlerts"
         ],
         "name": "saved alerts (task searcheverywhere_savedalerts)",
-        "expected": true,
+        "expected": false,
         "checked": true
       },
       {
