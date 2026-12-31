@@ -123,7 +123,8 @@ export async function readHubPcOff({ tokenFile = process.env.EDGE_HUB_TOKEN_FILE
     if (res.status !== 200) return null;
     const report = await res.json();
     const age = now() - ms(report?.generatedAt);
-    return report?.pcOff === true && Math.abs(age) <= 5 * 60_000 ? { ok: false, checkedAt: report.generatedAt } : null;
+    // pc.status is "down" only on a recent check; pcOff alone could be an old one if the hub's checks have stopped.
+    return report?.pcOff === true && report.pc?.status === 'down' && Math.abs(age) <= 5 * 60_000 ? { ok: false, checkedAt: report.generatedAt } : null;
   } catch {
     return null;
   }

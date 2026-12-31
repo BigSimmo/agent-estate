@@ -3271,12 +3271,14 @@ export async function sweepOnce(options = {}) {
   // Kept whether or not the worker is a registered job, and for a worker of any name: a poll proves the PC is on.
   const pcLife = { lastSeenAt: state.pcLife?.lastSeenAt };
   notePcLife(pcLife, workerStatus, nowMs);
-  let pcHealth = Object.hasOwn(options, 'pcHealth') ? options.pcHealth : readPcHealth();
+  const pcRecord = Object.hasOwn(options, 'pcHealth') ? options.pcHealth : readPcHealth();
+  let pcHealth = pcRecord;
   // The hub is asked only once the worker has gone quiet, so a normal sweep adds no request.
   if (!pcHealth && !(nowMs - pcLife.lastSeenAt <= FRESHNESS_LIMITS.pcHeartbeatFreshMs)) {
     pcHealth = await readHubPcOff({ tokenFile: options.edgeHubTokenFile, fetchImpl: options.hubFetch, now: options.hubClock });
   }
-  const pcState = pcRouteState([...agentsById.values()], pcHealth, nowMs);
+  // The hub's "off" is a pause, so it must not make the pass below move waiting PC tasks or tell josh about them.
+  const pcState = pcRouteState([...agentsById.values()], pcRecord, nowMs);
   const latestRunByAgent = new Map();
   for (const r of Array.isArray(companyRuns) ? companyRuns : []) if (r?.agentId && !latestRunByAgent.has(r.agentId)) latestRunByAgent.set(r.agentId, r);
   const outOfUsage = (agent) => reviewerOutOfUsage(agent, latestRunByAgent.get(agent.id), nowMs);

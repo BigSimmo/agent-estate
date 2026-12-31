@@ -2384,6 +2384,19 @@ test('a read-only job the PC never started goes to a cloud agent once its queued
   const preview = await b.sweep({ stuckReassignApply: undefined });
   assert.deepEqual(preview.stuckReassign.candidates.map((c) => [c.toAgentName, c.reason]), [['hermes-cloud', 'pc_route_down']]);
   assert.deepEqual(b.mock.writes(), []);
+  // The hub saying the PC is off is a pause: the same waiting job is neither moved nor raised.
+  const { pcHealth: _none, ...noRecord } = { ...b.mock.options, nowMs: now, staleLockRelease: 'off', queuedHoldRelease: 'off' };
+  const tokenFile = `${b.mock.options.stateFile}.token`;
+  writeFileSync(tokenFile, 'synthetic');
+  let asked = 0;
+  const paused = await sweepOnce({ ...noRecord, edgeHubTokenFile: tokenFile, hubClock: () => now, hubFetch: async (url) => {
+    if (!String(url).endsWith('/api/health')) return new Response('{}', { status: 404 });
+    asked++;
+    return new Response(JSON.stringify({ pcOff: true, pc: { status: 'down' }, generatedAt: new Date(now).toISOString() }));
+  } });
+  assert.equal(asked, 1);
+  assert.deepEqual(paused.stuckReassign?.candidates ?? [], []);
+  assert.deepEqual(paused.escalated.filter((e) => e.reason === 'pc_route_down'), []);
   const moved = await b.sweep();
   assert.equal(moved.stuckReassign.reassigned.length, 1);
   assert.deepEqual(b.mock.writes().slice(0, 2).map(([m, u]) => [m, u]), [['POST', '/api/heartbeat-runs/q1/cancel'], ['PATCH', '/api/issues/pc-1']]);
@@ -4866,7 +4879,7 @@ test('with no health record, the hub is asked only once the worker goes quiet, a
       hubFetch: async (url) => {
         if (!String(url).endsWith('/api/health')) return new Response('{}', { status: 404 });
         asks++;
-        return new Response(JSON.stringify({ pcOff, generatedAt: new Date(nowMs).toISOString() }));
+        return new Response(JSON.stringify({ pcOff, pc: { status: pcOff ? 'down' : 'ok' }, generatedAt: new Date(nowMs).toISOString() }));
       } });
     assert.equal(asks, asked);
     assert.equal(JSON.parse(readFileSync(options.stateFile, 'utf8')).pcOn, !off);

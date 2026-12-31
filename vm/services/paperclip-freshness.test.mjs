@@ -482,9 +482,10 @@ test('the hub can say the PC is off, and any doubt says nothing', async () => {
       if (body instanceof Error) throw body;
       return new Response(JSON.stringify(body), { status });
     } });
-  assert.deepEqual(await ask({ pcOff: true, generatedAt: at }), { ok: false, checkedAt: at });
-  for (const [body, status, file] of [[{ pcOff: false, generatedAt: at }], [{ generatedAt: at }], [{ pcOff: true, generatedAt: ago(1) }],
-    [{ pcOff: true }], [{ pcOff: true, generatedAt: at }, 403], [new Error('network')], [{ pcOff: true, generatedAt: at }, 200, join(dir, 'missing')], [null]]) {
+  assert.deepEqual(await ask({ pcOff: true, pc: { status: 'down' }, generatedAt: at }), { ok: false, checkedAt: at });
+  for (const [body, status, file] of [[{ pcOff: false, generatedAt: at }], [{ generatedAt: at }], [{ pcOff: true, pc: { status: 'down' }, generatedAt: ago(1) }],
+    [{ pcOff: true, pc: { status: 'stale' }, generatedAt: at }], [{ pcOff: true, generatedAt: at }],
+    [{ pcOff: true }], [{ pcOff: true, pc: { status: 'down' }, generatedAt: at }, 403], [new Error('network')], [{ pcOff: true, pc: { status: 'down' }, generatedAt: at }, 200, join(dir, 'missing')], [null]]) {
     assert.equal(await ask(body, status, file), null);
   }
   rmSync(dir, { recursive: true });
