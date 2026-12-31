@@ -16,12 +16,6 @@ const V2_VERSION = 1;
 const V2_MAX_TTL_MS = 24 * 60 * 60 * 1000;
 const V2_SKEW_MS = 5 * 60 * 1000;
 const V2_ESTOP_RE = /\b(release|clear|lift)\b.{0,20}\bestop\b|\bestop\b.{0,20}\b(release|clear|lift)\b/i;
-const V2_OWNER_ONLY_RE =
-  /\be ?stops?\b|\bemergency ?stops?\b|\bkill ?switch|\bstop all agents\b|\bagents? ?paus|\bun ?paus|\bresum(e|es|ed|ing)\b|\bre ?enabl|\bunfreez|\breactivat|\bturn \w+(?: \w+)? back on\b|\bpaused? agents?\b|\b(clear|lift|end|remove|release|cancel|drop)\b(?: \w+){0,4} paus/;
-const OWNER_ONLY_FUSED = [
-  'estop', 'emergencystop', 'killswitch', 'stopallagents', 'agentpause', 'agentspause',
-  'unpause', 'resume', 'reenabl', 'unfreez', 'reactivat', 'pausedagent',
-];
 const CARD_YES_RE = /^(yes|yep|yeah|y|ok|okay|approve|approved|go|go ahead|do it|proceed|confirm|confirmed|sure|please do)\b/;
 const CARD_NO_RE = /\b(no|not|dont|don t|never|stop|wait|hold|cancel|decline|reject|later|maybe|undo)\b/;
 const TYPED_FULL_RE = /^(?:(?:yes|yep|yeah|ok|okay)(?: (?:please )?(?:post(?: it)?|do it|go ahead|proceed|run [a-z0-9]+(?: [a-z0-9]+)?))?|please (?:do|proceed|post(?: it)?)|(?:i )?(?:give|grant) (?:you )?(?:(?:explicit|full) )?permission(?: to (?:post|proceed|run [a-z0-9]+(?: [a-z0-9]+)?))?|you have my(?: (?:explicit|full))? permission(?: to (?:post|proceed|run [a-z0-9]+(?: [a-z0-9]+)?))?|permission granted(?: to (?:post|proceed))?|(?:i )?approve(?: posting| post)?|(?:i )?approved|go ahead(?: and post)?|i confirm|confirm(?:ed)?|proceed|do it|merge)$/;
@@ -49,12 +43,56 @@ export function v2Norm(text) {
   return t.replace(/[^0-9a-z]+/g, ' ').trim().split(' ').filter(Boolean).join(' ');
 }
 
+// Mirror of approval_record.py (ai-rules): V2_OWNER_ONLY_RE always refuses. RESUME_RE ("resume", "re-enable", "lift the pause")
+// refuses too, unless every use names an ordinary thing such as a download and nothing nearby could mean an agent or a
+// stop (josh, 31 Dec 2026, 9:41 pm). An unknown name ("resume alpha") may be an agent, so it stays refused.
+const V2_OWNER_ONLY_RE =
+  /\be ?stops?\b|\bemergency ?stops?\b|\bkill ?switch|\bstop all agents\b|\bagents? ?paus|\bun ?paus|\bpaused? agents?\b/;
+const RESUME_RE = new RegExp(
+  String.raw`\bresum(e|es|ed|ing)\b|\bre ?enabl|\bunfreez|\breactivat|\bturn \w+(?: \w+)? back on\b|\b(clear|lift|end|remove` +
+  String.raw`|release|cancel|drop)\b(?: \w+){0,4} paus`);
+const OWNER_ONLY_FUSED = ['estop', 'emergencystop', 'killswitch', 'stopallagents', 'agentpause', 'agentspause', 'unpause', 'pausedagent'];
+const RESUME_FUSED = ['resume', 'reenabl', 'unfreez', 'reactivat'];
+const ORDINARY_WORD =
+  String.raw`(?:the|my|this|that|a|our|your|paused|failed|unfinished|dark|light|mode|night|library|file|photo|video|audio` +
+  String.raw`|music|data|drive|cloud|web|search|daily|nightly|weekly|large|last|colour|color|keyboard|page)`;
+const ORDINARY_NOUN =
+  String.raw`(?:downloads?|downloading|uploads?|uploading|syncs?|syncing|backups?|copy|copying|imports?|importing|exports?` +
+  String.raw`|exporting|index|indexing|build|playback|toggle|button|theme|animations?|reports?|transcription|autosave` +
+  String.raw`|spellcheck|autocomplete|(?:dark|light|night) mode)`;
+const ORDINARY_THING = `(?:(?:${ORDINARY_WORD}|${ORDINARY_NOUN}) ){0,5}${ORDINARY_NOUN}(?: (?:job|toggle|button|setting|option))?`;
+const ORDINARY_THING_RE = new RegExp(`^${ORDINARY_THING}$`);
+const ORDINARY_RESUME = String.raw`\b(?:(?:resum(?:e|es|ed|ing)|re ?enabl(?:e|es|ed|ing)|unfreez(?:e|es|ing)|reactivat(?:e|es|ed|ing)) ${ORDINARY_THING}` +
+  `|turn ${ORDINARY_THING} back on|(?:clear|lift|end|remove|release|cancel|drop) (?:the |that |this )?pause (?:on|for|of) ${ORDINARY_THING})` +
+  String.raw`(?= (?:now|please|again|tonight|today|tomorrow|from|for|on|in|at|to|option)\b|$)`;
+const NOT_ORDINARY_RE = new RegExp(
+  String.raw`\b(?:and|plus|also|too|then|with|along|or|well|but|agents?|bots?|fleet|workers?|runners?|every\w*|all|them|both` +
+  String.raw`|others?|teams?|systems?|estate|services?|guards?|filters?|hooks?|approvals?|permissions?|access|stop\w*` +
+  String.raw`|halt\w*|freeze|frozen|heartbeats?|schedul\w*|queues?|dispatch\w*|automations?|autonomy|local|paperclip` +
+  String.raw`|switchboard|hermes|openclaw|codex|claude|dot|grok\w*|antigravity|gemini|duet|chatgpt)\b`);
+const PLAIN_STEPS = ['merge', 'install', 'deploy', 'rebuild', 'publish'];
+const PR_REF_RE = /^[A-Za-z0-9._-]+[/][A-Za-z0-9._-]+#[0-9]+$/;
+const AGENT_FUSED_RE = /agent|fleet|worker|paperclip|switchboard|hermes|openclaw|codex|claude|grok|antigravity|gemini|duet/;
+
+function ordinaryResume(texts, idents, raw) {
+  if ([...texts, ...idents].some((t) => NOT_ORDINARY_RE.test(t)) || idents.some((i) => AGENT_FUSED_RE.test(i.replace(/ /g, '')))) return false;
+  if (texts.some((t) => RESUME_RE.test(t.replace(new RegExp(ORDINARY_RESUME, 'g'), ' ')))) return false;
+  // Whatever the words say, every identifier must itself be ordinary: the target is what would really be resumed. A merge,
+  // install or build of a named pull request that only mentions such a thing is no resume either, as long as no
+  // identifier has resume wording itself.
+  const resumes = idents.some((i) => RESUME_RE.test(i) || RESUME_FUSED.some((f) => i.replace(/ /g, '').includes(f)));
+  const whole = new RegExp(`^(?:${ORDINARY_RESUME})$`);
+  const skip = /^(?:resume|re ?enable|unfreeze|reactivate)$/;
+  return (idents.some((i) => i && !skip.test(i)) || !idents.some(Boolean)) && idents.every((i, n) => !i || skip.test(i) ||
+    ORDINARY_THING_RE.test(i) || whole.test(i) || (!resumes && (PLAIN_STEPS.includes(i) || PR_REF_RE.test(raw[n]))));
+}
+
 export function ownerOnlyV2(texts = [], idents = []) {
-  if ([...texts, ...idents].some((t) => V2_OWNER_ONLY_RE.test(v2Norm(t)))) return true;
-  return idents.some((i) => {
-    const n = v2Norm(i).replace(/ /g, '');
-    return OWNER_ONLY_FUSED.some((f) => n.includes(f));
-  });
+  const ts = texts.map(v2Norm), ids = idents.map(v2Norm);
+  const fused = ids.map((i) => i.replace(/ /g, ''));
+  if ([...ts, ...ids].some((t) => V2_OWNER_ONLY_RE.test(t)) || fused.some((i) => OWNER_ONLY_FUSED.some((f) => i.includes(f)))) return true;
+  if ([...ts, ...ids].some((t) => RESUME_RE.test(t)) || fused.some((i) => RESUME_FUSED.some((f) => i.includes(f)))) return !ordinaryResume(ts, ids, idents.map((i) => String(i ?? '')));
+  return false;
 }
 
 export function typedOwnerYes(rawWords) {
