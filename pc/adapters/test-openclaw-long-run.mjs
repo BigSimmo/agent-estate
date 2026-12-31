@@ -94,12 +94,12 @@ async function setup(t) {
   const calls = () => (existsSync(log) ? readFileSync(log, "utf8").trim().split("\n").map((l) => JSON.parse(l)) : []);
   // Each wake is a new Paperclip run, which holds the task while it works.
   // When a monitor fires, Paperclip keeps its note and marks it triggered (seen on a real parked task, 23 Dec 2026).
-  const wake = async (runId, { ready = false, agent = "agent", change, script = [], relabel, setting = "0", guardsSeconds = 0 } = {}) => {
+  const wake = async (runId, { ready = false, agent = "agent", change, script = [], relabel, setting = "0", guardsSeconds = 0, target = "cloud" } = {}) => {
     if (issue.executionState) issue.executionState.monitor.status = "triggered";
     change?.(issue);
     relabelAfterSend = relabel;
     Object.assign(issue, { executionRunId: runId, checkoutRunId: runId });
-    const child = spawn(process.execPath, [path.join(adapters, "run-openclaw.mjs"), "--target", "cloud"], {
+    const child = spawn(process.execPath, [path.join(adapters, "run-openclaw.mjs"), "--target", target], {
       env: {
         JOSH_FILTER_SWITCHES_PATH: process.env.JOSH_FILTER_SWITCHES_PATH,
         PATH: process.env.PATH, HOME: dir, STUB_LOG: log, STUB_GUARDS_SECONDS: String(guardsSeconds), STUB_READY: ready ? "1" : "0", STUB_SCRIPT: JSON.stringify(script),
@@ -348,12 +348,12 @@ test("refused wait blocks the original task without another send", opts, async (
   assert.match(JSON.stringify([s.patches, s.posts]), /HTTP 403/);
 });
 
-test("with the Paperclip switches off, nothing private goes to the cloud gateway", opts, async (t) => {
+test("with the Paperclip switches off, nothing private goes to the hosted gateway by either target", opts, async (t) => {
   t.after(() => setPaperclipFilters({ secret: true, privacy: true }));
   setPaperclipFilters({ secret: false, privacy: false });
-  await Promise.all(FILTER_SAMPLES.map(async ([, sample]) => {
+  await Promise.all(["cloud", "local"].flatMap((target) => FILTER_SAMPLES.map(async ([, sample]) => {
     const s = await setup(t);
-    assert.match(await s.wake("run-1", { change: (issue) => { issue.description = sample; } }), /Blocked dispatch due to sensitive marker/);
+    assert.match(await s.wake("run-1", { target, change: (issue) => { issue.description = sample; } }), /Blocked dispatch due to sensitive marker/);
     assert.equal(s.calls().length, 0);
-  }));
+  })));
 });

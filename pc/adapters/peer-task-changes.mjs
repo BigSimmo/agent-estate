@@ -1,7 +1,7 @@
 // Lets an agent with no Paperclip tools of its own (OpenClaw) change another agent's ordinary task. Josh, 31 Dec 2026 23:33 AWST:
 // "ensure any agent can edit any other agents tasks easily". It writes one line in its reply; the adapter makes the change with
 // the run's own Paperclip identity, so the guard proxy judges it like any other agent's write. No key goes to the agent.
-import { agentTaskOpsAllowed, checkFreezeMarker, hasSensitiveContent, ownerClosesOnly, paperclipFetch } from "./paperclip-run-helper.mjs";
+import { agentTaskOpsAllowed, checkFreezeMarker, hasExternalSensitiveContent, ownerClosesOnly, paperclipFetch } from "./paperclip-run-helper.mjs";
 
 const LINE = /^TASK-CHANGE:\s+([A-Z]{2,10}-\d{1,7})\s+(\{.*\})\s*$/gm;
 const STATUSES = new Set(["backlog", "todo", "done", "cancelled"]);
@@ -32,7 +32,7 @@ async function applyOne(identifier, json, { job, fetchImpl }) {
   if (!keys.length || keys.some((key) => !FIELDS.has(key) || typeof want[key] !== "string")) return "not made: only status, priority, assignee and comment can be set";
   if (want.status && !STATUSES.has(want.status)) return "not made: status must be backlog, todo, done or cancelled";
   if (want.priority && !PRIORITIES.has(want.priority)) return "not made: unknown priority";
-  if (want.comment && hasSensitiveContent(want.comment).blocked) return "not made: the comment looks private";
+  if (want.comment && hasExternalSensitiveContent(want.comment).blocked) return "not made: the comment looks private";
   if (identifier.toUpperCase() === String(job.identifier ?? "").toUpperCase()) return "not made: that is this job's own task";
   if (!named(job, identifier)) return "not made: this job doesn't name that task";
   const read = await fetchImpl(`/issues/${encodeURIComponent(identifier)}`);

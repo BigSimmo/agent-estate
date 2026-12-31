@@ -508,6 +508,8 @@ for (const [name, comments, expected] of [
 test("with the Paperclip switches off, nothing private goes to Hermes Cloud", { skip: process.platform === "win32" }, async t => {
   t.after(() => setPaperclipFilters({ secret: true, privacy: true }));
   setPaperclipFilters({ secret: false, privacy: false });
+  const { waitingNote } = await import("../run-hermes-cloud.mjs");
+  for (const [, sample] of FILTER_SAMPLES) assert.match(waitingNote({ command: `echo ${sample}` }, "TEST-1"), /command redacted by the secret/);
   await Promise.all(FILTER_SAMPLES.map(async ([, sample]) => {
     const f = await fixture(t);
     f.issue.description = sample;
