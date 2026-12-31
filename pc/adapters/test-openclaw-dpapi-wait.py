@@ -173,6 +173,52 @@ class WaitModeTests(unittest.TestCase):
         FakeGW.history_active = False
         FakeGW.history_at = None
 
+    def test_refused_connect_stops_without_disclosing_body_or_replaying(self):
+        class Refusal(ValueError):
+            pass
+
+        for status in ("401", "403", "429", "503"):
+            for mode in ("send", "wait"):
+                exc = Refusal("private response")
+                exc.status = status
+                args = [mode] + (["synthetic"] if mode == "send" else [])
+                with mock.patch.object(self.mod.watchdog_gw, "UpstreamRefused", Refusal, create=True), \
+                        mock.patch.object(self.mod, "open_gw", side_effect=exc) as connect:
+                    code, out = run(self.mod, args + ["--session", "josa-1", "--token", "abc123", "--wait", "60"])
+                self.assertEqual(code, 1)
+                self.assertEqual(bool(out.get("notSent")), mode == "send")
+                if status == "503":
+                    self.assertGreater(connect.call_count, 1)
+                    self.assertNotIn("upstreamStatus", out)
+                else:
+                    self.assertEqual(connect.call_count, 1)
+                    self.assertEqual(out["upstreamStatus"], int(status))
+                    self.assertNotIn("private response", str(out))
+                self.assertFalse(FakeGW.sent)
+
+    def test_reconnect_refused_before_and_after_admission(self):
+        for admitted in (False, True):
+            FakeGW.sent = []
+            gw = FakeGW()
+            original = gw.call
+
+            def disconnect(method, *args):
+                if method == "chat.history" and (not admitted or FakeGW.sent):
+                    raise TimeoutError()
+                return original(method, *args)
+
+            gw.call = disconnect
+            refusal = {"ok": False, "upstreamStatus": 403, "error": "upstream refused"}
+            with mock.patch.object(self.mod, "connect_with_retry", side_effect=[
+                    (gw, gw.connect(1), gw.red), (None, refusal, None)]) as connect:
+                code, out = run(self.mod, ["send", "synthetic", "--session", "josa-1", "--token", "abc123", "--wait", "60"])
+            self.assertEqual(code, 1)
+            self.assertEqual(connect.call_count, 2)
+            self.assertEqual(out["upstreamStatus"], 403)
+            self.assertEqual(bool(out.get("notSent")), not admitted)
+            self.assertNotIn("pending", out)
+            self.assertEqual(len(FakeGW.sent), int(admitted))
+
     def test_send_tags_message_with_run_token_and_reports_it_when_pending(self):
         code, out = run(self.mod, ["send", "do the thing", "--session", "josa-1", "--token", "abc123", "--wait", "10"])
         self.assertEqual(code, 1)

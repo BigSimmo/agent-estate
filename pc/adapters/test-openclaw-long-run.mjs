@@ -15,6 +15,9 @@ const ANSWER = "Both files were read and the report is finished.";
 const STUB = `import json, os, sys, time
 a = sys.argv[1:]
 if a[0] == "guards":
+    if os.environ.get("STUB_SCRIPT") == '["DENIED"]':
+        print(json.dumps({"ok": False, "upstreamStatus": 403}))
+        sys.exit(1)
     time.sleep(float(os.environ.get("STUB_GUARDS_SECONDS", "0")))
     print(json.dumps({"ok": True, "guardsOk": True, "guardsMissing": []}))
     sys.exit(0)
@@ -24,6 +27,9 @@ with open(os.environ["STUB_LOG"], "a") as f: f.write(json.dumps({"mode": a[0], "
 key = "agent:main:peer-" + session
 script = json.loads(os.environ.get("STUB_SCRIPT", "[]"))
 turn = sum(1 for _ in open(os.environ["STUB_LOG"])) - 1
+if turn < len(script) and script[turn] == "REFUSED":
+    print(json.dumps({"ok": False, "upstreamStatus": 403}))
+    sys.exit(1)
 if turn < len(script) and script[turn] == "CRASH":
     sys.exit(1)
 if turn < len(script) and script[turn] == "NOT_SENT":
@@ -321,4 +327,21 @@ test("a follow-up that fails pre-send restores the prior reservation, and gatewa
   const said2 = JSON.stringify([s2.patches, s2.posts]);
   assert.match(said2, /credit_limit_exceeded/);
   assert.match(said2, /"status":"blocked"/);
+});
+
+test("refused gateway preflight blocks before dispatch", opts, async (t) => {
+  const s = await setup(t);
+  const out = await s.wake("run-1", { script: ["DENIED"] });
+  assert.deepEqual(s.calls(), [], out);
+  assert.equal(s.patches.at(-1)?.status, "blocked", out);
+  assert.match(JSON.stringify([s.patches, s.posts]), /HTTP 403/);
+});
+
+test("refused wait blocks the original task without another send", opts, async (t) => {
+  const s = await setup(t);
+  await s.wake("run-1");
+  const out = await s.wake("run-2", { script: ["", "REFUSED"] });
+  assert.deepEqual(s.calls().map(c => c.mode), ["send", "wait"], out);
+  assert.equal(s.patches.at(-1)?.status, "blocked", out);
+  assert.match(JSON.stringify([s.patches, s.posts]), /HTTP 403/);
 });
