@@ -23,7 +23,7 @@ test("guard: every hard pattern blocks, by name", () => {
     bearer_literal: "Authorization: Bear" + "er abcd1234efgh5678ijkl9012",
     notion_token: "ntn_" + "A".repeat(14),
     sk_token: "sk-ant-" + "a".repeat(24),
-    xai_token: "xai-" + "x".repeat(20),
+    xai_token: "xai-" + "x1Y2".repeat(5),
     github_pat: "ghp_" + "a".repeat(24),
     pem_private_key: "-----BEGIN RSA PRIVATE KEY-----",
     wa_health_domain: "mail me at someone@health.wa.gov.au",
@@ -33,6 +33,10 @@ test("guard: every hard pattern blocks, by name", () => {
   for (const [name, text] of Object.entries(cases)) assert.equal(checkSensitive(text), name, name);
   assert.equal(checkSensitive("sk-svcacct-" + "s".repeat(20)), "sk_token");
   assert.equal(checkSensitive("sk-proj-" + "p".repeat(16)), "sk_token");
+  for (const key of ["sk-" + "a1B2".repeat(4), "sk-x_" + "a1B2".repeat(4), "sk-" + "7f3a".repeat(4)]) assert.equal(checkSensitive(`key ${key}.`), "sk_token", key);
+  for (const key of ["xai-" + "a1B2".repeat(4), "xai-" + "a1B2".repeat(20), "xai-team-" + "7f3a".repeat(4)]) assert.equal(checkSensitive(`key ${key}.`), "xai_token", key);
+  for (const text of ["sk-weekly-review-1", "sk-report-2026-12", "xai-grok-integration-notes", "xai-provider-status-2026-12-31",
+    "xai-grok-4-fast-reasoning-latest", "xai-integrationdocumentation"]) assert.equal(checkSensitive(text), null, text);
   for (const text of ["Medicare 2026-12-27 policy update", "Medicare item 123456 reference"]) assert.equal(checkSensitive(text), null, text);
   assert.equal(checkSensitive("Refactor the sidecar and run the tests."), null);
 });

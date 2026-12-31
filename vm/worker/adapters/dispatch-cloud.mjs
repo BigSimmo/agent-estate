@@ -49,8 +49,8 @@ const MAX_STDERR_BYTES = 64 * 1024;
 // ---------------------------------------------------------------- dispatch guard (same words/patterns as the PC)
 
 // _dispatch-cloud-api.py SENSITIVE_PATTERNS plus missing paperclip-run-helper.mjs hard detectors (ADV-HERMES-02).
-// Keep wa_health_domain until the owner answers C1-04. There is no Medicare rule here: the shared filter
-// decides what happens to a Medicare number.
+// Keep wa_health_domain until the owner answers C1-04. This list has no Medicare rule, and nothing else in
+// this file checks for a Medicare number or runs the shared patient filter.
 const PCP = "pcp" + "_";
 const BEARER = "Bear" + "er";
 // JSON arrays and nested objects sit between a field name and its value: {"umrn":{"value":"1234567"}}.
@@ -177,13 +177,15 @@ function umrnIdentifierNear(text, start, end) {
 // Prose still needs a real-looking token. An explicit Authorization header is a credential even when the value is short or has no digit.
 const BEARER_TOKEN = String.raw`${BEARER}\s+(?=[A-Za-z0-9._~+/=-]*\d)[A-Za-z0-9._~+/=-]{20,}`;
 const AUTH_BEARER = String.raw`\b(?:proxy-)?authorization["']?\s*:\s*["']?${BEARER}\s+[A-Za-z0-9._~+/=-]{6,}`;
+const KEY_RUN = String.raw`(?=[A-Za-z0-9_-]{0,200}?(?<![A-Za-z0-9])(?=[A-Za-z]{0,200}\d)(?=\d{0,200}[A-Za-z])[A-Za-z0-9]{12})`;
 export const SENSITIVE_PATTERNS = [
   ["paperclip_token", new RegExp(PCP, "i")],
   // Same shape as pc/adapters/paperclip-run-helper.mjs for prose; explicit headers keep the older credential scan.
   ["bearer_literal", new RegExp(`(?:${AUTH_BEARER})|(?:${BEARER_TOKEN})`, "i")],
   ["notion_token", /\bntn_[A-Za-z0-9_-]{12,}\b/],
-  ["sk_token", /\bsk-(?:proj-|ant-|live-|svcacct-)?[A-Za-z0-9_-]{16,}\b/],
-  ["xai_token", /\bxai-[A-Za-z0-9_-]{16,}\b/],
+  // 20 characters or more always counts. A shorter sk- string, or any xai- one, needs a run of 12 with letters and digits.
+  ["sk_token", new RegExp(String.raw`\bsk-(?:(?:proj-|ant-|live-)?[A-Za-z0-9_-]{20,}|${KEY_RUN}[A-Za-z0-9_-]{16,})\b`)],
+  ["xai_token", new RegExp(String.raw`\bxai-${KEY_RUN}[A-Za-z0-9_-]{16,}\b`)],
   ["github_pat", /\b(?:ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})\b/],
   ["pem_private_key", /-----BEGIN [A-Z ]*PRIVATE KEY-----/],
   ["wa_health_domain", /\bhealth\.wa\.gov\.au\b/i],

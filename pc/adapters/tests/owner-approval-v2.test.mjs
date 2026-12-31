@@ -152,6 +152,17 @@ test("cardSaysYes mirrors approval_record.card_says_yes and v2Time/parseStrictIs
   for (const bad of ["Yes, if CI passes", "Yes, except backups", "Yes, merge?", "Yes, cant do prod", "Yes, wouldn\u2019t run", "Yes, wait until Monday", "Yes, skip tests", "Yes, keep old"]) {
     assert.equal(cardSaysYes(bad, "restart"), false, bad);
   }
+  for (const plain of ["Yes, keep the backup", "Yes, keep a backup and restart", "Yes, retain all logs", "Approve once", "Yes, just this once",
+    "Yes, tell me when it's done", "Yes, merge the pending change"]) {
+    assert.equal(cardSaysYes(plain, "restart"), true, plain);
+  }
+  for (const real of ["Yes, if the backup works", "Yes, keep the backup if tests pass", "Yes, but not the backup", "Yes, keep the backup but not the logs",
+    "Yes, keep only the backup", "Yes, keep the backup branch", "Yes, keep it paused", "Yes, keep it", "Yes, leave it", "Yes, once CI passes",
+    "Yes, tell me when it's done and then run it when green", "Yes, tell me when to start", "Yes, pending review", "Yes, after the pending review",
+    "Yes, preserve everything", "Yes, unless it fails", "Keep the backup"]) {
+    assert.equal(cardSaysYes(real, "restart"), false, real);
+  }
+  assert.equal(cardSaysYes("Yes, keep the backup", "remove-backups"), false);
   assert.equal(cardSaysYes("Yes, no need to ask me again", "restart"), true);
   assert.equal(cardSaysYes("Yes, don\u2019t need to ask again", "restart"), true);
   assert.equal(cardSaysYes("Please merge", "merge"), true);
