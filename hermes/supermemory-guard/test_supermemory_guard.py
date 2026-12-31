@@ -265,12 +265,12 @@ class WorkingFilter(Guarded):
             with self.subTest(label):
                 self.assert_all_refused(self.module, self.client, value)
 
-    def test_a_lone_medicare_or_tax_file_number_goes_through(self):
-        """Josh, 30 Dec 2026: only a real patient blocks. His own lone Medicare or tax file number is a notice."""
+    def test_a_lone_medicare_or_tax_file_number_is_held(self):
+        """A lone Medicare or tax file number is held again (31 Dec 2026)."""
         for value in (json.dumps({"medicareNumber": CARD}), json.dumps({"tfn": TFN}), f"TFN: {TFN}",
                       "TFN: " + "".join(chr(ord(c) + 0xFEE0) if c.isdigit() else c for c in TFN), nested(5, {"tfn": TFN})):
             with self.subTest(value[:24]):
-                self.assertIsNotNone(self.client.add_memory(value))
+                self.assert_all_refused(self.module, self.client, value)
 
     def test_metadata_and_context_are_checked_with_the_text(self):
         with self.assertRaises(RuntimeError):
@@ -281,11 +281,10 @@ class WorkingFilter(Guarded):
                          {"patient_name": NAME, "medicare": float(CARD)}, {"pass\u200bword": SECRET.split(": ")[1]}):
             self.client.write_document("doc", CLEAN, metadata=metadata)
         self.client.write_document(f"{NAME} UMRN {NUMBER}", CLEAN, {})
-        self.assertEqual(self.client.sent, [])
-        # Josh, 30 Dec 2026: a lone Medicare or TFN number is a notice only, so it goes through.
+        # A lone Medicare or TFN number is held again (31 Dec 2026).
         for metadata in ({"medicare": CARD}, {"a": [{f"TFN: {TFN}": 1}]}):
             self.client.write_document("doc", CLEAN, metadata=metadata)
-        self.assertEqual(len(self.client.sent), 2)
+        self.assertEqual(self.client.sent, [])
 
     def test_ordinary_technical_text_passes(self):
         for value in ("Commit A1234567b and build 20261222 passed; the URN list has 12 items.",
