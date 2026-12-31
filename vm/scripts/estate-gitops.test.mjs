@@ -812,6 +812,7 @@ test('F7 fault A: capture-live-config.sh leaves no secret behind in unit files',
     const pingId = [['0a1b', '2c3d'].join(''), '1111', '2222', '3333', '444455556666'].join('-');
     const short = ['hun', 'ter', '2'].join('');
     const shortWord = ['swor', 'dfish'].join('');
+    const digits = String(9e4 + 210);
     const wrapped = `${Buffer.from(shortWord).toString('base64')}==`;
     writeFile(
       path.join(liveRoot, 'etc/systemd/system/paperclip.service'),
@@ -829,7 +830,7 @@ test('F7 fault A: capture-live-config.sh leaves no secret behind in unit files',
         `Environment=DB=postgres://u:${short}@127.0.0.1/db`,
         `Environment=GH_PAT=${pat}`,
         `Environment="NOTE=${short} ${S}" PAPERCLIP_PORT=3101 PLAIN=${shortWord}`,
-        'Environment=DB_PWD=90210',
+        `Environment=DB_PWD=${digits}`,
         `Environment=TOKEN=part ${wrapped}`,
         `ExecStartPost=/usr/bin/tool -token /opt/${shortWord} ${wrapped}`,
         `SetCredential=db:${short}`,
@@ -858,7 +859,7 @@ test('F7 fault A: capture-live-config.sh leaves no secret behind in unit files',
     assert.equal(run.status, 0, run.stderr);
     const unit = fs.readFileSync(path.join(outApply, 'systemd/paperclip.service'), 'utf8');
     const dropin = fs.readFileSync(path.join(outApply, 'systemd/paperclip.service.d/override.conf'), 'utf8');
-    for (const [label, value] of Object.entries({ S, pat, pingId, short, shortWord, wrapped: wrapped.slice(0, 8), pwd: '90210' })) {
+    for (const [label, value] of Object.entries({ S, pat, pingId, short, shortWord, wrapped: wrapped.slice(0, 8), digits })) {
       assert.ok(!`${unit}${dropin}${run.stdout}${run.stderr}`.includes(value), `${label} leaked:\n${unit}${dropin}`);
     }
     // What is needed to compare with the templates survives.
