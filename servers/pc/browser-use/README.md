@@ -42,7 +42,7 @@ Shared Browser Use Cloud CLI and MCP tooling for autonomous public/non-sensitive
 | Command | Purpose |
 | --- | --- |
 | `bu-session preflight [--max-active 8] [--min-usd 0.50]` | Zero-spend multi-agent pre-flight check (`spend-hold.json`, balance, active concurrency cap); exits `1` if blocked |
-| `bu-session start [--minutes 30] [--url URL] [--proxy au\|us\|none] [--record] [--network-policy ID\|--no-network-policy] [--show-live]` | Start a `josh-shared` cloud browser session (auto-applies cached cloud blocklist `networkPolicyId`, no proxy unless `--proxy` is given, fails closed on sensitive URLs) |
+| `bu-session start [--minutes 15] [--url URL] [--proxy au\|us\|none] [--record] [--network-policy ID\|--no-network-policy] [--show-live]` | Start a `josh-shared` cloud browser session (auto-applies cached cloud blocklist `networkPolicyId`, no proxy unless `--proxy` is given, fails closed on sensitive URLs) |
 | `bu-session start --phone [--minutes 15] [--url URL] [--width W] [--height H]` | Start in mobile viewport (`430x844` default) for phone takeover |
 | `bu-session snapshot <id> [--max-items 60]` | Single-call DOM/AX inspection (`needs_human`, headings, alerts, buttons, links, inputs) |
 | `bu-session act <id> <action> [flags]` | Autonomous actions: `goto`, `click`, `type`, `press`, `scroll`, `wait-for`, `dismiss-banners`, `back`, `reload` |
