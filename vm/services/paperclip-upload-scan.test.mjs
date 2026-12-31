@@ -451,11 +451,62 @@ test('Item 17c: patient details in undrawn places are refused', () => {
   for (const [name, pdf] of Object.entries(cases)) assert.equal(scanPdf(pdf).error, 'phi_blocked', name);
 });
 
+// Timing helpers matching vm/services/paperclip-phi.test.mjs (#517): assert near-linear scaling
+// instead of relying solely on a fixed wall-clock budget, while keeping the 4000 ms wall ceiling.
+function bestOfMs(fn, runs = 3) {
+  const usage = process.cpuUsage;
+  let cpu = Infinity;
+  let wall = Infinity;
+  for (let i = 0; i < runs; i += 1) {
+    const before = usage();
+    const t0 = performance.now();
+    fn();
+    wall = Math.min(wall, performance.now() - t0);
+    const { user, system } = usage(before);
+    cpu = Math.min(cpu, (user + system) / 1000);
+  }
+  return { cpu, wall };
+}
+
+const cpuClockIsFine = (() => {
+  let prev = process.cpuUsage();
+  let step = Infinity;
+  const t0 = performance.now();
+  for (let seen = 0; seen < 20 && performance.now() - t0 < 50;) {
+    const now = process.cpuUsage();
+    const delta = now.user + now.system - (prev.user + prev.system);
+    if (delta > 0) { step = Math.min(step, delta); prev = now; seen += 1; }
+  }
+  return step <= 100; // microseconds
+})();
+
+function assertLinearTime(label, run, small, large, { factor = 4, maxRatio = 12, ceilingMs = 4000, runs = 3 } = {}) {
+  run(small); // warm up JIT and regex compilation
+  run(large);
+  const clock = cpuClockIsFine ? 'cpu' : 'wall';
+  const tSmall = Math.max(bestOfMs(() => run(small), runs)[clock], 1);
+  const measured = bestOfMs(() => run(large), runs);
+  const tLarge = measured[clock];
+  const { wall } = measured;
+  const ratio = tLarge / tSmall;
+  assert.ok(
+    ratio < maxRatio,
+    `${label}: ${factor}x input took ${ratio.toFixed(1)}x longer ${clock} time (${tSmall.toFixed(1)} ms -> ${tLarge.toFixed(1)} ms); expected < ${maxRatio}x`,
+  );
+  assert.ok(wall < ceilingMs, `${label}: took ${wall.toFixed(0)} ms (ceiling ${ceilingMs} ms)`);
+}
+
 test('Item 17c: a long run of newlines does not stall the parser', () => {
-  const pdf = buildTextPdf([`Weekly ward summary${'\n'.repeat(200000)}`], { compress: false });
-  const started = Date.now();
-  scanPdf(pdf);
-  assert.ok(Date.now() - started < 4000, `${Date.now() - started} ms`);
+  assertLinearTime(
+    'newline-run PDF scan',
+    (n) => {
+      const res = scanPdf(buildTextPdf([`Weekly ward summary${'\n'.repeat(n)}`], { compress: false }));
+      assert.equal(res.ok, true);
+    },
+    50_000,
+    200_000,
+    { factor: 4, maxRatio: 12, ceilingMs: 4000, runs: 3 },
+  );
 });
 
 test('Item 17c: embedded font program without validated ToUnicode CMap fails closed', () => {
