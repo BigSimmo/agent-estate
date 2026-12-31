@@ -528,3 +528,16 @@ test('the hub can say the PC is off, and any doubt says nothing', async () => {
   }
   rmSync(dir, { recursive: true });
 });
+
+test('an emergency stop set after planning stops a resume that rests only on the worker poll', async () => {
+  const i = pcBlock();
+  const poll = { pcHealth: null, state: { pcLife: { lastPollAt: NOW - 60_000 } } };
+  const actions = plan([i], poll);
+  for (const on of [true, false]) {
+    const api = fakeApi({ [i.id]: { ...i } });
+    const r = await applyFreshness({ actions, call: api.call, nowMs: NOW, state: {}, dryRun: false, replan: (x) => plan([x], poll)[0], estopNow: () => on });
+    assert.equal(r.applied.length, on ? 0 : 1);
+    assert.equal(api.calls.some(([m]) => m === 'PATCH'), !on);
+    if (on) assert.match(r.skipped[0], /estop_active/);
+  }
+});

@@ -426,7 +426,7 @@ export function planFreshness({ issues, agents, nowMs, state = {}, pcHealth = nu
           if (resumes) pcResumes += 1; else pcReports += 1;
           push('pc_resume', { status: 'todo', unblockDescriptor: null,
             comment: `Sweeper: ${byWorker ? 'the PC worker is asking for work again' : 'PC health check ok and hermes-local heartbeating'} at ${new Date(nowMs).toISOString()}; resumed.` },
-          { verify: { depsClosed: deps }, ...(resumes ? {} : { reportOnly: 'no_pc_health_check' }) });
+          { verify: { depsClosed: deps }, ...(byWorker ? { byWorker } : {}), ...(resumes ? {} : { reportOnly: 'no_pc_health_check' }) });
           continue;
         }
         if (ownerIsBoard(issue) && !recently(id, 'pc_owner', 24 * HOUR_MS)) {
@@ -570,8 +570,9 @@ export async function applyFreshness({ actions, call, nowMs, state, dryRun, repl
         const acked = commentsOf(c).some((m) => m?.authorAgentId === todo.verify.noAckFrom && /\bACK\b/.test(String(m.body || '')));
         if (acked) { report.skipped.push(`${action.identifier}:${action.kind}:acked`); continue; }
       }
-      // ESTOP can be set while the issue was being re-read: check it again right before a review write.
-      if (REVIEW_KINDS.has(todo.kind) && typeof estopNow === 'function' && estopNow()) {
+      // ESTOP can be set while the issue was being re-read: check it again right before a review write
+      // or a resume that rests only on the PC worker's poll.
+      if ((REVIEW_KINDS.has(todo.kind) || todo.byWorker) && typeof estopNow === 'function' && estopNow()) {
         report.skipped.push(`${action.identifier}:${action.kind}:estop_active`); continue;
       }
       let result;
