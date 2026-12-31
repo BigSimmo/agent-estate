@@ -2384,6 +2384,19 @@ test('a read-only job the PC never started goes to a cloud agent once its queued
   const preview = await b.sweep({ stuckReassignApply: undefined });
   assert.deepEqual(preview.stuckReassign.candidates.map((c) => [c.toAgentName, c.reason]), [['hermes-cloud', 'pc_route_down']]);
   assert.deepEqual(b.mock.writes(), []);
+  // The hub saying the PC is off is a pause: the same waiting job is neither moved nor raised.
+  const { pcHealth: _none, ...noRecord } = { ...b.mock.options, nowMs: now, staleLockRelease: 'off', queuedHoldRelease: 'off' };
+  const tokenFile = `${b.mock.options.stateFile}.token`;
+  writeFileSync(tokenFile, 'synthetic');
+  let asked = 0;
+  const paused = await sweepOnce({ ...noRecord, edgeHubTokenFile: tokenFile, hubClock: () => now, hubFetch: async (url) => {
+    if (!String(url).endsWith('/api/health')) return new Response('{}', { status: 404 });
+    asked++;
+    return new Response(JSON.stringify({ pcOff: true, pc: { status: 'down' }, generatedAt: new Date(now).toISOString() }));
+  } });
+  assert.equal(asked, 1);
+  assert.deepEqual(paused.stuckReassign?.candidates ?? [], []);
+  assert.deepEqual(paused.escalated.filter((e) => e.reason === 'pc_route_down'), []);
   const moved = await b.sweep();
   assert.equal(moved.stuckReassign.reassigned.length, 1);
   assert.deepEqual(b.mock.writes().slice(0, 2).map(([m, u]) => [m, u]), [['POST', '/api/heartbeat-runs/q1/cancel'], ['PATCH', '/api/issues/pc-1']]);
@@ -4851,6 +4864,25 @@ test('a PC job is late while the PC worker polls, and waits only while the PC is
     const saved = JSON.parse(readFileSync(input.stateFile, 'utf8'));
     assert.equal(saved.pcOn, polling);
     if (!polling) assert.equal(saved.pcOffSpells.at(-1)[1], nowMs, 'the fast sweep extends the spell');
+  }
+});
+
+test('with no health record, the hub is asked only once the worker goes quiet, and its answer starts the pause', async (t) => {
+  for (const [polling, pcOff, asked, off] of [[true, true, 0, false], [false, true, 1, true], [false, false, 1, false]]) {
+    const nowMs = at('05:20:00');
+    let asks = 0;
+    const { options } = await mockSweep(t, { '/worker-leases/status': () => ({ activeLeases: [], lastPoll: polling ? { pc: { at: nowMs - 60_000, workerId: 'desk' } } : {} }) });
+    delete options.pcHealth;
+    const tokenFile = `${options.stateFile}.token`;
+    writeFileSync(tokenFile, 'synthetic');
+    await sweepOnce({ ...options, dryRun: false, nowMs, fastPasses: true, edgeHubTokenFile: tokenFile, hubClock: () => nowMs,
+      hubFetch: async (url) => {
+        if (!String(url).endsWith('/api/health')) return new Response('{}', { status: 404 });
+        asks++;
+        return new Response(JSON.stringify({ pcOff, pc: { status: pcOff ? 'down' : 'ok' }, generatedAt: new Date(nowMs).toISOString() }));
+      } });
+    assert.equal(asks, asked);
+    assert.equal(JSON.parse(readFileSync(options.stateFile, 'utf8')).pcOn, !off);
   }
 });
 

@@ -107,6 +107,29 @@ export function readPcHealth(file = process.env.PAPERCLIP_PC_HEALTH_FILE || DEFA
   }
 }
 
+const HUB_HEALTH_URL = 'https://edge.joshsimpson.me/api/health';
+/**
+ * The hub's own checks say nothing on the PC answers: an independent "off" sign when no health record is written here.
+ * Only ever says off. Any doubt (no key, an error, an old or odd answer, or the PC answering) gives null, as if unknown.
+ */
+export async function readHubPcOff({ tokenFile = process.env.EDGE_HUB_TOKEN_FILE, fetchImpl = globalThis.fetch, now = Date.now } = {}) {
+  if (!tokenFile) return null;
+  try {
+    const token = fs.readFileSync(tokenFile, 'utf8').trim();
+    if (!token) return null;
+    // Fixed address and no redirects: the hub's key goes nowhere else.
+    const res = await fetchImpl(HUB_HEALTH_URL, { method: 'GET', redirect: 'manual', credentials: 'omit',
+      headers: { accept: 'application/json', authorization: `Bearer ${token}` }, signal: AbortSignal.timeout(10_000) });
+    if (res.status !== 200) return null;
+    const report = await res.json();
+    const age = now() - ms(report?.generatedAt);
+    // pc.status is "down" only on a recent check; pcOff alone could be an old one if the hub's checks have stopped.
+    return report?.pcOff === true && report.pc?.status === 'down' && Math.abs(age) <= 5 * 60_000 ? { ok: false, checkedAt: report.generatedAt } : null;
+  } catch {
+    return null;
+  }
+}
+
 /**
  * PC route state: 'healthy' only with BOTH a fresh ok health check and a fresh hermes-local heartbeat;
  * 'unknown' when no health check exists (resumes are then report-only); otherwise 'down'.
