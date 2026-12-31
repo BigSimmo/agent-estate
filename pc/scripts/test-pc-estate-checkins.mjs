@@ -75,6 +75,7 @@ function makeStubDeps(over = {}) {
     traySupervisorDisabled: 'tray_supervisor.disabled',
     browserUseWrapper: 'bu_mcp_wrapper.py',
     driveStorePy: 'drive_store.py',
+    openClawGatewayIdentity: 'gateway_identity.mjs',
   };
   const responses = {
     'http://127.0.0.1:8746/health': { ok: true, status: 200, json: HEALTHY_HUB },
@@ -100,7 +101,7 @@ function makeStubDeps(over = {}) {
     env: {},
     exists: (p) => {
       if (over.exists) return over.exists(p);
-      return p === paths.browserUseWrapper || p === paths.driveStorePy;
+      return p === paths.browserUseWrapper || p === paths.driveStorePy || p === paths.openClawGatewayIdentity;
     },
     read: (p) => {
       if (!(p in files)) throw new Error('ENOENT');
@@ -109,6 +110,7 @@ function makeStubDeps(over = {}) {
     stat: () => ({ mtimeMs: NOW - 600_000 }),
     pidAlive: over.pidAlive ?? ((pid) => pid === 12345),
     exec: over.exec ?? (async (file, args) => {
+      if (file === process.execPath) return { ok: true, stdout: 'unknown' };
       if (file === 'op') return { ok: true, code: 0, timedOut: false, stdout: '2.30.0', stderr: '' };
       if (args.includes('doctor')) return { ok: true, code: 0, timedOut: false, stdout: HEALTHY_DRIVE_DOCTOR, stderr: '' };
       return { ok: false, code: 1, timedOut: false, stdout: '', stderr: '' };
@@ -141,7 +143,7 @@ test('schema validity, zero Category D IDs, idle local-chats honestly skipped, d
     assert.ok(VALID_LANES.has(c.lane));
     assert.match(c.host, SHORT_RE);
     assert.match(c.version, SHORT_RE);
-    assert.equal(c.interval_min, 720, `${c.agent} must use 720m interval to prevent sleep alert storms`);
+    assert.equal(c.interval_min, c.agent === 'openclaw-gateway' ? 15 : 720);
     if (c.note) assert.ok(c.note.length <= NOTE_MAX);
   }
 
@@ -163,6 +165,41 @@ test('schema validity, zero Category D IDs, idle local-chats honestly skipped, d
   // Public unauth MCP endpoints remain checked
   assert.equal(checkins.find((c) => c.agent === 'deepwiki')?.status, 'ok');
   assert.equal(checkins.find((c) => c.agent === 'context7')?.status, 'ok');
+});
+
+test('hosted OpenClaw Gateway check-in accepts only projected signed results and isolates the Hub credential', async () => {
+  const env = { APPDATA: 'example-appdata', EDGE_HUB_TOKEN: 'test-token', EDGE_HUB_TOKEN_FILE: 'test-token-file' };
+  for (const [result, status, note] of [
+    [{ ok: true, stdout: 'ok\n' }, 'ok', 'Signed hosted OpenClaw Gateway health RPC passed.'],
+    [{ ok: true, stdout: 'fail\n' }, 'fail', 'Signed hosted OpenClaw Gateway health RPC reported failure.'],
+    [{ ok: false, timedOut: true, stdout: 'ok\n' }, 'warn', 'Signed hosted OpenClaw Gateway health could not be verified.'],
+    [{ ok: true, stdout: '{"ok":true,"secret":"hidden"}' }, 'warn', 'Signed hosted OpenClaw Gateway health could not be verified.'],
+  ]) {
+    const fallbackExec = makeStubDeps().exec;
+    const deps = makeStubDeps({
+      extra: { env },
+      exec: async (file, args, timeoutMs, options) => {
+        if (file !== process.execPath) return fallbackExec(file, args);
+        assert.ok(timeoutMs > 0 && timeoutMs < 20000);
+        assert.deepEqual(options.env, { APPDATA: 'example-appdata' });
+        assert.match(args.at(-1), /gateway_identity\.mjs$/);
+        return result;
+      },
+    });
+    const { checkins } = await gatherEstateCheckins(deps);
+    const checkin = checkins.find((item) => item.agent === 'openclaw-gateway');
+    assert.deepEqual(checkin, {
+      agent: 'openclaw-gateway',
+      kind: 'connection',
+      host: 'windows-pc',
+      interval_min: 15,
+      lane: 'system',
+      version: '1.0.0',
+      status,
+      note,
+    });
+    assert.equal(checkins.find((item) => item.agent === 'openclaw-tray')?.status, 'ok');
+  }
 });
 
 test('honesty on failures: zotero down, colab estop/unready, agentvault >5s timeout, paperclip watchdog problems vs warn', async () => {
