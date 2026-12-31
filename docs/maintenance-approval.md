@@ -82,3 +82,13 @@ the second by at least a minute, the last must be within 15 seconds, and at leas
 minutes must remain. These checks cannot authenticate the supplied data. A pass
 does not prove a continuous independent hold, identity configuration, a safe release
 window or readiness to deploy. Those checks remain mandatory above.
+
+## Cold start regression test
+
+With Node 24 and the same private PAPERCLIP_REHEARSAL_INPUT directory, run
+`node --test vm/worker/maintenance-cold-start.test.mjs`. The parent retains a
+synthetic deadline across child exits. Each child loads the original admission
+module with only the notification dependency stubbed. The control confirms a
+fresh process has no hold. The fixture checks expiry and rejects a missing
+supervisor before startup or an invalid window. It never starts the server.
+This test provides no live protection or authority to install a release.
