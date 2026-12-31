@@ -188,10 +188,10 @@ export async function reofferOnce({ api, env = process.env, apply = false, nowMs
       const { count, exhausted, latestMarkerMs } = countMarkers(comments);
       const lapsed = status === 'blocked' && m.length > 0 &&
         String(pick(pick(issue, 'unblockDescriptor', 'unblock_descriptor'), 'action') ?? '').startsWith(LAPSED_BLOCK);
-      const parked = exhausted || (status === 'blocked' && !lapsed);
       // Dot had the last word on this task: the lapsed offer was a repeat, so there is nothing to offer again.
       const last = comments.reduce((a, c) => ((ms(pick(c, 'createdAt', 'created_at')) ?? 0) >= (ms(pick(a, 'createdAt', 'created_at')) ?? 0) ? c : a), {});
-      if (lapsed && pick(last, 'authorAgentId', 'author_agent_id') === cfg.dotAgentId) { dropPending(issueId); skip('dot_already_replied'); continue; }
+      const replied = lapsed && pick(last, 'authorAgentId', 'author_agent_id') === cfg.dotAgentId;
+      const parked = exhausted || replied || (status === 'blocked' && !lapsed);
 
       // Cancel stalled runs first, also on a parked issue (an extra run there must not hold the slot).
       for (const run of s) {
@@ -202,7 +202,7 @@ export async function reofferOnce({ api, env = process.env, apply = false, nowMs
           if (!parked) { pending[issueId] = { atMs: nowMs }; persist(); }
         } else { report.errors++; log(`issue ${issueId}: cancel failed for run ${run.id} (${c?.statusCode})`); throw Object.assign(new Error('cancel_failed'), { handled: true }); }
       }
-      if (parked) { dropPending(issueId); skip(exhausted ? 'already_exhausted' : 'status_blocked'); continue; }
+      if (parked) { dropPending(issueId); skip(exhausted ? 'already_exhausted' : replied ? 'dot_already_replied' : 'status_blocked'); continue; }
       if ((m.length || pend) && !s.length && latestMarkerMs !== null && latestMarkerMs >= triggerMs) { dropPending(issueId); skip('recently_reoffered'); continue; }
 
       if (count >= cfg.max) {

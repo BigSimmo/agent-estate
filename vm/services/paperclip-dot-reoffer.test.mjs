@@ -183,3 +183,14 @@ test('a task Paperclip blocked because its Dot offer lapsed is offered again, up
   await run(g);
   assert.equal(f.writes.length + g.writes.length, 0);
 });
+
+test('a lapsed task Dot already answered still has its stalled run cancelled, with no new offer', async () => {
+  const stall = { id: 's2', agentId: DOT, status: 'running', issueId: 'i1', startedAt: min(60), createdAt: min(60) };
+  const issue = openIssue({ status: 'blocked', unblockDescriptor: { owner: 'board', action: 'Dot did not accept this offer before it expired. Reassign the task to a suitable agent.' } });
+  const f = fake({ runs: [missed('r1', 'i1'), stall], issues: { i1: issue }, comments: { i1: [{ body: 'Done', authorAgentId: DOT, createdAt: min(40) }] } });
+  const state = memoryState();
+  const rep = await run(f, { state });
+  assert.deepEqual(f.writes.map((w) => w.path), ['/api/heartbeat-runs/s2/cancel']);
+  assert.equal(rep.skipped[0].reason, 'dot_already_replied');
+  assert.equal(state.load().i1, undefined);
+});
