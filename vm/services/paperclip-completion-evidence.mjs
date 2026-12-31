@@ -133,6 +133,33 @@ export const isNonFinalResult = text => {
   return NON_FINAL.test(text);
 };
 export const isNonFinalEvidence = text => isNonFinalResult(text) || saysUnfinished(text);
+
+// A review is finished once its verdict is given, even when the verdict lists faults ("two tests failed"). This applies
+// only to a review-only assignment that names the exact commit. It never waives the [PROOF] line, and an approval must
+// still read as finished. Anything unusual falls back to the ordinary rules.
+const REVIEW_TITLE = /\b(?:re-?)?review\b/i;
+const OTHER_WORK = /\b(?:fix(?:es)?|merge|deploy|install|implement|build|write|update|resolve|release|reconcile|apply|add|remove|migrate|clinical|dos(?:e|es|ing))\b/i;
+const REVIEW_ONLY = /^\W*(?:this is )?(?:a )?(?:review[- ]only|read[- ]only (?:\w+ )?review)\b/im;
+const REVIEW_CUT_SHORT = /\b(?:cannot|can not|can't|could not|couldn't|did not|didn't|have not|haven't|unable to|not yet)\b[^.\n]{0,40}\breview(?:ed)?\b|\breview\b[^.\n]{0,30}\b(?:incomplete|unfinished|partial|in progress|not (?:finished|complete))\b|\b(?:partial|unfinished|incomplete|interim|provisional) (?:review|verdict)\b|\bcannot-review\b/i;
+
+/** "APPROVE" or "CHANGES" when this reply is the finished verdict on this review-only assignment. */
+export function reviewVerdict(text, issue) {
+  const title = String(issue?.title ?? '');
+  const description = String(issue?.description ?? '');
+  if (!REVIEW_TITLE.test(title) || OTHER_WORK.test(title.replace(/\([^()]*\)/g, '')) || !REVIEW_ONLY.test(description)) return;
+  const lines = String(text).split(/\r?\n/).map((line) => line.trim());
+  // Adapters put their own header lines first, so the status line may follow them.
+  const statuses = lines.filter((line) => /^\W*status\W*:/i.test(line));
+  if (statuses.length !== 1 || !/^status: done$/i.test(statuses[0])) return;
+  const verdicts = lines.filter((line) => /^\W*REVIEW\W*:/i.test(line));
+  const verdict = verdicts.length === 1 && verdicts[0].match(/^REVIEW: (APPROVE|CHANGES) ([0-9a-f]{40})$/);
+  if (!verdict || lines.filter((line) => /^REVIEWER: [\w-]+$/.test(line)).length !== 1) return;
+  // The task must ask about this commit and only one pull request, so one verdict covers all of it.
+  if (!`${title}\n${description}`.includes(verdict[2])) return;
+  if (new Set([...`${title}\n${description}`.matchAll(/(?:\bPR ?#?|\/pull\/|#)(\d+)\b/gi)].map((match) => match[1])).size !== 1) return;
+  if (REVIEW_CUT_SHORT.test(text) || isNonFinalResult(text)) return;
+  return verdict[1];
+}
 const TRANSPORT = /^(?:verify-adapter-completion|read-prior-adapter-result|openclaw-gateway|hermes-cloud-bridge|dispatch-cloud(?:\.ps1)?|ask-cloud(?:\.ps1)?)$/i;
 const ISO_TIME = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/i;
 
@@ -254,7 +281,9 @@ function parseProof(line, checkoutAt) {
 
 export function assignmentCompletionEvidence(text, issue, checkoutAt = Date.parse(issue?.executionLockedAt || issue?.startedAt),
   runId = issue?.checkoutRunId ?? issue?.executionRunId) {
-  if (typeof text !== 'string' || !text || isNonFinalEvidence(text)) return;
+  if (typeof text !== 'string' || !text) return;
+  const verdict = issue && reviewVerdict(text, issue);
+  if (verdict !== 'CHANGES' && isNonFinalEvidence(text)) return;
   let fence;
   const lines = [];
   for (const line of text.split(/\r?\n/)) {
@@ -273,6 +302,8 @@ export function assignmentCompletionEvidence(text, issue, checkoutAt = Date.pars
   // The transport can preflight the receipt shape without issue context; the
   // authoritative wrapper and sweeper always validate against the board snapshot.
   if (!issue) return bundle;
+  // A numbered list in a review is what to look at, not separate jobs: one check and one verdict finish it.
+  if (verdict && lines.length === 1 && !lines[0].digest) return bundle;
   const { criteria, ambiguous, digest } = assignmentEvidencePlan(issue, runId);
   if (ambiguous) return;
   if (criteria.length < 2 && lines.every(receipt => !receipt.digest)) return lines.length === 1 ? bundle : undefined;

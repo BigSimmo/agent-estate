@@ -759,6 +759,18 @@ export function assessPendingProgress(record, waitOut, now = Date.now()) {
   return { stalled, tokenLost, fields };
 }
 
+export const MISSED_CHECKS_LIMIT = 6;
+export const MISSED_CHECKS_MIN_MS = 60 * 60 * 1000;
+
+/** Count checks in a row that learned nothing about the original run, so an unreachable gateway is handed over rather than re-checked for two days. */
+export function assessMissedChecks(record, kind, now = Date.now()) {
+  const before = Number(record?.missedChecks) > 0 ? Number(record.missedChecks) : 0;
+  if (kind !== "retry_later") return { giveUp: false, fields: before ? { missedChecks: 0, missedSince: null } : {} };
+  const missedSince = before && Number(record.missedSince) > 0 ? Number(record.missedSince) : now;
+  const missedChecks = before + 1;
+  return { giveUp: missedChecks >= MISSED_CHECKS_LIMIT && now - missedSince >= MISSED_CHECKS_MIN_MS, fields: { missedChecks, missedSince } };
+}
+
 /** True only when a dpapi send explicitly proved nothing was sent to chat.send. */
 export function isDefiniteNotSent(res, out, expectedToken) {
   return Boolean(
@@ -1320,6 +1332,15 @@ if (pendingRun) {
       process.exit(waitRes.exitCode || (reported ? 0 : 1));
     }
     recordTelemetry(waitRes, `openclaw-${target}`, { outcome: `rewait_${kind}` });
+    // A check that had no time left to run says nothing about the gateway.
+    const missed = ocBudget.preExpired ? { giveUp: false, fields: {} } : assessMissedChecks(pendingRun, kind);
+    // Handing it over starts the count again, so a later retry gets its own fair run of checks.
+    if (Object.keys(missed.fields).length) {
+      writePendingRun(runTarget, issueId, Object.assign(pendingRun, missed.giveUp ? { missedChecks: 0, missedSince: null } : missed.fields));
+    }
+    if (missed.giveUp) {
+      await reconcile(`${missed.fields.missedChecks} checks in a row could not reach session ${pendingRun.sessionSlug}`);
+    }
   }
   if (reservation && !savedRun) writePendingRun(runTarget, issueId, pendingRun);
   const parked = await parkPendingRun(
