@@ -160,10 +160,38 @@ test("missing, ambiguous, mismatched and owner-only requests fail closed", () =>
   for (const event of [{ command: " " }, { command, choices: ["deny"] }, { command: "agent-unpause" }, { command: "estop" }]) {
     assert.equal(approvalTarget(event), null);
   }
-  for (const fields of [{ said_in: "Claude decision card tap" }, { words: "yes (button)" }, { words: "no" },
-    { words: "yes, wait" }, { words: "yes except this" }, { words: "yes only read" }, { words: "I decided for Josh" }, { said_in: "agent" }, { kind: "card" }, { allow: "cmd:abc" }]) {
-    assert.equal(checkComment(comment({ body: body({ allow, ...fields }) }), opts).ok, false);
+  for (const fields of [{ said_in: "Claude decision card tap" }, { said_in: "Claude card" }, { said_in: "poll chat" },
+    { words: "yes (button)" }, { words: "yes card" }, { words: "yes poll" }, { scope: "button click" }, { scope: "tap card" },
+    { words: "no" }, { words: "yes, wait" }, { words: "yes except this" }, { words: "yes only read" },
+    { words: "I decided for Josh" }, { said_in: "agent" }, { kind: "card" }, { allow: "cmd:abc" }]) {
+    assert.equal(checkComment(comment({ body: body({ allow, ...fields }) }), opts).ok, false, JSON.stringify(fields));
   }
+  assert.equal(checkComment(comment({ body: "card tap\n" + body({ allow }) }), opts).ok, false);
+  assert.equal(checkComment(comment({ body: body({ allow, scope: "update card UI and poll worker" }) }), opts).ok, true);
+  assert.equal(checkComment(comment({ body: body({ allow, said_at: "2026-02-31T10:00:00+08:00" }) }), opts).ok, false);
+});
+
+test("typed permission counts even when Josh does not say yes or approve (harmonized with #542)", () => {
+  for (const words of ["I give explicit permission", "I give explicit permission to post", "I approve posting",
+    "go ahead and post", "please proceed", "I confirm", "you have my explicit permission", "permission granted"]) {
+    assert.equal(typedOwnerYes(words), true, words);
+    assert.equal(checkComment(comment({ body: body({ allow, words: `"${words}"` }) }), opts).ok, true, words);
+  }
+  for (const words of ["I decided for Josh", "forwarded: I approve posting", "quoted approve", "do not approve",
+    "should I approve?", "yes only read", "approve after the tests pass", "the permission model",
+    "approval is required", "this discusses permission", "I need permission", "waiting for approval",
+    "permission denied", "review the approval rules", "> I give explicit permission", "yes, skip this",
+    "yes, I refuse", "ok, Josh said approve", "approve reading, skip posting",
+    "I give explicit permission to merge PR 12 tomorrow", "approve pending review",
+    "yes, defer this", "approve apart from tests"]) {
+    assert.equal(typedOwnerYes(words), false, words);
+    assert.equal(checkComment(comment({ body: body({ allow, words: `"${words}"` }) }), opts).ok, false, words);
+  }
+  assert.equal(checkComment(comment({ body: body({ allow, words: '"I give explicit permission\uff1f"' }) }), opts).ok, false);
+  assert.equal(checkComment(comment({ authorAgentId: "a1", body: body({ allow, words: '"I give explicit permission"' }) }), opts).ok, false);
+  assert.equal(checkComment(comment({ authorUserId: "other", body: body({ allow, words: '"I give explicit permission"' }) }), opts).ok, false);
+  assert.match(checkComment(comment({ body: body({ allow, words: '"I give explicit permission"', scope: "release the ESTOP" }) }), opts).reason, /ESTOP/);
+  assert.match(checkComment(comment({ body: body({ allow, words: '"I give explicit permission to resume the agent"' }) }), opts).reason, /owner-only/);
 });
 
 test("typed permission counts even when Josh does not say yes or approve", () => {

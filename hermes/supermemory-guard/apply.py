@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import argparse
 import ast
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -28,7 +29,7 @@ import tempfile
 
 START = "# >>> agent-estate memory guard >>>"
 END = "# <<< agent-estate memory guard <<<"
-GUARD_FILES = ("supermemory_guard.py", "patient_filter.py", "sensitive-patterns.json")
+GUARD_FILES = ("supermemory_guard.py", "filter_switches.py", "patient_filter.py", "sensitive-patterns.json")
 DEAD_URL = "http://127.0.0.1:9"  # the same value as in supermemory_guard.py
 # The plugin's config files under the Hermes home, in the order it merges them (the later one wins), with backup names.
 CONFIGS = (("supermemory.json", "supermemory.json"), ("supermemory/config.json", "supermemory-config.json"))
@@ -121,6 +122,19 @@ def read(path: Path) -> str:
         return stream.read()
 
 
+def guard_filter_status(guard: Path) -> tuple[bool, str]:
+    try:
+        spec = importlib.util.spec_from_file_location("apply_check_supermemory_guard", guard / "supermemory_guard.py")
+        if spec is None or spec.loader is None:
+            return False, "guard module could not be loaded"
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        blocked, reason = module.load_check(guard / "patient_filter.py")
+        return (blocked is not None), (reason or "")
+    except Exception as exc:
+        return False, f"guard self-test could not run ({type(exc).__name__})"
+
+
 def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("mode", choices=("check", "apply", "remove"))
@@ -164,9 +178,15 @@ def main(argv: list[str]) -> int:
         raise SystemExit(f"Guard folder is missing: {', '.join(missing)}")
     wanted = strip(text).rstrip("\n") + block(args.guard)
     if args.mode == "check":
-        installed = text == wanted and address_is_dead(found)
-        print("installed" if installed else "NOT INSTALLED OR CHANGED")
-        return 0 if installed else 1
+        if text != wanted or not address_is_dead(found):
+            print("NOT INSTALLED OR CHANGED")
+            return 1
+        ok, problem = guard_filter_status(args.guard)
+        if not ok:
+            print(f"NOT INSTALLED: {problem}")
+            return 1
+        print("installed")
+        return 0
     if args.backup is None:
         parser.error("apply needs --backup")
     ast.parse(wanted)

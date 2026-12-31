@@ -147,6 +147,22 @@ test("negated or blank card option is refused with card-not-affirmative; an affi
   for (const n of ["card_yes_restart", "card_ok", "card_go_ahead", "card_yes_accent"]) assert.equal(v(rec(n), PV.records[n].request).ok, true, n);
 });
 
+test("cardSaysYes mirrors approval_record.card_says_yes and v2Time/parseStrictIsoTimestampMs reject 2026-02-31", async () => {
+  const { cardSaysYes, parseStrictIsoTimestampMs } = await import("../owner-approval.mjs");
+  for (const bad of ["Yes, if CI passes", "Yes, except backups", "Yes, merge?", "Yes, cant do prod", "Yes, wouldn\u2019t run", "Yes, wait until Monday", "Yes, skip tests", "Yes, keep old"]) {
+    assert.equal(cardSaysYes(bad, "restart"), false, bad);
+  }
+  assert.equal(cardSaysYes("Yes, no need to ask me again", "restart"), true);
+  assert.equal(cardSaysYes("Yes, don\u2019t need to ask again", "restart"), true);
+  assert.equal(cardSaysYes("Please merge", "merge"), true);
+  assert.equal(cardSaysYes("I approve", "restart"), true);
+  assert.equal(cardSaysYes("Yes, except backups", "restart except backups"), true);
+  assert.ok(Number.isNaN(parseStrictIsoTimestampMs("2026-02-31T10:00:00Z")));
+  assert.ok(Number.isNaN(parseStrictIsoTimestampMs("2026-02-29T10:00:00+08:00")));
+  assert.ok(Number.isFinite(parseStrictIsoTimestampMs("2024-02-29T10:00:00Z")));
+  assert.equal(v({ ...mk({ said_at: "2026-02-31T10:00:00Z" }) }, { target: "JOSA-1", step: RUN_STEP }, { publicKeys: genKeys }).reason, "bad-time");
+});
+
 test("resume synonyms and combining marks: norm and owner-only match Python; restart agent / merge pr stay relayable", () => {
   assert.equal(v2Norm("e\u0301stop"), "estop");
   assert.equal(v2Norm("r\u00e9sume"), "resume");

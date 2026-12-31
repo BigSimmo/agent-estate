@@ -57,11 +57,22 @@ export function parseBlock(body) {
   return { fields: { ...fields, allow } };
 }
 
+const STRICT_ISO_RE = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::(\d{2})(\.\d+)?)?(Z|([+-])(\d{2}):?(\d{2}))$/;
+const V1_CARD_BAN_RE = /\b(?:card|cards|tap|tapped|button|clicked|callback|poll|self approved)\b/;
+const V1_SCOPE_BAN_RE = /\b(?:tap|tapped|button|clicked|callback|self approved)\b/;
+
 // Strict ISO-8601 parser: requires full date+time+timezone (YYYY-MM-DDTHH:MM[:SS[.fff]](Z|±HH:MM)).
-// Returns the epoch-ms value, or NaN if the string is missing, lacks a timezone, or is not valid ISO-8601.
+// Returns the epoch-ms value, or NaN if the string is missing, lacks a timezone, rolls over the calendar, or is invalid.
 export function parseStrictIsoTimestampMs(value) {
   const v = String(value ?? "").trim().replace(" ", "T");
-  if (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2}(\.\d+)?)?(Z|[+-]\d{2}:?\d{2})$/.test(v)) return NaN;
+  const m = STRICT_ISO_RE.exec(v);
+  if (!m) return NaN;
+  const [, y, mo, d, h, mi, sec = "00", , tz, , tzh, tzm] = m;
+  const year = Number(y), month = Number(mo), day = Number(d), hour = Number(h), minute = Number(mi), second = Number(sec);
+  if (month < 1 || month > 12 || day < 1 || day > 31 || hour > 23 || minute > 59 || second > 59) return NaN;
+  if (tz !== "Z" && (Number(tzh) > 23 || Number(tzm) > 59)) return NaN;
+  const probe = new Date(Date.UTC(year, month - 1, day, hour, minute, second));
+  if (probe.getUTCFullYear() !== year || probe.getUTCMonth() !== month - 1 || probe.getUTCDate() !== day) return NaN;
   const t = Date.parse(v.replace(/([+-]\d{2})(\d{2})$/, "$1:$2"));
   return Number.isFinite(t) ? t : NaN;
 }
@@ -157,11 +168,13 @@ export function checkComment(comment, { issueId, issueIdentifier, now = Date.now
   if (ESTOP_RE.test(`${f.scope} ${f.words}`)) return { ok: false, reason: "an ESTOP release is Josh-only" };
   const created = parseTime(comment.createdAt);
   if (ownerOnlyV2([f.scope, f.words], f.allow)) return { ok: false, reason: "owner-only action" };
-  const words = v2Norm(f.words);
   const source = v2Norm(f.said_in);
+  const [beforeMarker, afterMarker = ""] = String(comment.body || "").split(MARKER);
+  const afterWithoutScope = afterMarker.split(/\r?\n/).filter(line => !/^scope\s*:/i.test(line.trim())).join("\n");
+  const nonScopeNorm = v2Norm(`${beforeMarker}\n${afterWithoutScope}`);
   if (!/[a-z]/.test(source) || /^(?:agent|app|chat|unknown|none|n a|self|me)$/.test(source) ||
-      /[<>]/.test(f.said_in) || /\b(?:card|cards|tap|tapped|button|clicked|callback|poll|self approved)\b/.test(v2Norm(comment.body)) ||
-      !typedOwnerYes(f.words)) {
+      /[<>]/.test(f.said_in) || V1_CARD_BAN_RE.test(nonScopeNorm) || V1_SCOPE_BAN_RE.test(v2Norm(f.scope)) ||
+      !typedOwnerYes(f.words) || f.words.includes("\uff1f")) {
     return { ok: false, reason: "need Josh's typed yes and the originating app or agent, never a decision card" };
   }
   const said = parseTime(f.said_at);
@@ -249,15 +262,25 @@ const V2_OWNER_ONLY_RE =
   /\be ?stops?\b|\bemergency ?stops?\b|\bkill ?switch|\bstop all agents\b|\bagents? ?paus|\bun ?paus|\bresum(e|es|ed|ing)\b|\bre ?enabl|\bunfreez|\breactivat|\bturn \w+(?: \w+)? back on\b|\bpaused? agents?\b|\b(clear|lift|end|remove|release|cancel|drop)\b(?: \w+){0,4} paus/;
 const OWNER_ONLY_FUSED = ["estop", "emergencystop", "killswitch", "stopallagents", "agentpause", "agentspause", "unpause", "resume",
   "reenabl", "unfreez", "reactivat", "pausedagent"];
-const CARD_YES_RE = /^(yes|yep|yeah|y|ok|okay|approve|approved|go|go ahead|do it|proceed|confirm|confirmed|sure|please do)\b/;
-const CARD_NO_RE = /\b(no|not|dont|don t|never|stop|wait|hold|cancel|decline|reject|later|maybe|undo)\b/;
-// Typed permission from Josh's own chat. The wording need not be exactly "yes" or "approve"; the block still
-// names the task and the allowed step. The words must be an affirmative grant, not a mention of permission.
-// Questions, refusals, conditions, cards and relayed/agent-written text fail.
+const CARD_YES_RE = /^(?:(?:i )?approve[ds]?|i confirm|yes|yep|yeah|y|ok|okay|go|go ahead|do it|proceed|confirm|confirmed|sure|please do|please (?:merge|approve|go ahead|proceed))\b/;
+const CARD_SAFE_IDIOM_RE = /\bno need to ask(?: me)? again\b|\bdon t need to ask(?: me)? again\b/g;
+const CARD_NO_RE = /\b(no|nope|nah|not|dont|don t|wont|cant|\w+n t|do not|never|stop|wait|hold|cancel|decline|reject|later|maybe|unsure|undo)\b/;
+const CARD_COND_RE = /\b(if|once|when|unless|assuming|provided|pending|after|until|abort|nothing|none|neither|nor|cannot|refuse|avoid|skip|keep|leave|retain|preserve|except|without|instead|forget|ignore|disregard|scrap)\b/g;
+// Mirror of approval_record.card_says_yes(option, step).
+export function cardSaysYes(option, step = "") {
+  const label = v2Norm(option).replace(CARD_SAFE_IDIOM_RE, " ").replace(/ +/g, " ").trim();
+  const stepWords = new Set(v2Norm(step).split(" ").filter(Boolean));
+  const conds = label.match(CARD_COND_RE) || [];
+  return !String(option ?? "").includes("?") && CARD_YES_RE.test(label) && !CARD_NO_RE.test(label)
+    && conds.every(w => stepWords.has(w));
+}
+// Typed permission from Josh's own chat (preserved from merged #542 + #536 deferral hardening). The wording need not be
+// exactly "yes" or "approve"; the block still names the task and the allowed step. The words must be an affirmative
+// grant, not a mention of permission. Questions, refusals, conditions, cards and relayed/agent-written text fail.
 const TYPED_FULL_RE = /^(?:(?:yes|yep|yeah|ok|okay)(?: (?:please )?(?:post(?: it)?|do it|go ahead|proceed|run [a-z0-9]+(?: [a-z0-9]+)?))?|please (?:do|proceed|post(?: it)?)|(?:i )?(?:give|grant) (?:you )?(?:(?:explicit|full) )?permission(?: to (?:post|proceed|run [a-z0-9]+(?: [a-z0-9]+)?))?|you have my(?: (?:explicit|full))? permission(?: to (?:post|proceed|run [a-z0-9]+(?: [a-z0-9]+)?))?|permission granted(?: to (?:post|proceed))?|(?:i )?approve(?: posting| post)?|(?:i )?approved|go ahead(?: and post)?|i confirm|confirm(?:ed)?|proceed|do it|merge)$/;
 const TYPED_RELAY_RE = /\b(?:forwarded|fwd|relayed|quoted|i decided for josh|decided for josh|as an agent|(?:josh|he|she|they) (?:said|wrote|approved))\b/;
-const TYPED_LIMIT_RE = /\b(?:only|except|if|when|after|unless|until|skip|ignore|leave|close|refuse|refused|disagree|revoke|withdraw|abort|but|first|instead|without)\b/;
-const TYPED_QUOTE_RE = /^\s*[>"'\u201c\u2018]|["“”]/;
+const TYPED_LIMIT_RE = /\b(?:only|except|if|when|after|unless|until|skip|ignore|leave|close|refuse|refused|disagree|revoke|withdraw|abort|but|first|instead|without|tomorrow|pending|defer|pause|stays?|delay|revert|exclude|excluding|apart from)\b/;
+const TYPED_QUOTE_RE = /^\s*[>"'\u201c\u2018]|["\u201c\u201d]/;
 export function typedOwnerYes(rawWords) {
   const raw = String(rawWords ?? "");
   if (raw.includes("?") || TYPED_QUOTE_RE.test(raw)) return false;
@@ -340,11 +363,10 @@ export function loadOwnerPublicKeys({ path: keyPath, env = process.env } = {}) {
 
 function v2Time(value, what) {
   const s = String(value ?? "").trim().replace(" ", "T");
-  if (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2}(\.\d+)?)?(Z|[+-]\d{2}:?\d{2})$/.test(s)) {
+  const t = parseStrictIsoTimestampMs(s);
+  if (!Number.isFinite(t)) {
     throw new V2Refused("bad-time", /(Z|[+-]\d{2}:?\d{2})$/.test(s) ? what : `${what} has no timezone`);
   }
-  const t = Date.parse(s.replace(/([+-]\d{2})(\d{2})$/, "$1:$2"));
-  if (!Number.isFinite(t)) throw new V2Refused("bad-time", what);
   return t;
 }
 
@@ -406,7 +428,7 @@ export function verifyOwnerApprovalV2(rec, request = {}, { publicKeys, agent, no
     // A record signed as low risk never covers a request the agent classes as a hard line (mirror of approval_record).
     if (hard && rec.risk !== "hard_line") throw new V2Refused("hard-line-needs-hard-line-record");
     if (!rec.scope.targets.includes(request.target) || !rec.scope.steps.includes(request.step)) throw new V2Refused("scope-mismatch");
-    if (rec.kind === "card" && (!CARD_YES_RE.test(v2Norm(rec.card.option)) || CARD_NO_RE.test(v2Norm(rec.card.option)))) throw new V2Refused("card-not-affirmative");
+    if (rec.kind === "card" && !cardSaysYes(rec.card.option, request.step)) throw new V2Refused("card-not-affirmative");
     if (rec.kind === "card" && request.question !== rec.card.question) throw new V2Refused("card-question-mismatch");
     if (acted && acted.has(`${rec.id}|${request.target}|${request.step}`)) throw new V2Refused("already-used");
     return { ok: true, reason: null, record: rec };
