@@ -1,5 +1,7 @@
 # One-use Paperclip maintenance approval for JOSA-2309
 
+_Last updated: 2026-12-31 by an agent. Last checked: 2027-01-01 by Claude (partly: live install)._
+
 This is an offline candidate for the single-process 2026.1207.0 server. The existing
 board endpoints are unchanged in authority. Never use a pending approval as proof
 that the instance is drained.

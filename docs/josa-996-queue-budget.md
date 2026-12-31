@@ -1,5 +1,7 @@
 # JOSA-996: runs no longer die in the queue
 
+_Last updated: 2027-01-01 by Claude. Last checked: 2027-01-01 by Claude (partly: the server time-out)._
+
 ## What failed
 JOSA-949 (openclaw-cloud) never started at 10:00Z and 10:13Z on 19 Dec 2026: "Run queued 762-825s before PC lease;
 remaining server budget below safety margin". The live PC adapters measured the run budget from the heartbeat
@@ -13,7 +15,7 @@ run's start, so time spent waiting for a free PC slot used up the 15-minute budg
    on the PC profile no longer count toward `maxPcGlobalWip`; they have their own cap (`maxCloudLaneWip`, default 2,
    env `PAPERCLIP_CLOUD_LANE_WIP`). The PC worker runs one extra poll loop (`lane=cloud`) that takes only those seats,
    so they start even when all PC slots are busy. When `PAPERCLIP_PC_CLAIMS_CLOUD_AGENTS=0` the lane is empty.
-3. **One task after 10 minutes, then stop.** The sidecar adds up the time each task's runs spend *queued* across retries (idle gaps between
+3. **One task after 30 minutes, then stop.** The sidecar adds up the time each task's runs spend *queued* across retries (idle gaps between
    attempts do not count; a retry may queue only for what remains). At 30 minutes (10 before 20 Dec; env
    `PAPERCLIP_MAX_QUEUE_WAIT_MS`) the run ends `queue_wait_exceeded`
    (exit 75) and the sidecar raises exactly one Paperclip task. The 30-minute fail-fast hold starts only once Paperclip

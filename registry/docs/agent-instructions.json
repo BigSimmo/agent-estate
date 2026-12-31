@@ -8,52 +8,72 @@
   {
    "repo": "agent-estate",
    "path": "AGENTS.md",
-   "kind": "agent-instructions"
+   "kind": "agent-instructions",
+   "checkedOn": "2027-01-01",
+   "partly": true
   },
   {
    "repo": "edge-platform",
    "path": "AGENTS.md",
-   "kind": "agent-instructions"
+   "kind": "agent-instructions",
+   "checkedOn": "2027-01-01",
+   "partly": true
   },
   {
    "repo": "josh-mcp-gateway",
    "path": "AGENTS.md",
-   "kind": "agent-instructions"
+   "kind": "agent-instructions",
+   "checkedOn": "2027-01-01",
+   "partly": true
   },
   {
    "repo": "clinical-rag-mcp",
    "path": "AGENTS.md",
-   "kind": "agent-instructions"
+   "kind": "agent-instructions",
+   "checkedOn": "2027-01-01",
+   "partly": true
   },
   {
    "repo": "outlook-local-mcp",
    "path": "AGENTS.md",
-   "kind": "agent-instructions"
+   "kind": "agent-instructions",
+   "checkedOn": "2027-01-01",
+   "partly": true
   },
   {
    "repo": "zotero-local-mcp",
    "path": "AGENTS.md",
-   "kind": "agent-instructions"
+   "kind": "agent-instructions",
+   "checkedOn": "2027-01-01",
+   "partly": true
   },
   {
    "repo": "cloud-docling-mcp",
    "path": "AGENTS.md",
-   "kind": "agent-instructions"
+   "kind": "agent-instructions",
+   "checkedOn": "2027-01-01",
+   "partly": true
   },
   {
    "repo": "agent-backups",
    "path": "AGENTS.md",
-   "kind": "agent-instructions"
+   "kind": "agent-instructions",
+   "checkedOn": "2027-01-01",
+   "partly": true
   },
   {
    "repo": "agent-backups",
    "path": "hermes-config/AGENTS.md",
-   "kind": "agent-instructions"
+   "kind": "agent-instructions",
+   "checkedOn": "2027-01-01",
+   "partly": true
   },
   {
    "repo": "hermes-agent",
    "path": "AGENTS.md",
-   "kind": "agent-instructions"
+   "kind": "agent-instructions",
+   "checkedOn": "2027-01-01",
+   "partly": true
   }
  ]
 }

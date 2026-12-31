@@ -1,5 +1,7 @@
 # guard-review status check
 
+_Last updated: 2026-12-31 by Claude. Last checked: 2027-01-01 by Claude (partly: live runs)._
+
 `.github/workflows/pr-gate.yml` runs this check and the PR labels together, and posts a commit status named `guard-review` on every PR head.
 
 **One copy (31 Dec 2026).** This repository holds the only script. Another repository keeps just its own list of protected files and passes its path as `review_config` when it calls `pr-gate.yml`, as `edge-platform` does. So a rule change is one PR, and the same words from Josh count the same everywhere. `ai-rules` still has its own version in `scripts/agent_approved_merge.py`, because that one also merges.

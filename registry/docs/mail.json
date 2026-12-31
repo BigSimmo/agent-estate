@@ -11,7 +11,9 @@
    "kind": "guide",
    "watches": [
     "src"
-   ]
+   ],
+   "checkedOn": "2027-01-01",
+   "partly": true
   },
   {
    "repo": "josh-mcp-gateway",
@@ -21,7 +23,8 @@
   {
    "repo": "josh-mcp-gateway",
    "path": "EDGE_SEARCH.md",
-   "kind": "guide"
+   "kind": "guide",
+   "checkedOn": "2027-01-01"
   }
  ]
 }

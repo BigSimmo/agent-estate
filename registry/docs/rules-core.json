@@ -11,7 +11,9 @@
    "kind": "rules",
    "watches": [
     "working-rules.md"
-   ]
+   ],
+   "checkedOn": "2027-01-01",
+   "partly": true
   },
   {
    "repo": "ai-rules",
@@ -20,22 +22,30 @@
    "watches": [
     "global-rules.md",
     "hard-lines.md"
-   ]
+   ],
+   "checkedOn": "2027-01-01",
+   "partly": true
   },
   {
    "repo": "ai-rules",
    "path": "hard-lines.md",
-   "kind": "rules"
+   "kind": "rules",
+   "checkedOn": "2027-01-01",
+   "partly": true
   },
   {
    "repo": "ai-rules",
    "path": "working-rules.md",
-   "kind": "rules"
+   "kind": "rules",
+   "checkedOn": "2027-01-01",
+   "partly": true
   },
   {
    "repo": "ai-rules",
    "path": "AGENT-CONTRACT.md",
-   "kind": "rules"
+   "kind": "rules",
+   "checkedOn": "2027-01-01",
+   "partly": true
   },
   {
    "repo": "ai-rules",
@@ -43,7 +53,9 @@
    "kind": "rules",
    "watches": [
     "ledger"
-   ]
+   ],
+   "checkedOn": "2027-01-01",
+   "partly": true
   },
   {
    "repo": "ai-rules",

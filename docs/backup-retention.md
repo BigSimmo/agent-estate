@@ -1,5 +1,7 @@
 # Backup retention policy
 
+_Last updated: 2026-12-19 by Claude. Last checked: 2027-01-01 by Claude (partly: live clean-up runs)._
+
 Status: draft, 19 Dec 2026. It fits the central hub design: hosts send backups to
 Cloudflare storage (R2), and one cloud job copies a dated, encrypted set to
 Google Drive / System. Deletions under this policy need josh's exact words until

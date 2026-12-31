@@ -1,5 +1,7 @@
 # Paperclip deployment source
 
+_Last updated: 2026-12-31 by Claude. Last checked: 2027-01-01 by Claude (partly: installed copies)._
+
 This repository is the reviewable source snapshot. Merging a pull request updates this repository only; deploying to the PC or the VM is a separate step. Under the 19 Dec 2026 rule an agent may deploy without asking Josh (except a guard, which needs his exact words for that change, 24 Dec 2026), after taking a backup and noting a one-step undo, then verifying it works and recording the deploy in the ledger. The hard lines in `AGENTS.md` still apply. The table lists only the main deploy paths; most non-test files under `pc/` and `vm/` are not listed (about 270 of 369 on 27 Dec 2026, for example `pc/worker/`, most of `pc/scripts/`, `vm/switchboard/` and `vm/verification/`), so check a file's deployed path before installing it.
 
 | Repository path | Deployed path |

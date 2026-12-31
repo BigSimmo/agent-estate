@@ -1,5 +1,7 @@
 # Paperclip management connector · JOSA-640
 
+_Last updated: 2026-12-18 by Cursor. Last checked: 2027-01-01 by Claude (partly: live version)._
+
 Review-only source overlay for paperclipai/paperclip at db509c1eea9692c4d0cec39ee91db05b2ac685d7.
 The deployed VM version has not been established. This folder does not change the running server or the PC bridge.
 

@@ -1,5 +1,7 @@
 # Telegram routes
 
+_Last updated: 2027-01-01 by Claude. Last checked: 2027-01-01 by Claude (partly: outside check timing)._
+
 Every Telegram route found in the repos on 20 Dec 2026, and what each is for. Josh decided on 19 Dec to keep and repair every Telegram route (`ai-rules/core-facts.md`: "Telegram approval routes are kept (Josh, 19 Dec 18:09)"; `edge-platform/HUB.md`: the route is kept).
 
 No tokens, chat ids or bot names are listed here. Secrets live in Cloudflare Secrets Store and VM environment files, not in Git.
@@ -20,6 +22,7 @@ No tokens, chat ids or bot names are listed here. Secrets live in Cloudflare Sec
 | 10 | Hermes gateway | In and out | Hermes | Josh talks to Hermes in Telegram |
 | 11 | Comms MCP channel list | Read only | `josh-mcp-comms` | Names two channels; sending is off |
 | 12 | Alert routes watch | Out | Paperclip VM | Server disks, emergency stop, a broken alert route, and one silent test a day ([install notes](alert-routes.md)) |
+| 13 | Agent bots | In and out | `josh-telegram-bots` Worker (edge-platform `telegram-bots/`) | Private Telegram bots for Grok, Dot and Claude |
 
 ## Detail
 

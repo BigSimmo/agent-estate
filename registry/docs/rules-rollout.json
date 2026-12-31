@@ -33,7 +33,9 @@
     "check-rules-freshness.py",
     "daily-rules-check.ps1",
     "adapter-manifest.json"
-   ]
+   ],
+   "checkedOn": "2027-01-01",
+   "partly": true
   },
   {
    "repo": "ai-rules",
