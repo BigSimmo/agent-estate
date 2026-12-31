@@ -172,6 +172,6 @@ test('names, dates and arguments', () => {
 test('units: 03:45 Perth, catch-up, locked down, alert on failure', () => {
   const read = (end) => fs.readFileSync(new URL(`./paperclip-drive-copy.${end}`, import.meta.url), 'utf8');
   assert.match(read('timer'), /^OnCalendar=\*-\*-\* 03:45:00 Australia\/Perth\nPersistent=true$/m);
-  for (const line of ['OnFailure=paperclip-alert@%n.service', 'RCLONE_CONFIG=/root/.config/rclone/rclone.conf', 'TimeoutStartSec=45min', 'NoNewPrivileges=true',
+  for (const line of ['OnFailure=paperclip-alert@%n.service', 'Environment=RCLONE_CONFIG=/root/.config/rclone/rclone.conf', 'TimeoutStartSec=45min', 'NoNewPrivileges=true',
     'ProtectSystem=strict', 'StateDirectory=paperclip-drive-copy']) assert.ok(read('service').split('\n').includes(line), line);
 });
