@@ -49,8 +49,8 @@ export function v2Norm(text) {
 const V2_OWNER_ONLY_RE =
   /\be ?stops?\b|\bemergency ?stops?\b|\bkill ?switch|\bstop all agents\b|\bagents? ?paus|\bun ?paus|\bpaused? agents?\b/;
 const RESUME_RE = new RegExp(
-  String.raw`\bresum(e|es|ed|ing)\b|\bre ?enabl|\bunfreez|\breactivat|\bturn (?:\w+ ){0,12}back on\b|\b(clear|lift|end` +
-  String.raw`|remove|release|cancel|drop)\b(?: \w+){0,4} paus`);
+  String.raw`\bresum(e|es|ed|ing)\b|\bre ?enabl|\bunfreez|\breactivat|\bturn (?:(?:\w+ ){1,12}back on\b|back on \w)|\b(clear` +
+  String.raw`|lift|end|remove|release|cancel|drop)\b(?: \w+){0,4} paus`);
 const OWNER_ONLY_FUSED = ['estop', 'emergencystop', 'killswitch', 'stopallagents', 'agentpause', 'agentspause', 'unpause', 'pausedagent'];
 const RESUME_FUSED = ['resume', 'reenabl', 'unfreez', 'reactivat'];
 const ORDINARY_WORD =
