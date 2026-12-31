@@ -522,10 +522,10 @@ def run_job(job: str, passphrase: bytes, keep_restore: Path | None) -> str:
         restored = restore(placed, passphrase, folder)
         if job == "hermes-fixes":
             check_hermes(folder, restored, work)
-        if not in_cloud(placed.name, out.stat().st_size):
-            raise BackupError("Google has not confirmed the upload")
     finally:
-        wipe(work)
+        wipe(work)  # before the wait for Google, so plain text stays on disk as briefly as possible
+    if not in_cloud(placed.name, out.stat().st_size):
+        raise BackupError("Google has not confirmed the upload")
     prune_local(prefix, drive)
     log(f"PASS {job} {out.name} bytes={out.stat().st_size} files={len(man['files'])} "
         f"databases={len(man['databases'])} links={len(man['links'])} changed_while_running={len(man['vanished'])} "
