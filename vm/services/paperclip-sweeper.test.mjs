@@ -4854,6 +4854,25 @@ test('a PC job is late while the PC worker polls, and waits only while the PC is
   }
 });
 
+test('with no health record, the hub is asked only once the worker goes quiet, and its answer starts the pause', async (t) => {
+  for (const [polling, pcOff, asked, off] of [[true, true, 0, false], [false, true, 1, true], [false, false, 1, false]]) {
+    const nowMs = at('05:20:00');
+    let asks = 0;
+    const { options } = await mockSweep(t, { '/worker-leases/status': () => ({ activeLeases: [], lastPoll: polling ? { pc: { at: nowMs - 60_000, workerId: 'desk' } } : {} }) });
+    delete options.pcHealth;
+    const tokenFile = `${options.stateFile}.token`;
+    writeFileSync(tokenFile, 'synthetic');
+    await sweepOnce({ ...options, dryRun: false, nowMs, fastPasses: true, edgeHubTokenFile: tokenFile, hubClock: () => nowMs,
+      hubFetch: async (url) => {
+        if (!String(url).endsWith('/api/health')) return new Response('{}', { status: 404 });
+        asks++;
+        return new Response(JSON.stringify({ pcOff, generatedAt: new Date(nowMs).toISOString() }));
+      } });
+    assert.equal(asks, asked);
+    assert.equal(JSON.parse(readFileSync(options.stateFile, 'utf8')).pcOn, !off);
+  }
+});
+
 test('test expiry never claims or clears a stop that happened close to its own write', async (t) => {
   for (const [label, offsetMs] of [['another writer, just before this write', 5], ['a board clock 30 s behind', -30_000]])
     await t.test(label, async (t) => {

@@ -23,7 +23,7 @@ import { notePcLife } from './paperclip-automation-direct-checks.mjs';
 import { missingReportOwner, titleKey } from './paperclip-b10-gate.mjs';
 import { assignmentCompletionEvidence, assignmentEvidencePlan } from './paperclip-completion-evidence.mjs';
 import { isPaidTask, paidAgentNames, autoHandoffNote, checkHandoff, evaluateRepair, handoffBySkillEnabled, handoffNoteMode, loungeEnabled, LOUNGE_DESCRIPTION, LOUNGE_PREFIX, nightShiftEnabled, nightShiftGate, nightWindow, onPlan, pickAgentBySkill, planHoldEnabled, planLounge, planSelfAssign, recordRepair, repairGraceMs, repairSelfcheckEnabled, selfAssignEnabled, selfAssignExclusion, selfAssignMax, skillReasonLine, unprovenRepairComment } from './paperclip-discipline.mjs';
-import { FRESHNESS_LIMITS, applyFreshness, backlogExempt, freshnessEnabled, notePcOff, pcIsOff, pcOffMsBetween, pcRouteState, planFreshness, pruneFreshnessState, readPcHealth } from './paperclip-freshness.mjs';
+import { FRESHNESS_LIMITS, applyFreshness, backlogExempt, freshnessEnabled, notePcOff, pcIsOff, pcOffMsBetween, pcRouteState, planFreshness, pruneFreshnessState, readHubPcOff, readPcHealth } from './paperclip-freshness.mjs';
 import { humanReviewOnly, runReviewHandoverPass, usesReviewHandover } from './paperclip-review-handover.mjs';
 import { adapterRefusal, availabilityMode, availabilityBlocked, trialAgents, refreshAvailability, limited, low } from './paperclip-availability.mjs';
 import { availabilityAlerts, deliverAllowanceNotices, publishAllowanceStatus } from './paperclip-availability-alerts.mjs';
@@ -3268,7 +3268,15 @@ export async function sweepOnce(options = {}) {
   const blockedProofReads = new Map(blockedToRead.map((issue, i) =>
     [issue.id, proofEndpoints.map((_, j) => proofReadResults[i * proofEndpoints.length + j])]));
 
-  const pcState = pcRouteState([...agentsById.values()], Object.hasOwn(options, 'pcHealth') ? options.pcHealth : readPcHealth(), nowMs);
+  // Kept whether or not the worker is a registered job, and for a worker of any name: a poll proves the PC is on.
+  const pcLife = { lastSeenAt: state.pcLife?.lastSeenAt };
+  notePcLife(pcLife, workerStatus, nowMs);
+  let pcHealth = Object.hasOwn(options, 'pcHealth') ? options.pcHealth : readPcHealth();
+  // The hub is asked only once the worker has gone quiet, so a normal sweep adds no request.
+  if (!pcHealth && !(nowMs - pcLife.lastSeenAt <= FRESHNESS_LIMITS.pcHeartbeatFreshMs)) {
+    pcHealth = await readHubPcOff({ tokenFile: options.edgeHubTokenFile, fetchImpl: options.hubFetch, now: options.hubClock });
+  }
+  const pcState = pcRouteState([...agentsById.values()], pcHealth, nowMs);
   const latestRunByAgent = new Map();
   for (const r of Array.isArray(companyRuns) ? companyRuns : []) if (r?.agentId && !latestRunByAgent.has(r.agentId)) latestRunByAgent.set(r.agentId, r);
   const outOfUsage = (agent) => reviewerOutOfUsage(agent, latestRunByAgent.get(agent.id), nowMs);
@@ -3658,11 +3666,8 @@ export async function sweepOnce(options = {}) {
 
   if (!dryRun) {
     // In every sweep, fast ones too, so a spell with the PC off has no gaps, and the freshness pass below sees this sweep's poll.
-    // Kept whether or not the worker is a registered job, and for a worker of any name: a poll proves the PC is on.
-    const life = { lastSeenAt: state.pcLife?.lastSeenAt };
-    notePcLife(life, workerStatus, nowMs);
-    state.pcLife = { lastSeenAt: life.lastSeenAt };
-    notePcOff(state, pcIsOff([...agentsById.values()], Object.hasOwn(options, 'pcHealth') ? options.pcHealth : readPcHealth(), nowMs, life.lastSeenAt), nowMs);
+    state.pcLife = { lastSeenAt: pcLife.lastSeenAt };
+    notePcOff(state, pcIsOff([...agentsById.values()], pcHealth, nowMs, pcLife.lastSeenAt), nowMs);
   }
 
   if (fastPasses) {
@@ -3698,7 +3703,6 @@ export async function sweepOnce(options = {}) {
   // 2c-ter. Freshness pass (JOSA-871): review paths, PC/dependency resumes, silent blocks, handoff watch.
   if (freshnessEnabled(process.env) && options.freshness !== false && agentsById.size) {
     const live = issues.filter((i) => openIds.has(i.id) && !held.has(i.id));
-    const pcHealth = Object.hasOwn(options, 'pcHealth') ? options.pcHealth : readPcHealth();
     const reviewRouter = reviewRouterMode(options);
     const estopActive = Boolean(readEstop(options.estopFile).active);
     const actions = planFreshness({ issues: live, agents: [...agentsById.values()], nowMs, state, pcHealth, reviewRouter, estopActive });
@@ -3793,7 +3797,6 @@ export async function sweepOnce(options = {}) {
       const bump = (id) => { if (id) activeByAgent.set(id, (activeByAgent.get(id) || 0) + 1); };
       for (const history of runHistoryByIssue.values()) for (const r of history) if (!TERMINAL_RUN_STATUSES.has(r.status)) bump(r.agentId);
       for (const issue of issues) if (leasedIds.has(issue.id) || executionLocked(issue)) bump(issue.executionAgentId ?? issue.assigneeAgentId);
-      const pcHealth = Object.hasOwn(options, 'pcHealth') ? options.pcHealth : readPcHealth();
       const pcUnavailable = pcRouteState([...agentsById.values()], pcHealth, nowMs) === 'down';
       const candidates = issues.filter((i) => openIds.has(i.id) && !held.has(i.id) && !issueReplayHold(i) && !leasedIds.has(i.id));
       const plan = planSelfAssign({ issues: candidates, agents: seats.filter(a => !limited(a)), activeByAgent, max: selfAssignMax(options), pcUnavailable,

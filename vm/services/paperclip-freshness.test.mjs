@@ -1,7 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import {
-  agentRunnable, applyFreshness, backlogExempt, freshnessEnabled, notePcOff, pcIsOff, pcOffMsBetween, pcRouteState, pickReviewer, planFreshness,
+  agentRunnable, applyFreshness, backlogExempt, freshnessEnabled, notePcOff, pcIsOff, pcOffMsBetween, pcRouteState, pickReviewer, planFreshness, readHubPcOff,
   pruneFreshnessState, reviewPolicyFor,
 } from './paperclip-freshness.mjs';
 
@@ -467,4 +470,22 @@ test('with the review router on, freshness never adds a review stage; human-only
   assert.equal(legacy.reportOnly, 'review_router_report');
   assert.deepEqual(legacy.patch, {});
   assert.deepEqual(plan([issue({ status: 'in_review', executionPolicy: null, reviewPolicy: 'human_only' })]), []);
+});
+
+test('the hub can say the PC is off, and any doubt says nothing', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'hub-pc-')); const tokenFile = join(dir, 'token');
+  writeFileSync(tokenFile, 'synthetic\n');
+  const at = new Date(NOW).toISOString();
+  const ask = (body, status = 200, file = tokenFile) => readHubPcOff({ tokenFile: file, now: () => NOW,
+    fetchImpl: async (url, init) => {
+      assert.equal(url, 'https://edge.joshsimpson.me/api/health'); assert.equal(init.redirect, 'manual');
+      if (body instanceof Error) throw body;
+      return new Response(JSON.stringify(body), { status });
+    } });
+  assert.deepEqual(await ask({ pcOff: true, generatedAt: at }), { ok: false, checkedAt: at });
+  for (const [body, status, file] of [[{ pcOff: false, generatedAt: at }], [{ generatedAt: at }], [{ pcOff: true, generatedAt: ago(1) }],
+    [{ pcOff: true }], [{ pcOff: true, generatedAt: at }, 403], [new Error('network')], [{ pcOff: true, generatedAt: at }, 200, join(dir, 'missing')], [null]]) {
+    assert.equal(await ask(body, status, file), null);
+  }
+  rmSync(dir, { recursive: true });
 });
