@@ -590,12 +590,15 @@ async function loadOpenChildren(upstreamHost, upstreamPort, ctx, reqHeaders) {
   return ctx;
 }
 
-function checkIssueWideProofAndChildren(context, requestBody, caller, { allowMissingProof = false, allowOpenChildren = false } = {}) {
+export function checkIssueWideProofAndChildren(context, requestBody, caller, { allowMissingProof = false, allowOpenChildren = false } = {}) {
   const isVerifiedWebhook = caller.role === 'github-webhook';
   const candidateTexts = [];
 
   if (requestBody && typeof requestBody === 'object') {
-    for (const key of ['proof', 'comment', 'body', 'resolutionNote', 'description']) {
+    // Every field these routes accept as completion text must be inspected. claim/complete takes `message` and
+    // stalled-review-decision takes `note`, which Paperclip persists as review feedback: omitting them would
+    // classify proof carried only there as absent, and would leave a forged proof in those fields unexamined.
+    for (const key of ['proof', 'comment', 'body', 'text', 'message', 'note', 'resolutionNote', 'description']) {
       if (typeof requestBody[key] === 'string') {
         candidateTexts.push({ text: requestBody[key], allowWebhookProof: isVerifiedWebhook });
       }

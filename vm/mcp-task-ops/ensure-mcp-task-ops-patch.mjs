@@ -420,8 +420,16 @@ export function runPatchCli(argv = process.argv.slice(2), env = process.env) {
 
   // mode === "apply"
   if (isPatchedText(src)) {
-    // A file that looks patched but no longer matches what this patch wrote is drift, not a healthy install.
-    if (fs.existsSync(recordPath) && !allowUnverifiedSha) {
+    // A file that looks patched but cannot be tied to an install record is not a healthy install: the target is
+    // renamed before the record is written, so an interrupted install leaves exactly this state. --check already
+    // rejects it, so --apply must too, using the same validation.
+    if (!allowUnverifiedSha) {
+      if (!fs.existsSync(recordPath)) {
+        throw new Error(
+          `no install record at ${recordPath}, so the patched file cannot be verified ` +
+          "(re-run apply from a clean target, or pass --allow-unverified-sha to accept the difference)",
+        );
+      }
       const record = JSON.parse(fs.readFileSync(recordPath, "utf8"));
       if (!record.patchedSha256) {
         throw new Error("install record has no patchedSha256, so the patched file cannot be verified");
