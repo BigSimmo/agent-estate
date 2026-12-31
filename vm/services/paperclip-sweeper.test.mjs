@@ -2384,6 +2384,19 @@ test('a read-only job the PC never started goes to a cloud agent once its queued
   const preview = await b.sweep({ stuckReassignApply: undefined });
   assert.deepEqual(preview.stuckReassign.candidates.map((c) => [c.toAgentName, c.reason]), [['hermes-cloud', 'pc_route_down']]);
   assert.deepEqual(b.mock.writes(), []);
+  // The hub saying the PC is off is a pause: the same waiting job is neither moved nor raised.
+  const { pcHealth: _none, ...noRecord } = { ...b.mock.options, nowMs: now, staleLockRelease: 'off', queuedHoldRelease: 'off' };
+  const tokenFile = `${b.mock.options.stateFile}.token`;
+  writeFileSync(tokenFile, 'synthetic');
+  let asked = 0;
+  const paused = await sweepOnce({ ...noRecord, edgeHubTokenFile: tokenFile, hubClock: () => now, hubFetch: async (url) => {
+    if (!String(url).endsWith('/api/health')) return new Response('{}', { status: 404 });
+    asked++;
+    return new Response(JSON.stringify({ pcOff: true, pc: { status: 'down' }, generatedAt: new Date(now).toISOString() }));
+  } });
+  assert.equal(asked, 1);
+  assert.deepEqual(paused.stuckReassign?.candidates ?? [], []);
+  assert.deepEqual(paused.escalated.filter((e) => e.reason === 'pc_route_down'), []);
   const moved = await b.sweep();
   assert.equal(moved.stuckReassign.reassigned.length, 1);
   assert.deepEqual(b.mock.writes().slice(0, 2).map(([m, u]) => [m, u]), [['POST', '/api/heartbeat-runs/q1/cancel'], ['PATCH', '/api/issues/pc-1']]);
@@ -4827,6 +4840,52 @@ test('the sweeper passes worker status to the PC check and saves signs of life b
   assert.equal(JSON.parse(readFileSync(input.stateFile, 'utf8')).automationDirect.pc.lastSeenAt, polledAt);
 });
 
+test('a PC job is late while the PC worker polls, and waits only while the PC is really off, with the real register', async (t) => {
+  const register = JSON.parse(readFileSync(new URL('../../docs/automation-register.json', import.meta.url), 'utf8'));
+  const start = at('05:20:00');
+  const hub = { id: 'hub', identifier: register.hubIssue, status: 'backlog', projectId: 'ops' };
+  for (const [polling, expected] of [[true, 'stale'], [false, 'held']]) {
+    let nowMs = start;
+    const { options } = await mockSweep(t, {
+      '/api/companies/company/issues': ({ url }) => url.includes('?q=') ? [] : [hub],
+      '/api/issues/hub/documents/schedule': { body: `| pc-leak-alarm | ${new Date(start - 25 * 3_600_000).toISOString()} |` },
+      '/worker-leases/status': () => ({ activeLeases: [], lastPoll: polling ? { pc: { at: nowMs - 60_000, workerId: 'desk' } } : {} }),
+    });
+    const input = { ...options, dryRun: false, writerKey: 'synthetic-writer', automationHubIssueId: 'hub', automationDocKeys: ['schedule'],
+      automationRegister: { ...register, jobs: register.jobs.filter((j) => j.id === 'pc-leak-alarm') }, automationCheckIntervalMs: 1 };
+    let report;
+    for (let m = 0; m <= 120; m += 30) { // the full sweep's own timer
+      nowMs = start + m * 60_000;
+      report = await sweepOnce({ ...input, nowMs, pcHealth: { ok: false, checkedAt: new Date(nowMs).toISOString() } });
+    }
+    assert.equal(report.automationCheck.results[0].state, expected, `worker polling: ${polling}`);
+    nowMs += 5 * 60_000;
+    await sweepOnce({ ...input, nowMs, fastPasses: true, pcHealth: { ok: false, checkedAt: new Date(nowMs).toISOString() } });
+    const saved = JSON.parse(readFileSync(input.stateFile, 'utf8'));
+    assert.equal(saved.pcOn, polling);
+    if (!polling) assert.equal(saved.pcOffSpells.at(-1)[1], nowMs, 'the fast sweep extends the spell');
+  }
+});
+
+test('with no health record, the hub is asked only once the worker goes quiet, and its answer starts the pause', async (t) => {
+  for (const [polling, pcOff, asked, off] of [[true, true, 0, false], [false, true, 1, true], [false, false, 1, false]]) {
+    const nowMs = at('05:20:00');
+    let asks = 0;
+    const { options } = await mockSweep(t, { '/worker-leases/status': () => ({ activeLeases: [], lastPoll: polling ? { pc: { at: nowMs - 60_000, workerId: 'desk' } } : {} }) });
+    delete options.pcHealth;
+    const tokenFile = `${options.stateFile}.token`;
+    writeFileSync(tokenFile, 'synthetic');
+    await sweepOnce({ ...options, dryRun: false, nowMs, fastPasses: true, edgeHubTokenFile: tokenFile, hubClock: () => nowMs,
+      hubFetch: async (url) => {
+        if (!String(url).endsWith('/api/health')) return new Response('{}', { status: 404 });
+        asks++;
+        return new Response(JSON.stringify({ pcOff, pc: { status: pcOff ? 'down' : 'ok' }, generatedAt: new Date(nowMs).toISOString() }));
+      } });
+    assert.equal(asks, asked);
+    assert.equal(JSON.parse(readFileSync(options.stateFile, 'utf8')).pcOn, !off);
+  }
+});
+
 test('test expiry never claims or clears a stop that happened close to its own write', async (t) => {
   for (const [label, offsetMs] of [['another writer, just before this write', 5], ['a board clock 30 s behind', -30_000]])
     await t.test(label, async (t) => {
@@ -4875,7 +4934,7 @@ test('test expiry never counts a stopped run with a blank runId as a clean expir
 
 test('review handover: the sweeper moves an opted-in job, and the older router leaves it alone', async (t) => {
   const head = 'c'.repeat(40);
-  const issue = rrIssue({ status: 'todo', assigneeAgentId: 'id-hermes-cloud', description: `Check ${head}. AUTHOR-AGENT: codex\nhttps://github.com/example/repo/pull/1`,
+  const issue = rrIssue({ status: 'todo', project: { name: 'Tools' }, assigneeAgentId: 'id-hermes-cloud', description: `Check ${head}. AUTHOR-AGENT: codex\nhttps://github.com/example/repo/pull/1`,
     kvLabels: { kind: 'review', handover: 'auto', author: 'codex', head, size: 'small', reviewer: 'hermes-cloud', risk: 'high' } });
   const m = await routerSweep(t, { issue, routerOptions: { reviewHandover: 'on' } });
   const first = await m.sweep();

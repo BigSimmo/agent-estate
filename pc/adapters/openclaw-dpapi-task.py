@@ -90,7 +90,7 @@ def message_signature(msg):
 
 
 def find_new_messages(msgs, before_sigs):
-    """Return messages appended after the baseline snapshot, handling 50-message window rotation."""
+    """Return messages appended after the baseline snapshot, handling window rotation."""
     dict_msgs = [m for m in msgs if isinstance(m, dict)]
     if not before_sigs:
         return dict_msgs
@@ -522,7 +522,7 @@ def cap_reply_utf8(text, max_bytes=MAX_REPLY_BYTES):
     return encoded[:max_bytes].decode("utf-8", errors="ignore"), True
 
 
-def poll_for_final(state, session_key, select_new, wait_s, token, history_limit=50, started_at=None):
+def poll_for_final(state, session_key, select_new, wait_s, token, history_limit=WAIT_HISTORY_LIMIT, started_at=None):
     """Poll the run's chat history for a confirmed reply or a stable reply on older gateways.
 
     Emits {pending: true, runToken} when the wait budget ends first; the run keeps going on
@@ -759,6 +759,44 @@ def archived_fallback_slugs(session_slug, token=None):
     return slugs
 
 
+def pending_root():
+    root = os.getenv("PAPERCLIP_OPENCLAW_PENDING_DIR")
+    if root:
+        return pathlib.Path(root)
+    return pathlib.Path(os.getenv("LOCALAPPDATA") or pathlib.Path.home()) / "paperclip/openclaw-pending"
+
+
+def admission_path(token):
+    # Original and returned slugs must resolve to the same reservation.
+    return pending_root() / "admissions" / hashlib.sha256(token.encode()).hexdigest()
+
+
+def pin_chat(path, session, slug, first):
+    # Reserve before sending. Only the process that won O_EXCL may advance
+    # the binding, and only after an explicit archive refusal.
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    flags = os.O_WRONLY | (os.O_CREAT | os.O_EXCL if first else os.O_TRUNC)
+    with os.fdopen(os.open(path, flags, 0o600), "w", encoding="ascii") as stream:
+        stream.write(session + "\n" + slug + "\n")
+        stream.flush()
+        os.fsync(stream.fileno())
+
+
+def bound_chat(path, session):
+    try:
+        with path.open(encoding="ascii") as stream:
+            record = stream.read(83)
+    except FileNotFoundError:
+        return None
+    original, _, tail = record.partition("\n")
+    slug = tail.removesuffix("\n")
+    suffix = re.search(r"-u([0-9a-f]{1,8})$", slug)
+    if (not original or original != safe_name(original) or session not in (original, slug)
+            or not tail.endswith("\n") or slug not in archived_fallback_slugs(original, suffix[1] if suffix else None)):
+        raise ValueError("incomplete OpenClaw admission, reconcile before retrying")
+    return slug
+
+
 def task_checkpoint(source, session):
     """Persist only the last admitted chat slug, never task content or replies."""
     issue = os.getenv("PAPERCLIP_TASK_ID") or os.getenv("PAPERCLIP_ISSUE_ID")
@@ -766,10 +804,7 @@ def task_checkpoint(source, session):
     if not issue or not agent:
         return None, None
     key = hashlib.sha256(json.dumps([source, agent, issue, session]).encode()).hexdigest()
-    root = os.getenv("PAPERCLIP_OPENCLAW_PENDING_DIR")
-    if not root:
-        root = pathlib.Path(os.getenv("LOCALAPPDATA") or pathlib.Path.home()) / "paperclip/openclaw-pending"
-    path = pathlib.Path(root) / "chats" / key
+    path = pending_root() / "chats" / key
     try:
         with path.open(encoding="ascii") as stream:
             slug = stream.read(41)
@@ -822,6 +857,23 @@ def main():
     state = {"g": None, "redact": None, "token": None, "version": {}}
     send_succeeded = False
     try:
+        options = args[2:] if mode == "send" else args[1:]
+        token = safe_name(get_opt(options, "--token", ""))
+        if mode == "send":
+            # Only a new wrapper dispatch supplies --fresh-dispatch. Old callers
+            # presenting --token might be retrying a pre-upgrade admission.
+            legacy = "--token" in options and "--fresh-dispatch" not in options
+            if "--token" in options and (not token or options.count("--token") != 1):
+                raise ValueError("ambiguous dispatch identity")
+            token = token or uuid.uuid4().hex[:16]
+            admission = admission_path(token)
+            pinned = bound_chat(admission, session_slug)
+            if legacy or pinned:
+                # Never send a retry, even if the gateway forgot the acknowledgement.
+                mode = "wait"
+                session_key = f"agent:main:peer-{pinned or session_slug}"
+                if pinned:
+                    record_session_choice(get_opt(args, "--session-out", ""), pinned)
         guard_deadline = time.monotonic() + 34.0 if mode == "guards" else None
         if mode == "guards":
             g, conn, redact = connect_with_retry(attempts=1, connect_timeout_s=25.0, backoff_s=0.0, deadline=guard_deadline)
@@ -875,7 +927,6 @@ def main():
 
         if mode == "wait":
             # Re-attach to a run started earlier (same session, same run token) without resending.
-            token = safe_name(get_opt(args, "--token", ""))
             if not token:
                 emit({"ok": False, "sessionKey": session_key, "error": "wait needs --token"}, 1, state["redact"])
             wait_s = max(10, min(parse_int(get_opt(args, "--wait", "180"), 180), 780))
@@ -892,15 +943,15 @@ def main():
             emit({"ok": False, "sessionKey": session_key, "notSent": True, "error": "no task text"}, 1, state["redact"])
 
         wait_s = max(10, min(parse_int(get_opt(args, "--wait", "180"), 180), 780))
-        token = safe_name(get_opt(args, "--token", "")) or uuid.uuid4().hex[:16]
         body = f"[From {from_slug} via Paperclip DPAPI route] [run:{token}] {task_text}"
         checkpoint, previous = task_checkpoint(from_slug, session_slug)
         candidates = archived_fallback_slugs(session_slug, token)
         if previous:
             candidates = [previous] + [slug for slug in candidates if slug != previous]
+        first_pin = True
         for candidate in candidates:
             session_key = f"agent:main:peer-{candidate}"
-            hist_before = call_read_with_retry(state, "chat.history", {"sessionKey": session_key, "limit": 50}, timeout_s=25.0, attempts=2)
+            hist_before = call_read_with_retry(state, "chat.history", {"sessionKey": session_key, "limit": WAIT_HISTORY_LIMIT}, timeout_s=25.0, attempts=2)
             if not isinstance(hist_before, dict) or not hist_before.get("ok"):
                 if is_archived_error(hist_before):
                     continue
@@ -908,6 +959,8 @@ def main():
             if scoped_history(hist_before, session_key) is None:
                 emit({"ok": False, "sessionKey": session_key, "notSent": True, "error": "baseline history did not match the requested session"}, 1, state["redact"])
             before_msgs = [m for m in unwrap_messages(hist_before) if isinstance(m, dict)]
+            pin_chat(admission, session_slug, candidate, first_pin)
+            first_pin = False
             if any(owns_run_message(msg, token) for msg in before_msgs):
                 # A caller retry may arrive after the original turn was admitted or archived.
                 # Reattach to that turn without sending the task into a follow-on session.
