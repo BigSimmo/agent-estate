@@ -61,6 +61,9 @@ test("missing, doubled or contradicting lines stay open", () => {
     template: `I am still reading the diff. When finished I will post:\n\`\`\`\n${good}\n\`\`\``,
     blockedLine: `${good}\nBlocked: no access`,
     dashCoverage: `${good}\nCOVERAGE - partial`,
+    windowsCoverage: `${good}\nCOVERAGE (Windows): partial`,
+    blockedOn: `${good}\nBlocked on: Windows access`,
+    result: `${good}\nResult: incomplete`,
     linesAtTheEnd: `${FAULTS}\n${good}`,
   })) assert.equal(closes(text), false, name);
 });
@@ -76,6 +79,7 @@ test("only a review-only assignment about one change gets this", () => {
     clinicalInText: { description: `${ONE_CHECK.description}\nIt changes the lithium 400 mg table.` },
     undeclared: { description: ONE_CHECK.description.replace(/VERDICT-ONLY.*/, "") },
     declaredTwice: { description: `${ONE_CHECK.description}\nVERDICT-ONLY: https://github.com/BigSimmo/agent-estate/pull/634 ${SHA}` },
+    declaredTwiceInAList: { description: `${ONE_CHECK.description}\n2. VERDICT-ONLY: https://github.com/BigSimmo/agent-estate/pull/634 ${SHA}` },
     declaredForAnotherCommit: { description: ONE_CHECK.description.replace(/(VERDICT-ONLY.* ).*/, `$1${"b".repeat(40)}`) },
     declaredLoosely: { description: ONE_CHECK.description.replace(/(VERDICT-ONLY.*)/, "$1 and then merge it") },
     declaredInProse: { description: ONE_CHECK.description.replace("VERDICT-ONLY", "Treat as VERDICT-ONLY") },

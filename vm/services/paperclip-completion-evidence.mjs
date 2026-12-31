@@ -143,15 +143,14 @@ const REVIEW_ONLY = /^\W*(?:this is )?(?:a )?(?:review[- ]only|read[- ]only (?:\
 const CLINICAL = /\b(?:clinical|dos(?:e|es|age|ing)|medicines?|medications?|prescrib\w*|guidelines?|suicid\w*|lithium|clozapine)\b|\d ?(?:mg|mcg|microg|mmol)\b/i;
 // Prose can't show reliably what a task covers, so its author says so in one exact line: this verdict, on this pull
 // request at this commit, is the whole job. Without that line, or with two, the ordinary rules apply.
-const VERDICT_ONLY = /^\W*VERDICT-ONLY\b.*$/gim;
-const VERDICT_ONLY_LINE = /^VERDICT-ONLY: https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/pull\/\d+ ([0-9a-f]{40})$/;
+const VERDICT_ONLY = /^VERDICT-ONLY: https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/pull\/\d+ ([0-9a-f]{40})[ \t\r]*$/m;
+const TAKEN_BACK = /^[^:=\n]{0,60}(?:[:=]|\s[-\u2013\u2014]\s)\W*(?:partial|incomplete|unfinished|blocked|not (?:yet )?(?:done|complete|finished))|^\W*blocked\b[^:=\n]{0,20}[:=]/i;
 
 /** "APPROVE" or "CHANGES" when this reply is the finished verdict on this review-only assignment. */
 export function reviewVerdict(text, issue) {
   const title = String(issue?.title ?? '');
   const task = `${title}\n${String(issue?.description ?? '')}`;
-  const declared = [...task.matchAll(VERDICT_ONLY)].map((match) => match[0].trim());
-  const commit = declared.length === 1 && declared[0].match(VERDICT_ONLY_LINE)?.[1];
+  const commit = task.split(/VERDICT-ONLY/i).length === 2 && task.match(VERDICT_ONLY)?.[1];
   if (!commit || !REVIEW_TITLE.test(title) || OTHER_WORK.test(title.replace(/\([^()]*\)/g, '')) || !REVIEW_ONLY.test(String(issue?.description ?? ''))) return;
   if (CLINICAL.test(task)) return;
   const lines = String(text).split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
@@ -160,7 +159,7 @@ export function reviewVerdict(text, issue) {
   const verdict = review?.match(/^REVIEW: (APPROVE|CHANGES) ([0-9a-f]{40})$/);
   if (!verdict || verdict[2] !== commit || !/^status: done$/i.test(status) || !/^REVIEWER: [\w-]+$/.test(reviewer) || coverage !== 'COVERAGE: complete') return;
   // One of each, and nothing further down that takes it back.
-  if (lines.filter((line) => /^\W*(?:\w+\W+)?(?:status|outcome|review|reviewer|coverage|blocked)\W*(?::|=| [-\u2013\u2014] )/i.test(line)).length !== 4) return;
+  if (lines.filter((line) => /^\W*(?:\w+\W+)?(?:status|outcome|review|reviewer|coverage)\W*(?::|=| [-\u2013\u2014] )/i.test(line)).length !== 4 || lines.some((line) => TAKEN_BACK.test(line))) return;
   if (isNonFinalResult(text)) return;
   return verdict[1];
 }
