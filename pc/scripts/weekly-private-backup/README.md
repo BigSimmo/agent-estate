@@ -12,4 +12,4 @@ Josh, 31 Dec 2026 21:27 AWST: "I approve a full weekly backup of OpenClaw and my
 - **Left out:** browser web caches, temp folders, installed programs (`node_modules`, `.venv`, `runtime`) under `Tools\OpenClaw`, the tray program itself and its downloaded voice model. Files a running browser keeps locked are listed under `unreadable` in `MANIFEST.json`.
 - **Limit:** some saved browser sign-ins and Windows-protected keys only open on this PC and Windows account, so on a new PC those need signing in again.
 - **Undo:** put back the previous `estate-drive-copy.sh`.
-- **Test:** `python -m pytest pc/scripts/weekly-private-backup`
+- **Test:** `python pc/scripts/weekly-private-backup/test_weekly_private_backup.py`

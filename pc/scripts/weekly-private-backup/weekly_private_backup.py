@@ -391,6 +391,8 @@ def hermes_payload(repo: Path, work: Path) -> tuple[dict[str, bytes], dict]:
         extra["hermes-fixes/other-branches.bundle"] = other.read_bytes()
     for i, sha in enumerate(git(repo, "stash", "list", "--format=%H").split()):
         extra[f"hermes-fixes/stashes/{i}-{sha[:11]}.patch"] = git(repo, "diff", "--binary", f"{sha}^1", sha, binary=True)
+        extra[f"hermes-fixes/stashes/{i}-{sha[:11]}-staged.patch"] = \
+            git(repo, "diff", "--binary", f"{sha}^1", f"{sha}^2", binary=True)
         if len(git(repo, "rev-list", "--parents", "-n", "1", sha).split()) > 3:  # untracked files in the stash
             extra[f"hermes-fixes/stashes/{i}-{sha[:11]}-untracked.patch"] = \
                 git(repo, "show", "--binary", "--format=", "--root", f"{sha}^3", binary=True)
