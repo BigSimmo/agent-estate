@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import http from "node:http";
 import { taskDeadlineNote } from "./run-budget.mjs";
-import { computeRemainingRunTimeoutMs, deadlineNote, ensureRunComment, execChecked, hasSensitiveContent, postRunComment, reportRunResult, resolvePaperclipMcpBypass, resolvePaperclipTaskBrief } from "./paperclip-run-helper.mjs";
+import { computeRemainingRunTimeoutMs, deadlineNote, ensureRunComment, execChecked, hasSensitiveContent, PEER_TASK_RULE, postRunComment, reportRunResult, resolvePaperclipMcpBypass, resolvePaperclipTaskBrief } from "./paperclip-run-helper.mjs";
 import * as cloud from "./run-hermes-cloud.mjs";
 
 const COMPANY_ID = "9ce3e1b6-321c-44a2-9d62-f9a2956dbf01";
@@ -995,6 +995,7 @@ test("only the review decision writes, even if a returned issue looks executor-o
       assert.equal(decision, comment);
       assert.deepEqual(writes(requests).map(({ body, runId }) => ({ body, runId })), [{ body: { status, comment }, runId: RUN_ID }]);
       assert.doesNotMatch(brief.prompt, /scope=assignment/);
+      assert.ok(!brief.prompt.includes(PEER_TASK_RULE), "a review changes no other task");
     });
   }
 });
@@ -1818,6 +1819,7 @@ test("the brief skips saved full replies, marks cut text and gives one three-way
   const env = { PAPERCLIP_ISSUE_ID: ISSUE_ID, PAPERCLIP_WAKE_REASON: "issue_assigned" };
   await withMockPaperclip(briefHandler(issue, [], docs), () => withWakeEnv(env, async () => {
     const { prompt } = await resolvePaperclipTaskBrief({ parsedArgs: {} });
+    assert.ok(prompt.includes(PEER_TASK_RULE));
     assert.doesNotMatch(prompt, /OLD REPLY/);
     assert.match(prompt, /SPEC TEXT[\s\S]*ZETA TEXT/);
     assert.match(prompt, /cut here: first 1500 of 1600 characters, full text in the task/);
