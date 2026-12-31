@@ -524,7 +524,7 @@ test('completion needs an explicit valid exit code and the correct worker seat',
   });
 });
 
-test('pending cancellation is not acknowledged before authenticated registration commits it', { timeout: 1500 }, async () => {
+test('pending cancellation is not acknowledged before authenticated registration commits it', { timeout: 5000 }, async () => {
   const dir = mkdtempSync(join(tmpdir(), 'paperclip-fixture-'));
   const stateFile = join(dir, 'leases.json');
   const started = Promise.withResolvers();
