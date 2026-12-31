@@ -23,7 +23,7 @@ export const DEFAULT_GIT_REF = "review-base";
 const SERVER_SHARED_ADAPTERS = new Set([
   "paperclip-run-helper.mjs", "run-budget.mjs", "codex-api-lane.mjs", "run-hermes-cloud.mjs",
   "hermes-cloud-evidence.mjs", "cloud-dispatch-journal.mjs", "dispatch-guard-retry.mjs", "run-openclaw.mjs",
-  "openclaw-rewake.mjs", "owner-approval.mjs", "openclaw-dpapi-task.py",
+  "openclaw-rewake.mjs", "peer-task-changes.mjs", "owner-approval.mjs", "openclaw-dpapi-task.py",
 ]);
 const COMPLETION_EVIDENCE = "vm/services/paperclip-completion-evidence.mjs";
 // In vm/ but never installed under /opt/paperclip: tests, unit files, installers and run-from-checkout tools.
