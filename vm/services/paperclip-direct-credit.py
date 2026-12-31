@@ -55,7 +55,7 @@ def run(mode, root, now, stream):
     except (OSError, ValueError, TypeError, OverflowError):
         output = {"error": "Fresh Codex balance unavailable"}
     save(root / "balance.json", output, 0o644)
-    return int("error" in output)
+    return 3 if "error" in output else 0
 
 
 if __name__ == "__main__":

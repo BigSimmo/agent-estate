@@ -9,9 +9,11 @@ over the existing signed-in operator SSH route. No new key, SSH grant or gateway
 For a reviewed installation, verify ESTOP path and permissions, cutover and any running backup.
 Install the receiver root-owned at /usr/local/lib/paperclip-direct-credit.py, test a receipt
 as paperclip-worker and confirm the expected balance without printing identifiers. Use the
-optional drop-in for paperclip-credit-balance.service only with an enabled producer and fresh
-receipt. Back up the original service and balance first. Keep the existing timer at minutes
-04/14/24/34/44/54. Publish two minutes earlier, under the existing signed-in Windows account.
+drop-in for paperclip-credit-balance.service only with an enabled producer and fresh
+receipt. Back up the original service and balance first. paperclip-credit-balance.timer runs the reader
+at minutes 04/14/24/34/44/54. It reads only and never starts the credit limit, which josh switched off
+on 31 Dec 2026. Undo: systemctl disable --now paperclip-credit-balance.timer.
+A missing or old sample (for example, the PC is off) ends with status 3 and isn't a fault. Publish two minutes earlier, under the existing signed-in Windows account.
 A missing sample or age above 270 seconds yields an error without inventing zero or reusing
 a stale amount. The PC must be awake. No OpenClaw fallback or model requests.
 

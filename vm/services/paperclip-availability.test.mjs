@@ -119,6 +119,12 @@ test('only one due claim per shared pool, including after file reload and with m
   };
   assert.equal(balance(0).blocked,true);
   assert.equal(balance(20).blocked,false);
+  const aged = minutes => {
+    writeFileSync(path,'{}');
+    writeFileSync(balanceFile,JSON.stringify({credits:5,at:new Date(due-minutes*60000).toISOString()}));
+    return refreshAvailability({agents,runs:[],nowMs:due,balanceFile})[0].availability.remainingCredits;
+  };
+  assert.deepEqual([aged(10),aged(16)],[5,undefined]);
   writeFileSync(path,'{');
   assert.equal(availabilityBlocked(agents[2],due),true);
 });

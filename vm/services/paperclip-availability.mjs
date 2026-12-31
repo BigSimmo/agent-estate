@@ -199,13 +199,13 @@ export function refreshAvailability({agents, runs, nowMs, dryRun, root = launchR
     catch { /* Unreadable reservations are never evidence of recovery. */ }
   }
   const data = snapshot({agents, runs, nowMs, prior, groups, readings, launchProbes, probes: read(path + '.probes', {})});
-  if (creditSeats.length) {
+  if (creditSeats.length) { // the balance is read every 10 minutes, so allow one gap
     const key = 'shared:chatgpt-credits';
     const old = data.pools[key];
     const balance = read(balanceFile, {});
     const at = Date.parse(balance?.at);
     const credits = balance?.credits;
-    if (Number.isFinite(credits) && credits >= 0 && at <= nowMs && nowMs - at <= 5 * minute && at > (old?.at ?? 0)) {
+    if (Number.isFinite(credits) && credits >= 0 && at <= nowMs && nowMs - at <= 15 * minute && at > (old?.at ?? 0)) {
       if (!old?.blocked || old.reason === 'no_credit') {
         const blocked = credits === 0;
         data.pools[key] = { at, blocked, remainingCredits:credits, reason:blocked ? 'no_credit' : 'available',
