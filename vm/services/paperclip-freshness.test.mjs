@@ -130,11 +130,14 @@ test('blocked again within 6 h of a PC resume escalates once instead of resuming
 });
 
 test('with no health record, a fresh worker poll resumes PC work; an old or missing one only reports it', () => {
-  const resume = (lastSeenAt) => plan([pcBlock()], { pcHealth: null, state: { pcLife: { lastSeenAt } } })[0];
+  const resume = (lastPollAt, over) => plan([pcBlock(over)], { pcHealth: null, state: { pcLife: { lastSeenAt: NOW, lastPollAt } } })[0];
   const back = resume(NOW - 60_000);
   assert.deepEqual([back.kind, back.reportOnly], ['pc_resume', undefined]);
   assert.match(back.patch.comment, /PC worker is asking for work again/);
   for (const at of [undefined, NOW - 3600_000, NOW + 3600_000]) assert.equal(resume(at).reportOnly, 'no_pc_health_check');
+  const block = (action) => ({ kvLabels: { requires: 'pc' }, unblockDescriptor: { owner: 'board', action } });
+  assert.equal(resume(NOW - 60_000, block('Hold until the maintenance is finished.')).reportOnly, 'no_pc_health_check');
+  assert.equal(resume(NOW - 60_000, block('Resume when the PC route is healthy.')).reportOnly, undefined);
 });
 
 test('blocked again because the PC went off again just waits; a quiet agent alone still escalates', () => {

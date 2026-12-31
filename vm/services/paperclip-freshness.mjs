@@ -68,6 +68,8 @@ export const HANDOFF_FALLBACK = {
 
 const NEEDS_REVIEWER = /needs a reviewer|review path/i;
 const PC_WAIT = /\bPC (?:is )?online\b|\bPC route\b|requires=pc|Josh's PC|PC worker/i;
+// The block itself says the PC was off. A requires=pc label alone can sit on a block about something else.
+const PC_WAS_OFF = /\bPC (?:(?:is|was) )?(?:online|offline|off|asleep|unavailable|unreachable)\b|\bPC route is healthy\b|\bPC worker (?:is )?(?:offline|unavailable|not polling)\b/i;
 const CLOSED = new Set(['done', 'cancelled']);
 const OPEN = new Set(['todo', 'in_progress', 'in_review', 'blocked']);
 
@@ -313,7 +315,8 @@ export function planFreshness({ issues, agents, nowMs, state = {}, pcHealth = nu
   const pcState = pcRouteState(agents, pcHealth, nowMs, limits);
   const pcOff = pcIsOff(agents, pcHealth, nowMs, state.pcLife?.lastSeenAt, limits);
   // With no health record here, the PC's own worker asking for work within the last few minutes shows the PC is back.
-  const workerAge = nowMs - ms(state.pcLife?.lastSeenAt);
+  // It lifts only a block that says the PC was off.
+  const workerAge = nowMs - ms(state.pcLife?.lastPollAt);
   const workerBack = !pcHealth && workerAge >= -60_000 && workerAge <= limits.pcHeartbeatFreshMs;
   const actions = [];
   let pcResumes = 0;
@@ -414,9 +417,10 @@ export function planFreshness({ issues, agents, nowMs, state = {}, pcHealth = nu
         }
         if (pcState !== 'down' && pcResumes < limits.maxPcResumesPerSweep && agentRunnable(owner, nowMs, limits)) {
           pcResumes += 1;
+          const byWorker = pcState === 'unknown' && workerBack && PC_WAS_OFF.test(text);
           push('pc_resume', { status: 'todo', unblockDescriptor: null,
-            comment: `Sweeper: ${workerBack ? 'the PC worker is asking for work again' : 'PC health check ok and hermes-local heartbeating'} at ${new Date(nowMs).toISOString()}; resumed.` },
-          { verify: { depsClosed: deps }, ...(pcState === 'healthy' || workerBack ? {} : { reportOnly: 'no_pc_health_check' }) });
+            comment: `Sweeper: ${byWorker ? 'the PC worker is asking for work again' : 'PC health check ok and hermes-local heartbeating'} at ${new Date(nowMs).toISOString()}; resumed.` },
+          { verify: { depsClosed: deps }, ...(pcState === 'healthy' || byWorker ? {} : { reportOnly: 'no_pc_health_check' }) });
           continue;
         }
         if (ownerIsBoard(issue) && !recently(id, 'pc_owner', 24 * HOUR_MS)) {

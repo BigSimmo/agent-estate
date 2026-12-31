@@ -3668,7 +3668,7 @@ export async function sweepOnce(options = {}) {
 
   if (!dryRun) {
     // In every sweep, fast ones too, so a spell with the PC off has no gaps, and the freshness pass below sees this sweep's poll.
-    state.pcLife = { lastSeenAt: pcLife.lastSeenAt };
+    state.pcLife = { lastSeenAt: pcLife.lastSeenAt, lastPollAt: pcLife.lastPollAt };
     notePcOff(state, pcIsOff([...agentsById.values()], pcHealth, nowMs, pcLife.lastSeenAt), nowMs);
   }
 
