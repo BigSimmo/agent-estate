@@ -13,7 +13,7 @@ Dry-run is the default. It lists official hot indexes that are missing, and the 
 - If an official hot index is missing, the tool creates an `estate_` copy of those columns. It never creates the official name.
 Set PGDATABASE explicitly and check the host, database, schema, workload, free space, backup and existing equivalent indexes before applying. Keep other schema changes out of this window. The catalog checks names, tables and validity only. Confirm actual demand from a query plan before selecting one candidate.
 
-Use `--apply --index=NAME` for one planned index. Save the returned OID with the database identity. For undo on the same database, preview `--rollback --index=NAME --oid=OID` and add `--apply` to execute. The OID detects replacements within the same database. It does not prove who created the index. Use only the receipt from this change. If interrupted, inspect the catalog for a partial build before any retry.
+Use `--apply --index=NAME` for one planned index. Save the returned OID with the database identity. For undo on the same database, preview `--rollback --index=NAME --oid=OID` and add `--apply` to execute. The OID detects replacements within the same database. It does not prove who created the index. Use only the receipt from this change. A build or drop waits up to 120 seconds for reads that are already open, and gives up after 300 seconds in all; normal reads and writes carry on meanwhile. If it gives up it can leave an invalid index, which the undo removes. If interrupted, inspect the catalog for a partial build before any retry.
 
 ## Old run snapshots (`vm/scripts/paperclip-heartbeat-snapshot-retention.mjs`)
 

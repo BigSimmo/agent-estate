@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  COALESCE_INDEX, RECOVERY_ACTION_INDEX, OFFICIAL_HOT_INDEXES, createIndexSql, dropIndexSql, estateMirrorName,
+  COALESCE_INDEX, RECOVERY_ACTION_INDEX, OFFICIAL_HOT_INDEXES, createIndexSql, dropIndexSql, estateMirrorName, limitsFor,
   planHotIndexes, redactDbText, runHotIndexes,
 } from './paperclip-db-hot-indexes.mjs';
 
@@ -81,6 +81,13 @@ test('refuse invalid, misdirected and unconfirmed builds without retry', () => {
   const query = args => args.at(-1).startsWith('SELECT') ? JSON.stringify(catalog) : ++writes;
   assert.throws(() => runHotIndexes({ query, index, apply: true }), /unconfirmed/);
   assert.equal(writes, 1);
+});
+
+test('only a concurrent build or drop waits longer, and Postgres always gives up before the process does', () => {
+  for (const sql of [createIndexSql(index, 'heartbeat_runs', COALESCE_INDEX.columns), dropIndexSql(index)]) {
+    assert.deepEqual(limitsFor(sql), { lock: 120, statement: 300, processMs: 330_000 });
+  }
+  assert.deepEqual(limitsFor('SELECT 1'), { lock: 3, statement: 90, processMs: 120_000 });
 });
 
 test('database URLs are redacted', () => {
