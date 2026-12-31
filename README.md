@@ -1,6 +1,6 @@
 # Paperclip deployment source
 
-_Last updated: 2026-12-31 by Claude. Last checked: 2027-01-01 by Claude (partly: installed copies)._
+_Last updated: 2027-01-01 by Claude. Last checked: 2027-01-01 by Claude (partly: installed copies)._
 
 This repository is the reviewable source snapshot. Merging a pull request updates this repository only; deploying to the PC or the VM is a separate step. Under the 19 Dec 2026 rule an agent may deploy without asking Josh (except a guard, which needs his exact words for that change, 24 Dec 2026), after taking a backup and noting a one-step undo, then verifying it works and recording the deploy in the ledger. The hard lines in `AGENTS.md` still apply. The table lists only the main deploy paths; most non-test files under `pc/` and `vm/` are not listed (about 270 of 369 on 27 Dec 2026, for example `pc/worker/`, most of `pc/scripts/`, `vm/switchboard/` and `vm/verification/`), so check a file's deployed path before installing it.
 
@@ -68,7 +68,7 @@ This repository is the reviewable source snapshot. Merging a pull request update
 | `vm/services/paperclip-remote-run.mjs` | `/opt/paperclip/services/paperclip-remote-run.mjs` |
 | `vm/services/paperclip-sweeper.mjs` | `/opt/paperclip/services/paperclip-sweeper.mjs` |
 | `vm/services/paperclip-friction-recover.mjs` | `/opt/paperclip/services/paperclip-friction-recover.mjs` (imported by the sweeper; install it first) |
-| `vm/services/paperclip-recovery-guards.mjs` | `/opt/paperclip/services/paperclip-recovery-guards.mjs` (imported by the three files below; install it first) |
+| `vm/services/paperclip-recovery-guards.mjs` | `/opt/paperclip/services/paperclip-recovery-guards.mjs` (imported by many of the files below; install it first) |
 | `vm/services/paperclip-fallback-chooser.mjs` | `/opt/paperclip/services/paperclip-fallback-chooser.mjs` (imported by the sweeper; install it first) |
 | `vm/services/paperclip-repeat-block.mjs` | `/opt/paperclip/services/paperclip-repeat-block.mjs` (imported by the sweeper; install it first) |
 | `vm/services/paperclip-write-check.mjs` | `/opt/paperclip/services/paperclip-write-check.mjs` (used by the sweeper; install it first; no switch) |
@@ -123,7 +123,7 @@ This repository is the reviewable source snapshot. Merging a pull request update
 | `vm/worker/systemd/cloud-worker.env.example` | `/etc/paperclip/cloud-worker.env (first install only)` |
 | `vm/worker/cloud-secrets.map.example` | `template for /etc/paperclip/cloud-secrets.map (not installed)` |
 | `vm/worker/install-worker.sh` | `run once from the repository; not deployed` |
-| pc/adapters/run-hermes-cloud.mjs, run-openclaw.mjs, paperclip-run-helper.mjs, owner-approval.mjs, openclaw-dpapi-task.py (same files as the PC copies) | `/opt/paperclip/worker/adapters/ on the VM, as well as the PC paths above` |
+| pc/adapters/run-hermes-cloud.mjs, run-openclaw.mjs, paperclip-run-helper.mjs, owner-approval.mjs, openclaw-dpapi-task.py, run-budget.mjs, codex-api-lane.mjs, hermes-cloud-evidence.mjs, cloud-dispatch-journal.mjs, dispatch-guard-retry.mjs, openclaw-rewake.mjs, peer-task-changes.mjs (same files as the PC copies) | `/opt/paperclip/worker/adapters/ on the VM, as well as the PC adapters folder` |
 | `vm/services/paperclip-completion-evidence.mjs` | `/opt/paperclip/worker/adapters/paperclip-completion-evidence.mjs` (beside the VM cloud worker's copy of `paperclip-run-helper.mjs`; `vm/worker/install-worker.sh` installs it) |
 
 The cloud worker (JOSA-560, phase 1) is described in `docs/paperclip-cloud-worker-runbook.md`: install, verify, cut over and roll back.
@@ -141,7 +141,7 @@ Two parts, both alert only. Nothing here stops or blocks an agent.
 
 Create the `paperclip-sweeper` check in Healthchecks.io. Set the period to the sweeper timer's interval on the VM (30 minutes as of 26 Dec 2026) and the grace period to a little over one more interval (35 minutes). Route alerts to Josh's existing Telegram integration.
 
-Set `HEALTHCHECKS_SWEEPER_PING_URL` in the sweeper service's private environment to the check's HTTPS ping URL on `hc-ping.com`. Keep the URL out of git. When set, completed CLI sweeps, including previews, send a success ping, or a `/fail` ping if the pass throws. Leave the variable unset to disable pings.
+Set `HEALTHCHECKS_SWEEPER_PING_URL` in the sweeper service's private environment to the check's HTTPS ping URL on `hc-ping.com`. Keep the URL out of git. When set, completed CLI sweeps, including previews, send a success ping, or a `/fail` ping if the pass throws. The 5-minute fast passes (`--fast-passes`) and the one-shot undo commands send no ping. Leave the variable unset to disable pings.
 
 If the first open-issues read fails because Paperclip is still starting after a restart (connection error, HTTP 5xx, or a non-JSON reply), the sweeper retries for up to 60 seconds before it throws and sends `/fail`. A 4xx reply still fails immediately.
 
@@ -180,7 +180,7 @@ Stage the same parser revision beside every consumer before updating any of them
 The sweeper reports eligible blocked issues and holds their automatic close with
 `atomic_close_unavailable` when no higher-priority hold applies. Neither
 `--apply-usage-retry` nor `--apply` enables an automatic close in this revision.
-An invocation without apply flags previews actions and prints a warning.
+An invocation without `--daemon` or an apply flag previews actions and prints a warning.
 
 The status-only automation guard requires current assignee ACK, assignment-scoped
 proof, a recorded stall in that assignment, and no open children. After checking

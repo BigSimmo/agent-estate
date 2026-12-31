@@ -1,6 +1,6 @@
 # Monthly self-healing practice drills (B8 F46)
 
-Once a month we break something on purpose and check the estate heals, or alerts exactly once. The script is `pc/scripts/self-heal-drill.mjs`. It needs only Node, and runs on the PC, the VM or a cloud box.
+The plan is to break something on purpose once a month and check the estate heals, or alerts exactly once. The script is `pc/scripts/self-heal-drill.mjs`. It needs only Node, and runs on the PC, the VM or a cloud box.
 
 Merging this change installs nothing. The script does nothing until someone runs it with `--run`.
 
@@ -21,7 +21,7 @@ Cleanup always runs (a `finally`): it posts ok and retires the proof row. If cle
 
 ## Schedule
 
-First Monday of each month, 10:00 AWST. Example timer: `vm/services/paperclip-self-heal-drill.timer` (with the `.service`). Expect **one drill alert** on the pager during the `connection` drill, about 5 to 10 minutes after the start. That alert is the pass signal. It names `b8-gate-test`.
+Planned, not installed: first Monday of each month, 10:00 AWST. Example timer: `vm/services/paperclip-self-heal-drill.timer` (with the `.service`). Expect **one drill alert** on the pager during the `connection` drill, about 5 to 10 minutes after the start. That alert is the pass signal. It names `b8-gate-test`.
 
 ## How to run
 

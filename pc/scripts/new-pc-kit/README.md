@@ -34,7 +34,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\New-PcKit.ps1 -Apply
 - Check that the disk-encryption (BitLocker) recovery key is listed in the Microsoft account before relying on the PC.
 - Create the D: Dev Drive and the "Attach DevDrive at startup" task.
 - Desktop apps and agent command-line tools (Claude, Codex, Gemini, Zotero).
-- Scheduled tasks not listed in the manifest.
+- Scheduled tasks and settings folders. The kit only reports which of the ones in the manifest are missing; it registers and restores none.
 - Node is pinned to one exact version in `manifest.example.json`; change it in the same pull request that moves the messaging service's Node lock.
 
 ## Test

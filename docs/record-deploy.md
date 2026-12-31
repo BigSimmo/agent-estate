@@ -1,6 +1,6 @@
 # Record every install as a GitHub deployment
 
-The hub's **Merged vs live** card (cloudflare-edge-hub `src/hubDeployGap.ts`) can only tell what is running on the Paperclip VM or the PC if each install is recorded as a GitHub deployment. Without one, the card shows "Unknown" for that repo forever. It never guesses "up to date".
+The hub's **Merged vs live** card (edge-platform `src/hubDeployGap.ts`) can only tell what is running on the Paperclip VM or the PC if each install is recorded as a GitHub deployment. Without one, the card shows "Unknown" for that repo forever. It never guesses "up to date".
 
 ## The step
 

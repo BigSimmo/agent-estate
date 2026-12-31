@@ -21,7 +21,7 @@ codex is answered by Hermes's model and login (`hermes-answer.py`), not by the C
 4. Persistence: no new file under `%USERPROFILE%\.claude\projects` dated during the run.
 5. Result on 24 Dec 2026: step 2 failed because built-in mods stayed listed. Kept for the record only.
 
-## grok-bot (local `grok.exe`): failed 24 Dec 2026, replaced by the xAI API route
+## grok-bot (local `grok.exe`): failed 24 Dec 2026, replaced by the xAI API route, then by Hermes on the Grok plan
 
 The local CLI is not the cloud Grok Bot. If it passes, it can answer as `grok-bot` only after Josh agrees that the local CLI speaks for Grok Bot.
 
