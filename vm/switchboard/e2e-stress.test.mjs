@@ -766,7 +766,7 @@ test('6b. owner-approval.mjs v1/v2 verification, single-use ledger, hard-line/he
   // Held-command & hard-line detection + single-use claimOwnerApprovalOnTask.
   assert.ok(detectHeldCommandReason('Set-MpPreference -DisableRealtimeMonitoring $true'))
   assert.equal(detectHardLine('Clear-Disk -Number 1'), 'unrecoverable-delete')
-  const comments = [{ body: `${MARKER_V2} ${JSON.stringify(lowTyped)}` }]
+  const comments = [{ createdAt: lowTyped.said_at, body: `${MARKER_V2} ${JSON.stringify(lowTyped)}` }]
   const match = findOwnerApprovalForRun(comments, { issue: { identifier: 'JOSA-42' }, publicKeys, now, ledgerPath: v2Ledger, activity: UNCHANGED })
   assert.equal(match.ok, true)
   assert.equal(parseRecordComment(comments[0].body).id, 'rec-low-typed')

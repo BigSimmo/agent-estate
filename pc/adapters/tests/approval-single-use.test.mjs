@@ -24,7 +24,7 @@ const now = Date.now();
 const record = { v: 1, id: "made-up-1", kind: "typed", msg_ref: "m", words: "yes", said_at: new Date(now - 1000).toISOString(),
   expires_at: new Date(now + 3600e3).toISOString(), scope: { targets: ["JOSA-1"], steps: ["openclaw-run"] }, risk: "low", key_id: "k", sig: "x" };
 record.sig = sign(null, canonicalV2(record), privateKey).toString("base64");
-const comments = [{ id: "c1", body: `${MARKER_V2} ${JSON.stringify(record)}` }];
+const comments = [{ id: "c1", createdAt: record.said_at, body: `${MARKER_V2} ${JSON.stringify(record)}` }];
 const find = (ledgerPath, target = "cloud", extra = {}) =>
   findOwnerApprovalForRun(comments, { issue: { identifier: "JOSA-1" }, activity: UNCHANGED, target, publicKeys: keys, now, ledgerPath, ...extra });
 

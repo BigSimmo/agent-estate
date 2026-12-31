@@ -116,6 +116,27 @@ test("an approval older than two hours is cancelled by a document change, and no
   }
 });
 
+test("a late relay does not hide a change made after Josh's own words", () => {
+  const DAY = 24 * 3600e3, day = (n) => new Date(Date.parse("2026-12-20T02:00:00.000Z") + (n - 20) * DAY).toISOString();
+  // Yes on the 20th, relayed on the 31st.
+  const relayed = comment({ createdAt: day(31), body: body({ said_at: "2026-12-20T10:00:00+08:00" }) });
+  const at = (n, ...events) => checkComment(relayed, { ...opts, now: Date.parse(day(31)) + 60_000,
+    activity: [...events.map((e) => ({ createdAt: day(n), ...e })), ...UNCHANGED] });
+  const edits = [{ action: "issue.updated", details: { changes: { title: { to: "New" } } } }, { action: "issue.updated", details: { changes: { description: { to: "New" } } } },
+    { action: "issue.document_updated", details: { key: "plan" } }, { action: "issue.document_created", details: { key: "plan" } }];
+  for (const e of edits) {
+    assert.match(at(25, e).reason ?? "", /task changed/, JSON.stringify(e));   // between the yes and the relay
+    assert.equal(at(19, e).ok, true, JSON.stringify(e));                       // before the yes
+  }
+  assert.equal(at(25, { action: "issue.comment_added" }).ok, true);
+  // A log that reaches back to the relay but not to the yes cannot show the task is unchanged.
+  assert.match(checkComment(relayed, { ...opts, now: Date.parse(day(31)) + 60_000, activity: [{ action: "issue.comment_added", createdAt: day(25) }] }).reason ?? "", /task changed/);
+  // The comment's time counts when it is the earlier one, and a time that cannot be read refuses.
+  const early = comment({ createdAt: "2026-12-13T02:41:00.000Z", body: body({ said_at: "2026-12-13T10:42:00+08:00" }) });
+  assert.match(checkComment(early, { ...opts, activity: [{ ...edits[2], createdAt: "2026-12-13T02:41:30.000Z" }, ...UNCHANGED] }).reason ?? "", /task changed/);
+  for (const bad of [comment({ createdAt: "soon" }), comment({ createdAt: undefined }), comment({ body: body({ said_at: "yesterday" }) })]) assert.equal(checkComment(bad, opts).ok, false);
+});
+
 test("both approval checkers read a task's activity the same way", async () => {
   const [a, b] = await Promise.all(["../owner-approval.mjs", "../../../vm/services/paperclip-owner-approval-v2.mjs"].map((f) => import(f)));
   const at = "2026-12-13T03:00:00.000Z", later = "2026-12-13T03:10:00.000Z";

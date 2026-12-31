@@ -149,7 +149,7 @@ function changesTask(event) {
 }
 
 /**
- * True when title, description, head SHA or a document moved after the approval comment. An approval no longer lapses by
+ * True when title, description, head SHA or a document moved after the approval. An approval no longer lapses by
  * time, so activity that is missing, or that does not reach back to the approval, counts as changed (fail closed).
  */
 export function taskChangedSinceApproval(comment, { activity } = {}) {
@@ -164,6 +164,12 @@ export function taskChangedSinceApproval(comment, { activity } = {}) {
     if (changesTask(event)) return true;
   }
   return !reachesBack;
+}
+
+/** The earlier of two times (ms) as ISO text. Either one unreadable gives null, which the check above refuses. */
+function earlierTime(a, b) {
+  const t = Math.min(a, b);
+  return Number.isFinite(t) ? new Date(t).toISOString() : null;
 }
 
 // Check one comment. Returns { ok: true, approval } or { ok: false, reason }.
@@ -199,7 +205,8 @@ export function checkComment(comment, { issueId, issueIdentifier, now = Date.now
   if (approvedDigest && issue && taskMaterialDigest(issue) !== approvedDigest) {
     return { ok: false, reason: "task changed after approval" };
   }
-  if (taskChangedSinceApproval(comment, { activity })) {
+  // Changes count from Josh's own words, not from when an agent relayed them.
+  if (taskChangedSinceApproval({ createdAt: earlierTime(said, created) }, { activity })) {
     return { ok: false, reason: "task changed after approval" };
   }
   if (condition && !conditionMet(condition, met, said, now)) return { ok: false, reason: `condition not met yet: ${condition}` };
@@ -573,7 +580,9 @@ export function verifyOwnerApprovalV2(rec, request = {}, { publicKeys, agent, no
     }
     // verified-change binds the signed step to the full issue snapshot (title, description, version), so it passes
     // snapshotBound instead of activity.
-    if (request.snapshotBound !== true && taskChangedSinceApproval({ createdAt: rec.said_at }, { activity: request.activity })) {
+    // A record found in a comment brings that comment's time too: the earlier of the two counts, an unreadable one refuses.
+    const since = "commentCreatedAt" in request ? earlierTime(said, parseTime(request.commentCreatedAt)) : earlierTime(said, said);
+    if (request.snapshotBound !== true && taskChangedSinceApproval({ createdAt: since }, { activity: request.activity })) {
       throw new V2Refused("task-changed");
     }
     const text = truthy(rec.words) ? String(rec.words) : pyDumps(rec.card ?? null);
@@ -800,7 +809,7 @@ export function findOwnerApprovalForRun(comments, { issue, target = "cloud", pub
   for (const c of (Array.isArray(comments) ? comments : [])) {
     const rec = parseRecordComment(c?.body);
     if (!rec) continue;
-    const r = verifyOwnerApprovalV2(rec, request, { publicKeys, agent, now, acted });
+    const r = verifyOwnerApprovalV2(rec, { ...request, commentCreatedAt: c.createdAt }, { publicKeys, agent, now, acted });
     if (r.ok && (!heldReason || rec.kind === "typed")) {
       return { ok: true, record: rec, reason: null, request, heldReason, claimKey: `${rec.id}|${request.target}|${request.step}`, ledgerPath };
     }

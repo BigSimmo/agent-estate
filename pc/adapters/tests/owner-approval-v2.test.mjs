@@ -229,7 +229,7 @@ const mk = (over = {}) => {
   r.sig = edSign(null, canonicalV2(r), kp.privateKey).toString("base64");
   return r;
 };
-const c = (r, over = {}) => ({ id: "c1", body: `Relayed.\n${MARKER_V2} ${JSON.stringify(r)}`, ...over });
+const c = (r, over = {}) => ({ id: "c1", createdAt: new Date(NOW).toISOString(), body: `Relayed.\n${MARKER_V2} ${JSON.stringify(r)}`, ...over });
 const run = (comments, o = {}) => withOwnerApprovalLine("PROMPT", comments, {
   issue: ISSUE, target: "cloud", publicKeys: genKeys, now: NOW, activity: UNCHANGED, ...o,
 });
@@ -299,6 +299,11 @@ test("a signed approval stays valid after expires_at and lapses when the task te
     activity: [{ action, createdAt: new Date(Date.parse(staleClock.said_at) + 1000).toISOString(), details: { key: "plan" } }, ...UNCHANGED] });
   for (const action of ["issue.document_created", "issue.document_updated", "issue.attachment_added"]) assert.equal(since(action).reason, "task-changed", action);
   assert.equal(since("issue.comment_added").ok, true);
+  // The comment's own time counts when it is earlier than the signed one; one that cannot be read refuses.
+  const inComment = (createdAt) => findOwnerApprovalForRun([c(staleClock, { createdAt })], { issue: ISSUE, publicKeys: genKeys, now: NOW,
+    activity: [{ action: "issue.document_updated", createdAt: new Date(Date.parse(staleClock.said_at) - 1000).toISOString() }, ...UNCHANGED] });
+  assert.equal(inComment(new Date(NOW).toISOString()).ok, true);
+  for (const at of [new Date(Date.parse(staleClock.said_at) - 5000).toISOString(), "soon", null, undefined]) assert.equal(inComment(at).reason, "task-changed", String(at));
   const earlierEdit = [{ action: "issue.updated", createdAt: new Date(signedAt - 60_000).toISOString(), details: { changes: { title: { to: "Edited" } } } }];
   assert.equal(findOwnerApprovalForRun([c(mk())], { issue: ISSUE, activity: earlierEdit, publicKeys: genKeys, now: NOW }).ok, true);
 });

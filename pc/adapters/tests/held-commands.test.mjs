@@ -76,7 +76,7 @@ const mkCard = (over = {}) => signRec({
   ...over,
 });
 
-const comment = (rec) => ({ id: "c1", body: `Relayed.\n${MARKER_V2} ${JSON.stringify(rec)}` });
+const comment = (rec) => ({ id: "c1", createdAt: rec.said_at, body: `Relayed.\n${MARKER_V2} ${JSON.stringify(rec)}` });
 
 const HELD_CASES = [
   ["Defender", "Set-MpPreference -DisableRealtimeMonitoring $true", "switches off, reconfigures or carves out Microsoft Defender"],
