@@ -116,7 +116,7 @@ export function findVerdict(comments, { reviewerId, head, since = 0 }) {
 }
 
 // "Review the change", "[hermes-cloud-only] Second review of …"; not "Fix the review comments".
-const REVIEW_TITLE = /^\s*(?:\[[^\]]*\]\s*)*(?:(?:code|security|independent|second|short|final|pr|peer)\s+)*re-?view\b/i;
+const REVIEW_TITLE = /^\s*(?:\[[^\]]*\]\s*)*(?:(?:code|security|independent|second|short|final|targeted|pr|peer)\s+)*re-?view\b/i;
 
 /** For a review task without the labels: { head } when one verdict could settle it, { reason } to hold it, or null. */
 export function unlabelledReview(issue, reviewer, nowMs) {
@@ -221,6 +221,9 @@ export async function runReviewHandoverPass({ report, issues, call, readLeases, 
     if (live.some((r) => typeof runId(r) !== 'string')) return 'run_id_missing';
     for (const r of live) await send(issue, 'POST', `/api/heartbeat-runs/${encodeURIComponent(runId(r))}/cancel`);
     if (live.length && (await read(`${route}/runs`, 'runs')).some((r) => !ENDED.has(r.status))) return 'old_run_not_ended';
+    return leaseHold(issue);
+  };
+  const leaseHold = async (issue) => {
     const leases = await readLeases();
     if (!leases) return 'lease_state_unavailable';
     return leases.some((l) => l.issueId === issue.id) ? 'old_worker_still_attached' : null;
@@ -234,7 +237,7 @@ export async function runReviewHandoverPass({ report, issues, call, readLeases, 
     return found?.verdict === 'changes' ? { ...found, by: nameOf(reviewerId) } : null;
   };
   /** Write the verdict on the task and close it. Returns why not, or null. */
-  const record = async ({ issue, route, head, verdict, by, extra = '' }) => {
+  const record = async ({ issue, route, head, verdict, by }) => {
     const enforceOwnerHold = !allowAgentTaskOps(options);
     // Clinical, private, and waiting-on-Josh marks (ownerMarks) are ALWAYS held for Josh even when allowAgentTaskOps is on.
     if (ownerMarks(issue).length > 0 || (enforceOwnerHold && ownerClosesOnly(issue))) return 'josh_or_clinical';
@@ -243,9 +246,19 @@ export async function runReviewHandoverPass({ report, issues, call, readLeases, 
       if (fresh.projectId && !fresh.project?.name) return 'project_unavailable';
       if (ownerMarks(fresh).length > 0 || (enforceOwnerHold && ownerClosesOnly(fresh))) return 'josh_or_clinical';
       if (!sameJob(issue, fresh)) return 'changed';
+      if (locked(fresh)) return 'still_locked';
+      const lease = await leaseHold(fresh);
+      if (lease) return lease;
+      if ((await read(`${route}/runs`, 'runs')).some(r => !ENDED.has(r.status))) return 'verdict_given_run_finishing';
+      if (verdict.verdict === 'approve') {
+        const latest = await read(`${route}/comments`, 'comments');
+        const current = findVerdict(latest, { reviewerId: fresh.assigneeAgentId, head });
+        if (!current?.commentId || current.commentId !== verdict.commentId || current.verdict !== 'approve' ||
+            earlierFault(fresh, latest, head, 0)) return 'verdict_changed';
+      }
       if (enforceOwnerHold && takenFromOwner(fresh, await read(`${route}/activity`, 'activity'))) return 'josh_or_clinical';
       await send(fresh, 'PATCH', route, { status: 'done', kvLabels: { ...labelsOf(fresh), verdict: verdict.verdict, verdict_head: head },
-        comment: `Review verdict recorded: ${verdict.verdict} for ${head}, by ${by} (comment ${verdict.commentId}).${extra}\n` +
+        comment: `Review verdict recorded: ${verdict.verdict} for ${head}, by ${by} (comment ${verdict.commentId}).\n` +
           `[PROOF] command=review-handover-verdict-check verified_at=${new Date(nowMs).toISOString()}` });
     }
     out.verdicts.push({ id: issue.identifier ?? issue.id, verdict: verdict.verdict, by });
@@ -358,14 +371,13 @@ export async function runReviewHandoverPass({ report, issues, call, readLeases, 
       if (verdict) {
         // Let the reviewer finish its own run; closing now would cancel it.
         if (live) { hold('verdict_given_run_finishing'); continue; }
-        const overruled = verdict.verdict === 'approve' && fault;
-        const reason = await record({ issue, route, head, by: reviewer.name, verdict: overruled ? { ...verdict, verdict: 'changes' } : verdict,
-          extra: overruled ? ` It approved, but the earlier reviewer asked for changes to the same commit (comment ${fault.commentId}).` : '' });
+        const reason = await record({ issue, route, head, by: fault?.by ?? reviewer.name, verdict: fault ?? verdict });
         if (reason) hold(reason);
         continue;
       }
       // The commit already has a fault against it. Let a working replacement finish, but never lose the fault waiting for one.
-      if (fault && (!live || due)) {
+      if (fault) {
+        if (live) { hold('verdict_given_run_finishing'); continue; }
         const reason = await record({ issue, route, head, verdict: fault, by: fault.by });
         if (reason) hold(reason);
         continue;

@@ -162,6 +162,33 @@ test('a late verdict from the replaced reviewer is ignored', async (t) => {
   assert.equal((await b.sweep(40)).verdicts[0].verdict, 'changes');
 });
 
+test('a late objection during closure leaves the assignment open', async t => {
+  let reads = 0;
+  const b = board(t, { comments: [note(`VERDICT ${HEAD}: APPROVE`)], onCall(method, route, body, board) {
+    if (route.endsWith('/comments') && ++reads === 2) board.comments.push(note(`VERDICT ${HEAD}: CHANGES`, { id: 'late' }));
+  } });
+  assert.equal((await b.sweep(10)).held[0].reason, 'verdict_changed');
+  assert.deepEqual(b.writes, []);
+  assert.equal((await b.sweep(11)).verdicts[0].verdict, 'changes');
+  assert.match(b.writes[0][2].comment, /comment late/);
+});
+
+test('closure waits for a known clear lease and no issue lock', async t => {
+  for (const [extra, leases, reason] of [[{}, null, 'lease_state_unavailable'],
+    [{}, [{ issueId: 'i1' }], 'old_worker_still_attached'], [{ executionRunId: 'r1' }, [], 'still_locked']]) {
+    const b = board(t, { issue: job({}, extra), leases, comments: [note(`VERDICT ${HEAD}: APPROVE`)] });
+    assert.equal((await b.sweep(10)).held[0].reason, reason);
+    assert.deepEqual(b.writes, []);
+  }
+});
+
+test('report identifies held targeted fix checks without replaying a saved message', async t => {
+  const b = board(t, { issue: job({}, { title: 'Final targeted review of the fix', kvLabels: {},
+    executionBlocker: { savedMessageCount: 1 } }) });
+  assert.equal((await b.sweep(120, { reviewHandover: 'report' })).held[0].reason, 'recovery_pending');
+  assert.deepEqual(b.writes, []);
+});
+
 test('a late fault from the replaced reviewer on the same commit still blocks an approval', async (t) => {
   const b = board(t);
   await b.sweep(0);
@@ -170,6 +197,8 @@ test('a late fault from the replaced reviewer on the same commit still blocks an
     note(`VERDICT ${HEAD}: APPROVE`, { id: 'c2', authorAgentId: 'id-openclaw-cloud', createdAt: iso(T0 + 36 * MIN) })];
   assert.equal((await b.sweep(40)).verdicts[0].verdict, 'changes');
   assert.equal(b.issue.kvLabels.verdict, 'changes');
+  assert.match(b.writes.at(-1)[2].comment, /by hermes-cloud \(comment c1\)/);
+  assert.doesNotMatch(b.writes.at(-1)[2].comment, /comment c2/);
 });
 
 test('a reviewer that says it cannot review is replaced at once', async (t) => {
@@ -472,7 +501,9 @@ test('a fault from the replaced reviewer is recorded even if the replacement nev
   busy.comments = [fault];
   busy.runs = [run('running', 33, { id: 'r2', agentId: 'id-openclaw-cloud' })];
   assert.equal((await busy.sweep(40)).verdicts.length, 0, 'a working replacement may finish');
-  assert.equal((await busy.sweep(63)).verdicts[0].verdict, 'changes', 'but not past its time limit');
+  assert.equal((await busy.sweep(63)).held[0].reason, 'verdict_given_run_finishing');
+  busy.runs[0].status = 'succeeded';
+  assert.equal((await busy.sweep(64)).verdicts[0].by, 'hermes-cloud');
 
   const early = board(t, { onCall: (m, r, body, x) => { if (m === 'PATCH' && body.assigneeAgentId === null) x.comments = [note(`VERDICT ${HEAD}: CHANGES`)]; } });
   await early.sweep(0);

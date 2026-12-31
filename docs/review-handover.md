@@ -1,10 +1,17 @@
 # Review handover
 
-**Do not deploy this revision yet.** The sweeper lacks a transactional review writer. In write mode this proposal refuses mutations with `atomic_review_write_unavailable`. A server implementation must check issue identity, assignment, version, commit, policy, outstanding comments, recovery, runs, leases and destination eligibility including quota and capacity in the same transaction as each mutation. Reject conflicts and re-evaluate on the next sweep. The simulated writer in tests does not establish this production guarantee.
+**Report mode only.** The sweeper lacks a transactional review writer. In write mode this proposal refuses mutations with `atomic_review_write_unavailable`. The simulated writer in tests does not establish a production guarantee.
 
-`vm/services/paperclip-review-handover.mjs` runs inside the 5-minute sweeper. When a reviewer does not start, dies or runs out of time, it stops that run and gives the job to one other agent, once. It records verdicts on the task so they cannot be lost. It never posts to GitHub, approves or merges.
+`vm/services/paperclip-review-handover.mjs` runs inside the 5-minute sweeper. In report mode it proposes at most one handover for a stalled review. It never posts to GitHub, approves or merges.
 
-Merging this repository installs nothing. Once installed it only reports, until `SWEEPER_REVIEW_HANDOVER=on`.
+Merging this repository installs nothing. The actions below describe the intended behaviour after server support exists.
+
+## Before enabling writes
+
+1. Use a named review operation under Paperclip's issue lock. Verify the issue version, assignment, commit, policy, holds and outstanding comments before writing the verdict and its source comment together. The ordinary status-only transition cannot enforce these conditions.
+2. For cancellation, lock the issue then the exact run. Wait for confirmed termination and worker lease release before moving the task. A timeout or missing history leaves the original dispatch reserved.
+3. Require a durable reservation from the worker and quota authorities for the assigned reviewer. Recheck capacity, current eligibility and all issue conditions at commit. Reject concurrent updates and reconcile ambiguous results before trying again.
+4. On a disposable server, race two workers for one harmless review. Inject a late objection, quota exhaustion, changed head, reassignment and an uncleared monitor separately. Each conflict must prevent the stale write. Verify one successful transfer when the holds clear and no duplicate after a lost response.
 
 ## Asking for a review
 
@@ -41,7 +48,7 @@ Silence is never an approval. To move a job by hand, change the assignee first a
 1. Back up `paperclip-sweeper.mjs` from the live folder. Stop if it differs from the version this change was built on.
 2. Copy `paperclip-review-handover.mjs` first, then `paperclip-sweeper.mjs`. The sweeper imports the new file, so the other order breaks it.
 3. Check the import and do one dry run, as in [sweeper-retry-cap-install.md](sweeper-retry-cap-install.md).
-4. Leave the mode at `report` for a day and read `reviewHandover` in the sweeper's report. Then set `SWEEPER_REVIEW_HANDOVER=on`.
+4. Keep `SWEEPER_REVIEW_HANDOVER=report` and inspect `reviewHandover`. Do not enable automatic writes until a reviewed server transaction also enforces the worker lease and quota checks. These live outside the issue status version.
 
 ## Undo
 
