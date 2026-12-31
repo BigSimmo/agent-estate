@@ -23,7 +23,7 @@ import { notePcLife } from './paperclip-automation-direct-checks.mjs';
 import { missingReportOwner, titleKey } from './paperclip-b10-gate.mjs';
 import { assignmentCompletionEvidence, assignmentEvidencePlan } from './paperclip-completion-evidence.mjs';
 import { isPaidTask, paidAgentNames, autoHandoffNote, checkHandoff, evaluateRepair, handoffBySkillEnabled, handoffNoteMode, loungeEnabled, LOUNGE_DESCRIPTION, LOUNGE_PREFIX, nightShiftEnabled, nightShiftGate, nightWindow, onPlan, pickAgentBySkill, planHoldEnabled, planLounge, planSelfAssign, recordRepair, repairGraceMs, repairSelfcheckEnabled, selfAssignEnabled, selfAssignExclusion, selfAssignMax, skillReasonLine, unprovenRepairComment } from './paperclip-discipline.mjs';
-import { FRESHNESS_LIMITS, applyFreshness, backlogExempt, freshnessEnabled, pcIsOff, pcRouteState, planFreshness, pruneFreshnessState, readPcHealth } from './paperclip-freshness.mjs';
+import { FRESHNESS_LIMITS, applyFreshness, backlogExempt, freshnessEnabled, notePcOff, pcIsOff, pcOffMsBetween, pcRouteState, planFreshness, pruneFreshnessState, readPcHealth } from './paperclip-freshness.mjs';
 import { humanReviewOnly, runReviewHandoverPass, usesReviewHandover } from './paperclip-review-handover.mjs';
 import { adapterRefusal, availabilityMode, availabilityBlocked, trialAgents, refreshAvailability, limited, low } from './paperclip-availability.mjs';
 import { availabilityAlerts, deliverAllowanceNotices, publishAllowanceStatus } from './paperclip-availability-alerts.mjs';
@@ -59,7 +59,6 @@ export { reconcileShadow };
 const AWST_OFFSET_MS = 8 * 60 * 60 * 1000;
 const HOUR_MS = 60 * 60 * 1000;
 const DAY_MS = 24 * HOUR_MS;
-const PC_RETURN_GRACE_MS = 3 * HOUR_MS;
 const RUN_FEED_LIMIT = 200;
 const REQUEST_TIMEOUT_MS = 15_000;
 // The board computes blocker, review and recovery details for every open issue before it answers, so a
@@ -4133,6 +4132,7 @@ export async function sweepOnce(options = {}) {
   const checkEvery = Number(options.automationCheckIntervalMs ?? process.env.PAPERCLIP_AUTOMATION_CHECK_INTERVAL_MS) || DEFAULT_CHECK_INTERVAL_MS;
   // Does nothing until the checker has started watching the PC worker.
   if (!dryRun) notePcLife(state.automationDirect?.pc, workerStatus, nowMs);
+  if (!dryRun) notePcOff(state, pcIsOff([...agentsById.values()], Object.hasOwn(options, 'pcHealth') ? options.pcHealth : readPcHealth(), nowMs, state.automationDirect?.pc?.lastSeenAt), nowMs);
   if (!automationOff && (dryRun || nowMs - (state.lastAutomationCheckAt || 0) >= checkEvery)) {
     try {
       let register = options.automationRegister;
@@ -4160,11 +4160,8 @@ export async function sweepOnce(options = {}) {
         if (page.json.length < 100) break;
       }
       const alertProject = projectId || (hubState.hub?.identifier === register.hubIssue ? hubState.hub?.projectId : undefined);
-      // PC jobs wait while the PC is off, and for 3 hours after it returns so they can catch up.
-      if (pcIsOff([...agentsById.values()], Object.hasOwn(options, 'pcHealth') ? options.pcHealth : readPcHealth(), nowMs)) state.pcLastOffAt = nowMs;
-      const pcPaused = nowMs - (state.pcLastOffAt || 0) <= PC_RETURN_GRACE_MS;
       report.automationCheck = await runAutomationCheck({
-        pcPaused,
+        pcOffMs: (from) => pcOffMsBetween(state.pcOffSpells, from, nowMs),
         call, companyPath, issues: [...alerts.values()], agentsById, register, hubIssueId: hubId, projectId: alertProject, nowMs, dryRun,
         writerKey: Boolean(writerKey), registerCheck, unreadableSince: (state.automationUnreadableSince ??= {}),
         reported: (state.automationReported ??= {}),
