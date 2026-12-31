@@ -1,0 +1,8 @@
+    const missed = assessMissedChecks(pendingRun, checkObservation(waitRes));
+    // Handing it over starts the count again, so a later retry gets its own fair run of checks.
+    if (Object.keys(missed.fields).length) {
+      writePendingRun(runTarget, issueId, Object.assign(pendingRun, missed.giveUp ? { missedChecks: 0, missedSince: null } : missed.fields));
+    }
+    if (missed.giveUp) {
+      await reconcile(`${missed.fields.missedChecks} checks in a row could not reach session ${pendingRun.sessionSlug}`);
+    }
