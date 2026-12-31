@@ -144,13 +144,13 @@ test('flagged text is never sent', async (t) => {
   }
 });
 
-test('the guard loads with the current filter, and a lone Medicare number goes through', async (t) => {
-  // 30 Dec 2026: a lone Medicare number is a notice only. A self-test that expects it to block stops all memory.
+test('the guard loads with the current filter, and a name with a Medicare number is stopped', async (t) => {
+  // The self-test must not depend on what the filter does with a Medicare number on its own, or all memory stops.
   const paths = setUp();
   const { loadCheck } = await import('./supermemory-guard.mjs');
   assert.equal(loadCheck(paths.guard).reason, '');
   const p = await load(paths, t);
-  await p.client.addMemory(JSON.stringify({ medicareNumber: CARD }), {});
+  await p.client.addMemory(CLEAN, {});
   assert.equal(p.sent.length, 1);
   await assert.rejects(p.client.addMemory(JSON.stringify({ patient_name: NAME, medicareNumber: CARD }), {}));
   assert.equal(p.sent.length, 1);

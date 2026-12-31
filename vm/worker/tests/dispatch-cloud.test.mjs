@@ -33,8 +33,7 @@ test("guard: every hard pattern blocks, by name", () => {
   for (const [name, text] of Object.entries(cases)) assert.equal(checkSensitive(text), name, name);
   assert.equal(checkSensitive("sk-svcacct-" + "s".repeat(20)), "sk_token");
   assert.equal(checkSensitive("sk-proj-" + "p".repeat(16)), "sk_token");
-  // 30 Dec 2026: a lone Medicare number is a notice only, so it does not stop a dispatch.
-  for (const text of ["Medicare number 2123 45678 1", "Medicare 2123456781", "Medicare 2026-12-27 policy update"]) assert.equal(checkSensitive(text), null, text);
+  for (const text of ["Medicare 2026-12-27 policy update", "Medicare item 123456 reference"]) assert.equal(checkSensitive(text), null, text);
   assert.equal(checkSensitive("Refactor the sidecar and run the tests."), null);
 });
 

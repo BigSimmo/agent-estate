@@ -173,7 +173,7 @@ function selfTest(check, hasCoreNonPatientReason) {
   const mustBlock = {
     'a name beside a hospital number': patient,
     'a name and a hospital number in separate fields': { name: 'Jane Citizen', umrn: number },
-    // Josh, 30 Dec 2026: a lone Medicare number is a notice only, so these carry a made-up name.
+    // These carry a made-up name, so they block whatever the filter does with a Medicare number on its own.
     'a name and a Medicare number in JSON text': JSON.stringify({ name: 'Jane Citizen', medicareNumber: card }),
     'a name and a Medicare number in fields': { patient: { name: 'Jane Citizen' }, medicare: card },
     'a password': password,

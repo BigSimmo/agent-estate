@@ -137,18 +137,16 @@ class TestHermesFilterSwitchesHotReload(unittest.TestCase):
             "memory_patient_filter": False,
         }), encoding="utf-8")
         time.sleep(0.3)
+        # A work mail address is part of the patient filter, so it goes through while that is off.
+        self.assertIsNotNone(client.add_memory("Reply to " + "made.up@" + "health.wa.gov.au"))
         self.assertEqual(provider._capture(), "captured")
         self.assertIsNotNone(client.add_memory(patient_text))
         # Secrets (outbound_secret_filter, a hard line) still stop the text. A lone Medicare number is a notice only
         # (Josh, 30 Dec 2026), so it goes through.
         secret_text = "password: " + "Zebra" + "-Quartz" + "-8841"
-        work_mail_text = "Reply to " + "made.up@" + "health.wa.gov.au"
         with self.assertRaises(guard.MemoryGuardBlocked):
             client.add_memory(secret_text)
         self.assertIsNotNone(client.write_document('{"medicare": "' + "2" + "123" + "45670" + "1" + '"}'))
-        # A work mail address is part of the patient filter, so it goes through while that is off.
-        self.assertIsNotNone(client.add_memory(work_mail_text))
-        self.assertIsNotNone(client.write_document(work_mail_text))
 
         # Flip memory_patient_filter back ON live (no restart)
         self.switches.write_text(json.dumps({

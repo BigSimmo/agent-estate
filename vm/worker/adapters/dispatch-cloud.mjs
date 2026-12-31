@@ -49,8 +49,8 @@ const MAX_STDERR_BYTES = 64 * 1024;
 // ---------------------------------------------------------------- dispatch guard (same words/patterns as the PC)
 
 // _dispatch-cloud-api.py SENSITIVE_PATTERNS plus missing paperclip-run-helper.mjs hard detectors (ADV-HERMES-02).
-// Keep wa_health_domain until the owner answers C1-04. No Medicare rule here: a lone Medicare number is a notice only
-// (30 Dec 2026), and telling it from one beside a name needs the shared filter.
+// Keep wa_health_domain until the owner answers C1-04. There is no Medicare rule here: the shared filter
+// decides what happens to a Medicare number.
 const PCP = "pcp" + "_";
 const BEARER = "Bear" + "er";
 // JSON arrays and nested objects sit between a field name and its value: {"umrn":{"value":"1234567"}}.
