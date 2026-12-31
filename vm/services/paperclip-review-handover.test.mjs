@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { chooseReviewer, findVerdict, moveLimit, reviewHandoverMode, runReviewHandoverPass, usesReviewHandover } from './paperclip-review-handover.mjs';
+import { autoEnrolment, chooseReviewer, findVerdict, moveLimit, reviewHandoverMode, runReviewHandoverPass, usesReviewHandover } from './paperclip-review-handover.mjs';
 
 const HEAD = 'a'.repeat(40);
 const OLD = 'b'.repeat(40);
@@ -472,4 +472,52 @@ test('default allowAgentTaskOps holds clinical tasks while closing non-clinical 
   assert.deepEqual(routOut.held, []);
   assert.equal(routOut.verdicts.length, 1);
   assert.equal(routine.issue.status, 'done');
+});
+
+const ask = (extra = {}) => plain({ title: 'Final targeted review of x#1 by Codex', assigneeAgentId: 'id-codex', createdAt: iso(T0 - 60 * MIN),
+  description: `JOSA-9. AUTHOR-AGENT: claude-code. Check commit ${HEAD}.`, ...extra });
+
+test('a plain review of a paused or out-of-credit reviewer is labelled and moved in the same sweep', async (t) => {
+  for (const setup of [{ agents: allAgents({ codex: { status: 'paused' } }) }, { outOfUsage: (a) => a.name === 'codex' }]) {
+    const b = board(t, { issue: ask(), ...setup });
+    const out = await b.sweep(0);
+    assert.deepEqual(out.enrolled, ['JOSA-1']);
+    assert.deepEqual(out.moved, [{ id: 'JOSA-1', from: 'codex', to: 'hermes-cloud', due: 'reviewer_unavailable' }]);
+    assert.equal(b.issue.assigneeAgentId, 'id-hermes-cloud');
+    assert.equal(b.issue.kvLabels.author, 'claude-code');
+    assert.match(b.writes.at(-1)[2].comment, /sign it as hermes-cloud/);
+  }
+});
+
+test('a plain review with a working reviewer is labelled but stays put', async (t) => {
+  const b = board(t, { issue: ask() });
+  const out = await b.sweep(0);
+  assert.deepEqual([out.enrolled, out.onTime, out.moved], [['JOSA-1'], ['JOSA-1'], []]);
+  assert.equal(b.issue.assigneeAgentId, 'id-codex');
+});
+
+test('report mode shows the plain reviews it would move and writes nothing', async (t) => {
+  const b = board(t, { issue: ask(), agents: allAgents({ codex: { status: 'paused' } }) });
+  const out = await b.sweep(0, {});
+  assert.deepEqual([out.enrolled, out.moved.length, out.notEnrolled], [['JOSA-1'], 1, []]);
+  assert.deepEqual(b.writes, []);
+});
+
+test('unclear, old, one-agent, clinical and owner reviews are never labelled', () => {
+  const agents = new Map(allAgents().map((a) => [a.name.toLowerCase(), a]));
+  const enrol = (extra) => autoEnrolment(ask(extra), agent('codex'), agents, T0);
+  const text = (s) => ({ description: `AUTHOR-AGENT: claude-code. Check commit ${HEAD}. ${s}` });
+  assert.ok(enrol());
+  for (const extra of [{ createdAt: iso(T0 - 49 * 60 * MIN) }, { createdAt: undefined }, { title: 'Fix the review comments' },
+    { description: `Check commit ${HEAD}.` }, { description: `AUTHOR-AGENT: codex. Check commit ${HEAD}.` }, { description: `AUTHOR-AGENT: stranger. Check commit ${HEAD}.` },
+    text('AUTHOR-AGENT: hermes-cloud.'), text(`Not ${OLD}.`), text('You are the sole assigned reviewer.'), text('Do not reassign.'),
+    text('Uses real patient data.'), { title: 'Review of clinical dose wording' }, { assigneeUserId: 'josh' }, { visibility: 'private' },
+    { kvLabels: { only: 'codex' } }, { kvLabels: { needs: 'josh' } }, { kvLabels: { handover: 'stuck' } }]) {
+    assert.equal(enrol(extra), null, JSON.stringify(extra));
+  }
+});
+
+test('claude-desktop is never chosen: it only works when Josh opens it', () => {
+  assert.equal(chooseReviewer({ issue: job({ author: 'hermes-cloud', size: '' }), agentsByName: new Map([['claude-desktop', agent('claude-desktop')]]),
+    outOfUsage: () => false, liveRuns: new Map(), nowMs: T0 }), null);
 });

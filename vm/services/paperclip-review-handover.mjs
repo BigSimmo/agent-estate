@@ -5,8 +5,9 @@
 // normally opened as their own task, assigned straight to the reviewer, so the router never saw them. This pass
 // handles exactly those jobs, and only when the task opts in with labels (docs/review-handover.md):
 //   kind=review  handover=auto  author=<agent>  head=<full 40-character commit>
-// A review task without those labels is never moved. It is only closed, when the agent it is assigned to posts a verdict
-// for the one commit the task names. Everything else is left alone and counted, so it is visible.
+// A recent review task without those labels that plainly states one commit and its author is given them, so it can move
+// too (autoEnrolment). Any other is only closed, when the agent it is assigned to posts a verdict for the one commit the
+// task names. Everything else is left alone and counted, so it is visible.
 //
 // Safety: the old run is cancelled and confirmed ended, and its worker lease gone. The job is then taken off the old
 // reviewer, and all of that is checked again with nobody assigned, before anyone else gets it: a retry that slips in
@@ -23,6 +24,7 @@ export const MAX_HANDOVERS = 1;
 export const MAX_ROUNDS = 2;
 export const MAX_JOBS_PER_SWEEP = 30;
 export const MAX_MOVES_PER_SWEEP = 3;
+export const ENROL_MAX_AGE_MS = 48 * 60 * MIN; // older unlabelled reviews are left for a person to sort out
 
 /** Reviewers in order. start = minutes to begin, finish = minutes from the start to a verdict. */
 export const REVIEWERS = Object.freeze({
@@ -100,7 +102,7 @@ export function findVerdict(comments, { reviewerId, head, since = 0 }) {
 }
 
 // "Review the change", "[hermes-cloud-only] Second review of …"; not "Fix the review comments".
-const REVIEW_TITLE = /^\s*(?:\[[^\]]*\]\s*)*(?:(?:code|security|independent|second|short|final|pr|peer)\s+)*re-?view\b/i;
+const REVIEW_TITLE = /^\s*(?:\[[^\]]*\]\s*)*(?:(?:code|security|independent|second|short|final|targeted|pr|peer)\s+)*re-?view\b/i;
 
 /** For a review task without the labels: { head } when one verdict could settle it, { reason } to hold it, or null. */
 export function unlabelledReview(issue, reviewer, nowMs) {
@@ -117,6 +119,23 @@ export function unlabelledReview(issue, reviewer, nowMs) {
     ((issue.executionPolicy?.stages || []).some((st) => st?.type === 'review') ? 'review_stage_decides' : null) ??
     (lower(kv.verdict_head) === head ? 'verdict_already_recorded' : null);
   return reason ? { reason } : { head };
+}
+
+const NOT_REVIEWERS = new Set(['switchboard', 'summarizer', 'claude-desktop']); // never pick up a job by themselves
+const ONE_AGENT = /\bsole(?:ly)? (?:assigned|reviewer)\b|\bonly (?:you|[\w-]+) may review\b|\bdo not (?:reassign|hand over)\b/i;
+
+/** Labels that let an unlabelled review move, or null unless the task itself plainly gives the commit and the author. */
+export function autoEnrolment(issue, reviewer, agentsByName, nowMs) {
+  const kv = labelsOf(issue);
+  if (kv.handover || !reviewer || !(nowMs - time(issue.createdAt) < ENROL_MAX_AGE_MS)) return null;
+  const { head, reason } = unlabelledReview(issue, reviewer, nowMs) ?? { reason: 'not_a_review' };
+  if (reason || ownerMarks(issue).length || moveLimit(issue) || ONE_AGENT.test(`${issue.title ?? ''}\n${issue.description ?? ''}`)) return null;
+  const named = new Set([...String(issue.description ?? '').matchAll(/\bAUTHOR-AGENT:\s*([\w-]+)/gi)].map((m) => lower(m[1])));
+  if (kv.author) named.add(lower(kv.author));
+  const [author] = named;
+  if (named.size !== 1 || author === lower(reviewer.name)) return null;
+  const labels = { ...kv, kind: 'review', handover: 'auto', author, head };
+  return enrolmentProblem({ ...issue, kvLabels: labels }, agentsByName) ? null : labels;
 }
 
 const CANNOT = /^(?:\[[\w-]+\] )?CANNOT-REVIEW:/im;
@@ -165,7 +184,7 @@ export function chooseReviewer({ issue, agentsByName, outOfUsage, liveRuns, nowM
       const limits = REVIEWERS[name];
       return agent?.id && agent.id !== notId && name !== lower(kv.author) &&
         !UNUSABLE.has(lower(agent.status)) && !outOfUsage(agent) &&
-        !['switchboard', 'summarizer'].includes(name) &&
+        !NOT_REVIEWERS.has(name) &&
         (!limits?.needs || lower(kv[limits.needs[0]]) === limits.needs[1]) &&
         (!limits?.hoursAwst || (hour >= limits.hoursAwst[0] && hour < limits.hoursAwst[1]));
     })
@@ -177,7 +196,7 @@ export async function runReviewHandoverPass({ report, issues, call, readLeases, 
   agentsById, companyRuns, outOfUsage = () => false, newEscalations = [], options = {} }) {
   const mode = reviewHandoverMode(options);
   if (mode === 'off') return;
-  const out = report.reviewHandover = { mode, onTime: [], assigned: [], moved: [], verdicts: [], stuck: [], held: [], notEnrolled: [], failures: [] };
+  const out = report.reviewHandover = { mode, enrolled: [], onTime: [], assigned: [], moved: [], verdicts: [], stuck: [], held: [], notEnrolled: [], failures: [] };
   // Without the agent list or the run feed, silence cannot be told apart from an outage: change nothing.
   if (!agentsById.size || !Array.isArray(companyRuns)) { out.failures.push({ reason: 'agent_or_run_feed_unavailable' }); return; }
   const write = mode === 'on' && !dryRun;
@@ -260,7 +279,7 @@ export async function runReviewHandoverPass({ report, issues, call, readLeases, 
     for (const key of ['for', 'reviewer']) if (labels[key]) labels[key] = lower(next.name);
     await send('PATCH', route, { assigneeAgentId: next.id, assigneeUserId: null, status: 'todo', kvLabels: labels,
       ...(earlier && { comment: `Review moved from ${nameOf(earlier)} to ${next.name} (${due}; only move allowed). The earlier run was stopped ` +
-        `and an approval from ${nameOf(earlier)} no longer counts. Review ${head} from the start.` }) });
+        `and an approval from ${nameOf(earlier)} no longer counts. Review ${head} from the start and sign it as ${lower(next.name)}, whatever name the task text gives.` }) });
     attempts[issue.id] = { agentId: next.id, head, at: nowMs, since: nowMs, from: since };
     if ((await read(route, 'issue')).assigneeAgentId !== next.id) throw new Error('move_unconfirmed');
     if (earlier) out.moved.push({ id, from: nameOf(earlier), to: next.name, due });
@@ -272,6 +291,30 @@ export async function runReviewHandoverPass({ report, issues, call, readLeases, 
     }
     return null;
   };
+
+  // Label plain reviews first, so the pass below can move them in this same sweep. Only the labels change here.
+  for (const [n, issue] of open.entries()) {
+    const labels = autoEnrolment(issue, agentsById.get(issue.assigneeAgentId), agentsByName, nowMs);
+    if (!labels) continue;
+    const id = issue.identifier ?? issue.id;
+    const route = `/api/issues/${encodeURIComponent(issue.id)}`;
+    try {
+      if (write) {
+        const fresh = await read(route, 'issue');
+        if (fresh.assigneeAgentId !== issue.assigneeAgentId) continue;
+        const again = autoEnrolment(fresh, agentsById.get(fresh.assigneeAgentId), agentsByName, nowMs);
+        if (!again || !OPEN.has(fresh.status)) continue;
+        await send('PATCH', route, { kvLabels: again });
+        open[n] = { ...fresh, kvLabels: again };
+      } else open[n] = { ...issue, kvLabels: labels };
+      out.enrolled.push(id);
+    } catch (error) {
+      const reason = String(error?.message ?? error).slice(0, 80);
+      out.failures.push({ id, reason });
+      if (reason === 'estop_active' || /^HTTP 40[13]$/.test(reason)) return;
+    }
+  }
+  out.notEnrolled = out.notEnrolled.filter((id) => !out.enrolled.includes(id));
 
   for (const issue of open.filter(usesReviewHandover).slice(0, MAX_JOBS_PER_SWEEP)) {
     const id = issue.identifier ?? issue.id;
