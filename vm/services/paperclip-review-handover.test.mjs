@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { chooseReviewer, findVerdict, moveLimit, reviewHandoverMode, runReviewHandoverPass, usesReviewHandover } from './paperclip-review-handover.mjs';
+import { autoEnrolment, chooseReviewer, findVerdict, moveLimit, reviewHandoverMode, runReviewHandoverPass, usesReviewHandover } from './paperclip-review-handover.mjs';
 
 const HEAD = 'a'.repeat(40);
 const OLD = 'b'.repeat(40);
@@ -484,4 +484,96 @@ test('a clinical or private review is held for Josh in both modes; an owner-mark
   assert.deepEqual(routOut.held, []);
   assert.equal(routOut.verdicts.length, 1);
   assert.equal(routine.issue.status, 'done');
+});
+
+const ask = (extra = {}) => plain({ title: 'Final targeted review of x#1 by Codex', assigneeAgentId: 'id-codex', createdAt: iso(T0 - 60 * MIN),
+  description: `JOSA-9. AUTHOR-AGENT: claude-code. Check commit ${HEAD}.`, ...extra });
+
+test('a plain review of a paused or out-of-credit reviewer is labelled and moved in the same sweep', async (t) => {
+  for (const setup of [{ agents: allAgents({ codex: { status: 'paused' } }) }, { outOfUsage: (a) => a.name === 'codex' }]) {
+    const b = board(t, { issue: ask(), ...setup });
+    const out = await b.sweep(0);
+    assert.deepEqual(out.enrolled, ['JOSA-1']);
+    assert.deepEqual(out.moved, [{ id: 'JOSA-1', from: 'codex', to: 'hermes-cloud', due: 'reviewer_unavailable' }]);
+    assert.equal(b.issue.assigneeAgentId, 'id-hermes-cloud');
+    assert.equal(b.issue.kvLabels.author, 'claude-code');
+    assert.match(b.writes.at(-1)[2].comment, /sign it as hermes-cloud/);
+  }
+});
+
+test('a plain review with a working reviewer is labelled but stays put', async (t) => {
+  const b = board(t, { issue: ask() });
+  const out = await b.sweep(0);
+  assert.deepEqual([out.enrolled, out.onTime, out.moved], [['JOSA-1'], ['JOSA-1'], []]);
+  assert.equal(b.issue.assigneeAgentId, 'id-codex');
+});
+
+test('report mode shows the plain reviews it would move and writes nothing', async (t) => {
+  const b = board(t, { issue: ask(), agents: allAgents({ codex: { status: 'paused' } }) });
+  const out = await b.sweep(0, {});
+  assert.deepEqual([out.enrolled, out.moved.length, out.notEnrolled], [['JOSA-1'], 1, []]);
+  assert.deepEqual(b.writes, []);
+});
+
+test('unclear, old, one-agent, clinical and owner reviews are never labelled', () => {
+  const agents = new Map(allAgents().map((a) => [a.name.toLowerCase(), a]));
+  const enrol = (extra) => autoEnrolment(ask(extra), agent('codex'), agents, T0);
+  const text = (s) => ({ description: `AUTHOR-AGENT: claude-code. Check commit ${HEAD}. ${s}` });
+  assert.ok(enrol());
+  for (const extra of [{ createdAt: iso(T0 - 49 * 60 * MIN) }, { createdAt: undefined }, { title: 'Fix the review comments' },
+    { description: `Check commit ${HEAD}.` }, { description: `AUTHOR-AGENT: codex. Check commit ${HEAD}.` }, { description: `AUTHOR-AGENT: stranger. Check commit ${HEAD}.` },
+    text('AUTHOR-AGENT: hermes-cloud.'), text(`Not ${OLD}.`), text('You are the sole assigned reviewer.'), text('Do not reassign.'),
+    text('Uses real patient data.'), text('This is a private PR.'), text('May hold PHI.'), text('Has patient-identifiable data.'), text('It changes clinical content.'),
+    { title: '[codex-only] Review the change' }, { title: '[hermes-cloud-only] Review the change' }, text('Only Codex should review.'), text('You are the only reviewer.'),
+    text('To be reviewed by codex only.'), text('Do not move this.'), { projectId: 'p1' }, { projectId: 'p1', project: { name: 'Clinical library' } },
+    ...[', hermes-cloud', ' and hermes-cloud', ' (with hermes-cloud)'].map((w) => ({ description: `AUTHOR-AGENT: claude-code${w}. Check commit ${HEAD}.` })), { title: 'Review of clinical dose wording' }, { assigneeUserId: 'josh' }, { visibility: 'private' },
+    { kvLabels: { only: 'codex' } }, { kvLabels: { needs: 'josh' } }, { kvLabels: { handover: 'stuck' } }]) {
+    assert.equal(enrol(extra), null, JSON.stringify(extra));
+  }
+});
+
+test('claude-desktop is never chosen: it only works when Josh opens it', () => {
+  assert.equal(chooseReviewer({ issue: job({ author: 'hermes-cloud', size: '' }), agentsByName: new Map([['claude-desktop', agent('claude-desktop')]]),
+    outOfUsage: () => false, liveRuns: new Map(), nowMs: T0 }), null);
+});
+
+test('enrolment writes nothing under the emergency stop or in a dry run', async (t) => {
+  const stopped = board(t, { issue: ask() });
+  fs.writeFileSync(stopped.estop, 'stop');
+  const out = await stopped.sweep(0);
+  assert.deepEqual([out.enrolled, out.failures[0].reason, stopped.writes], [[], 'estop_active', []]);
+  const dry = board(t, { issue: ask() });
+  assert.deepEqual((await dry.sweep(0, undefined, { dryRun: true })).enrolled, ['JOSA-1']);
+  assert.deepEqual(dry.writes, []);
+});
+
+test('a task that changed since the list was read is not labelled', async (t) => {
+  for (const change of [{ assigneeAgentId: 'id-Dot' }, { assigneeUserId: 'josh' }, { status: 'done' }, { labels: [{ name: 'clinical' }] },
+    { description: `AUTHOR-AGENT: claude-code. Check commit ${OLD} and ${HEAD}.` }]) {
+    const b = board(t, { issue: ask() });
+    const listed = structuredClone(b.issue);
+    b.issue = { ...b.issue, ...change };
+    const out = await b.sweep(0, undefined, { issues: [listed] });
+    assert.deepEqual([out.enrolled, b.writes], [[], []], JSON.stringify(change));
+  }
+});
+
+test('a project the list does not name is looked up before a review is labelled', async (t) => {
+  for (const [name, enrolled] of [['Tools', ['JOSA-1']], ['Clinical library', []], [undefined, []]]) {
+    const b = board(t, { issue: ask({ projectId: 'p1', project: { name } }) });
+    const out = await b.sweep(0, undefined, { issues: [{ ...structuredClone(b.issue), project: undefined }] });
+    assert.deepEqual(out.enrolled, enrolled, name);
+  }
+});
+
+test('a clinical or owner mark added after enrolment stops the move', async (t) => {
+  for (const mark of [{ labels: [{ name: 'clinical' }] }, { needsJosh: true }]) {
+    const paused = { agents: allAgents({ 'hermes-cloud': { status: 'paused' } }) };
+    const listed = board(t, { issue: job({}, mark), ...paused });
+    assert.equal((await listed.sweep(0)).stuck[0].reason, 'josh_or_clinical');
+    assert.equal(listed.issue.assigneeAgentId, 'id-hermes-cloud');
+    const late = board(t, { issue: job({}, mark), ...paused });
+    const out = await late.sweep(0, undefined, { issues: [job()] });
+    assert.deepEqual([out.moved, out.held[0].reason, late.writes], [[], 'josh_or_clinical', []]);
+  }
 });

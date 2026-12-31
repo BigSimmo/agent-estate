@@ -202,9 +202,9 @@ test('a short burst on the server is not a full server, but a lasting one is, an
     }
     return seen;
   };
-  assert.equal(run(20, 0.4).at(-1), false);
-  assert.ok(run(10, 1).every(loaded => !loaded));
-  assert.equal(run(15, 1).at(-1), true);
+  assert.equal(run(60, 0.4).at(-1), false);
+  assert.ok(run(40, 1).every(loaded => !loaded));
+  assert.equal(run(25, 1).at(-1), true);
   assert.equal(run(20, 0.4).at(-1), false);
   assert.equal(run(1, 0.4, { free: 2 ** 29 }).at(-1), true);
   assert.equal(run(20, 0.4).at(-1), false);
