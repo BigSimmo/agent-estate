@@ -113,6 +113,7 @@
     "tools/deployment-receipt/"
   ],
   "topPaths": [
+    "pc/bridges/paperclip-review-autoclose.py",
     "pc/scripts/uninstall-pc-door-service.ps1",
     "vm/services/paperclip-upload-scan.mjs"
   ],
@@ -122,7 +123,7 @@
   "ownerWordsPaths": [
     "tools/guard-review/guard-review.mjs",
     "tools/guard-review/guard-review.config.json",
-    ".github/workflows/guard-review.yml",
+    ".github/workflows/pr-gate.yml",
     "vm/services/paperclip-upload-scan.mjs",
     "vm/services/paperclip-upload-scan.test.mjs",
     "pc/worker/tests/item8-save-path.test.mjs",

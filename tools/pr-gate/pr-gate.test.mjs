@@ -336,3 +336,9 @@ test('optional label failure leaves the existing status intact, including holds'
     assert.deepEqual(api.writes.filter(w => w[1].includes('/statuses/')).map(w => w[2].state), [held ? 'failure' : 'success']);
   }
 });
+
+test('a PR from either AI System project link belongs to AI System', () => {
+  for (const id of ['chan_01BaTuiGUafwqMfScjhxbqJx', 'chan_013jGhBw2NdNqoc71PKFCxPP']) {
+    assert.equal(run({ body: `https://claude.ai/code/project/${id}?thread=x` }).owner, 'AI System');
+  }
+});

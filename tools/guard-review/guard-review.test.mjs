@@ -279,17 +279,88 @@ test('deleted approval comment: re-evaluation without it fails (was success)', q
   await processPr({ repo: 'o/r', number: 7, token: 't', config, api: after.api });
   assert.deepEqual(after.posts.map((p) => p.state), ['pending', 'failure']);
 }));
-test('workflow triggers: no pull_request_review, has deleted + schedule', async () => {
-  const { readFileSync } = await import('node:fs');
-  const y = readFileSync(new URL('../../.github/workflows/guard-review.yml', import.meta.url), 'utf8');
-  assert.doesNotMatch(y, /^\s*pull_request_review:/m);
+test('one workflow runs both checks, from the default branch, on every push, edit and comment that can matter', async () => {
+  const { existsSync, readFileSync } = await import('node:fs');
+  const at = (name) => new URL(`../../.github/workflows/${name}`, import.meta.url);
+  const y = readFileSync(at('pr-gate.yml'), 'utf8');
+  assert.doesNotMatch(y, /^\s*pull_request(_review|_target)?:/m);
   assert.match(y, /types: \[created, edited, deleted\]/);
   assert.match(y, /schedule:/);
-  // PR body edits (RISK: high, AUTHOR-AGENT) re-run the default-branch check through workflow_run.
-  assert.match(y, /workflows: \["Estate checks", "PR body edited"\]/);
-  const ping = readFileSync(new URL('../../.github/workflows/pr-body-edited.yml', import.meta.url), 'utf8');
-  assert.match(ping, /name: PR body edited/);
-  assert.match(ping, /types: \[edited\]/);
+  assert.ok(y.indexOf('guard-review.mjs') > 0 && y.indexOf('guard-review.mjs') < y.indexOf('pr-gate.mjs'));
+  assert.match(y, /name: Set labels and status\n\s+if: \$\{\{ !cancelled\(\) \}\}/); // a review-check fault never hides a hold
+  assert.equal(y.match(/GUARD_REVIEW_CONFIG:/g).length, 2); // the label and the status read the same list
+  const ping = readFileSync(at('pr-gate-ping.yml'), 'utf8');
+  for (const t of ['opened', 'reopened', 'synchronize', 'edited']) assert.match(ping, new RegExp(`\\b${t}\\b`));
+  for (const old of ['guard-review.yml', 'pr-body-edited.yml']) assert.equal(existsSync(at(old)), false);
+});
+test('another repository supplies its own list; a missing or empty one stops the check', async () => {
+  const { mkdtempSync, writeFileSync, rmSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  const dir = mkdtempSync(join(tmpdir(), 'guard-config-'));
+  const was = process.env.GUARD_REVIEW_CONFIG;
+  try {
+    process.env.GUARD_REVIEW_CONFIG = join(dir, 'c.json');
+    assert.throws(() => loadConfig());
+    writeFileSync(process.env.GUARD_REVIEW_CONFIG, '{}');
+    assert.throws(() => loadConfig());
+    writeFileSync(process.env.GUARD_REVIEW_CONFIG, JSON.stringify({ paths: ['src/x.ts'], words: ['estop'] }));
+    assert.deepEqual(loadConfig().paths, ['src/x.ts']);
+    process.env.GUARD_REVIEW_CONFIG = '';
+    assert.deepEqual(loadConfig(), config);
+  } finally {
+    if (was === undefined) delete process.env.GUARD_REVIEW_CONFIG; else process.env.GUARD_REVIEW_CONFIG = was;
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+const TIMER = '.github/workflows/estate-snapshot.yml';
+const EASY = comment(`SELF-REVIEW: PASS ${HEAD}\nREVIEWER: agent-one\nEASY-UNDO: revert this PR`);
+const hunk = (...changed) => ['@@ -3,2 +3,2 @@', ' on:', ...changed].join('\n');
+test('an easy-to-undo change passes on the self-review alone, and only when all three locks agree', () => {
+  const easy = hunk("-    - cron: '0 */6 * * *'", "+    - cron: '7,37 * * * *'", '+  cancel-in-progress: true', "+      - 'docs/**'", '+    run: node --test x.test.mjs');
+  const judge = (patch, over = {}) => run({ files: [TIMER], patches: new Map([[TIMER, patch]]), comments: [EASY], ...over }).state;
+  assert.equal(judge(easy), 'success');
+  assert.equal(judge(easy, { files: [TIMER, 'pc/scripts/tool.mjs'] }), 'success');
+  for (const comments of [[], [SELF], [EASY, comment(`REVIEW: CHANGES ${HEAD}\nREVIEWER: agent-two`, { updated_at: '2026-12-22T01:00:00Z' })],
+    [comment(`SELF-REVIEW: PASS ${OLD}\nREVIEWER: agent-one\nEASY-UNDO: revert this PR`)]]) assert.equal(judge(easy, { comments }), 'failure');
+  assert.equal(judge(easy, { pr: pr('AUTHOR-AGENT: agent-one\nRISK: high') }), 'failure');
+  assert.equal(judge(undefined), 'failure');
+  for (const other of ['AGENTS.md', '.githooks/pre-push', 'vm/services/paperclip-guard-proxy.mjs', 'pc/bridges/paperclip-review-autoclose.py', '.github/workflows/pr-gate.yml', 'src/estop.ts', 'src/shareCheck.ts']) {
+    assert.equal(judge(easy, { files: [TIMER, other], patches: new Map([[TIMER, easy], [other, easy]]) }), 'failure', other);
+  }
+  for (const line of ['run: curl x', 'contents: write', 'uses: a/b@v1', 'if: false', 'continue-on-error: true', 'node deploy.mjs', 'KEY: ${{ secrets.X }}',
+    'rm -rf x', 'systemctl restart x', 'sendTelegram(x)', 'DELETE FROM t', 'approve(pr)', 'if (stopped) return', 'maskPatient(x)', 'permissions: {}']) {
+    for (const sign of ['+', '-']) assert.equal(judge(hunk(`${sign}  ${line}`)), 'failure', sign + line);
+  }
+});
+test('the quoted words may name the emergency stop, a refusal still refuses, and the status says which word did it', () => {
+  const files = ['vm/services/paperclip-phi.mjs'];
+  const posted = { updated_at: '2026-12-22T02:00:00Z', created_at: '2026-12-22T02:00:00Z', user: { login: 'shared-login', type: 'User' } };
+  const judge = (words) => run({ files, comments: [comment(`REVIEW: APPROVE ${HEAD}\nREVIEWER: agent-two`, posted),
+    comment(`OWNER-APPROVAL: ${HEAD}\nJOSH-WORDS: "${words}" (22 Dec 2026 08:30 AWST)`, posted)] });
+  for (const ok of ['I approve PR 7, including the emergency stop change', 'I approve merging PR 7 so the held commands are listed']) assert.equal(judge(ok).state, 'success', ok);
+  for (const no of ['stop PR 7', 'emergency stop PR 7', "don't approve the emergency stop change", 'I approve PR 7, stop the rest', 'is PR 7 held']) assert.equal(judge(no).state, 'failure', no);
+  assert.match(judge('stop PR 7').description, /"stop" reads as a refusal/);
+});
+test("Josh's yes survives a proven clean update, but never for the emergency stop or patient filter", () => {
+  const files = ['pc/adapters/owner-approval.mjs'];
+  const comments = [comment(`REVIEW: APPROVE ${OLD}\nREVIEWER: agent-two`), comment(`OWNER-APPROVAL: ${OLD}\nJOSH-WORDS: "I approve PR 7" (22 Dec 2026 08:30 AWST)`)];
+  assert.equal(run({ files, comments, sameDiff: [OLD] }).state, 'success');
+  assert.equal(run({ files, comments }).state, 'failure');
+  for (const f of ['vm/services/paperclip-phi.mjs', 'pc/adapters/estop.mjs']) assert.equal(run({ files: [...files, f], comments, sameDiff: [OLD] }).state, 'failure', f);
+});
+test('the wording edge-platform accepted before it shared this script still counts', () => {
+  for (const ok of ['override the blocker and merge PR 7', 'I approve merge of PR 7', 'explicit permission for PR 7', 'permission granted to merge PR 7', 'go ahead and merge PR 7']) assert.equal(grantsOverride(ok, 7), true, ok);
+  for (const no of ['I approve review of PR 7', 'go ahead with 7', 'merge 7', 'Yes, override review and merge 7', 'go ahead and review PR 7', 'explicit permission to test PR 7', 'go ahead and merge PR 7 later maybe', 'explicit permission for PR 9, fixes #7', 'permission granted']) assert.equal(grantsOverride(no, 7), false, no);
+});
+test('after changes are asked for, it says whose turn it is', () => {
+  for (const files of [GUARD, ['vm/services/paperclip-phi.mjs']]) {
+    const sent = (sha) => comment(`REVIEW: CHANGES ${sha}\nREVIEWER: agent-two`, { updated_at: '2026-12-22T01:00:00Z' });
+    assert.match(run({ files, comments: [sent(HEAD)] }).description, /REVIEW: CHANGES holds/); // author's turn
+    const fixed = run({ files, comments: [sent(OLD)], prCommits: [OLD, HEAD], changedSince: [OLD] });
+    assert.equal(fixed.state, 'failure');
+    assert.doesNotMatch(fixed.description, /REVIEW: CHANGES/); // a reviewer's turn
+  }
 });
 test('scan mode evaluates every open PR and fails the run if one errors', quiet(async () => {
   const prs = { 7: pr(), 8: { ...pr(), head: { sha: OLD } } };
@@ -1358,7 +1429,7 @@ test('31 Dec: the App never records a yes for stop, filter, approval or merge-ch
   const ok = comment(APPROVE_BY_TWO);
   const stops = ['pc/estop.mjs', 'pc/hardstops.mjs', 'pc/worker/patient-filter.mjs', 'x/sensitive-patterns.json', 'vm/services/paperclip-guard-proxy.mjs', 'pc/supermemory_guard.py', 'pc/PHIFilter.mjs', 'pc/mask-names.mjs', 'pc/halt.mjs'];
   for (const f of stops) assert.deepEqual(stopOrFilterPaths([f]), [f], f);
-  for (const f of [...stops, RULES_FILE, 'tools/guard-review/guard-review.config.json', '.github/workflows/guard-review.yml', 'pc/adapters/owner-approval.mjs', 'src/approvals.ts', 'src/estopState.test.ts']) {
+  for (const f of [...stops, RULES_FILE, 'tools/guard-review/guard-review.config.json', '.github/workflows/pr-gate.yml', 'pc/adapters/owner-approval.mjs', 'src/approvals.ts', 'src/estopState.test.ts']) {
     const cfg = { ...config, appYesPaths: [LISTED, f] };
     for (const first of [`OWNER-OVERRIDE: ${HEAD}`, `OWNER-APPROVAL: ${HEAD}`]) {
       const files = [f, LISTED];

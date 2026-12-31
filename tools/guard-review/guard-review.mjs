@@ -14,8 +14,8 @@
 // `REVIEW: APPROVE <full 40-char sha>` (no trailing text, no indentation); a later trusted
 // `REVIEW: CHANGES` comment cancels earlier approvals; a PR with no author login and a truncated
 // API listing both fail closed.
-// BigSimmo/edge-platform runs the same script from scripts/guard-review. Keep the two in step: only the config differs.
-// Runs from the default branch only (see .github/workflows/guard-review.yml); PR code is never executed.
+// One copy serves every repository. .github/workflows/pr-gate.yml runs it, and other repositories call that workflow with
+// the path of their own config (GUARD_REVIEW_CONFIG), read from their default branch. PR code is never executed.
 import { execFileSync } from 'node:child_process';
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -57,11 +57,11 @@ const PR_LIST = String.raw`${PR_REF}(?:\s*(?:,\s*(?:and\s+)?|and\s+|&\s*)(?:(?:p
 const GRANT_FULL_RE = new RegExp(String.raw`^(?:(?:yes|yep|yeah|ok|okay)[,.]?\s+)?(?:please\s+)?(?:`
   + String.raw`(?:i\s+)?(?:give|grant)\s+(?:you\s+)?(?:(?:explicit|full)\s+)?permission(?:\s+to\s+(?:override|approve|merge)(?:\s+and\s+merge)?)?`
   + String.raw`|you have my(?:\s+(?:explicit|full))?\s+permission(?:\s+to\s+(?:override|approve|merge))?`
-  + String.raw`|permission granted`
-  + String.raw`|(?:i\s+)?approve(?:d)?(?:\s+merging)?`
-  + String.raw`|(?:i\s+)?override(?:\s+(?:the\s+)?(?:(?:agent|guard|outside|independent)\s+)?(?:reviews?|checks?))?`
+  + String.raw`|(?:permission granted|explicit permission)(?:\s+to\s+(?:override|approve|merge))?`
+  + String.raw`|(?:i\s+)?approve(?:d)?(?:\s+(?:merging|merge))?`
+  + String.raw`|(?:i\s+)?override(?:\s+(?:the\s+)?(?:(?:agent|guard|outside|independent)\s+)?(?:reviews?|checks?|blockers?))?`
   + String.raw`|(?:yes,?\s+)?merge`
-  + String.raw`|go ahead(?:\s+with)?`
+  + String.raw`|go ahead(?:\s+with|\s+and\s+merge)?`
   + String.raw`)(?:\s+(?:and\s+merge|the\s+review|reviews?|on|for|of))*\s+`
   + PR_LIST
   + String.raw`(?:\s+and\s+merge(?:\s+(?:it|them|both))?)?(?:\s*,?\s*(?:please|now))?[.!]?$`, 'i');
@@ -82,6 +82,8 @@ export function explicitPrNumbers(text) {
 export function grantsOverride(words, number) {
   const text = withoutPoliteEnd(String(words || '')).replace(/\s+/g, ' ');
   if (!text || !Number(number)) return false;
+  // Permission to review a PR is a different step from overriding its review or merging it.
+  if (/\breview\b/i.test(text) && !/\b(?:merge|merging|override)\b/i.test(text)) return false;
   if (GRANT_REFUSAL_RE.test(text) || GRANT_CONDITION_RE.test(text) || GRANT_RELAY_RE.test(text)) return false;
   if (!GRANT_FULL_RE.test(text)) return false;
   return explicitPrNumbers(text).has(Number(number));
@@ -102,7 +104,7 @@ export const PAGE_LIMIT = 30;
 const AUTHOR_AGENT_RE = /^AUTHOR-AGENT:[ \t]*([A-Za-z0-9._-]+)(?![A-Za-z0-9._-])/im;
 const REVIEWER_RE = /^REVIEWER:[ \t]*([A-Za-z0-9._-]+)(?![A-Za-z0-9._-])/im;
 
-export function loadConfig(path = join(dirname(fileURLToPath(import.meta.url)), 'guard-review.config.json')) {
+export function loadConfig(path = process.env.GUARD_REVIEW_CONFIG || join(dirname(fileURLToPath(import.meta.url)), 'guard-review.config.json')) {
   return validateConfig(JSON.parse(readFileSync(path, 'utf8')));
 }
 
@@ -332,6 +334,8 @@ export function ownerWordsPaths(files, config) {
 // Josh's words on an owner-words path must carry a real date, no later than the comment or review that quotes them, and
 // must not read as a refusal or a question ("no", "do not merge", "wait?"). The words are still copied in, not proven.
 // Curly and look-alike apostrophes are read as a plain one first, so "don’t merge" is a refusal, as is any "n't".
+// "the emergency stop" and "the held commands" name a thing, so they are not read as a refusal; "stop" alone still is.
+const NAMED_THING_RE = /\b(?:the|my|our|an)\s+(?:emergency[ -]stops?|held\s+(?:commands?|messages?|requests?|files?))\b/gi;
 const REFUSAL_RE = /\?|n't\b|\b(?:no|not|nope|dont|wont|cant|cannot|never|stop|wait|hold|holding|held|reject|rejected|refuse|refused|decline|declined|deny|denied|cancel|cancelled|canceled|revoke|revoked)\b/i;
 // A polite sign-off is no refusal: "I approve merging PR 7. No need to ask me again." It is dropped only as a whole
 // sentence at the end, and only when everything before it is one plain approval of numbered PRs and nothing more. With any
@@ -344,9 +348,11 @@ export const withoutPoliteEnd = (text) => {
   return POLITE_END_RE.test(t) && plainGrant(rest) ? rest : t;
 };
 const plainQuotes = (text) => String(text).replace(/[\u2018\u2019\u201b\u02bc\u2032\uff07`\u00b4]/g, "'");
+// The word that makes a quote read as a refusal or question, or '' when there is none.
+export const refusalWord = (words) => REFUSAL_RE.exec(withoutPoliteEnd(words).replace(NAMED_THING_RE, 'it'))?.[0] || '';
 const ownerWordsLine = (ls, postedAt) => ls.some((l) => {
   const m = JOSH_WORDS_RE.exec(l);
-  if (!m || REFUSAL_RE.test(withoutPoliteEnd(m[1]))) return false;
+  if (!m || refusalWord(m[1])) return false;
   const spoken = spokenAt(m);
   if (Number.isNaN(spoken)) return false;
   const posted = Date.parse(postedAt || '');
@@ -462,16 +468,40 @@ export const authorAgentOf = (body) => declared(body, AUTHOR_AGENT_RE);
 // Low-risk path (risk-based review, 21 Dec 2026): the declared author agent's own column-0
 // `SELF-REVIEW: PASS <full head sha>` plus `REVIEWER: <that agent>`, from the PR author's trusted login.
 // Every agent shares one login, so the PR body must declare AUTHOR-AGENT and the names must match.
-export function selfReviewed(comments, head, author, authorAgent) {
+export function selfReviewed(comments, head, author, authorAgent, needs = null) {
   if (!head || !author || !authorAgent) return false;
   return comments.some((c) => {
     if (!TRUSTED_ASSOCIATIONS.has(c.author_association)) return false;
     if ((c.user?.login || '').toLowerCase() !== author.toLowerCase()) return false;
     if (declared(c.body, REVIEWER_RE) !== authorAgent) return false;
+    if (needs && !lines(c.body).some((l) => needs.test(l))) return false;
     return lines(c.body).some((l) => {
       const m = SELF_REVIEW_RE.exec(l);
       return Boolean(m) && shaMatches(m[1].toLowerCase(), head);
     });
+  });
+}
+
+// Easy-to-undo changes need only the author's own adversarial review (Josh, 31 Dec 2026 21:27 AWST). "Anything clinical,
+// about patients, stops, guards, deletes, spending or keys, or that sends messages, restarts systems or approves work,
+// still gets an outside review." Three locks, all needed: no changed file is top level, an owner-words file, an agent rule
+// file or named like a stop or filter; no changed line mentions any of those things; and the author says how to undo it,
+// on its own line in the self-review: `EASY-UNDO: <how>`. A file whose changed lines GitHub doesn't show never qualifies.
+const EASY_UNDO_RE = /^EASY-UNDO: \S.{7,}$/;
+const RULE_FILE_RE = /(?:^|\/)(?:agents|claude|gemini)\.md$|(?:^|\/)codeowners$|^\.githooks\//i;
+const SENSITIVE_LINE_RE = new RegExp('stop|halt|hold|held|guard|patient|clinical|dose|medic|phi\\b|umrn|filter|mask|redact|privacy|private|secret|token|key|passw|credential|'
+  + 'auth|access|permission|allow|den[iy]|write|sign|approv|review|merge|notary|verif|owner|delet|remov|drop|destroy|purge|prune|\\brm\\b|truncate|overwrite|force|spend|cost|budget|bill|pay|'
+  + 'send|mail|telegram|slack|notif|alert|messag|webhook|post\\b|restart|reboot|kill|systemctl|service|deploy|release|publish|install|curl|wget|ssh|https?:|'
+  + 'uses:|pull_request_target|workflow_run|continue-on-error|\\bif:|\\|\\| *true|exit 0|scan|gitleaks', 'i');
+export function easyToUndo(files, patches, config) {
+  if (!files.length || topPaths(files, config).length || ownerWordsPaths(files, config).length || stopOrFilterPaths(files).length) return false;
+  const guarded = new Set(guardPaths(files, config));
+  return files.every((f) => {
+    if (!guarded.has(f)) return true;
+    const patch = patches.get(f);
+    if (RULE_FILE_RE.test(f) || typeof patch !== 'string') return false;
+    const changed = patch.split('\n').filter((l) => /^[+-]/.test(l));
+    return changed.length > 0 && !changed.some((l) => SENSITIVE_LINE_RE.test(l));
   });
 }
 
@@ -822,12 +852,24 @@ export function evaluate({ pr, files, comments, reviews, config, sameDiff = [], 
     // SELF-REVIEW comment; green checks and resolved threads are enough. A REVIEW: CHANGES hold is handled above.
     return { state: 'success', description: reviewer ? clip(`low risk; independent approval for ${headSha.slice(0, 12)} by ${reviewer}`) : 'low risk; no high-risk path or RISK line' };
   }
+  // Sent back and not fixed yet: the author's turn. Fixed since: a reviewer's turn, for the fixes only. Saying which stops
+  // unchanged code being reviewed again, and stops fixed code waiting for its author.
+  const sentBack = lastWasChanges && !fixed && shaMatches(verdicts.at(-1).sha, head);
   if (needsOwnerWords.length > 0) {
     if (testsReviewer) return { state: 'success', description: clip(`only tests; independent approval by ${testsReviewer} for ${headSha.slice(0, 12)}`) };
+    if (!reviewer && sentBack) {
+      return { state: 'failure', description: 'REVIEW: CHANGES holds this PR; fix every must-fix in one push, then ask for a check of those fixes only' };
+    }
     if (!reviewer) {
       return { state: 'failure', description: clip(`owner-words path (${needsOwnerWords[0]}); needs independent REVIEW: APPROVE <head sha> + JOSH-WORDS`) };
     }
-    if (!hasOwnerWords(comments, reviews, headSha, cutoff)) {
+    // His yes was to this change. A clean update from the base leaves it the same, and every owner-words file byte for byte
+    // the same (compareHeads), so it still counts, as the reviewer's approval already did. Emergency stop and patient
+    // filter files are excluded: those need his words on the exact version.
+    const spokenFor = stopOrFilterPaths(files).length ? [headSha] : head;
+    if (!spokenFor.some((sha) => hasOwnerWords(comments, reviews, sha, cutoff))) {
+      const bad = [...comments, ...reviews].flatMap((c) => lines(c.body)).map((l) => JOSH_WORDS_RE.exec(l)).filter(Boolean).map((m) => refusalWord(m[1])).find(Boolean);
+      if (bad) return { state: 'failure', description: clip(`JOSH-WORDS for ${headSha.slice(0, 12)} not accepted: "${bad}" reads as a refusal or question. Ask Josh for a plain yes; never reword his`) };
       return { state: 'failure', description: clip(`owner-words path (${needsOwnerWords[0]}); needs column-0 JOSH-WORDS bound to ${headSha.slice(0, 12)}`) };
     }
     return { state: 'success', description: clip(`independent approval by ${reviewer} + JOSH-WORDS for ${headSha.slice(0, 12)}`) };
@@ -838,6 +880,10 @@ export function evaluate({ pr, files, comments, reviews, config, sameDiff = [], 
   if (!topLevel && !all && !cutoff && codexClean(comments, headSha) && selfReviewed(comments, head, author, authorAgent)) {
     return { state: 'success', description: clip(`clean automatic Codex review of ${headSha.slice(0, 12)} + SELF-REVIEW by ${authorAgent}`) };
   }
+  if (!topLevel && !all && !cutoff && !declaredHighRisk(pr.body, riskSources) && easyToUndo(files, patches, config)
+    && selfReviewed(comments, headSha, author, authorAgent, EASY_UNDO_RE)) {
+    return { state: 'success', description: clip(`easy to undo; SELF-REVIEW by ${authorAgent} for ${headSha.slice(0, 12)}`) };
+  }
   const why = authorAgent
     ? `needs REVIEW: APPROVE <full 40-char head sha> + REVIEWER: <name != ${authorAgent}>`
     : 'PR body needs AUTHOR-AGENT: <name>, then an independent REVIEW: APPROVE <head sha>';
@@ -847,6 +893,7 @@ export function evaluate({ pr, files, comments, reviews, config, sameDiff = [], 
       ? 'two review rounds used; fix each must-fix, then MUST-FIX-CLOSED: <head sha> + TEST: <proof>. Disagree? One card to Josh'
       : 'two review rounds used and the reviewed code has changed since; tell Josh what changed (OWNER-OVERRIDE with JOSH-WORDS)' };
   }
+  if (cutoff && fixed) return { state: 'failure', description: clip(`fixed since the last verdict; needs a check of those fixes only: ${why}`) };
   if (cutoff) return { state: 'failure', description: clip(`${what}; REVIEW: CHANGES holds it; ${why}`) };
   if (!topLevel && !all) return { state: 'failure', description: clip(`${what}; needs any other agent's REVIEW: APPROVE, or a clean Codex review (@codex review) + SELF-REVIEW`) };
   return { state: 'failure', description: clip(`${top.length ? `top level (${top[0]})` : what}; ${why}`) };
