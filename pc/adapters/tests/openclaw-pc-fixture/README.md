@@ -1,9 +1,11 @@
 # OpenClaw PC branch-name fixture
 
-This synthetic fixture preserves the branch-name tests from the standalone
-OpenClaw PC integration fixture. The original repository was also used as a
-target for manual issue-to-draft-PR rehearsals. These unit tests cover branch
-naming only.
+This synthetic fixture preserves the branch-name tests from the canonical
+standalone fixture repository:
+https://github.com/BigSimmo/openclaw-pc-integrations
+
+The canonical repository was also used as a target for manual
+issue-to-draft-PR rehearsals. These unit tests cover branch naming only.
 
 Run from the estate repository root:
 
