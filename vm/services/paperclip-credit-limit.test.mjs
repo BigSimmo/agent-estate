@@ -325,3 +325,31 @@ with tempfile.TemporaryDirectory() as d:
 print("CLI_OK")`, file], { encoding: 'utf8' }).trim();
   assert.equal(checkCli, 'CLI_OK');
 });
+
+test('same-day refusal cannot pause an idle agent from an earlier reading', async () => {
+  const b = bench({estop:true});
+  await b.pass(15000);
+  await b.pass(13800);
+  b.estop = false;
+  const out = await b.pass(null, MIDDAY + 600000);
+  assert.deepEqual(b.writes, []);
+  assert.deepEqual(out.actions, []);
+  assert.equal(out.balance, undefined);
+  assert.equal(out.used, undefined);
+  assert.equal((await b.pass(13800, MIDDAY + 1200000)).used, 1200);
+  assert.equal(b.pauses, 2);
+});
+
+test('same-day refusal cannot retry an automatic resume', async () => {
+  const b = bench();
+  await b.pass(15000);
+  await b.pass(13800);
+  b.estop = true;
+  await b.pass(13800, NEXT_DAY);
+  b.estop = false;
+  b.writes.length = 0;
+  await b.pass(null, NEXT_DAY + 600000);
+  assert.deepEqual(b.writes, []);
+  await b.pass(13800, NEXT_DAY + 1200000);
+  assert.equal(b.writes.filter(p => p.endsWith('/resume')).length, 2);
+});
