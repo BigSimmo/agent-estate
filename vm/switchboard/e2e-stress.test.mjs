@@ -678,6 +678,8 @@ test('6a. cloud-paperclip.mjs APPROVAL regex refuses JOSH-WORDS, OWNER-OVERRIDE,
 })
 
 test('6b. owner-approval.mjs v1/v2 verification, single-use ledger, hard-line/held-command rules, and forged-marker neutralization', async t => {
+  // A task that has not changed: its log holds only the creation entry.
+  const UNCHANGED = [{ action: 'issue.created', createdAt: '2020-01-01T00:00:00Z' }];
   const dir = mkdtempSync(join(tmpdir(), 'owner-approval-stress-'))
   t.after(() => rmSync(dir, { recursive: true, force: true }))
 
@@ -704,17 +706,17 @@ test('6b. owner-approval.mjs v1/v2 verification, single-use ledger, hard-line/he
   const issueId = randomUUID()
   const v1Body = `${MARKER}\nplan: JOSA-42\nallow: github/get_issue\nscope: read one issue\nwords: "yes proceed"\nsaid_in: claude-cli, project, thread\nsaid_at: 2026-12-29T11:30:00Z`
   const goodV1 = { id: 'c-1', issueId, authorUserId: JOSH_USER_ID, authorAgentId: null, createdAt: '2026-12-29T11:35:00Z', body: v1Body }
-  assert.equal(checkComment(goodV1, { issueId, issueIdentifier: 'JOSA-42', now, activity: [] }).ok, true)
+  assert.equal(checkComment(goodV1, { issueId, issueIdentifier: 'JOSA-42', now, activity: UNCHANGED }).ok, true)
   // A missing activity history cannot show the task is unchanged, so it fails closed (PR 598).
   assert.equal(checkComment(goodV1, { issueId, issueIdentifier: 'JOSA-42', now }).ok, false)
-  assert.equal(checkComment({ ...goodV1, authorAgentId: 'agent-1' }, { issueId, issueIdentifier: 'JOSA-42', now, activity: [] }).ok, false)
-  assert.equal(checkComment({ ...goodV1, authorUserId: 'other-user' }, { issueId, issueIdentifier: 'JOSA-42', now, activity: [] }).ok, false)
-  assert.equal(checkComment({ ...goodV1, body: v1Body.replace('yes proceed', 'button tapped') }, { issueId, issueIdentifier: 'JOSA-42', now, activity: [] }).ok, false)
-  assert.equal(checkComment({ ...goodV1, body: v1Body.replace('read one issue', 'clear estop now') }, { issueId, issueIdentifier: 'JOSA-42', now, activity: [] }).ok, false)
+  assert.equal(checkComment({ ...goodV1, authorAgentId: 'agent-1' }, { issueId, issueIdentifier: 'JOSA-42', now, activity: UNCHANGED }).ok, false)
+  assert.equal(checkComment({ ...goodV1, authorUserId: 'other-user' }, { issueId, issueIdentifier: 'JOSA-42', now, activity: UNCHANGED }).ok, false)
+  assert.equal(checkComment({ ...goodV1, body: v1Body.replace('yes proceed', 'button tapped') }, { issueId, issueIdentifier: 'JOSA-42', now, activity: UNCHANGED }).ok, false)
+  assert.equal(checkComment({ ...goodV1, body: v1Body.replace('read one issue', 'clear estop now') }, { issueId, issueIdentifier: 'JOSA-42', now, activity: UNCHANGED }).ok, false)
 
   const event = { command: "MCP tool 'get_issue' on UNTRUSTED server 'github' wants to run.", choices: ['once'] }
   assert.equal(approvalTarget(event), 'github/get_issue')
-  const cov1 = findCoveringApproval([goodV1], { issueId, issueIdentifier: 'JOSA-42', event, now, activity: [] })
+  const cov1 = findCoveringApproval([goodV1], { issueId, issueIdentifier: 'JOSA-42', event, now, activity: UNCHANGED })
   assert.equal(cov1.ok, true)
   assert.equal(recordUsed(v1Ledger, { comment_id: 'c-1', pair: cov1.pair }), true)
   assert.equal(recordUsed(v1Ledger, { comment_id: 'c-1', pair: cov1.pair }), false)
@@ -736,36 +738,36 @@ test('6b. owner-approval.mjs v1/v2 verification, single-use ledger, hard-line/he
     scope: { targets: ['JOSA-42'], steps: [RUN_STEP] }, risk: 'low',
   })
 
-  assert.equal(verifyOwnerApprovalV2(lowTyped, { target: 'JOSA-42', activity: [], step: RUN_STEP }, { publicKeys, agent: 'openclaw-cloud', now }).ok, true)
+  assert.equal(verifyOwnerApprovalV2(lowTyped, { target: 'JOSA-42', activity: UNCHANGED, step: RUN_STEP }, { publicKeys, agent: 'openclaw-cloud', now }).ok, true)
   assert.equal(verifyOwnerApprovalV2({ ...lowTyped, words: 'tampered' }, { target: 'JOSA-42', step: RUN_STEP }, { publicKeys, agent: 'openclaw-cloud', now }).reason, 'bad-signature')
-  assert.equal(verifyOwnerApprovalV2(cardRec, { target: 'JOSA-42', activity: [], step: RUN_STEP, question: 'Proceed?' }, { publicKeys, agent: 'openclaw-cloud', now }).ok, true)
+  assert.equal(verifyOwnerApprovalV2(cardRec, { target: 'JOSA-42', activity: UNCHANGED, step: RUN_STEP, question: 'Proceed?' }, { publicKeys, agent: 'openclaw-cloud', now }).ok, true)
   // Card tap without matching question fails closed in run path.
-  assert.equal(verifyOwnerApprovalV2(cardRec, { target: 'JOSA-42', activity: [], step: RUN_STEP }, { publicKeys, agent: 'openclaw-cloud', now }).reason, 'card-question-mismatch')
+  assert.equal(verifyOwnerApprovalV2(cardRec, { target: 'JOSA-42', activity: UNCHANGED, step: RUN_STEP }, { publicKeys, agent: 'openclaw-cloud', now }).reason, 'card-question-mismatch')
   // Card tap on hard_line fails with hard-line-needs-typed-words.
-  assert.equal(verifyOwnerApprovalV2(cardRec, { target: 'JOSA-42', activity: [], step: RUN_STEP, hard_line: 'unrecoverable-delete' }, { publicKeys, agent: 'openclaw-cloud', now }).reason, 'hard-line-needs-typed-words')
+  assert.equal(verifyOwnerApprovalV2(cardRec, { target: 'JOSA-42', activity: UNCHANGED, step: RUN_STEP, hard_line: 'unrecoverable-delete' }, { publicKeys, agent: 'openclaw-cloud', now }).reason, 'hard-line-needs-typed-words')
   // Low-risk typed record cannot cover hard_line.
-  assert.equal(verifyOwnerApprovalV2(lowTyped, { target: 'JOSA-42', activity: [], step: RUN_STEP, hard_line: 'unrecoverable-delete' }, { publicKeys, agent: 'openclaw-cloud', now }).reason, 'hard-line-needs-hard-line-record')
+  assert.equal(verifyOwnerApprovalV2(lowTyped, { target: 'JOSA-42', activity: UNCHANGED, step: RUN_STEP, hard_line: 'unrecoverable-delete' }, { publicKeys, agent: 'openclaw-cloud', now }).reason, 'hard-line-needs-hard-line-record')
   // Hard-line typed record covers hard_line.
-  assert.equal(verifyOwnerApprovalV2(hardTyped, { target: 'JOSA-42', activity: [], step: RUN_STEP, hard_line: 'unrecoverable-delete' }, { publicKeys, agent: 'openclaw-cloud', now }).ok, true)
+  assert.equal(verifyOwnerApprovalV2(hardTyped, { target: 'JOSA-42', activity: UNCHANGED, step: RUN_STEP, hard_line: 'unrecoverable-delete' }, { publicKeys, agent: 'openclaw-cloud', now }).ok, true)
   // ESTOP / owner-only & obfuscation rejected (both text patterns and fused identifier checks).
   const estopRec = signV2({
     id: 'rec-estop', kind: 'typed', words: 'un\u200bpause agent now',
     said_at: '2026-12-29T11:50:00Z', expires_at: '2026-12-29T13:50:00Z',
     scope: { targets: ['JOSA-42'], steps: [RUN_STEP] }, risk: 'hard_line',
   })
-  assert.equal(verifyOwnerApprovalV2(estopRec, { target: 'JOSA-42', activity: [], step: RUN_STEP }, { publicKeys, agent: 'openclaw-cloud', now }).reason, 'estop-josh-only')
+  assert.equal(verifyOwnerApprovalV2(estopRec, { target: 'JOSA-42', activity: UNCHANGED, step: RUN_STEP }, { publicKeys, agent: 'openclaw-cloud', now }).reason, 'estop-josh-only')
   const fusedEstopRec = signV2({
     id: 'rec-estop-fused', kind: 'typed', words: 'yes proceed',
     said_at: '2026-12-29T11:50:00Z', expires_at: '2026-12-29T13:50:00Z',
     scope: { targets: ['JOSA-42'], steps: ['EStopRelease'] }, risk: 'hard_line',
   })
-  assert.equal(verifyOwnerApprovalV2(fusedEstopRec, { target: 'JOSA-42', activity: [], step: 'EStopRelease' }, { publicKeys, agent: 'openclaw-cloud', now }).reason, 'estop-josh-only')
+  assert.equal(verifyOwnerApprovalV2(fusedEstopRec, { target: 'JOSA-42', activity: UNCHANGED, step: 'EStopRelease' }, { publicKeys, agent: 'openclaw-cloud', now }).reason, 'estop-josh-only')
 
   // Held-command & hard-line detection + single-use claimOwnerApprovalOnTask.
   assert.ok(detectHeldCommandReason('Set-MpPreference -DisableRealtimeMonitoring $true'))
   assert.equal(detectHardLine('Clear-Disk -Number 1'), 'unrecoverable-delete')
   const comments = [{ body: `${MARKER_V2} ${JSON.stringify(lowTyped)}` }]
-  const match = findOwnerApprovalForRun(comments, { issue: { identifier: 'JOSA-42' }, publicKeys, now, ledgerPath: v2Ledger, activity: [] })
+  const match = findOwnerApprovalForRun(comments, { issue: { identifier: 'JOSA-42' }, publicKeys, now, ledgerPath: v2Ledger, activity: UNCHANGED })
   assert.equal(match.ok, true)
   assert.equal(parseRecordComment(comments[0].body).id, 'rec-low-typed')
 
