@@ -1756,6 +1756,17 @@ test('owner marks: clinical, waiting on Josh, private or his own; ordinary work 
   ]) assert.equal(ownerClosesOnly(issue), false, JSON.stringify(issue));
 });
 
+test('owner marks: everyday uses of clinical words are not clinical; real ones, labels and drugs still are', async () => {
+  const { ownerMarks } = await import('./paperclip-ops-common.mjs');
+  const cases = JSON.parse(readFileSync(new URL('./fixtures/everyday-clinical-words.json', import.meta.url), 'utf8'));
+  for (const title of cases.everyday) {
+    assert.deepEqual(ownerMarks({ title }), [], title);
+    assert.notDeepEqual(ownerMarks({ title, labels: [{ name: 'clinical' }] }), [], title);
+    assert.notDeepEqual(ownerMarks({ title, description: 'Start clozapine tonight.' }), [], title);
+  }
+  for (const title of cases.clinical) assert.notDeepEqual(ownerMarks({ title }), [], title);
+});
+
 test('Dot, Grok and native finish calls, tasks taken from Josh, and blocking without a reason', {
   skip: vendorStaged ? false : 'vendor patient filter not staged',
 }, async (t) => {

@@ -521,6 +521,21 @@ const OWNER_KV_RE = /(^|-)clinical(-|$)|^owner-only-|^hold-|^(needs|waiting|awai
 const DRUGS = String.raw`quetiapine|amisulpride|zuclopenthixol|flupenti?xol|droperidol|(?:chlor)?promazine|promethazine|bupropion|zopiclone|zolpidem|pregabalin|gabapentin|naltrexone|acamprosate|buprenorphine|naloxone|methylphenidate|(?:lis)?dexamfetamine|propranolol|lithium|clozapine|valproate|lamotrigine|ketamine|methadone|sertraline|(?:es)?citalopram|haloperidol|\w{2,}(?:azepam|azolam|zapine|idone|piprazole|oxetine|triptyline|azodone|faxine)`;
 const DRUG_RE = new RegExp(String.raw`\b(?:${DRUGS})\b|\b\d+(?:\.\d+)?\s?(?:mg|mcg|microg(?:ram)?s?)\b`, 'i');
 const CLINICAL_TITLE_RE = /\boverdos|\belectroconvulsive\b|\brisk\s+(assessment|formulation)|\bseclusion\b|\brestraints?\b|\binvoluntary\b|\bmental\s+health\s+act\b|\bligature\b|\b(clinical|treatment)\s+(content|wording|text|sign[\s-]?off|approval|review|decision|guideline)|\bsign[\s-]?off\b.*\bclinical|\bprescri|\bdos(es?|ed|ing|ages?)\b|\bmedicat|\bmedicines?\b|\btitrat|\bcontraindicat|\bpsychotropic|\bantidepress|\bantipsychotic|\bbenzodiazepine|\bflowcharts?\b(?!\s+of\s+(the\s+)?(agents?|bots?|code|scripts?|services?|servers?|pipelines?|builds?|workflows?|system)\b)|\bpatients?\b|\bsuicid|\bself[\s-]?harm|\bcrisis\s+(line|wording|plan|contact)/i;
+// Everyday sayings that borrow a clinical word (josh, 31 Dec 2026). Only these exact sayings count, and only when every
+// other word of the title is on the short list of plain computing words. Any other word, number or non-ASCII letter keeps the
+// title as written, so it stays his. Mirror of pc/bridges/paperclip-review-autoclose.py: keep both the same.
+const EVERYDAY_RE = /\b(?:doses? of (?:retries|retry|backoff|logging|refactoring)|flowcharts? (?:for|of) (?:the |our )?(?:release|deploy|deployment|build|merge) (?:process|pipeline|steps)|patient transport of (?:files|logs|backups|packets)|restraint on (?:log noise|log volume|logging|retries)|medications (?:repo|repository))\b/gi;
+const EVERYDAY_WORDS = new Set('a add an and api backoff bad board branch bridge broken build builds bump cap check checks ci clean cleanup code commit commits config cron cut daily dashboard dependencies deploy deployment draw file files fix flaky for from gateway github helper hermes hub in increase into install its job jobs lint limit linter lockfile log logging logs lower make merge move mjs nightly notion npm of on our output paperclip pipeline pnpm pr proxy pull queue raise readme reduce refactor release remove rename repo repos repository request requests retry retries run runner script scripts server service services setup small stale switch sync telegram test tests the tidy tidying timeout to too tune typo up upgrade upload uploads webhook with worker workflow workflows'.split(' '));
+// The Medications repository holds drug content: releasing it is his, and so is editing it unless the title names the plumbing.
+const REPO_RELEASE_RE = /\b(?:deploy|deployment|merge|release)\b/;
+const REPO_EDIT_RE = /\b(?:add|commit|commits|cut|draw|fix|increase|install|lower|make|move|raise|reduce|refactor|remove|rename|switch|sync|tune|typo|upgrade|upload|uploads)\b/;
+const REPO_PLUMBING_RE = /\b(?:branch|builds?|ci|dependencies|github|lint|linter|lockfile|npm|pnpm|readme|runner|workflows?)\b/;
+const withoutEverydaySayings = (title) => {
+  const rest = title.replace(EVERYDAY_RE, ' ').toLowerCase();
+  if (rest === title.toLowerCase() || /[^\x20-\x7e]/.test(title)) return title;
+  if (/\bmedications repo/i.test(title) && (REPO_RELEASE_RE.test(rest) || (REPO_EDIT_RE.test(rest) && !REPO_PLUMBING_RE.test(rest)))) return title;
+  return (rest.match(/[a-z0-9]+/g) ?? []).every((word) => EVERYDAY_WORDS.has(word)) ? rest : title;
+};
 // Lower case, every run of spaces or punctuation one dash. "non-clinical" is not "clinical".
 const markWords = (value) => String(value ?? '').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '').replace(/\bnon-?clinical\b/g, '');
 
@@ -537,7 +552,7 @@ export function ownerMarks(issue) {
   const project = markWords(issue?.project?.name);
   if (/(^|-)(clinical|private)(-|$)/.test(project) || project.replaceAll('-', '').startsWith('myprivate') || issue?.project?.personalOwnerUserId) marks.push('project');
   const text = (value) => String(value ?? '').replaceAll('_', ' ');
-  const title = text(issue?.title).replace(/\bpatient[\s-]+((details?|data)[\s-]+)?filter\w*/gi, ' ');
+  const title = withoutEverydaySayings(text(issue?.title)).replace(/\bpatient[\s-]+((details?|data)[\s-]+)?filter\w*/gi, ' ');
   if (CLINICAL_TITLE_RE.test(title) || /\bECT\b/.test(title) || DRUG_RE.test(title) || DRUG_RE.test(text(issue?.description))) marks.push('text');
   return marks;
 }
