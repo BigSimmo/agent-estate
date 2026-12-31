@@ -278,6 +278,13 @@ class DatedTests(RepoCase):
         commit(self.repo, {"HUB.md": self.doc("2026-12-01", "2026-12-01 by Claude")}, "2026-12-01")
         commit(self.repo, {"src/a.ts": "2"}, "2026-12-10")
         self.assertEqual(docs_check.hub_rows(self.run_report([area(maxAgeDays=90)]))[0]["review_by"], "2026-12-17")
+        commit(self.repo, {"src/a.ts": "3"}, "2026-12-16")  # a later change must not restart the week
+        self.assertEqual(docs_check.hub_rows(self.run_report([area(maxAgeDays=90)]))[0]["review_by"], "2026-12-17")
+
+    def test_a_recheck_does_not_excuse_a_wrong_updated_date(self):
+        commit(self.repo, {"HUB.md": self.doc("2026-12-01", "2026-12-15 by Claude") + "new\n"}, "2026-12-15")
+        plain = [area(docs=[{"repo": "agent-estate", "path": "HUB.md", "kind": "guide"}])]
+        self.assertIn("says last updated", " ".join(self.one(plain)["reasons"]))
 
 
 class PrTests(unittest.TestCase):

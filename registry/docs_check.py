@@ -55,7 +55,7 @@ KINDS = ("rules", "guide", "runbook", "agent-instructions", "generated")
 AREA_KEYS = {"name", "source", "owner", "purpose", "checkedOn", "maxAgeDays", "docs", "gap"}
 DOC_KEYS = {"repo", "path", "kind", "watches", "title", "checkedOn", "partly"}
 PARTLY_DAYS = 30  # a part check is due again within this many days
-GRACE_DAYS = 3    # a change can merge a few days after the date written in it
+GRACE_DAYS = 7    # a change can merge a few days after the date written in it
 STAMP = re.compile(r"^_Last updated: (\d{4}-\d{2}-\d{2}) by [^_.]{1,60}\. Last checked: "
                    r"(?:(\d{4}-\d{2}-\d{2}) by ([^_]{1,200})|not yet)\._[ \t]*$", re.M)
 FRONT_CHECKED = re.compile(r"\A---\n(?:.*\n)*?checked: *(\d{4}-\d{2}-\d{2})[ \t]*\n(?:.*\n)*?---\n")
@@ -159,6 +159,14 @@ def git_time(repo_dir, paths):
     return datetime.fromtimestamp(int(value), timezone.utc) if out.returncode == 0 and value.isdigit() else None
 
 
+def first_change_after(repo_dir, paths, day):
+    """Date of the earliest commit touching any of the paths after `day` (Perth), or None."""
+    out = subprocess.run(["git", "-C", str(repo_dir), "log", "--format=%ct", "--", *paths],
+                         capture_output=True, text=True, check=False).stdout.split()
+    days = [datetime.fromtimestamp(int(t), timezone.utc).astimezone(PERTH).date() for t in out]
+    return min((d for d in days if d > day), default=None)
+
+
 def contents_changed(repo_dir, path):
     """Perth date of the newest commit that changed more than the dates line, or None if none of the last 20 did."""
     log = subprocess.run(["git", "-C", str(repo_dir), "log", "-20", "--format=%ct %H", "--", path],
@@ -251,13 +259,16 @@ def check_doc(area, doc, repos_root, checked_on, as_of=None):
         bool(moved) and moved > changed and moved.date() > checked_on
     if newer:
         status = "behind"
-        row["behindSince"] = moved.date().isoformat()
+        # The first change since the last look starts the clock, so later ones can't keep resetting it.
+        seen = max(updated, checked_on) if updated else max(changed.astimezone(PERTH).date(), checked_on)
+        firsts = [first_change_after(repos_root / r, paths, seen) for r, paths in watches.items() if r not in away]
+        row["behindSince"] = min([d for d in firsts if d], default=moved.date()).isoformat()
         reasons.append(f"what it describes changed on {moved.date().isoformat()}, after the doc ({row['lastChanged']})")
     bad = broken_links(repo_dir, doc["path"])
     if bad:
         status = status if status == "behind" else "broken-links"
         reasons.append("broken links: " + ", ".join(bad[:5]) + (" ..." if len(bad) > 5 else ""))
-    limit = max(updated, checked_on) + timedelta(days=GRACE_DAYS) if updated else None
+    limit = updated + timedelta(days=GRACE_DAYS) if updated else None  # a later check doesn't excuse a wrong date
     if updated and changed.astimezone(PERTH).date() > limit:
         edited = contents_changed(repo_dir, doc["path"])
         if edited and edited > limit:
