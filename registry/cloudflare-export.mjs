@@ -253,7 +253,9 @@ export async function runExport({ fetch, token, outDir = "registry/cloudflare", 
       const name = s.id || s.name;
       workers.push({ account: a.name, name, routes: (routesByScript[name] || []).sort(), repo: githubTag(s.tags) });
       const script = `/accounts/${encodeURIComponent(a.id)}/workers/scripts/${encodeURIComponent(name)}`;
-      protection.push({ where: name, ...await optional("program settings", async () => {
+      // Two accounts can each hold a program of the same name; keep them apart when comparing.
+      const where = accounts.length > 1 ? `${name} (account ${a.name || a.id}, ${a.id.slice(0, 8)})` : name;
+      protection.push({ where, ...await optional("program settings", async () => {
         const settings = (await c.request("GET", `${script}/settings`)).result;
         const timers = (await c.request("GET", `${script}/schedules`)).result;
         const open = (await c.request("GET", `${script}/subdomain`)).result;

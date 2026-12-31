@@ -455,3 +455,16 @@ test("a swapped person in a sign-in rule changes its mark without naming them", 
   assert.notEqual(a, b);
   assert.ok(!(a + b).includes("@example.com"));
 });
+
+test("two accounts with a program of the same name keep separate settings", async () => {
+  const fetch = async (url, init) => {
+    const u = new URL(url), p = u.pathname.replace(/^\/client\/v4/, "");
+    if (p === "/accounts") return new Response(JSON.stringify(page([{ id: "a1", name: "Acct" }, { id: "a2", name: "Acct" }])));
+    if (p.startsWith("/accounts/a2/")) u.pathname = u.pathname.replace("/accounts/a2/", "/accounts/a1/");
+    return withProtection()(u.href, init);
+  };
+  const { text } = await protectionOf(fetch);
+  const places = JSON.parse(text).filter((r) => r.label === "program settings").map((r) => r.where);
+  assert.equal(new Set(places).size, places.length);
+  assert.ok(places.includes("orphan (account Acct, a1)") && places.includes("orphan (account Acct, a2)"), places.join());
+});
