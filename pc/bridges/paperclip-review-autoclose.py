@@ -219,9 +219,20 @@ def says_unfinished(text: str) -> bool:
     return bool(OBJECTION_RE.search(said) or HOLD_RE.search(said))
 
 
+# "No patient details" says there are none, so it is not a mention of a patient (josh, 31 Dec 2026, 9:41 pm). Only a
+# plain statement counts: a sentence with a doubt, a condition or an exception is read in full, and any other mention in
+# the text still counts. Mirror of vm/services/paperclip-review-handover.mjs. The patient filter itself is separate.
+NONE_HEDGED = re.compile(r"\b(?:not|never|isn|aren|wasn|weren|don|doesn|didn|can|cannot|if|whether|unless|until|yet|except|excluding|but|just|apart|other than|besides|beyond|although|though|however|should|must|may|might|could|will|would|check|checks|checked|confirm|ensure|verify|make sure|sure|assume|assuming|hopefully|probably|think|longer|more|later|some|claims?|says?|said|claimed)\b|['’]t\b|\?|patient\b[^.!?\n]*\bonly\b", re.I | re.A)
+NONE_PHRASE = re.compile(r"\b(?:no|without(?: any)?|zero)\s+(?:(?:secrets?|keys?|passwords?|tokens?|credentials?)(?:\s*,\s*|\s+or\s+|\s+and\s+)){0,3}(?:(?:real|identifiable|real or identifiable)\s+)?patient\s+(?:data|details?|information|records?|names?)(?=\s*(?:[.,;:)\]!]|$|(?:or|and)\s+(?:secrets?|keys?|passwords?|tokens?|credentials?)\b|(?:is|are|was|were)\s+(?:involved|used|included|present|touched|needed|read|shown)\b|(?:involved|used|included|present|touched|needed|here)\b))", re.I | re.A)
+
+
+def without_no_patient_phrases(text: str) -> str:
+    return re.sub(r"[^.!?\n]+[.!?]?", lambda m: m[0] if NONE_HEDGED.search(m[0]) else NONE_PHRASE.sub(" ", m[0]), text or "")
+
+
 def vital_reasons(text: str) -> list[str]:
     # The patient filter is a piece of code, not a patient.
-    text = re.sub(r"\bpatient[\s_-]+filter(s|ing)?\b", " ", text or "", flags=re.I)
+    text = re.sub(r"\bpatient[\s_-]+filter(s|ing)?\b", " ", without_no_patient_phrases(text), flags=re.I)
     return [name for name, pat in VITAL_PATTERNS if pat.search(text)]
 
 

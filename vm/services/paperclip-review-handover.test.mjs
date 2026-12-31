@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { autoEnrolment, chooseReviewer, findVerdict, moveLimit, reviewHandoverMode, runReviewHandoverPass, usesReviewHandover } from './paperclip-review-handover.mjs';
+import { autoEnrolment, chooseReviewer, findVerdict, moveLimit, reviewHandoverMode, runReviewHandoverPass, usesReviewHandover, withoutNoPatientPhrases } from './paperclip-review-handover.mjs';
 
 const HEAD = 'a'.repeat(40);
 const OLD = 'b'.repeat(40);
@@ -57,15 +57,15 @@ test('mode is report unless switched on', () => {
   assert.equal(reviewHandoverMode({}, { SWEEPER_REVIEW_HANDOVER: 'typo' }), 'report');
 });
 
-test('a review nobody starts moves once at 30 minutes, then is reported, never moved again', async (t) => {
+test('a review nobody starts moves once at 10 minutes, then is reported, never moved again', async (t) => {
   const b = board(t);
   assert.deepEqual((await b.sweep(0)).onTime, ['JOSA-1']);
-  assert.deepEqual((await b.sweep(29)).onTime, ['JOSA-1']);
-  assert.deepEqual((await b.sweep(30)).moved, [{ id: 'JOSA-1', from: 'hermes-cloud', to: 'openclaw-cloud', due: 'not_started' }]);
+  assert.deepEqual((await b.sweep(9)).onTime, ['JOSA-1']);
+  assert.deepEqual((await b.sweep(10)).moved, [{ id: 'JOSA-1', from: 'hermes-cloud', to: 'openclaw-cloud', due: 'not_started' }]);
   assert.equal(b.issue.assigneeAgentId, 'id-openclaw-cloud');
   assert.equal(b.issue.kvLabels.handovers, '1');
-  assert.deepEqual((await b.sweep(55)).onTime, ['JOSA-1']);
-  assert.equal((await b.sweep(61)).stuck[0].reason, 'already_moved_once');
+  assert.deepEqual((await b.sweep(19)).onTime, ['JOSA-1']);
+  assert.equal((await b.sweep(21)).stuck[0].reason, 'already_moved_once');
   assert.equal(b.issue.assigneeAgentId, 'id-openclaw-cloud');
   assert.equal(b.issue.kvLabels.handover, 'stuck');
   await b.sweep(90);
@@ -231,8 +231,8 @@ test('a new commit restarts the clock and voids the old run as proof', async (t)
   await b.sweep(0);
   b.issue = job({ head: OLD }, { description: `Check ${OLD}` });
   assert.equal((await b.sweep(44)).onTime.length, 1);
-  assert.equal((await b.sweep(60)).onTime.length, 1);
-  assert.equal((await b.sweep(74)).moved[0].due, 'not_started');
+  assert.equal((await b.sweep(53)).onTime.length, 1);
+  assert.equal((await b.sweep(54)).moved[0].due, 'not_started');
 });
 
 test('an unassigned job gets the first available reviewer', async (t) => {
@@ -564,4 +564,15 @@ test('a clinical or owner mark added after enrolment stops the move', async (t) 
     const out = await late.sweep(0, undefined, { issues: [job()] });
     assert.deepEqual([out.moved, out.held[0].reason, late.writes], [[], 'josh_or_clinical', []]);
   }
+});
+
+test('"no patient details" is not a mention of private material; anything unclear or real still is', () => {
+  const cases = JSON.parse(fs.readFileSync(new URL('./fixtures/no-patient-phrases.json', import.meta.url), 'utf8'));
+  const limit = (text) => moveLimit(job({}, { description: `${text}\n${HEAD}` }));
+  for (const text of cases.none) assert.equal(limit(text), null, text);
+  for (const text of ['No patient details yet', 'No patient details. Uses patient data.', 'Has patient names, no patient details.',
+    'No patient details, only initials.', 'Check there are no patient details.', 'No patient details. Real patient notes attached.']) {
+    assert.equal(limit(text), 'private_material', text);
+  }
+  for (const text of cases.mention) assert.match(withoutNoPatientPhrases(text), /patient/i, text);
 });

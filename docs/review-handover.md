@@ -17,13 +17,13 @@ Create one Paperclip task per review. The older router and the 24-hour cadence l
 
 A review task made in the last 48 hours gets the labels by itself, and can then move, when its title says it is a review, its text names exactly one full commit and one `AUTHOR-AGENT: <agent>`, and nothing marks it as clinical, private, Josh's or meant for one agent ("sole assigned", "do not reassign", `[codex-only]`, `only=`). This is strict on purpose: any mention of private, clinical or patient material, more than one author, or a project whose name can't be read leaves the task alone. Add the labels by hand if such a review may still move. The sweep lists these as `enrolled`.
 
-Any other review task without these labels is only ever closed, never moved: when its assigned agent posts a verdict at the start of a line for the exact commit named in the task. A clinical task, or one waiting on Josh, is always left for Josh.
+Any other review task without these labels is only ever closed, never moved: when its assigned agent posts a verdict at the start of a line for the exact commit named in the task. A clinical task, or one waiting on Josh, is always left for Josh. A plain statement that there are no patient details does not count as private material; a doubtful or qualified one still does.
 
 ## What it does
 
 | Seen | Action |
 | --- | --- |
-| No start within 30 minutes (longer or shorter limits per agent are in `REVIEWERS`) | Stop the run, prove it ended, look once more for a verdict, take the job off that reviewer, check it all again, then assign the next one |
+| No start within 10 minutes (longer or shorter limits per agent are in `REVIEWERS`) | Stop the run, prove it ended, look once more for a verdict, take the job off that reviewer, check it all again, then assign the next one |
 | The old run restarts during the move | Stop it. If it won't stop, nobody is assigned; the next sweep carries on, and an hour's wait is reported once |
 | Run ended with no verdict | Same, after 10 minutes' grace |
 | Moved once already | Keep it where it is, label it `handover=stuck`, alert once |

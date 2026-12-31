@@ -28,16 +28,24 @@ export const ENROL_MAX_AGE_MS = 48 * 60 * MIN; // older unlabelled reviews are l
 
 /** Reviewers in order. start = minutes to begin, finish = minutes from the start to a verdict. */
 export const REVIEWERS = Object.freeze({
-  'hermes-cloud': { start: 30, finish: 45 },
-  'openclaw-cloud': { start: 30, finish: 30, needs: ['size', 'small'] }, // long answers can be lost
+  'hermes-cloud': { start: 10, finish: 45 },
+  'openclaw-cloud': { start: 10, finish: 30, needs: ['size', 'small'] }, // long answers can be lost
   'claude-duet': { start: 75, finish: 45, polls: true, hoursAwst: [7, 21] }, // looks for work hourly, no runs
   codex: { start: 30, finish: 90, needs: ['pc', 'ok'] }, // runs on the owner's PC
 });
-const DEFAULT_LIMITS = { start: 30, finish: 45 };
+const DEFAULT_LIMITS = { start: 10, finish: 45 };
 const UNUSABLE = new Set(['paused', 'error', 'terminated', 'pending_approval']);
 const ENDED = new Set(['succeeded', 'completed', 'interrupted', 'failed', 'cancelled', 'canceled', 'timed_out']);
 const OPEN = new Set(['todo', 'in_progress', 'in_review', 'blocked']);
 const SENSITIVE = /\bprivate (?:code|repo(?:sitory)?|source|branch)\b|\b(?:real|identifiable) patient\b|\bpatient (?:data|details?|information|records?|names?)\b|\b(?:on )?(?:the |josh'?s )?PC only\b|\bonly on (?:the |josh'?s )?PC\b/i;
+
+// "No patient details" says there are none, so it is not a mention of private material (josh, 31 Dec 2026, 9:41 pm).
+// Only a plain statement counts: a sentence with a doubt, a condition or an exception is read in full, and any other
+// mention in the text still counts. Mirrored in pc/bridges/paperclip-review-autoclose.py. The patient filter is separate.
+const NONE_HEDGED = /\b(?:not|never|isn|aren|wasn|weren|don|doesn|didn|can|cannot|if|whether|unless|until|yet|except|excluding|but|just|apart|other than|besides|beyond|although|though|however|should|must|may|might|could|will|would|check|checks|checked|confirm|ensure|verify|make sure|sure|assume|assuming|hopefully|probably|think|longer|more|later|some|claims?|says?|said|claimed)\b|['\u2019]t\b|\?|patient\b[^.!?\n]*\bonly\b/i;
+const NONE_PHRASE = /\b(?:no|without(?: any)?|zero)\s+(?:(?:secrets?|keys?|passwords?|tokens?|credentials?)(?:\s*,\s*|\s+or\s+|\s+and\s+)){0,3}(?:(?:real|identifiable|real or identifiable)\s+)?patient\s+(?:data|details?|information|records?|names?)(?=\s*(?:[.,;:)\]!]|$|(?:or|and)\s+(?:secrets?|keys?|passwords?|tokens?|credentials?)\b|(?:is|are|was|were)\s+(?:involved|used|included|present|touched|needed|read|shown)\b|(?:involved|used|included|present|touched|needed|here)\b))/gi;
+export const withoutNoPatientPhrases = (text) => String(text ?? '').replace(/[^.!?\n]+[.!?]?/g, (sentence) =>
+  NONE_HEDGED.test(sentence) ? sentence : sentence.replace(NONE_PHRASE, ' '));
 
 const lower = (v) => String(v ?? '').trim().toLowerCase();
 const labelsOf = (issue) => (issue?.kvLabels && typeof issue.kvLabels === 'object' ? issue.kvLabels : {});
@@ -80,7 +88,7 @@ function enrolmentProblem(issue, agentsByName) {
 export function moveLimit(issue) {
   const kv = labelsOf(issue);
   if (kv.only || lower(kv.private) === 'true') return 'limited_to_one_agent';
-  if (SENSITIVE.test(`${issue.title ?? ''}\n${issue.description ?? ''}`)) return 'private_material';
+  if (SENSITIVE.test(withoutNoPatientPhrases(`${issue.title ?? ''}\n${issue.description ?? ''}`))) return 'private_material';
   return null;
 }
 
@@ -136,7 +144,7 @@ export function autoEnrolment(issue, reviewer, agentsByName, nowMs) {
   if (kv.handover || !reviewer || !(nowMs - time(issue.createdAt) < ENROL_MAX_AGE_MS)) return null;
   const text = `${issue.title ?? ''}\n${issue.description ?? ''}`;
   const { head, reason } = unlabelledReview(issue, reviewer, nowMs) ?? { reason: 'not_a_review' };
-  if (reason || ownerMarks(issue).length || moveLimit(issue) || ONE_AGENT.test(text) || MAYBE_PRIVATE.test(text)) return null;
+  if (reason || ownerMarks(issue).length || moveLimit(issue) || ONE_AGENT.test(text) || MAYBE_PRIVATE.test(withoutNoPatientPhrases(text))) return null;
   if (issue.projectId && !issue.project?.name) return null; // it could be a clinical or private project
   const authors = [...text.matchAll(/\bAUTHOR-AGENT:[ \t]*([\w-]+)(?=([^\n]{0,9}))/gi)];
   // "claude-code, codex", "claude-code and codex", "claude-code (with codex)": more than one agent may have written it.

@@ -1,0 +1,33 @@
+{
+ "_note": "Synthetic. Read by the auto-close (Python) and review hand-over (JavaScript) tests, so both read these the same way.",
+ "none": [
+  "No patient details.",
+  "No patient data",
+  "Synthetic text only, no patient details, secrets or keys.",
+  "No secrets or patient data.",
+  "No real patient data is used.",
+  "Without any patient information.",
+  "Tidy the page (no patient details)",
+  "This change has no patient details.",
+  "It contains no patient data."
+ ],
+ "mention": [
+  "No patient details yet",
+  "No patient details, but names are added later.",
+  "Not only no patient details.",
+  "Check there are no patient details.",
+  "No patient details. Uses patient data.",
+  "There is no patient data filter.",
+  "No patient records were checked",
+  "Has patient names",
+  "No patient details?",
+  "It isn't true: no patient details.",
+  "No patient details except initials.",
+  "No longer no patient data.",
+  "no patient details removed",
+  "No patients were harmed",
+  "The patient says no",
+  "No patient details, only initials.",
+  "Has patient names, no patient details."
+ ]
+}
