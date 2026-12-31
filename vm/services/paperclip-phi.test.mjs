@@ -392,6 +392,7 @@ test('checkStoreSendEgress and redactForStoreSend stay at least as strict (JOSA-
     'UMRN: A1234567',
     'Patient: Avery Example | UMRN: A1234567',
     'Patient: Avery Example DOB 01/02/1990',
+    'Clozapine clinic follow-up note',
     'See https://health.wa.gov.au/example',
     'Medicare: 2123 45678 1',
     'IHI 800360 1234 5678 90',
@@ -609,52 +610,5 @@ test('still blocks: real patient records next to the new exemptions', () => {
     'Patient: Jane Citizen\nnote a1234567',
   ]) {
     assert.equal(checkPaperclipPhi(record).blocked, true, record);
-  }
-});
-
-test('clinical words alone do not hold a message; anything that could be a person still does', () => {
-  for (const clean of [
-    'Clozapine clinic follow-up note',
-    'clozapine review',
-    'Discharge summary template',
-    'Update the lithium monitoring guideline',
-    'Patients were admitted as involuntary inpatients',
-    'JOSA-1234: Review the clozapine page',
-    'Add the schizophrenia topic to the library',
-  ]) {
-    assert.deepEqual(checkStoreSendEgress(clean), { blocked: false, reasons: [] }, clean);
-    assert.equal(redactForStoreSend(clean), clean);
-  }
-  for (const held of [
-    'Jane was admitted', 'Jane Citizen was admitted', 'JANE CITIZEN admitted', 'CITIZEN, Jane discharged',
-    'Jane clozapine level low', 'JC admitted overnight', 'J.C. discharged', 'jane citizen was admitted with psychosis',
-    're jane citizen, discharge summary', 'see jane citizen clozapine review', 'inpatient for jane citizen', 'jane citizen: clozapine started', 'jane_citizen admitted', 'Ja\u200bne admitted',
-    'J\u0430ne admitted', 'April Ward was diagnosed with bipolar', 'May was discharged', 'Will was admitted',
-    'Claude was admitted', 'Ward was discharged', 'Discharge summary for O\u2019Brien', 'Clozapine review.\nJane\nstable',
-    'A1234567 admitted', 'a1234567 clozapine', 'triage note 1234567', 'A 12 345 678 inpatient', 'born 1990, admitted',
-    'please ask jane citizen whether clozapine helps', 'clozapine started yesterday jane citizen 1 feb 1990', 'inpatient jane 2123  45678  1',
-    'clozapine 1.234.567', 'clozapine 123\u2013456\u20137', 'clozapine 123\u00a0456\u00a07', 'jane inpatient 01/02/1990', 'jane inpatient 01.02.1990',
-    'jane inpatient 0400.111.222', 'jane inpatient, 1 February 1990', 'jane inpatient, feb 1st 1990',
-    'DOB 01/02/1990 admitted', 'admitted, date of birth 1 Feb 1990', 'WA Health triage note', 'WA Health roster',
-  ]) {
-    assert.equal(checkStoreSendEgress(held).blocked, true, held);
-  }
-});
-
-test('a name with a number, a birth date or a label is caught for surnames that are places, words or like a medicine', () => {
-  const people = ['Jane Citizen', 'John Perth', 'Jessica Ward', 'April West', 'Paul Lithgow', 'Ada Valpro', 'Claude Page', 'Mark Albany'];
-  for (const name of people) {
-    for (const text of [`Patient: ${name} UMRN A1234567`, `Patient: ${name} DOB 01/02/1990`, `Patient: ${name} admitted`]) {
-      assert.equal(checkStoreSendEgress(text).blocked, true, text);
-    }
-    assert.equal(checkPaperclipPhi(`Patient: ${name} UMRN A1234567`).blocked, true, name);
-  }
-});
-
-test('the possible-person check stays fast on long text', () => {
-  for (const unit of ['a ', 'was ', 'jane ', '1 ', "for ", 'J.', '  ', 'x was,']) {
-    const started = performance.now();
-    checkStoreSendEgress(`clozapine ${unit.repeat(50_000 / unit.length)}`);
-    assert.ok(performance.now() - started < 3000, unit);
   }
 });

@@ -747,24 +747,12 @@ const UMRN_SHAPED_GROUP_RE = /^[a-f]\d{7}-/i;
 const stripUuidIds = (text) => text.replace(UUID_SHAPED_RE, (id) => (UMRN_SHAPED_GROUP_RE.test(id) && !RFC_UUID_RE.test(id) ? id : " "));
 const JOSA_ID_RE = /\bJOSA-\d{1,6}\b/g;
 
-// Same cue as paperclip-phi.mjs: a lower-case letter+7-digit id straight after a git word ("commit b7654321 Fix Tests")
-// is a short commit id. It is blanked, at the same length, only where the nearby name is a plain capitalised pair.
-const GIT_SHA_CUE_RE = /\b(?:commit|commits|committed|merge|merged|sha|sha1|head|hash|rev|revision)(?:[ \t]+(?:commit|id|as|is|at|to))?[ \t]*[:#=@]?[ \t]*([A-Za-z]\d{7})(?![A-Za-z0-9])/gi;
-// Words such as "patient" or "record" nearby mean it may be a record number after all, so it is kept.
-const RECORD_WORD_RE = /patient|record|umrn|mrn|admi(?:t|ssion)|discharge|\b(?:pt|dob|born|client|consumer|clinic\w*|ward|hospital|notes?|chart|file)\b/i;
-const stripGitShaIds = (text) => text.replace(GIT_SHA_CUE_RE, (whole, id, at) =>
-  (/^[a-f]\d{7}$/.test(id) && !RECORD_WORD_RE.test(text.slice(Math.max(0, at - UMRN_NAME_WINDOW), at + whole.length + UMRN_NAME_WINDOW))
-    ? whole.slice(0, whole.length - id.length) + " ".repeat(id.length) : whole));
-const hasMarkedName = (text) => LIKELY_NAME_RES.some((re) => re.test(text));
-const bareUmrnNearName = (text) => umrnMatchNearName(stripGitShaIds(text), BARE_UMRN_RE)
-  || umrnMatchNearName(text, BARE_UMRN_RE, hasMarkedName);
-
-function umrnMatchNearName(scanText, re, isName = hasLikelyName) {
+function umrnMatchNearName(scanText, re) {
   for (const m of scanText.matchAll(re)) {
     const start = Math.max(0, m.index - UMRN_NAME_WINDOW);
     const end = Math.min(scanText.length, m.index + m[0].length + UMRN_NAME_WINDOW);
     const near = scanText.slice(start, m.index) + " " + scanText.slice(m.index + m[0].length, end);
-    if (isName(near) || LIKELY_NAME_RES[3].test(scanText.slice(start, end))) return true;
+    if (hasLikelyName(near) || LIKELY_NAME_RES[3].test(scanText.slice(start, end))) return true;
   }
   return false;
 }
@@ -796,8 +784,8 @@ export function umrnNearName(text) {
   // Union, never narrower: the 291 behaviour (every UUID-shaped token stripped) OR the stricter text that keeps a
   // UMRN-headed non-RFC token, because keeping the token can change what the name window sees (review of PR 301).
   const allStripped = input.replace(UUID_SHAPED_RE, " ").replace(JOSA_ID_RE, " ");
-  if (bareUmrnNearName(allStripped)) return true;
-  return bareUmrnNearName(stripUuidIds(input).replace(JOSA_ID_RE, " "));
+  if (umrnMatchNearName(allStripped, BARE_UMRN_RE)) return true;
+  return umrnMatchNearName(stripUuidIds(input).replace(JOSA_ID_RE, " "), BARE_UMRN_RE);
 }
 
 /**

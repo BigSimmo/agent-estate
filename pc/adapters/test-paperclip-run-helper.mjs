@@ -1871,23 +1871,3 @@ test("a finished result is still recorded when the first task read is slower tha
     }
   });
 });
-
-test("hasSensitiveContent reads a lower-case id after a git word as a commit, and still catches a real UMRN shape beside a name", () => {
-  for (const clean of ["commit b7654321 Fix Tests", "Merged b7654321 Fix Tests", "head: b7654321\nFix Tests"]) {
-    assert.equal(hasSensitiveContent(clean).blocked, false, clean);
-  }
-  for (const held of [
-    "b7654321 Jane Citizen", "B7654321 Jane Citizen", "commit B7654321 Jane Citizen", "commit UMRN b7654321 Jane Citizen",
-    "merge b7654321 Jane Citizen patient summary", "commit b7654321 Jane Citizen, record updated", "the record: merged b7654321 Jane Citizen",
-    "Patient: Jane Citizen commit b7654321", "CITIZEN, Jane commit b7654321", "Mrs Citizen merge b7654321",
-    "commit b7654321 then b1234567 Jane Citizen", "commit z7654321 Jane Citizen", "commit\nb7654321 Jane Citizen",
-    "comm\u0456t b7654321 Jane Citizen", "jane_citizen_b7654321 commit",
-  ]) {
-    assert.deepEqual(hasSensitiveContent(held), { blocked: true, reason: "patient_identifier_umrn" }, held);
-  }
-  for (const name of ["Jane Citizen", "John Lithgow", "Paul Albany", "Ada Valpro"]) {
-    for (const text of [`${name} UMRN A1234567`, `UMRN 1234567 ${name}`, `Patient: ${name} MRN 1234567`, `${name} A1234567`]) {
-      assert.equal(hasSensitiveContent(text).blocked, true, text);
-    }
-  }
-});
