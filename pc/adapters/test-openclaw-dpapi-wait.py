@@ -236,14 +236,57 @@ class WaitModeTests(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertTrue(out["pending"])
         self.assertEqual(len(FakeGW.sent), 1)
-        first, retry = [params["idempotencyKey"] for params in FakeGW.send_attempts]
-        self.assertEqual(first, retry)
+        self.assertEqual(len(FakeGW.send_attempts), 1)
+        first = FakeGW.send_attempts[0]["idempotencyKey"]
         self.assertNotIn("abc123", first)
 
         args[5] = "abc124"
         run(self.mod, args)
         self.assertEqual(len(FakeGW.sent), 2)
         self.assertNotEqual(first, FakeGW.send_attempts[-1]["idempotencyKey"])
+
+    def test_generated_token_retry_waits_even_after_archive(self):
+        args = ["send", "review", "--session", "josa-1", "--wait", "10"]
+        _, result = run(self.mod, args)
+        FakeGW.archived = {"agent:main:peer-josa-1"}
+        _, retry = run(self.mod, args + ["--token", result["runToken"]])
+        self.assertTrue(retry["pending"])
+        self.assertEqual(len(FakeGW.send_attempts), 1)
+
+    def test_archived_retry_after_102_messages_never_sends_to_follow_on(self):
+        args = ["send", "review", "--session", "josa-1", "--token", "abc123", "--wait", "10"]
+        run(self.mod, args)
+        FakeGW.archived = {"agent:main:peer-josa-1"}
+        FakeGW.history = [user("[run:abc123] review", 1)] + [
+            {"role": "toolResult", "content": str(i)} for i in range(100)
+        ] + [assistant("Finished.", 102)]
+        code, out = run(load_module(), args)
+        self.assertEqual(code, 1)
+        self.assertTrue(out["pending"])
+        self.assertNotIn("reply", out)
+        self.assertEqual(len(FakeGW.send_attempts), 1)
+
+    def test_archived_fallback_stays_pinned_after_checkpoint_changes(self):
+        args = ["send", "review", "--session", "josa-1", "--token", "abc123", "--wait", "10"]
+        FakeGW.archived = {"agent:main:peer-josa-1"}
+        run(self.mod, args)
+        FakeGW.archived.add("agent:main:peer-josa-1-r2")
+        run(self.mod, [("abc124" if a == "abc123" else a) for a in args])
+        attempts = len(FakeGW.send_attempts)
+        code, out = run(self.mod, args)
+        self.assertEqual(out["sessionKey"], "agent:main:peer-josa-1-r2")
+        self.assertEqual(len(FakeGW.send_attempts), attempts)
+
+    def test_unreadable_or_racing_admission_never_authorizes_send(self):
+        args = ["send", "review", "--session", "josa-1", "--token", "abc123", "--wait", "10"]
+        path = self.mod.admission_path("josa-1", "abc123")
+        path.parent.mkdir(parents=True)
+        for record in ("", "josa-1", "another-task\n"):
+            path.write_text(record)
+            self.assertEqual(run(self.mod, args)[0], 1)
+        with mock.patch.object(self.mod, "bound_chat", return_value=None):
+            self.assertEqual(run(self.mod, args)[0], 1)
+        self.assertEqual(FakeGW.send_attempts, [])
 
     def test_retry_of_recorded_run_does_not_resend_after_chat_archives(self):
         FakeGW.archived = {"agent:main:peer-josa-1"}
@@ -408,11 +451,12 @@ class WaitModeTests(unittest.TestCase):
             _, out = run(self.mod, ["send", "test", "--session", "josa-9", "--token", "a1", "--wait", "10"])
         self.assertTrue(out["pending"])
         self.assertEqual(FakeGW.sent_keys, ["agent:main:peer-josa-9"])
-        self.assertFalse(any(p.is_file() for p in self.root.rglob("*")))
+        self.assertFalse(any(p.is_file() for p in (self.root / "chats").rglob("*")))
+        self.assertTrue(self.mod.admission_path("josa-9", "a1").is_file())
 
     def test_untrusted_checkpoint_cannot_redirect_a_send(self):
         run(self.mod, ["send", "test", "--session", "josa-9", "--token", "a1", "--wait", "10"])
-        checkpoint = next(p for p in self.root.rglob("*") if p.is_file())
+        checkpoint = next((self.root / "chats").iterdir())
         checkpoint.write_text("josa-8-u11223344", encoding="utf-8")
         run(self.mod, ["send", "test", "--session", "josa-9", "--token", "a2", "--wait", "10"])
         self.assertEqual(FakeGW.sent_keys[-1], "agent:main:peer-josa-9")
