@@ -16,7 +16,7 @@
     "maxGapMinutes": 135360,
     "firstEvidenceDueAt": "2027-01-02T10:30:00+08:00",
     "evidence": "JOSA-770 agents Last after verified document readback; hermes cron runs b85939a4d266",
-    "status": "active",
+    "status": "paused",
     "undo": "hermes cron pause b85939a4d266"
   },
   "checkerOrder": 1

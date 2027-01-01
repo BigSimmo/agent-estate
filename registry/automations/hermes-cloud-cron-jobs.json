@@ -10,11 +10,12 @@
       "tz": "unknown"
     },
     "purpose": "Hermes Cloud cron jobs: not enumerable from repos; inventory needed",
-    "maxGapMinutes": "unknown",
+    "maxGapMinutes": 1560,
     "evidence": "unknown",
     "status": "active",
     "undo": "unknown",
-    "source": "ai-rules BROWSER-USE-CLOUD.md mentions a Hermes cron job"
+    "source": "ai-rules BROWSER-USE-CLOUD.md mentions a Hermes cron job",
+    "listing": true
   },
   "checkerOrder": 32
 }

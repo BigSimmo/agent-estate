@@ -18,7 +18,7 @@
       "maxGapMinutes": 11520,
       "firstEvidenceDueAt": "2026-12-21T10:00:00+08:00",
       "evidence": "JOSA-770 agents Last after verified document readback; hermes cron runs ae024a63ebf6",
-      "status": "active",
+      "status": "paused",
       "undo": "hermes cron pause ae024a63ebf6"
     },
     {
@@ -36,7 +36,7 @@
       "maxGapMinutes": 135360,
       "firstEvidenceDueAt": "2027-01-02T10:30:00+08:00",
       "evidence": "JOSA-770 agents Last after verified document readback; hermes cron runs b85939a4d266",
-      "status": "active",
+      "status": "paused",
       "undo": "hermes cron pause b85939a4d266"
     },
     {
@@ -559,11 +559,12 @@
         "tz": "unknown"
       },
       "purpose": "OpenClaw cloud cron jobs: only the failure-alert policy is in config backups (alert after 2 failures, 1h cooldown); job list not captured",
-      "maxGapMinutes": "unknown",
+      "maxGapMinutes": 1560,
       "evidence": "OpenClaw failureAlert",
       "status": "active",
       "undo": "unknown",
-      "source": "openclaw-hermes-config-backups openclaw-cloud/snapshots"
+      "source": "openclaw-hermes-config-backups openclaw-cloud/snapshots",
+      "listing": true
     },
     {
       "id": "hermes-cloud-cron-jobs",
@@ -574,11 +575,12 @@
         "tz": "unknown"
       },
       "purpose": "Hermes Cloud cron jobs: not enumerable from repos; inventory needed",
-      "maxGapMinutes": "unknown",
+      "maxGapMinutes": 1560,
       "evidence": "unknown",
       "status": "active",
       "undo": "unknown",
-      "source": "ai-rules BROWSER-USE-CLOUD.md mentions a Hermes cron job"
+      "source": "ai-rules BROWSER-USE-CLOUD.md mentions a Hermes cron job",
+      "listing": true
     },
     {
       "id": "crosswalk-relay",
@@ -926,7 +928,7 @@
           "b85939a4d266"
         ],
         "name": "90-day rule reference scan and single private ai-rules pr proposal; no automatic publication",
-        "expected": true,
+        "expected": false,
         "checked": true
       },
       {
@@ -935,7 +937,7 @@
           "ae024a63ebf6"
         ],
         "name": "10-minute review in the private agent ops daily brief for claude retrieval",
-        "expected": true,
+        "expected": false,
         "checked": true
       },
       {
@@ -964,10 +966,50 @@
       },
       {
         "labels": [
+          "hermes-cloud-18f9c2b0707a"
+        ],
+        "name": "cloud rules pull (ai-rules main, canary)",
+        "expected": true,
+        "checked": false
+      },
+      {
+        "labels": [
+          "hermes-cloud-1ecdce0656de"
+        ],
+        "name": "outgoing message check watcher",
+        "expected": true,
+        "checked": false
+      },
+      {
+        "labels": [
           "hermes-cloud-282d096d653aef73"
         ],
         "name": "pc tunnel keep-alive",
         "expected": true,
+        "checked": false
+      },
+      {
+        "labels": [
+          "hermes-cloud-31b714a1161e"
+        ],
+        "name": "cloud cpu slowdown recorder",
+        "expected": true,
+        "checked": false
+      },
+      {
+        "labels": [
+          "hermes-cloud-31be9d656b33"
+        ],
+        "name": "cloud queue watchdog (pc inbox age + copy freshness)",
+        "expected": true,
+        "checked": false
+      },
+      {
+        "labels": [
+          "hermes-cloud-344b8c96c855"
+        ],
+        "name": "system ledger - josa done",
+        "expected": false,
         "checked": false
       },
       {
@@ -999,7 +1041,7 @@
           "hermes-cloud-4a9568206c8099c9"
         ],
         "name": "daily morning brief",
-        "expected": true,
+        "expected": false,
         "checked": false
       },
       {
@@ -1023,7 +1065,7 @@
           "hermes-cloud-768a519272677868"
         ],
         "name": "crosswalk \u2014 hermes cloud \u2014 joshagentshq",
-        "expected": true,
+        "expected": false,
         "checked": false
       },
       {
@@ -1031,7 +1073,7 @@
           "hermes-cloud-841ab56d987e7085"
         ],
         "name": "monthly memory hygiene",
-        "expected": true,
+        "expected": false,
         "checked": false
       },
       {
@@ -1039,7 +1081,7 @@
           "hermes-cloud-85b7a49d8b10d74e"
         ],
         "name": "josh decisions inbox",
-        "expected": true,
+        "expected": false,
         "checked": false
       },
       {
@@ -1047,6 +1089,14 @@
           "hermes-cloud-85fd7d4cccfeae8e"
         ],
         "name": "rollback reconciler",
+        "expected": true,
+        "checked": false
+      },
+      {
+        "labels": [
+          "hermes-cloud-8aa8856c67e6"
+        ],
+        "name": "rules canary session report (josa-1219)",
         "expected": true,
         "checked": false
       },
@@ -1103,7 +1153,7 @@
           "hermes-cloud-c5bafa7c79a0b118"
         ],
         "name": "daily pc cli checks (no models)",
-        "expected": true,
+        "expected": false,
         "checked": false
       },
       {
@@ -1111,7 +1161,7 @@
           "hermes-cloud-c684caee6fd24398"
         ],
         "name": "weekly cost summary",
-        "expected": true,
+        "expected": false,
         "checked": false
       },
       {
@@ -1119,7 +1169,7 @@
           "hermes-cloud-c81ce0d5cc621222"
         ],
         "name": "weekly project digest",
-        "expected": true,
+        "expected": false,
         "checked": false
       },
       {
@@ -1143,7 +1193,7 @@
           "hermes-cloud-cee20e0b26b9857b"
         ],
         "name": "pc health \u2014 changed-issue alerts",
-        "expected": true,
+        "expected": false,
         "checked": false
       },
       {
@@ -1167,6 +1217,14 @@
           "hermes-cloud-d6e126f9e3453bb6"
         ],
         "name": "pc alert relay",
+        "expected": false,
+        "checked": false
+      },
+      {
+        "labels": [
+          "hermes-cloud-d7a0929d6c7b"
+        ],
+        "name": "cloud encrypted backup second try",
         "expected": true,
         "checked": false
       },
@@ -1212,9 +1270,17 @@
       },
       {
         "labels": [
+          "hermes-cloud-f58304a236a4"
+        ],
+        "name": "aud 60 warning only \u00b7 josa-1010",
+        "expected": false,
+        "checked": false
+      },
+      {
+        "labels": [
           "hermes-cloud-pc-route-health"
         ],
-        "name": "pc route health check (pc_route_health.py)",
+        "name": "pc routes health (josa-1894)",
         "expected": true,
         "checked": false
       }
@@ -1246,6 +1312,22 @@
       },
       {
         "labels": [
+          "openclaw-cloud-2236356a-a072-4a2b-8c46-8b94066ea612"
+        ],
+        "name": "openclaw daily copy to google drive",
+        "expected": true,
+        "checked": false
+      },
+      {
+        "labels": [
+          "openclaw-cloud-225e9e09-5390-4f6b-8a56-f70cea1bf6db"
+        ],
+        "name": "cloud rules pull (ai-rules main)",
+        "expected": false,
+        "checked": false
+      },
+      {
+        "labels": [
           "openclaw-cloud-24b49b184e96935f"
         ],
         "name": "openclaw-health-watch",
@@ -1258,6 +1340,14 @@
         ],
         "name": "openclaw-log-archive",
         "expected": true,
+        "checked": false
+      },
+      {
+        "labels": [
+          "openclaw-cloud-3bbfe792-5eef-480a-aa99-231c34476b1c"
+        ],
+        "name": "josh proactive check",
+        "expected": false,
         "checked": false
       },
       {
@@ -1278,10 +1368,18 @@
       },
       {
         "labels": [
+          "openclaw-cloud-566316b4-50d7-4cbd-bb72-7dc54330ade3"
+        ],
+        "name": "crosswalk-poll",
+        "expected": false,
+        "checked": false
+      },
+      {
+        "labels": [
           "openclaw-cloud-693329dc05fe5c0c"
         ],
         "name": "main-stuck-watchdog",
-        "expected": true,
+        "expected": false,
         "checked": false
       },
       {
@@ -1297,6 +1395,14 @@
           "openclaw-cloud-9a5b89b0c551bab8"
         ],
         "name": "memory-watch",
+        "expected": true,
+        "checked": false
+      },
+      {
+        "labels": [
+          "openclaw-cloud-9c30bd22-691c-4534-8ba8-e2fa1df5f9b2"
+        ],
+        "name": "main-stuck-watchdog (2 jan copy)",
         "expected": true,
         "checked": false
       },
@@ -1329,6 +1435,14 @@
           "openclaw-cloud-e235d1aadf10f196"
         ],
         "name": "josh daily config and workspace backup",
+        "expected": true,
+        "checked": false
+      },
+      {
+        "labels": [
+          "openclaw-cloud-f1fda949-16ee-44b7-9dfd-4d71407a2777"
+        ],
+        "name": "openclaw drive backup check",
         "expected": true,
         "checked": false
       },

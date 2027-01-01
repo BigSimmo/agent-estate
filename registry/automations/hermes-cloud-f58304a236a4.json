@@ -1,0 +1,7 @@
+{
+  "name": "AUD 60 warning only · JOSA-1010",
+  "source": "Read-only list of the scheduler itself, 2027-01-02 AWST",
+  "host": "Hermes Cloud",
+  "cadence": "20 7,19 * * *",
+  "scheduled": false
+}

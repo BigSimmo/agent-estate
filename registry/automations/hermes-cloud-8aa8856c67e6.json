@@ -1,0 +1,6 @@
+{
+  "name": "Rules canary session report (JOSA-1219)",
+  "source": "Read-only list of the scheduler itself, 2027-01-02 AWST",
+  "host": "Hermes Cloud",
+  "cadence": "every 15 minutes"
+}
