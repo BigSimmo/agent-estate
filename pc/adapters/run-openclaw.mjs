@@ -22,6 +22,7 @@ import {
   resolvePaperclipTaskBrief,
   setIssueMonitor,
 } from "./paperclip-run-helper.mjs";
+import { usageAction, usageComment, usageRefusal } from "./out-of-usage.mjs";
 import { PENDING_UNBLOCK_ACTION } from "./openclaw-rewake.mjs";
 import { applyTaskChanges, changesProof, TASK_CHANGE_NOTE } from "./peer-task-changes.mjs";
 import { claimOwnerApprovalOnTask, defaultRunLedgerPath, detectHardLine, detectHeldCommandReason, loadOwnerPublicKeys, neutraliseApprovalClaims, runQuestion, withOwnerApprovalLine } from "./owner-approval.mjs";
@@ -238,6 +239,13 @@ export function evaluateOpenClawOutput({ exitCode, timedOut = false, stdout = ""
     }
   } else {
     summary = `[openclaw-${target}] Run exited ${exitCode}:\n${(stderr || stdout || "").trim().slice(0, 1500)}`;
+  }
+
+  // Usage has run out: a wait, not a fault. The run exits 1 so the server records it, and the task restarts by itself.
+  const usageOut = !timedOut && usageRefusal(exitCode === 0 ? parseLastJsonLine(stdout)?.reply ?? stdout : stderr || stdout);
+  if (usageOut) {
+    return { summary: usageComment(`openclaw-${target}`, usageOut), explicitlyCompleted: false, reportsBlocked: true,
+      disposition: "blocked", outcome: "out_of_usage", earlyStop: false, unblockAction: usageAction(`OpenClaw ${target}`) };
   }
 
   const disposition = explicitlyCompleted ? "done" : reportsBlocked ? "blocked" : undefined;
@@ -1232,6 +1240,7 @@ const reportFinal = async (res, envelope = "", evaluated = evaluateRes(res)) => 
     runStartedAt: startedAt,
     needsStatedDone: true,
     ...(disposition !== evaluated.disposition ? { unblockAction: "A change this job asked for on another task was not made. The reason is in the reply." } : {}),
+    ...(evaluated.outcome === "out_of_usage" ? { unblockAction: evaluated.unblockAction } : {}),
     ...(evaluated.outcome === "blocked" && evaluated.earlyStop ? { unblockAction: evaluated.unblockAction ?? EARLY_STOP_UNBLOCK_ACTION } : {}),
   });
 };
@@ -1724,6 +1733,7 @@ const early = await resolveEarlyStop({
 const kept = keepGoingOn
   ? await resolveKeepGoing({ ...early, evaluate: evaluateRes, target, issue: brief.issue, rerun: sendFollowUp }) : early;
 const reported = await reportFinal(kept.res, route.routePresent && route.envelope ? route.envelope : "", kept.evaluated);
+if (kept.evaluated.outcome === "out_of_usage") process.exit(1);
 
 process.exit(kept.res.exitCode || (reported ? 0 : 1));
 }

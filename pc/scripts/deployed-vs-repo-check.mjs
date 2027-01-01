@@ -22,7 +22,7 @@ export const DEFAULT_GIT_REF = "review-base";
 // Shared PC adapters that vm/worker/install-worker.sh copies into /opt/paperclip/worker/adapters.
 const SERVER_SHARED_ADAPTERS = new Set([
   "paperclip-run-helper.mjs", "run-budget.mjs", "codex-api-lane.mjs", "run-hermes-cloud.mjs",
-  "hermes-cloud-evidence.mjs", "cloud-dispatch-journal.mjs", "dispatch-guard-retry.mjs", "run-openclaw.mjs",
+  "hermes-cloud-evidence.mjs", "out-of-usage.mjs", "cloud-dispatch-journal.mjs", "dispatch-guard-retry.mjs", "run-openclaw.mjs",
   "openclaw-rewake.mjs", "peer-task-changes.mjs", "owner-approval.mjs", "openclaw-dpapi-task.py",
 ]);
 const COMPLETION_EVIDENCE = "vm/services/paperclip-completion-evidence.mjs";
