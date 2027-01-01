@@ -3,8 +3,8 @@ import assert from "node:assert/strict";
 import { applyTaskChanges, changesProof, MAX_TASK_CHANGES, notAsked } from "./peer-task-changes.mjs";
 import { completionProof } from "./paperclip-run-helper.mjs";
 
-const job = { id: "j1", identifier: "JOSA-1", companyId: "c1", assigneeAgentId: "me", title: "Tidy", description: "Close JOSA-20 (made up) and hand JOSA-21 to codex." };
-function fake(target = {}, { patchStatus = 200, jobNow = {}, activity = [], interactions = [], approvals } = {}) {
+const job = { id: "j1", identifier: "JOSA-1", companyId: "c1", assigneeAgentId: "me", title: "Tidy", description: "Close JOSA-20. Hand JOSA-21 to codex." };
+function fake(target = {}, { patchStatus = 200, jobNow = {}, activity = [], interactions = [], approvals = [] } = {}) {
   const writes = [];
   const task = { id: "t20", identifier: "JOSA-20", companyId: "c1", status: "backlog", priority: "medium", assigneeAgentId: "a1", ...target };
   const fetchImpl = async (route, { method = "GET", body } = {}) => {
@@ -15,7 +15,7 @@ function fake(target = {}, { patchStatus = 200, jobNow = {}, activity = [], inte
       return found ? { ok: true, status: 200, body: found } : { ok: false, status: 404 };
     }
     if (route.endsWith("/interactions")) return { ok: Array.isArray(interactions), status: interactions ? 200 : 500, body: interactions };
-    if (route.endsWith("/approvals")) return approvals ? { ok: true, status: 200, body: approvals } : { ok: false, status: 404 };
+    if (route.endsWith("/approvals")) return { ok: Boolean(approvals), status: approvals ? 200 : 404, body: approvals };
     if (route.endsWith("/activity")) return { ok: Array.isArray(activity), status: 200, body: activity };
     if (route.endsWith("/agents")) return { ok: true, status: 200, body: [{ id: "a2", name: "codex" }] };
     if (method === "PATCH") {
@@ -113,13 +113,16 @@ test("never touches a task that is a person's, in review or waiting on Josh", as
   for (const target of [josh, { ...josh, assigneeAgentId: null }, { status: "in_review" }, { needsJosh: true }, { labels: [{ name: "josh" }] },
     { labels: [{ name: "hold" }] }, { labels: ["On hold"] }, { labels: [{ name: "waiting-on-josh" }] }, { kvLabels: { waiting: "josh" } }, { kvLabels: { needs: "approval" } },
     { kvLabels: { needs: "josh_ask" } }, { metadata: { hold: "true" } }, { createdByUserId: "u1", assigneeAgentId: null }, { title: "Josh to decide the colour" },
-    { description: "This waits on Josh." }, { title: "Lithium dose table" }, { status: "blocked", unblockDescriptor: { owner: { userId: "u1" } } }]) {
+    { description: "This waits on Josh." }, { title: "Lithium dose table" }, { labels: [{ name: "private" }] }, { kvLabels: { visibility: "private" } }, { kvLabels: { private: "true" } }, { metadata: { private: true } },
+    { labels: [{ name: "paused" }] }, { labels: [{ name: "needs-human" }] }, { labels: [{ name: "do-not-touch" }] }, { title: "Waiting for a person" }, { description: "Needs clinical sign-off before closing." },
+    { description: "On hold until March." }, { status: "blocked", unblockDescriptor: { owner: { agentId: "a1", userId: "u1" } } },
+    { status: "blocked", unblockDescriptor: { owner: { agentId: "a1" }, action: "Josh to answer: which colour?" } }, { status: "blocked", unblockDescriptor: { owner: { userId: "u1" } } }]) {
     const f = fake(target);
     assert.equal((await apply(CLOSE, f)).failed, true, JSON.stringify(target));
     assert.equal(f.writes.length, 0, JSON.stringify(target));
   }
   const taken = [{ action: "issue.updated", actorType: "agent", createdAt: "2026-12-31T00:00:00Z", details: { changes: { assigneeUserId: { from: "u1", to: null }, assigneeAgentId: { from: null, to: "a1" } } } }];
-  for (const around of [{ activity: taken }, { activity: null }, { interactions: null }, { interactions: [{ status: "pending" }] }, { approvals: [{ status: "revision_requested" }] }]) {
+  for (const around of [{ activity: taken }, { activity: null }, { interactions: null }, { approvals: null }, { activity: { activity: [], hasMore: true } }, { interactions: [{ status: "pending" }] }, { approvals: [{ status: "revision_requested" }] }]) {
     const f = fake({}, around);
     assert.equal((await apply(CLOSE, f)).failed, true);
     assert.equal(f.writes.length, 0);
@@ -135,22 +138,50 @@ test("never touches a task that is a person's, in review or waiting on Josh", as
 
 test("a line in a code block or quote is not an instruction", async () => {
   for (const reply of ["```\n" + CLOSE + "\n```", "~~~text\n" + CLOSE + "\n~~~", "```\n" + CLOSE, "````\n```\n" + CLOSE + "\n````", "- ```\n" + CLOSE + "\n  ```",
-    `> ${CLOSE}`, `<pre>\n${CLOSE}\n</pre>`, `<!--\n${CLOSE}\n-->`]) {
+    "```\n> ```\n" + CLOSE + "\n```", "```\n    ```\n" + CLOSE + "\n```", "```x``` shown\n```\n" + CLOSE + "\n```", `> q\u2028${CLOSE}`, `> They wrote:\n${CLOSE}`,
+    `> ${CLOSE}`, `<pre>\n${CLOSE}\n</pre>`, `<blockquote><blockquote>a</blockquote>\n${CLOSE}\n</blockquote>`, `<!--\n${CLOSE}\n-->`]) {
     const f = fake();
-    assert.deepEqual(await apply(reply, f), { lines: [], failed: false }, reply);
+    const out = await apply(reply, f);
+    assert.deepEqual(out, { lines: [], failed: false }, reply);
     assert.equal(f.writes.length, 0, reply);
   }
   const f = fake();
-  assert.equal((await apply("```\nexample\n```\n" + CLOSE, f)).failed, false);
+  assert.equal((await apply(CLOSE + "\n\n```\nexample\n```", f)).failed, false);
 });
 
-test("changes only a task that the job asks to change", () => {
+test("changes only a task that the job plainly asks to change", () => {
   const why = (description, extra) => notAsked({ title: "Tidy", description, ...extra }, "JOSA-20");
-  for (const asked of ["Close JOSA-20.", "Please set JOSA-20 to done. Change nothing else.", "Close these:\n- JOSA-20\n- JOSA-21", "Close JOSA-20. Don't change JOSA-21.",
-    "Hand JOSA-20 to codex. Don't change any other task."]) assert.equal(why(asked), null, asked);
+  for (const asked of ["Close JOSA-20.", "Please close JOSA-20, JOSA-21 and JOSA-22.", "Set JOSA-20 to done. Then reply OK.", "Hand JOSA-20 to codex.", "Cancel JOSA-20 as a duplicate",
+    "MAY-CHANGE: JOSA-20, JOSA-21\nTidy these two up. Don't change JOSA-22.", "See JOSA-20.\n\nMAY-CHANGE: JOSA-20"]) assert.equal(why(asked), null, asked);
+  assert.equal(why("Tidy up.", { wakeComment: "Please close JOSA-20." }), null);
   for (const left of ["Close JOSA-21. Don't change JOSA-20.", "Close JOSA-21, not JOSA-20.", "Don\u2019t close JOSA-20.", "Leave these alone:\n- JOSA-20", "Close all except JOSA-20.",
-    "Close JOSA-21. JOSA-20 is related. Don't change it.", "Read JOSA-20 and report.", "Close JOSA-200.", "Change nothing. Look at whether to close JOSA-20.",
-    "Check whether to close JOSA-20. Do not change anything.", "```\nClose JOSA-20.\n```", "Close JOSA-20. Keep JOSA-20 open until Monday."]) assert.ok(why(left), left);
-  assert.ok(why("Close JOSA-20.", { kvLabels: { read_only: "true" } }));
+    "Close JOSA-21. JOSA-20 is related. Don't change it.", "Read JOSA-20 and report.", "Close JOSA-200.", "Check whether to close JOSA-20.", "```\nClose JOSA-20.\n```", "> Close JOSA-20.",
+    "You shouldn't close JOSA-20.", "JOSA-20 mustn't be closed.", "Please do not\nclose JOSA-20.", "Close JOSA-21, JOSA-20 stays open.", "Close everything but JOSA-20.",
+    "Do not touch these tasks:\n\n- JOSA-20: update the docs", "Update the README as described in JOSA-20.", "JOSA-20 is done. Write a summary of it.", "Should we close JOSA-20?",
+    "Close JOSA-20 once Sam agrees.", "Close JOSA-20. Do nothing until Monday.", "MAY-CHANGE: JOSA-20\nDo not\nclose JOSA-20.", "> MAY-CHANGE: JOSA-20"]) assert.ok(why(left), left);
+  assert.ok(why("MAY-CHANGE: JOSA-20", { kvLabels: { read_only: "true" } }));
   assert.ok(why("Close JOSA-20.", { wakeComment: "Actually, don't close JOSA-20." }));
+});
+
+test("no proof or success when a line was empty, badly written, quoted, or the answer was lost", async () => {
+  const whole = "\nCHANGES-ARE-THE-JOB";
+  for (const reply of ['TASK-CHANGE: JOSA-20 {"assignee":""}', "TASK-CHANGE: JOSA-20 null", `${CLOSE}\nTASK-CHANGE: JOSA-21 status done`]) {
+    const made = await apply(reply + whole, fake());
+    assert.equal(made.failed, true, reply);
+    assert.equal(changesProof(reply + whole, made), "");
+  }
+  const bullet = `${CLOSE}\n- TASK-CHANGE: JOSA-21 {"status":"done"}${whole}`;
+  assert.equal(changesProof(bullet, await apply(bullet, fake())), "");
+  assert.match((await apply(CLOSE, fake({}, { patchStatus: 502 }))).lines[0], /not confirmed/);
+});
+
+test("looks again just before the change", async () => {
+  const f = fake();
+  const moved = async (route, options) => {
+    const res = await f.fetchImpl(route, options);
+    if (route.endsWith("/activity")) await f.fetchImpl("/x", { method: "PATCH", body: { assigneeUserId: "u1" } });
+    return res;
+  };
+  assert.match((await applyTaskChanges(CLOSE, { job, fetchImpl: moved, frozen: () => false, env: {} })).lines[0], /changed while/);
+  assert.deepEqual(f.writes.map((w) => w.route), ["/x"]);
 });
