@@ -53,7 +53,7 @@ export function readAnswer(output, errors, code = 0) {
   const said = `${errors}\n${results.map(result => result?.error ?? '').join('\n')}`
   if (results.length !== 1 || results[0]?.status !== 'SUCCESS') {
     if (/not signed in|authentication required|invalid authentication|invalid_grant|unauthenticated|\b401\b/i.test(said)) throw new Stop('Signed out', SIGNED_OUT)
-    if (/quota|resource_exhausted|rate limit|usage limit|\b429\b/i.test(said)) throw new Stop('Limited', LIMITED)
+    if (/quota|resource_exhausted|rate limit|usage limit|\b429\b/i.test(said)) throw Object.assign(new Stop('Limited', LIMITED), { notice: said })
     throw new Stop('No answer')
   }
   // The result has to be the program's last word, and the program has to end well after it.

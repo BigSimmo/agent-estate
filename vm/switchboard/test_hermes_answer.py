@@ -227,6 +227,7 @@ class GrokAnswerTest(unittest.TestCase):
     def test_a_used_up_plan_and_a_refused_login_are_told_apart(self):
         for status, body, expected in (
             (429, None, 75), (402, {"code": "personal-team-blocked:spending-limit"}, 75),
+            (402, {"error": "Grok Build usage balance exhausted"}, 75), (402, None, 75),
             (403, {"code": "personal-team-blocked:spending-limit"}, 75), (403, {"error": "not allowed"}, 77), (401, None, 77),
             (None, {"error": "You have either run out of available resources"}, 75), (400, None, 3), (426, None, 3), (500, None, 4),
         ):

@@ -49,7 +49,7 @@ export function readAnswer(output, code = 0) {
   const [result] = results
   if (results.length === 1 && result.is_error === true) {
     if (result.api_error_status === 401 || /not logged in|\/login|authentication|invalid bearer/i.test(result.result ?? '')) throw new Stop('Signed out', SIGNED_OUT)
-    if (result.api_error_status === 429 || /usage limit|rate limit|hit your limit/i.test(result.result ?? '')) throw new Stop('Limited', LIMITED)
+    if (result.api_error_status === 429 || /usage limit|rate limit|hit your limit/i.test(result.result ?? '')) throw Object.assign(new Stop('Limited', LIMITED), { notice: result.result })
   }
   // It has to say what it loaded before it answers, answer once, and then end well.
   if (starts.length !== 1 || results.length !== 1 || events.at(-1) !== result || code !== 0 || result.is_error !== false || result.subtype !== 'success' ||

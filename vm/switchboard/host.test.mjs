@@ -147,6 +147,19 @@ test('T25: only the fixed availability reason survives exit 75 or 77, never chil
   }
 })
 
+test('an answer that hit its limit may say when the plan comes back, and nothing else', t => {
+  for (const [output, until] of [[{ until: 1800000000000 }, 1800000000000], [{ until: 'soon' }], [{ until: 1800000000000, text: 'x' }]]) {
+    const child = Object.assign(new PassThrough(), { stdin: new PassThrough(), stdout: new PassThrough() })
+    const host = bench(t, { start: () => child })
+    const frame = question()
+    host.receive(frame)
+    child.emit('spawn')
+    child.stdout.write(JSON.stringify(output))
+    child.emit('close', 75)
+    assert.deepEqual(host.reports.at(-1), { id: frame.id, status: 'unresolved', reason: 'limited', ...(until && { until }) })
+  }
+})
+
 test('PC route: a stop during the start report prevents stdin delivery', t => {
   let stopped = false
   const child = Object.assign(new PassThrough(), { stdin: new PassThrough(), stdout: new PassThrough() })
@@ -223,6 +236,24 @@ test('T16 T21: a close frame fences a line before the TCP close event', async t 
   assert.deepEqual(sockets[0].frames, [])
   assert.ok(sockets[0].closed)
   assert.equal(sockets.length, 2)
+})
+
+test('a line says who is out of credit when it opens and again later, and a failed reading never closes it', async t => {
+  const sockets = []
+  let asked = 0
+  const line = runLine({ ...config, noticeMs: 20, notice() {
+    if (++asked === 2) throw Error('unreadable')
+    return asked === 3 ? null : { limits: [{ name: 'codex' }] }
+  }, dial: async () => { sockets.push(new Socket()); return sockets.at(-1) } })
+  t.after(() => line.close())
+  await until(() => sockets[0]?.frames.length >= 2)
+  assert.deepEqual(sockets[0].frames[0], { limits: [{ name: 'codex' }] })
+  assert.ok(asked >= 4)
+  assert.equal(sockets.length, 1)
+  line.close()
+  const before = asked
+  await new Promise(resolve => setTimeout(resolve, 60))
+  assert.equal(asked, before)
 })
 
 test('T10: late success from a timed-out dial cannot displace a new connection', async t => {

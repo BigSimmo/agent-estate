@@ -122,7 +122,7 @@ export function createHost({
       if (child.pid && child.exitCode === null && child.signalCode === null) {
         terminate(child, agent)
       }
-      report(status === 'answered' ? { id, status, text: answer } : { id, status, reason })
+      report(status === 'answered' ? { id, status, text: answer } : { id, status, reason, ...(reason === 'limited' && until && { until }) })
       const elapsed = Math.max(0, clock() - began)
       record({
         ...base, status, reason: reason ?? undefined, exit: Number.isInteger(exit) ? exit : undefined, elapsed_ms: Number.isFinite(elapsed) ? elapsed : undefined,
@@ -131,6 +131,7 @@ export function createHost({
     }
     active.set(id, { agent, deadline: last + timeoutMs, finish })
     let beganSpawn = false
+    let until
     function onSpawn() {
       if (beganSpawn || !active.has(id)) return
       beganSpawn = true
@@ -142,6 +143,8 @@ export function createHost({
     }
     function onClose(code) {
       if (!poll() || !active.has(id)) return
+      // All that is ever read from an answer that hit its limit is when the plan comes back.
+      if (code === 75) try { const said = JSON.parse(output); if (Object.keys(said).length === 1 && Number.isSafeInteger(said.until)) until = said.until } catch {}
       if (code === 75 || code === 77) return finish('unresolved', code === 75 ? 'limited' : 'signed out')
       if (code !== 0 || inputFailed) return failed(code)
       let result
@@ -173,7 +176,8 @@ export function createHost({
 }
 
 // dial resolves only once the exchange has accepted the version and the socket is open.
-export function runLine({ dial, dialTimeoutMs = 5000, onRefused = () => {}, ...options }) {
+// notice gives an optional frame about this host's agents, sent when the line opens and every noticeMs after that.
+export function runLine({ dial, dialTimeoutMs = 5000, onRefused = () => {}, notice = () => null, noticeMs = 300_000, ...options }) {
   if (typeof dial !== 'function' || !Number.isSafeInteger(dialTimeoutMs) ||
       dialTimeoutMs < 1 || dialTimeoutMs > 60000) throw Error('invalid dial configuration')
   let retry, socket, host, controller, ended = false
@@ -209,6 +213,13 @@ export function runLine({ dial, dialTimeoutMs = 5000, onRefused = () => {}, ...o
         try { host.receive(JSON.parse(data)) } catch { drop() }
       })
       backoff.up()
+      const tell = () => {
+        if (ws !== socket) return
+        try { const frame = notice(); if (frame) ws.send(JSON.stringify(frame)) } catch {}
+      }
+      const telling = setInterval(tell, noticeMs)
+      signal.addEventListener('abort', () => clearInterval(telling), { once: true })
+      tell()
     } catch (error) {
       if (signal.aborted) return
       if (error?.refused) ended = true
