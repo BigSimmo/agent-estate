@@ -740,11 +740,11 @@ test('6b. owner-approval.mjs v1/v2 verification, single-use ledger, hard-line/he
 
   assert.equal(verifyOwnerApprovalV2(lowTyped, { target: 'JOSA-42', activity: UNCHANGED, step: RUN_STEP }, { publicKeys, agent: 'openclaw-cloud', now }).ok, true)
   assert.equal(verifyOwnerApprovalV2({ ...lowTyped, words: 'tampered' }, { target: 'JOSA-42', step: RUN_STEP }, { publicKeys, agent: 'openclaw-cloud', now }).reason, 'bad-signature')
-  assert.equal(verifyOwnerApprovalV2(cardRec, { target: 'JOSA-42', activity: UNCHANGED, step: RUN_STEP, question: 'Proceed?' }, { publicKeys, agent: 'openclaw-cloud', now }).ok, true)
+  assert.equal(verifyOwnerApprovalV2(cardRec, { target: 'JOSA-42', issue: { title: 'Tidy the docs', description: null }, activity: UNCHANGED, step: RUN_STEP, question: 'Proceed?' }, { publicKeys, agent: 'openclaw-cloud', now }).ok, true)
   // Card tap without matching question fails closed in run path.
-  assert.equal(verifyOwnerApprovalV2(cardRec, { target: 'JOSA-42', activity: UNCHANGED, step: RUN_STEP }, { publicKeys, agent: 'openclaw-cloud', now }).reason, 'card-question-mismatch')
+  assert.equal(verifyOwnerApprovalV2(cardRec, { target: 'JOSA-42', issue: { title: 'Tidy the docs', description: null }, activity: UNCHANGED, step: RUN_STEP }, { publicKeys, agent: 'openclaw-cloud', now }).reason, 'card-question-mismatch')
   // Card tap on hard_line fails with hard-line-needs-typed-words.
-  assert.equal(verifyOwnerApprovalV2(cardRec, { target: 'JOSA-42', activity: UNCHANGED, step: RUN_STEP, hard_line: 'unrecoverable-delete' }, { publicKeys, agent: 'openclaw-cloud', now }).reason, 'hard-line-needs-typed-words')
+  assert.equal(verifyOwnerApprovalV2(cardRec, { target: 'JOSA-42', issue: { title: 'Tidy the docs', description: null }, activity: UNCHANGED, step: RUN_STEP, hard_line: 'unrecoverable-delete' }, { publicKeys, agent: 'openclaw-cloud', now }).reason, 'hard-line-needs-typed-words')
   // Low-risk typed record cannot cover hard_line.
   assert.equal(verifyOwnerApprovalV2(lowTyped, { target: 'JOSA-42', activity: UNCHANGED, step: RUN_STEP, hard_line: 'unrecoverable-delete' }, { publicKeys, agent: 'openclaw-cloud', now }).reason, 'hard-line-needs-hard-line-record')
   // Hard-line typed record covers hard_line.

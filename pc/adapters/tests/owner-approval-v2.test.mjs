@@ -178,7 +178,7 @@ test("PR 658: curly-apostrophe and quote negations on card options are refused l
   for (const s of ["Don\u2019t", "don\u2019t approve", "No \u2019thanks", "don\u2019t send the WA Health letter"]) {
     assert.equal(v2Norm(s), PV.strings.find(x => x.s === s).norm, s);
   }
-  // hard-line typed words containing "don\u2019t": Python does not negation-check typed words, so JS must agree (both verify)
+  // hard-line typed words containing "don\u2019t": both copies refuse them (josh, 1 Jan 2027)
   for (const n of ["hard_typed_dont", "hard_typed_dont_ascii", "hard_typed_dont_req", "words_hard_dont"]) {
     assert.equal(v(rec(n), PV.records[n].request).ok ? null : v(rec(n), PV.records[n].request).reason, PV.records[n].python, n);
   }
@@ -221,7 +221,7 @@ const rawPub = kp.publicKey.export({ format: "der", type: "spki" }).subarray(-32
 const genFile = path.join(tmp, "gen-keys.json");
 writeFileSync(genFile, JSON.stringify({ "gen-k1": rawPub }));
 const genKeys = loadOwnerPublicKeys({ path: genFile });
-const ISSUE = { id: "i1", identifier: "JOSA-1" };
+const ISSUE = { id: "i1", identifier: "JOSA-1", title: "Tidy the docs", description: null };
 const mk = (over = {}) => {
   const r = { ...rec("valid_typed"), id: "g1", key_id: "gen-k1", scope: { targets: ["JOSA-1"], steps: [RUN_STEP] }, ...over };
   if (r.words === undefined) delete r.words;
@@ -452,20 +452,22 @@ test("run path: an unreadable or corrupt ledger refuses", () => {
 });
 
 // --- josh, 31 Dec 2026: taps of any length, a yes with a condition, a yes passed on ---
-const { cardSaysYes, readYes, runQuestion } = await import("../owner-approval.mjs");
+const { cardSaysYes, readYes, runQuestion, tapTaskProblem, typedRefused } = await import("../owner-approval.mjs");
 const iso = ms => new Date(ms).toISOString();
 const Q = "Restart it?";
 const OWNER = { ownerAccounts: ["owner-1"] };
-const check = (over, req = {}, o = {}) => verifyOwnerApprovalV2(mk(over), { target: "JOSA-1", step: RUN_STEP, question: Q, activity: UNCHANGED, ...req }, { publicKeys: genKeys, agent: "openclaw-cloud", now: NOW, ...o });
+const check = (over, req = {}, o = {}) => verifyOwnerApprovalV2(mk(over), { target: "JOSA-1", step: RUN_STEP, question: Q, activity: UNCHANGED, issue: ISSUE, ...req }, { publicKeys: genKeys, agent: "openclaw-cloud", now: NOW, ...o });
 const tap = (option, over = {}) => ({ kind: "card", words: undefined, card: { id: "card-1", question: Q, option }, ...over });
 const typed = (words, over = {}) => ({ kind: "typed", words, ...over });
 const MET = { condition: "when green", met: true, how: "checks-passed", at: iso(NOW), ref: "12 of 12 on abc123" };
 const markedTap = (option, approves = true, over = {}) => ({ kind: "card", words: undefined, card: { id: "card-1", question: Q, option, approves }, ...over });
 
 test("his words are read the same way as in ai-rules (shared table)", () => {
-  const { cases, marked } = JSON.parse(readFileSync(path.join(dir, "fixtures", "owner_yes_cases.json"), "utf8"));
+  const { cases, marked, typed: typedCases, tasks } = JSON.parse(readFileSync(path.join(dir, "fixtures", "owner_yes_cases.json"), "utf8"));
   for (const [text, step, reading, condition] of cases) assert.deepEqual(readYes(text, step), { reading, condition }, text);
   for (const [text, step, reading, condition] of marked) assert.deepEqual(readYes(text, step, true), { reading, condition }, `marked: ${text}`);
+  for (const [text, step, refused] of typedCases) assert.equal(typedRefused(text, step), refused, `typed: ${text}`);
+  for (const [title, description, ok] of tasks) assert.equal(tapTaskProblem({ title, description }) === "", ok, `task: ${title} / ${description}`);
   assert.equal(cardSaysYes("Approve once"), true);
   assert.equal(cardSaysYes("Merge both", "", true), true);
   assert.equal(cardSaysYes("Yes", "", false), false);
@@ -541,6 +543,38 @@ test("hard lines refuse a tap and a relayed tap", () => {
   }
   const question = "Restart it and erase disk-2?";
   assert.equal(check({ ...tap("Yes"), card: { id: "card-1", question, option: "Yes" } }, { question }).reason, "hard-line-needs-typed-words");
+});
+
+test("josh, 1 Jan 2027: hesitation, questions and acknowledgements are no yes, tapped or typed", () => {
+  for (const t of ["Okay, let me think about it", "Yes but I need more info", "Sure, I'll look at it", "Okay, send me the details", "yes I saw this", "Approved by nobody yet"]) {
+    for (const r of [tap(t), markedTap(t)]) assert.equal(check(r).reason, "card-not-affirmative", t);
+    assert.equal(check(typed(t)).reason, "words-not-affirmative", t);
+    assert.equal(check(typed(t, { risk: "hard_line" }), { hard_line: "patient-data" }).reason, "words-not-affirmative", t);
+    const relay = { message_id: "cmsg_abc123", place: "Claude chat", account: "owner-1", words: t, kind: "typed" };
+    assert.equal(check(typed(t, { relay }), {}, OWNER).reason, "relay-not-affirmative", t);
+  }
+  assert.equal(check(typed("I approve putting agent-estate PRs 694 and 622 live on the Paperclip server with one restart of the guard proxy.")).ok, true);
+});
+
+test("josh, 1 Jan 2027: a tap never covers a task whose title or description deletes, buys, sends or clears a stop; typed words do", () => {
+  const relay = { message_id: "cmsg_abc123", place: "Claude chat", account: "owner-1", words: "yes, restart it", kind: "tap" };
+  for (const issue of [{ ...ISSUE, title: "Delete the old backups" }, { ...ISSUE, description: "Then buy 100 GB more." }, { ...ISSUE, description: "Email WA Health the list." },
+    { ...ISSUE, description: "Clear the emergency stop." }, { ...ISSUE, title: undefined }, { ...ISSUE, title: " " }, { ...ISSUE, description: undefined }, { ...ISSUE, description: 7 }, null, undefined]) {
+    for (const r of [tap("Yes"), markedTap("Yes"), typed("yes, restart it", { relay })]) assert.equal(check(r, { issue }, OWNER).reason, "hard-line-needs-typed-words", JSON.stringify(issue));
+    assert.equal(check(typed("yes, restart it"), { issue }).ok, true);
+  }
+  // Another step with no task named is read as before; a task that is named must be readable.
+  const other = { scope: { targets: ["test-service-x"], steps: ["restart"] } };
+  assert.equal(verifyOwnerApprovalV2(mk(tap("Yes", other)), { ...REQ, question: Q }, { publicKeys: genKeys, agent: "codex", now: NOW }).ok, true);
+  assert.equal(verifyOwnerApprovalV2(mk(tap("Yes", other)), { ...REQ, question: Q, issue: { title: "Tidy" } }, { publicKeys: genKeys, agent: "codex", now: NOW }).reason, "hard-line-needs-typed-words");
+});
+
+test("a run on a tap is told the yes covers only the title and description; typed words get no such line", () => {
+  const opts = { issue: ISSUE, target: "cloud", publicKeys: genKeys, now: NOW, activity: UNCHANGED, question: runQuestion(ISSUE) };
+  const tapped = withOwnerApprovalLine("board", [c(mk(tap("Yes", { card: { id: "card-1", question: runQuestion(ISSUE), option: "Yes" } })))], opts);
+  assert.ok(tapped.line, tapped.reason);
+  assert.match(tapped.prompt, /This was a tap\. It covers only the title and description above/);
+  assert.doesNotMatch(withOwnerApprovalLine("board", [c(mk())], opts).prompt, /This was a tap/);
 });
 
 test("run path: a conditional record waits, then runs with the evidence; a tap counts on the run's own question", () => {

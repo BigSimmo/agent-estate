@@ -43,7 +43,7 @@ process.env.PAPERCLIP_OWNER_APPROVAL_RUN_LEDGER = ledger;
 beforeEach(() => rmSync(ledger, { recursive: true, force: true }));
 test.after(() => rmSync(tmp, { recursive: true, force: true }));
 
-const ISSUE = { id: "iss-hc-1", identifier: "JOSA-9999" };
+const ISSUE = { id: "iss-hc-1", identifier: "JOSA-9999", title: "Tidy the docs", description: null };
 const NOW = Date.parse("2026-12-22T01:30:00Z");
 const SAID = "2026-12-22T09:00:00+08:00";
 const EXP = "2026-12-22T02:00:00+00:00";
