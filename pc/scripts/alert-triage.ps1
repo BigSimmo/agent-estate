@@ -100,7 +100,9 @@ function Get-TriageRule([string]$m, [string]$sev) {
     $jobs = $Matches[1].TrimEnd('.')
     return New-TriageRule 'phone' "A backup or safety job failed: $jobs" (Get-TriageKey $jobs) 24 (New-TriageText $sev "A backup or safety job failed: $jobs" 'its last run did not finish properly. Earlier copies are not affected.' 'tell Claude: "check the failed backup or safety job".')
   }
-  if (Test-TriageSafety $m $sev) { return New-TriageRule 'phone' $head (Get-TriageKey $m) 24 }
+  # Two requests can read almost the same, so these are never treated as repeats.
+  if ($m -match '(?i)\bapprov\w*|\b(?:w\.?a\.?[\s._-]*health|healthwa|clinical|roster|on[\s-]call)\b' -and $sev -ne 'INFO') { return New-TriageRule 'phone' $head '' 0 }
+  if (Test-TriageSafety $m $sev) { return New-TriageRule 'phone' $head (Get-TriageKey $m -KeepNumbers) 24 }
   if ($m -match '(?i)Document alignment is red') { return New-TriageRule 'list' 'Agent documents or skills are out of step' }
   if ($m -match '(?i)SQLite store >') { return New-TriageRule 'list' 'A PC history file has grown large' }
   if ($m -match '(?i)Cloud canary got no answer') { return New-TriageRule 'list' 'Hermes Cloud was slow to answer a test' }
@@ -114,7 +116,7 @@ function Get-TriageRule([string]$m, [string]$sev) {
     if ($m -match '(?i)Agent health update') { return New-TriageRule 'list' 'PC health checks ran a repair' }
     return New-TriageRule 'list' $head
   }
-  return New-TriageRule 'phone' $head (Get-TriageKey $m) 24
+  return New-TriageRule 'phone' $head (Get-TriageKey $m -KeepNumbers) 24
 }
 
 function Read-TriageState([string]$Path) {
