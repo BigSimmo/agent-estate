@@ -645,3 +645,12 @@ test("OpenClaw's backup route sends no second message when the keep-going step i
     assert.equal(calls(dir).filter(({ mode }) => mode === "send").length, sends, `${on}: ${reply}`);
   }
 });
+
+test("a guard warning on a usage refusal stays out of the line the server reads", async () => {
+  const limit = { ...finalReply, stdout: JSON.stringify({ ...JSON.parse(finalReply.stdout), reply: "You have hit your ChatGPT usage limit (plus plan). Try again in ~120 min." }) };
+  const ran = await run("openclaw", { guards: notLoaded([]), child: limit });
+  const lines = ran.writes[0].body.comment.split("\n");
+  assert.equal(ran.code, 1);
+  assert.match(lines[1], /^Usage limit reached\./);
+  assert.match(lines.at(-1), /^> Safety alert: /);
+});

@@ -19,7 +19,7 @@ Also seen in the register seed, not confirmed: a Hermes Cloud "Daily Morning Bri
 
 Handbook list: calendars (work items as times and titles only), Needs you (at most 5, with recommended answers, numbered), drafts waiting to send, Todoist due today, what agents could not fix (at most 3 lines), done since yesterday.
 
-The sweeper's brief code has these sections: Needs you; Spend meter; Deferred due; What broke that agents could not fix (first 3); Held for review; Done since yesterday.
+The sweeper's brief code has these sections: Needs you; Spend meter; Deferred due; Put right automatically (only when something was); What broke that agents could not fix (first 3); Held for review; Done since yesterday.
 
 ### Sources
 
