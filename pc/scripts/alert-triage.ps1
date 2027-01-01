@@ -50,6 +50,7 @@ function Get-TriageLineRule([string]$line, [string]$source) {
   if (Test-TriageStop $l '') { return New-TriageRule 'phone' $l '' 0 }
   if ($source -eq 'paperclip') {
     if ($l -match '^\d+ (?:assigned |unassigned (?:todo )?|backlog )?task') { return New-TriageRule 'list' 'Paperclip has blocked, waiting or overdue tasks' }
+    if ($l -match '^reboot required for updates\W*$') { return New-TriageRule 'list' 'The Paperclip server needs a restart to finish its updates' }
     if ($l -match '^functional board check') { return New-TriageRule 'list' "The Paperclip watch couldn't read the task board" }
     if ($l -match '(?i)unreachable|not active|health HTTP|status is stale') { return New-TriageRule 'phone' "Paperclip isn't answering. Agents can't pick up work until it's back." 'paperclip-down' 6 '' 'paperclip' 'paperclip' }
   }
@@ -262,8 +263,31 @@ function Invoke-TriageFolder([string]$Root, [string]$QueuePath, [string]$Papercl
       $done += "$($f.Name): $($d.route)"
     } catch { $done += "$($f.Name): left as it was ($($_.Exception.GetType().Name))" }
   }
+  try { $joined = Join-SafetyFileAlerts $new; if ($joined) { $done += $joined } } catch { $done += "safety files: sent one by one ($($_.Exception.GetType().Name))" }
   Get-ChildItem -LiteralPath $kept -Filter '*.txt' -File | Where-Object { $_.LastWriteTimeUtc -lt $NowUtc.AddDays(-30) } | Remove-Item -Force -ErrorAction SilentlyContinue
   return $done
+}
+
+# One install can change several safety files. Waiting alerts about them become one message that names every file.
+# The joined message is written before the single ones are removed, so a failure can repeat an alert but never lose one.
+function Join-SafetyFileAlerts([string]$New) {
+  $mark = 'A safety file on your PC changed without being logged: '
+  $found = @(foreach ($f in @(Get-ChildItem -LiteralPath $New -Filter '*-k-*.txt' -File | Sort-Object Name)) {
+    $line = ([IO.File]::ReadAllText($f.FullName) -split '\r?\n')[0]; $at = $line.IndexOf($mark)
+    if ($at -ge 0) { [pscustomobject]@{ file = $f; name = $line.Substring($at + $mark.Length).Trim() } }
+  })
+  if ($found.Count -lt 2) { return $null }
+  $names = @($found | ForEach-Object { $_.name } | Select-Object -Unique)
+  $sev = if (@($found | Where-Object { $_.file.Name -match '-RED-' }).Count) { 'RED' } else { 'AMBER' }
+  $head = if ($names.Count -eq 1) { "$mark$($names[0])" } else { "$($names.Count) safety files on your PC changed without being logged: $($names -join ', ')" }
+  $text = New-TriageText $sev $head "this is often an agent's approved update, but nobody has confirmed it. The changes were left in place." "if you don't recognise them, tell Claude: ""check the safety file changes""."
+  $stem = $found[0].file.BaseName -replace '-k-.*$', ''
+  $name = "$stem-k-$sev-files$([guid]::NewGuid().ToString('N').Substring(0, 6)).txt"
+  $tmp = Join-Path $New "$name.tmp"
+  [IO.File]::WriteAllText($tmp, $text, (New-Object Text.UTF8Encoding($false)))
+  Move-Item -LiteralPath $tmp -Destination (Join-Path $New $name) -ErrorAction Stop
+  foreach ($x in $found) { Remove-Item -LiteralPath $x.file.FullName -Force -ErrorAction Stop }
+  return "$($found.Count) safety file alerts sent as one"
 }
 
 # 'wait' until the next check has run, then 'fixed' or 'down'. If no later check arrives in time, it counts as down.

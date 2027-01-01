@@ -11,6 +11,9 @@ $cases = @(
   @('AMBER', 'Approval needed: TASK-1', 'phone'), @('RED', 'WA Health urgent: made-up roster gap', 'phone'),
   @('AMBER', 'Something nobody has seen before', 'phone'), @('RED', '{"alarm":"raised"}', 'phone'),
   @('RED', ($watch + '- cloud Paperclip unreachable over Tailscale'), 'hold'),
+  @('RED', ($watch + "- reboot required for updates`n- 1 agent run(s) failed in the last hour"), 'list'),
+  @('RED', ($watch + "- reboot required for updates`n- emergency stop is active"), 'phone'),
+  @('RED', ($watch + '- reboot required for updates: backup failed'), 'phone'),
   @('RED', ($watch + '- 2 agent run(s) failed in the last hour. Latest: ESTOP text'), 'list'),
   @('RED', '{"alarm":"raised","items":["disk-space-low: C","pc-ram-amber: x"]}', 'list'),
   @('RED', '{"alarm":"raised","items":["disk-space-low: C","no R2 backup run since boot"]}', 'phone'),
@@ -24,4 +27,16 @@ Save-TriageSent (Get-AlertDecision ($b -f '03:00') 'RED' $root $now) $root $now
 Check 'same backup alert again' (Get-AlertDecision ($b -f '05:00') 'RED' $root $now.AddHours(2)).route 'dup'
 Check 'same backup alert next day' (Get-AlertDecision ($b -f '03:00') 'RED' $root $now.AddHours(25)).route 'phone'
 foreach ($m in @('ESTOP: made-up', 'Approval needed: TASK-1')) { $s = ($m -split ':')[0] -replace 'Approval needed', 'AMBER'; Save-TriageSent (Get-AlertDecision $m $s $root) $root; Check "$m is never a repeat" (Get-AlertDecision $m $s $root).route 'phone' }
-Write-Output $(if ($bad) { "$bad failed" } else { "all $($cases.Count + 4) passed" }); exit $bad
+$new = Join-Path $root 'new'; New-Item -ItemType Directory $new | Out-Null
+function Drop([string]$id, [string]$body) { [IO.File]::WriteAllText((Join-Path $new "20270102-010000-RED-$id.txt"), $body) }
+foreach ($n in 'one', 'two', 'three') { Drop $n "RED: $n.mjs changed with no claim (guard part differs). Left in place." }
+Drop 'bk' 'RED: Weekly backup failed. Where: PC. Since: 03:00. What to do: look.'
+Invoke-TriageFolder $root (Join-Path $root 'q.jsonl') '' '' | Out-Null
+$sent = @(Get-ChildItem $new -Filter '*.txt' | ForEach-Object { [IO.File]::ReadAllText($_.FullName) })
+Check 'three safety files and a backup: messages' $sent.Count 2
+Check 'the joined message names every file' (@($sent | Where-Object { $_ -match '3 safety files' -and $_ -match 'one\.mjs' -and $_ -match 'two\.mjs' -and $_ -match 'three\.mjs' }).Count) 1
+Check 'the backup alert is untouched' (@($sent | Where-Object { $_ -match 'Weekly backup failed' }).Count) 1
+Get-ChildItem $new | Remove-Item; Drop 'four' 'RED: four.mjs changed with no claim (guard part differs).'
+Invoke-TriageFolder $root (Join-Path $root 'q.jsonl') '' '' | Out-Null
+Check 'one safety file is sent as before' (@(Get-ChildItem $new -Filter '*.txt' | Where-Object { [IO.File]::ReadAllText($_.FullName) -match 'A safety file on your PC changed without being logged: four\.mjs' }).Count) 1
+Write-Output $(if ($bad) { "$bad failed" } else { "all $($cases.Count + 8) passed" }); exit $bad

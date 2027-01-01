@@ -31,6 +31,7 @@ LABELS = {
     "PC disk space is getting low",
     "PC health checks ran a repair",
     "Paperclip has blocked, waiting or overdue tasks",
+    "The Paperclip server needs a restart to finish its updates",
     "Some Paperclip agent jobs failed",
     "The PC was short of memory for a while",
     "The PC's local AI model stopped",
