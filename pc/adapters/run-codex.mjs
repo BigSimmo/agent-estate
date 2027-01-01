@@ -6,6 +6,7 @@ import { resolveCodexApiLane } from "./codex-api-lane.mjs";
 import { codexTaskDisposition } from "./codex-task-disposition.mjs";
 import { codexGithubJob } from "./codex-github-job.mjs";
 import { isInspectionRun, resolveCodexSandbox } from "./codex-sandbox.mjs";
+import { codexMemorySpaceEnv } from "./codex-memory-space.mjs";
 import {
   checkAndAdvanceRoute,
   computeRemainingRunTimeoutMs,
@@ -227,7 +228,8 @@ if (!isPaperclipMode) {
     }
   }
   const runCwd = githubJob?.cwd ?? brief.projectCwd;
-  const runEnv = lane.active ? { ...childEnv, ...lane.envPatch } : childEnv;
+  const memoryEnv = codexMemorySpaceEnv({ cwd: runCwd, projectName: brief.projectName, env: childEnv });
+  const runEnv = { ...childEnv, ...memoryEnv, ...(lane.active ? lane.envPatch : {}) };
   const jobPrompt = githubJob ? `${githubJob.notes}\n\n${prompt}` : prompt;
   const resultPrompt = brief.issue?.id && !reviewWake
     ? `${jobPrompt}\n\nIf you are reporting a task disposition in your final reply, start with a standalone line: Status: in_progress, Status: blocked, Status: in_review, or Status: done. Use one of those lines with the status you intend. Use Status: done only when the entire assignment is verified and the reply contains the required assignment proof. Follow the task's instructions for recording any blocker or review on Paperclip.`

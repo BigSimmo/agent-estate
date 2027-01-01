@@ -450,7 +450,8 @@ export function planFreshness({ issues, agents, nowMs, state = {}, pcHealth = nu
       if (!issue.unblockDescriptor && owner && idle >= limits.silentBlockAfterMs && !recently(id, 'silent_block', 24 * HOUR_MS)) {
         push('silent_block', {
           unblockDescriptor: { owner: { agentId: owner.id }, action: 'State the blocker and who owns it, or resume this task.' },
-          comment: `Sweeper: ${owner.name}, this task was blocked without a reason. Name the blocker and its owner, or resume it.`,
+        // No comment: a person's or the sweeper's comment on an assigned blocked task moves it to todo in Paperclip, which then
+        // refuses a descriptor in the same PATCH (HTTP 422, 1 Jan 2027). The action above already says what to do.
         });
         continue;
       }

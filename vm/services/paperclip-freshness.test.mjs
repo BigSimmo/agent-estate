@@ -306,6 +306,25 @@ test('apply reports a write that does not read back, and report-only actions nev
   assert.equal(api.calls.length, before);
 });
 
+// Paperclip's own rule: a comment on an assigned blocked task moves it to todo, and a descriptor needs blocked status.
+test('a silent block gets its reason without a comment, so the task stays blocked', async () => {
+  const live = issue({ status: 'blocked', unblockDescriptor: null });
+  const [action] = plan([live]);
+  const api = fakeApi({ i1: live });
+  const call = async (method, route, body) => {
+    const commented = method === 'POST' || (method === 'PATCH' && body.comment);
+    const status = body?.status ?? (commented && live.status === 'blocked' && live.assigneeAgentId ? 'todo' : live.status);
+    if (method === 'PATCH' && body.unblockDescriptor && status !== 'blocked') return { statusCode: 422, json: { error: 'unblockDescriptor requires blocked status' } };
+    if (method !== 'GET') live.status = status;
+    return api.call(method, route, body);
+  };
+  const r = await applyFreshness({ actions: [action], call, nowMs: NOW, state: {}, dryRun: false });
+  assert.deepEqual(r.failed, []);
+  assert.deepEqual(r.applied, ['JOSA-1:silent_block']);
+  assert.equal(live.status, 'blocked');
+  assert.match(live.unblockDescriptor.action, /State the blocker/);
+});
+
 // Review round 2 on #78.
 const replanWith = (issues, opts = {}) => (fresh) => planFreshness({ issues: issues.map((i) => (i.id === fresh.id ? fresh : i)),
   agents: opts.agents || AGENTS, nowMs: NOW, state: opts.state || {}, pcHealth: opts.pcHealth ?? PC_OK }).find((a) => a.issueId === fresh.id) || null;
