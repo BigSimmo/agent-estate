@@ -251,14 +251,14 @@
     }
    },
    "hard_typed_dont": {
-    "python": null,
+    "python": "words-not-affirmative",
     "request": {
      "step": "restart",
      "target": "test-service-x"
     }
    },
    "hard_typed_dont_ascii": {
-    "python": null,
+    "python": "words-not-affirmative",
     "request": {
      "step": "restart",
      "target": "test-service-x"
@@ -506,7 +506,7 @@
     }
    },
    "words_hard_dont": {
-    "python": null,
+    "python": "words-not-affirmative",
     "request": {
      "step": "restart",
      "target": "test-service-x"
