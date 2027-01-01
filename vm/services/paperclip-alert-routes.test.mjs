@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import {
-  asksForSignIn, FIXED, LOUD_TEST_TEXT, MESSAGES, serverPartLevel, SITES, TEST_TEXT, fetchChoices, loudTest, readChoices, pushoverRoute, renderMessage, runPass, telegramRoute, watcherAddress,
+  asksForSignIn, FIXED, LOUD_TEST_TEXT, MESSAGES, SERVER_PARTS, serverFaults, SITES, TEST_TEXT, fetchChoices, loudTest, readChoices, pushoverRoute, renderMessage, runPass, telegramRoute, watcherAddress,
 } from './paperclip-alert-routes.mjs';
 import { WorkerKeyStore } from './paperclip-ops-common.mjs';
 
@@ -702,41 +702,59 @@ test('single odd answers from a page that is otherwise healthy never add up, eve
   assert.deepEqual(w.take(), []);
 });
 
-test('a failed job or a stopped main service: what each answer means', () => {
+test('a server fault is sorted as safety, main part, backup or other job', () => {
   const at = new Date(NOON).toISOString();
-  const level = (problems, failedUnits = [], generatedAt = at) => serverPartLevel({ status: problems && { problems, generatedAt }, failedUnits }, NOON);
-  assert.equal(level([]), 0);
-  assert.equal(level(['disk / 93%']), 0, 'disks have their own alert');
-  assert.equal(level(['job paperclip-r2-backup last result exit-code']), 1);
-  assert.equal(level(['last R2 backup 30h ago']), 1);
-  assert.equal(level([], ['paperclip-drive-copy.service loaded failed failed x']), 1);
-  assert.equal(level(['service paperclip not active']), 2);
-  assert.equal(level(['guard/api health HTTP 000'], null), 2, 'a known fault counts even if the other check fails');
-  assert.equal(level([], null), null);
-  assert.equal(level(null), null);
-  assert.equal(level([], [], new Date(NOON - 31 * MIN).toISOString()), null, 'an old answer proves nothing');
-  assert.equal(serverPartLevel({}, NOON), null);
+  const found = (problems, failedUnits = [], generatedAt = at) => {
+    const faults = serverFaults({ status: problems && { problems, generatedAt }, failedUnits }, NOON);
+    return SERVER_PARTS.map((id) => faults[id] ?? '?').join('');
+  };
+  const unit = (name) => [`paperclip-${name}.service loaded failed failed x`];
+  assert.equal(found([]), '0000');
+  assert.equal(found(['disk / 93%']), '0000', 'disks have their own alert');
+  assert.equal(found(['job paperclip-r2-backup last result exit-code', 'last R2 backup 30h ago']), '0010');
+  for (const name of ['r2-backup', 'drive-copy', 'cloudflare-export', 'railway-snapshot-pull']) assert.equal(found([], unit(name)), '0010', name);
+  assert.equal(found(['job paperclip-trim-90d last result exit-code'], unit('credit-limit')), '0001');
+  assert.equal(found(['service paperclip not active']), '0100');
+  assert.equal(found(['lease sidecar HTTP 000']), '0100');
+  for (const name of ['guard-proxy', 'hub-estop-relay', 'runaway-stop', 'loopback-fw']) assert.equal(found([], unit(name)), '1000', name);
+  assert.equal(found(['service paperclip-guard-proxy not active', 'guard/api health HTTP 000'], null), '11??', 'a known fault counts even if the other check fails');
+  assert.equal(found([], null), '????');
+  assert.equal(found(null, unit('drive-copy')), '??1?');
+  assert.equal(found([], [], new Date(NOON - 31 * MIN).toISOString()), '????', 'an old answer proves nothing');
+  assert.equal(serverFaults({}, NOON)['server-job'], null);
 });
 
-test('a failed server job: told on the second pass, once, worse is told again, then one fixed message', async () => {
+test('server faults are told on the third pass, once each; a backup is not hidden by another failed job', async () => {
   const w = rig();
-  const parts = (problems, t) => ({ status: { problems, generatedAt: new Date(t).toISOString() }, failedUnits: [] });
   let t = NOON;
-  const pass = async (problems) => { w.parts = problems && parts(problems, t); if (problems === null) w.parts = {}; await w.pass(t); t += 5 * MIN; return w.take(); };
-  const job = ['job synthetic-private-name last result exit-code'];
-  const down = ['service synthetic-private-name not active'];
-  assert.deepEqual(await pass(job), []);
-  assert.deepEqual(await pass(job), [{ name: 'telegram', text: renderMessage('server-part:1'), level: 'amber' }]);
-  assert.deepEqual(await pass(job), []);
-  assert.deepEqual(await pass(down), []);
-  const worse = await pass(down);
-  assert.deepEqual(worse.map((m) => [m.name, m.text]), ['telegram', 'pushover'].map((n) => [n, renderMessage('server-part:2')]));
+  const pass = async (problems) => {
+    w.parts = problems ? { status: { problems, generatedAt: new Date(t).toISOString() }, failedUnits: [] } : {};
+    await w.pass(t); t += 5 * MIN; return w.take();
+  };
+  const job = 'job synthetic-private-name last result exit-code';
+  const backup = 'last R2 backup 30h ago';
+  assert.deepEqual(await pass([job]), []);
+  assert.deepEqual(await pass([job]), []);
+  assert.deepEqual(await pass([job]), [{ name: 'telegram', text: renderMessage('server-job:1'), level: 'amber' }]);
+  assert.deepEqual(await pass([job, backup]), []);
+  assert.deepEqual(await pass([job, backup]), []);
+  assert.deepEqual(await pass([job, backup]), ['telegram', 'pushover'].map((name) => ({ name, text: renderMessage('server-backup:1'), level: 'red' })));
+  assert.deepEqual(await pass([job, backup]), []);
   assert.deepEqual(await pass([]), []);
   assert.deepEqual(await pass(null), [], 'an unknown answer is not a fix');
   assert.deepEqual(await pass([]), []);
-  assert.deepEqual(await pass([]), [{ name: 'telegram', text: FIXED['server-part'], level: 'fixed' }]);
+  assert.deepEqual((await pass([])).map((m) => m.text).sort(), [FIXED['server-backup'], FIXED['server-job']].sort());
   const saved = JSON.parse(readFileSync(w.stateFile, 'utf8'));
-  assert.ok(!Object.keys(saved.faults).some((id) => id.startsWith('server-part')));
+  assert.ok(!Object.keys(saved.faults).some((id) => id.startsWith('server-')));
+});
+
+test('at night a safety service or main part is told at once on both routes; a backup waits for the morning', async () => {
+  const w = rig();
+  const at = (t, problems) => { w.parts = { status: { problems, generatedAt: new Date(t).toISOString() }, failedUnits: [] }; return w.pass(t); };
+  const all = ['service paperclip-guard-proxy not active', 'service paperclip not active', 'last R2 backup 30h ago'];
+  await at(NIGHT, all); await at(NIGHT + 5 * MIN, all); assert.deepEqual(w.take(), []); await at(NIGHT + 10 * MIN, all);
+  assert.deepEqual(w.take().map((m) => `${m.name} ${m.level} ${m.text}`).sort(), ['server-safety:1', 'server-part:1']
+    .flatMap((key) => ['telegram', 'pushover'].map((name) => `${name} urgent ${renderMessage(key)}`)).sort());
 });
 
 test('a planned restart says nothing, and a server that cannot check itself is raised on the second pass', async () => {

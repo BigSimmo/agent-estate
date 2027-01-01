@@ -23,6 +23,7 @@ const HOUR_MS = 60 * 60 * 1000;
 const KEY_WARNING_MS = 14 * 24 * HOUR_MS;
 const DAILY_TEST_MINUTE = 6 * 60 + 30; // 06:30 AWST
 const FAILS_BEFORE_ALERT = 2;
+const SERVER_FAILS_BEFORE_ALERT = 3; // some server jobs run every 5 to 10 minutes, so one failed run can be seen twice
 const PASSES_BEFORE_CLEAR = 2;
 const MAX_UNCONFIRMED_SENDS = 2; // a message whose result was never saved is repeated at most once
 const HUB = 'https://edge.joshsimpson.me';
@@ -53,16 +54,23 @@ export function asksForSignIn({ status, location }) {
   return status >= 200 && status < 300 ? false : null; // an error page or no answer proves nothing about the sign-in
 }
 
+const SAFETY_PART = /paperclip-(guard-proxy|hub-estop-relay|estop-relay|runaway-stop|loopback-fw)\b/;
+const BACKUP_PART = /r2[ -]backup|paperclip-(drive-copy|cloudflare-export|railway-snapshot-pull)\b/i;
+const MAIN_PART = /^(service |guard\/api health|lease sidecar)/;
+export const SERVER_PARTS = ['server-safety', 'server-part', 'server-backup', 'server-job'];
+
 /**
- * How is the rest of the server? 0 = fine, 1 = a job failed, 2 = a main service is down, null = can't tell.
+ * How is the rest of the server? For each kind: 1 = at fault, 0 = fine, null = can't tell.
  * Disks and the stop have their own alerts, so they are left out. Names never leave here: only the fixed wording is sent.
  */
-export function serverPartLevel({ status, failedUnits }, nowMs) {
+export function serverFaults({ status, failedUnits } = {}, nowMs) {
   const age = nowMs - Date.parse(status?.generatedAt ?? '');
   const known = Array.isArray(status?.problems) && age < STATUS_STALE_MS && age > -STATUS_STALE_MS;
-  if (known && status.problems.some((p) => /^(service |guard\/api health|lease sidecar)/.test(String(p)))) return 2;
-  if (failedUnits?.length || (known && status.problems.some((p) => !String(p).startsWith('disk ')))) return 1;
-  return known && Array.isArray(failedUnits) ? 0 : null;
+  const faults = [...(known ? status.problems.map(String) : []), ...(failedUnits ?? [])].filter((name) => !name.startsWith('disk '));
+  const kind = (name) => (SAFETY_PART.test(name) ? 'server-safety' : BACKUP_PART.test(name) ? 'server-backup' : MAIN_PART.test(name) ? 'server-part' : 'server-job');
+  const found = new Set(faults.map(kind));
+  const clear = known && Array.isArray(failedUnits) ? 0 : null;
+  return Object.fromEntries(SERVER_PARTS.map((id) => [id, found.has(id) ? 1 : clear]));
 }
 
 async function readServerParts() {
@@ -75,7 +83,7 @@ async function readServerParts() {
   return { status, failedUnits };
 }
 
-/** level: amber = Telegram in the daytime; red = both routes in the daytime; now = both routes at any hour. */
+/** level: amber = Telegram in the daytime; red = both routes in the daytime; urgent = both routes at any hour; now = the same, and Pushover repeats until tapped. */
 export const MESSAGES = {
   'data-disk:1': ['amber', 'AMBER: The server data disk is getting low, under 2 GB free.',
     'Paperclip and its backups stop if it fills.', 'Nothing yet. Agents should make room today.'],
@@ -98,10 +106,14 @@ export const MESSAGES = {
     'Agents may not be able to use your mail, library or other tools.', 'Nothing yet. Ask Claude in the main chat to check it.'],
   'sign-in:1': ['now', 'RED: A private page opened without asking for sign-in.',
     'Someone else may be able to open the hub or your PC browser page.', 'Ask Claude in the main chat to check the sign-in now.'],
-  'server-part:1': ['amber', 'AMBER: A background job on the server failed.',
-    'It may be a backup, a copy or a check. Other work carries on.', 'Nothing yet. Ask Claude in the main chat to check the server jobs.'],
-  'server-part:2': ['red', 'RED: A main part of the Paperclip server is not working.',
+  'server-safety:1': ['urgent', 'RED: A safety service on the server is not working.',
+    'It is one that guards the server or passes on the emergency stop.', 'Ask Claude in the main chat to check the server safety services now.'],
+  'server-part:1': ['urgent', 'RED: A main part of the Paperclip server is not working.',
     'Agents on the server may not be able to take or finish jobs.', 'Ask Claude in the main chat to check the server now.'],
+  'server-backup:1': ['red', 'RED: A backup on the server failed.',
+    'The newest copy may be missing. Older copies are not changed.', 'Ask Claude in the main chat to run the server backup again.'],
+  'server-job:1': ['amber', 'AMBER: A background job on the server failed.',
+    'It is not a backup or a safety service. Other work carries on.', 'Nothing yet. Ask Claude in the main chat to check the server jobs.'],
   'server-part-check:1': ['amber', 'AMBER: The server cannot check its own services.',
     'A failed job could go unnoticed.', 'Nothing yet. Ask Claude in the main chat to check the server.'],
   'worker-key:1': ['amber', 'AMBER: A worker key runs out within 14 days, or has already run out.',
@@ -123,7 +135,10 @@ export const FIXED = {
   hub: 'FIXED: The hub is answering again.',
   'tool-gateway': 'FIXED: The tool gateway is answering again.',
   'sign-in': 'FIXED: The private pages ask for sign-in again.',
-  'server-part': 'FIXED: The server and its background jobs are working again.',
+  'server-safety': 'FIXED: The safety services on the server are working again.',
+  'server-part': 'FIXED: The main parts of the Paperclip server are working again.',
+  'server-backup': 'FIXED: The server backups are working again.',
+  'server-job': 'FIXED: The background jobs on the server are working again.',
   'server-part-check': 'FIXED: The server can check its own services again.',
   'worker-key': 'FIXED: No worker key is close to running out.',
   'worker-key-check': 'FIXED: The server can read when its worker keys run out.',
@@ -192,6 +207,7 @@ export function pushoverRoute(env, call = httpsCall) {
   const good = (r) => r.ok && r.json?.status === 1;
   const PRIORITY = {
     now: { priority: 2, retry: 60, expire: 3600 }, // repeats each minute until tapped, for up to 50 minutes
+    urgent: { priority: 1 },
     red: { priority: 1 },
     amber: { priority: 0 },
     fixed: { priority: -1 },
@@ -254,7 +270,7 @@ export async function fetchChoices(env, nowMs, call = httpsCall) {
 /** How one message goes out: the routes in order, how many must take it, and whether it waits. */
 export function plan(id, fault, choice, nowMs, hold) {
   const level = fault.fixed ? 'fixed' : MESSAGES[`${id}:${fault.level}`][0];
-  const standard = { level, order: ['telegram', 'pushover'], needed: level === 'amber' || level === 'fixed' ? 1 : 2, wait: level !== 'now' && hold('amber', nowMs) };
+  const standard = { level, order: ['telegram', 'pushover'], needed: level === 'amber' || level === 'fixed' ? 1 : 2, wait: !['now', 'urgent'].includes(level) && hold('amber', nowMs) };
   if (!choice || level === 'now' || !ADJUSTABLE.includes(id)) return standard;
   // The chosen route goes first. The other is used only if it refuses, so a choice can't lose an alert.
   const route = level === 'fixed' && choice.route === 'both' ? null : choice.route;
@@ -324,7 +340,7 @@ export function saveState(file, state) {
   const tmp = `${file}.tmp`;
   const isKey = ([id]) => id.startsWith('worker-key');
   const isSite = ([id]) => id === 'sign-in' || SITES.some((site) => site.id === id);
-  const isServer = ([id]) => id.startsWith('server-part');
+  const isServer = ([id]) => id.startsWith('server-');
   const all = Object.entries(state.faults);
   const saved = { ...state, faults: Object.fromEntries(all.filter((f) => !isKey(f) && !isSite(f) && !isServer(f))), keyFaults: Object.fromEntries(all.filter(isKey)),
     siteFaults: Object.fromEntries(all.filter(isSite)), serverFaults: Object.fromEntries(all.filter(isServer)) };
@@ -450,19 +466,15 @@ export async function runPass({
   if (opened.includes(true)) levels['sign-in'] = 1;
   else if (signIn.every(Boolean)) levels['sign-in'] = 0;
   else notClear('sign-in'); // unknown is not an alarm, and never "fixed"
-  // Two passes in a row, so a planned restart or one odd answer says nothing.
-  const part = serverPartLevel(await serverParts().catch(() => ({})), nowMs);
-  state.fails['server-part-check'] = part === null ? (state.fails['server-part-check'] ?? 0) + 1 : 0;
-  const lastPart = state.lastServerPart ?? 0;
-  if (part === null) notClear('server-part'); // unknown is never "fixed"
-  else {
-    state.lastServerPart = part;
-    if (part === 0) levels['server-part'] = 0;
-    else if (Math.min(part, lastPart) > 0) levels['server-part'] = Math.min(part, lastPart);
-    else notClear('server-part');
+  // Several passes in a row, so a planned restart or one odd run says nothing.
+  const parts = serverFaults(await serverParts().catch(() => ({})), nowMs);
+  for (const id of SERVER_PARTS) {
+    if (parts[id] === null) notClear(id); // unknown is never "fixed"
+    else state.fails[id] = parts[id] ? (state.fails[id] ?? 0) + 1 : 0;
   }
-  for (const name of [...Object.keys(routes), 'disk-check', 'worker-key-check', 'server-part-check', ...SITES.map((site) => site.id)]) {
-    if (state.fails[name] >= FAILS_BEFORE_ALERT) levels[name] = 1;
+  state.fails['server-part-check'] = Object.values(parts).includes(null) ? (state.fails['server-part-check'] ?? 0) + 1 : 0;
+  for (const name of [...Object.keys(routes), 'disk-check', 'worker-key-check', ...SERVER_PARTS.filter((id) => parts[id] !== null), 'server-part-check', ...SITES.map((site) => site.id)]) {
+    if (state.fails[name] >= (SERVER_PARTS.includes(name) ? SERVER_FAILS_BEFORE_ALERT : FAILS_BEFORE_ALERT)) levels[name] = 1;
     else if (state.fails[name] === 0) levels[name] = 0;
     else notClear(name); // one failure is not yet an alert, and it is not proof of a fix either
   }
