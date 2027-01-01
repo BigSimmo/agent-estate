@@ -97,6 +97,15 @@ The same saved file carries the OpenClaw version its server reported to the job.
 
 It needs the current cloud worker adapters (`run-openclaw.mjs`, `openclaw-dpapi-task.py`) and the sweeper. With only one of them installed, no notice is sent and nothing else changes.
 
+## Agent work alerts in the sweeper
+
+Failed agent runs, newly blocked tasks and overdue tasks used to be noticed only by Josh's PC. Each full sweep now counts them from the lists it has already read (`vm/services/paperclip-work-alerts.mjs`), by the PC sorter's own rules:
+
+- 10 or more failed runs within an hour: one Telegram message at any hour, at most once a day, and one message in the daytime when two sweeps in a row are calm.
+- Anything smaller is minor. While the PC is on, its morning summary carries it. When the PC is off, the sweeper sends one line with the counts after 07:00.
+
+Only counts and fixed wording are sent, never task names or error text. A list that can't be read never counts as calm. It stops while the emergency stop is on, when agents aren't running anyway. Turn it off with `PAPERCLIP_WORK_ALERTS=off`.
+
 ## Closing alert tasks the hub opened
 
 The hub may open a Paperclip task for an alert but not close it, because its key has no run. So the hub publishes a read-only list of cleared alerts at `/api/alerts/cleared`, and the sweeper closes those tasks (`vm/services/paperclip-hub-cleared-alerts.mjs`).
