@@ -513,8 +513,8 @@ test('middle level: a trusted CHANGES holds even with a clean Codex review', () 
   assert.equal(evaluate({ pr: pr(), files: MID, comments: [changes, SELF, codexState()], reviews: [], config }).state, 'failure');
 });
 test('top level never passes on the Codex bot; any other agent approval does; RISK: top lifts a PR', () => {
-  const needsWords = new Set(['vm/services/paperclip-phi.mjs', 'pc/adapters/owner-approval.mjs', 'pc/scripts/secret-scan.mjs', 'pc/estop/stop.ps1']);
-  for (const f of ['vm/services/paperclip-phi.mjs', 'vm/services/paperclip-guard-proxy.mjs', 'pc/adapters/owner-approval.mjs',
+  const needsWords = new Set(['vm/services/paperclip-phi.mjs', 'pc/worker/vendor/light-filter.mjs', 'pc/worker/vendor/light-finder.mjs', 'pc/adapters/owner-approval.mjs', 'pc/scripts/secret-scan.mjs', 'pc/estop/stop.ps1']);
+  for (const f of ['vm/services/paperclip-phi.mjs', 'pc/worker/vendor/light-filter.mjs', 'pc/worker/vendor/light-finder.mjs', 'vm/services/paperclip-guard-proxy.mjs', 'pc/adapters/owner-approval.mjs',
     'pc/scripts/secret-scan.mjs', 'pc/estop/stop.ps1', 'pc/keys/a.json']) {
     assert.equal(evaluate({ pr: pr(), files: ['docs/readme.md', f], comments: [SELF, codexState()], reviews: [], config }).state, 'failure', f);
     const approve = comment(`REVIEW: APPROVE ${HEAD}\nREVIEWER: any-agent`);
