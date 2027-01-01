@@ -166,6 +166,8 @@ test('a job stuck on "running" or gone quiet is named, and a long normal run is 
     job('fresh', { running: true, runningSinceMs: NOW - HOUR / 2, lastDurationMs: 1000 }),
     job('off', { enabled: false, running: true, runningSinceMs: NOW - 48 * HOUR }),
     job('quiet', { ...minutes(5), lastRunMs: NOW - 4 * HOUR }),
+    job('gated', { ...minutes(30), lastRunMs: NOW - 400 * HOUR, lastLookMs: NOW - HOUR }),
+    job('gate-quiet', { ...minutes(30), lastRunMs: NOW - 400 * HOUR, lastLookMs: NOW - 4 * HOUR }),
     job('six-hourly', { ...minutes(360), lastRunMs: NOW - 17 * HOUR }),
     job('six-hourly-quiet', { ...minutes(360), lastRunMs: NOW - 19 * HOUR }),
     job('new', { ...minutes(5), lastRunMs: null }),
@@ -174,7 +176,7 @@ test('a job stuck on "running" or gone quiet is named, and a long normal run is 
     read: { hermes: () => ({ jobs: [job('a')], problem: null }), openclaw: () => ({ jobs: open, problem: null }) } });
   const list = load(paths.openclaw);
   const by = Object.fromEntries(list.jobs.map((j) => [j.id.replace('openclaw-cloud-', ''), j.problems]));
-  assert.deepEqual(by, { watchdog: ['stuck'], long: [], fresh: [], off: [], quiet: ['late'], 'six-hourly': [],
+  assert.deepEqual(by, { watchdog: ['stuck'], long: [], fresh: [], off: [], quiet: ['late'], gated: [], 'gate-quiet': ['late'], 'six-hourly': [],
     'six-hourly-quiet': ['late'], new: [] });
   const text = listingFindings(list, undefined, new Set(), LISTINGS['openclaw-cloud']).join('\n');
   assert.match(text, /Marked as running for far too long[^]*openclaw-cloud-watchdog/);
