@@ -7,6 +7,7 @@
 const HOUR_MS = 3600_000;
 const DAY_MS = 24 * HOUR_MS;
 export const MANY_FAILED = 10;
+const RUN_LIST_LIMIT = 200; // the sweeper's own cap: a full list may not reach back far enough
 const CALM_SWEEPS = 2; // two calm sweeps in a row before saying it is over
 
 const perth = (nowMs) => new Date(nowMs + 8 * HOUR_MS);
@@ -27,14 +28,19 @@ export function isOverdue(issue, nowMs) {
   return Number.isFinite(at) && at + (day ? DAY_MS : 0) < nowMs;
 }
 
-/** Counts, or null where the list could not be read: unknown is never "none". */
+/** Counts, or null where the list could not be read or doesn't cover the time: unknown is never "none". */
 export function countWork({ issues, runs, nowMs }) {
   const failed = (span) => (Array.isArray(runs)
     ? runs.filter((r) => ['failed', 'timed_out'].includes(r?.status) && within(r.finishedAt, nowMs, span)).length : null);
+  // Newest first, so a full list whose oldest run is still inside the window has left some out.
+  const cutShort = (span) => Array.isArray(runs) && runs.length >= RUN_LIST_LIMIT &&
+    runs.every((r) => within(r?.finishedAt ?? r?.startedAt ?? r?.createdAt, nowMs, span) || !(r?.finishedAt ?? r?.startedAt ?? r?.createdAt));
+  const hourCount = failed(HOUR_MS);
   const open = Array.isArray(issues) ? issues.filter((i) => !['done', 'cancelled'].includes(i?.status)) : null;
   return {
-    failedHour: failed(HOUR_MS),
+    failedHour: hourCount < MANY_FAILED && cutShort(HOUR_MS) ? null : hourCount,
     failedDay: failed(DAY_MS),
+    failedDayIsFloor: cutShort(DAY_MS),
     blocked: open && open.filter((i) => i.status === 'blocked' && within(i.updatedAt, nowMs, DAY_MS)).length,
     overdue: open && open.filter((i) => isOverdue(i, nowMs)).length,
   };
@@ -44,9 +50,9 @@ const say = (light, head, means, need) => `${light} ${head}\n\n💡 What it mean
 export const manyFailedText = (n) => say('🔴', `Many agent jobs are failing: ${n} in the last hour.`,
   'agents may not be getting work done.', 'do nothing if it clears by itself. You will be told when it does. If not, ask Claude to look.');
 export const OVER_TEXT = '🟢 Agent jobs have stopped failing in large numbers.';
-export function dailyText({ failedDay, blocked, overdue }) {
+export function dailyText({ failedDay, failedDayIsFloor, blocked, overdue }) {
   const count = (n, one, many) => (n ? [`${n} ${n === 1 ? one : many}`] : []);
-  const parts = [...count(failedDay, 'agent job failed', 'agent jobs failed'), ...count(blocked, 'task became blocked', 'tasks became blocked'), ...count(overdue, 'task is overdue', 'tasks are overdue')];
+  const parts = [...count(failedDay, 'agent job failed', 'agent jobs failed').map((t) => (failedDayIsFloor ? `at least ${t}` : t)), ...count(blocked, 'task became blocked', 'tasks became blocked'), ...count(overdue, 'task is overdue', 'tasks are overdue')];
   return parts.length ? say('🟡', `In the last day: ${parts.join(', ')}.`, 'agents deal with most of these themselves. This comes from the server because your PC is off.', 'do nothing.') : null;
 }
 
@@ -54,7 +60,8 @@ export function dailyText({ failedDay, blocked, overdue }) {
 export function planWorkAlerts(counts, prev = {}, nowMs, pcOff) {
   const next = { ...prev };
   const messages = [];
-  if (counts.failedHour !== null) {
+  if (counts.failedHour === null) next.calm = 0; // not seen is not calm
+  else {
     if (counts.failedHour >= MANY_FAILED) {
       next.calm = 0;
       if (!(nowMs - prev.manyAt < DAY_MS)) messages.push({ kind: 'many_failed', text: manyFailedText(counts.failedHour), then: { manyAt: nowMs, open: true } });

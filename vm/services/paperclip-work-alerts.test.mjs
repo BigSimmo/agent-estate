@@ -39,6 +39,16 @@ test('an unread run list is not "calm", and a refused message is tried again', a
   assert.deepEqual(r.sent, []);
 });
 
+test('a full run list that does not cover the hour is unknown, and unknown restarts the calm count', async () => {
+  const w = world(); w.state.workAlerts = { open: true, calm: 1, manyAt: DAY - H };
+  assert.equal((await w.pass({ companyRuns: runs(200, DAY, 'succeeded') })).failedHour, null);
+  assert.deepEqual((await w.pass()).sent, [], 'first calm sweep again');
+  assert.deepEqual((await w.pass()).sent, ['many_failed_over']);
+  const busy = [...runs(190, DAY, 'succeeded'), ...runs(10, DAY)];
+  assert.equal(countWork({ issues: [], runs: busy, nowMs: DAY }).failedHour, 10, 'ten seen is enough, however short the list');
+  assert.equal(countWork({ issues: [], runs: [...runs(199, DAY, 'succeeded'), ...runs(1, DAY - 2 * H, 'succeeded')], nowMs: DAY }).failedHour, 0);
+});
+
 const issues = [
   { identifier: 'JOSA-1', title: 'PRIVATE', status: 'blocked', updatedAt: new Date(DAY - H).toISOString() },
   { identifier: 'JOSA-2', status: 'blocked', updatedAt: new Date(DAY - 30 * H).toISOString() },
@@ -60,9 +70,9 @@ test('minor news is one line a day, only with the PC off, only in the daytime', 
 
 test('each kind is counted alone', () => {
   const only = (i, r = []) => countWork({ issues: i, runs: r, nowMs: DAY });
-  assert.deepEqual(only([issues[0]]), { failedHour: 0, failedDay: 0, blocked: 1, overdue: 0 });
-  assert.deepEqual(only([issues[2]]), { failedHour: 0, failedDay: 0, blocked: 0, overdue: 1 });
-  assert.deepEqual(only([], runs(1, DAY, 'timed_out')), { failedHour: 1, failedDay: 1, blocked: 0, overdue: 0 });
+  assert.deepEqual(only([issues[0]]), { failedHour: 0, failedDay: 0, failedDayIsFloor: false, blocked: 1, overdue: 0 });
+  assert.deepEqual(only([issues[2]]), { failedHour: 0, failedDay: 0, failedDayIsFloor: false, blocked: 0, overdue: 1 });
+  assert.deepEqual(only([], runs(1, DAY, 'timed_out')), { failedHour: 1, failedDay: 1, failedDayIsFloor: false, blocked: 0, overdue: 0 });
 });
 
 test('a date alone is due at the end of that day in Perth', () => {
