@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { applyTaskChanges, MAX_TASK_CHANGES } from "./peer-task-changes.mjs";
+import { applyTaskChanges, changesProof, MAX_TASK_CHANGES } from "./peer-task-changes.mjs";
+import { completionProof } from "./paperclip-run-helper.mjs";
 
 const job = { id: "j1", identifier: "JOSA-1", companyId: "c1", assigneeAgentId: "me", title: "Tidy", description: "Close JOSA-20 (made up) and hand JOSA-21 to codex." };
 function fake(target = {}, { patchStatus = 200, jobNow = {} } = {}) {
@@ -90,4 +91,16 @@ test("the comment that woke the run can name the task; another comment, or the a
     assert.equal(out.failed, !made, id);
     assert.equal(f.writes.length, made ? 1 : 0, id);
   }
+});
+
+test("a job that was only the changes is proved by the adapter, and only when every one was read back", async () => {
+  const reply = `Status: done\n${CLOSE}\nCHANGES-ARE-THE-JOB`;
+  const made = await apply(reply, fake());
+  const proof = changesProof(reply, made);
+  assert.match(proof, /targets=JOSA-20 /);
+  assert.equal(completionProof(`${reply}\n\n- JOSA-20: changed\n${proof}`, job), proof);
+  assert.equal(changesProof(reply, await apply(reply, fake({ status: "in_progress" }))), "");
+  assert.equal(changesProof(reply.replace("CHANGES-ARE-THE-JOB", "I also fixed the report."), made), "");
+  assert.equal(changesProof(`${reply.replace("CHANGES", "> CHANGES")}`, made), "");
+  assert.equal(changesProof(reply, { lines: [], failed: false }), "");
 });
