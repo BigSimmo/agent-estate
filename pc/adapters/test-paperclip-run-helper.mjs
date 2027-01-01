@@ -830,6 +830,12 @@ test("resolvePaperclipMcpBypass activates stdio bypass when PAPERCLIP_RUN_ID is 
   assert.ok(withRun.codexConfigArgs.includes("mcp_servers.paperclip.enabled=false"));
   assert.ok(withRun.codexConfigArgs.some((a) => a.includes("launch-paperclip-mcp.mjs") && a.includes("PAPERCLIP_AGENT_KEY_CODEX")));
   assert.ok(withRun.codexConfigArgs.some((a) => a.includes("PAPERCLIP_RUN_ID") && a.includes("PAPERCLIP_API_KEY")));
+
+  const onServer = resolvePaperclipMcpBypass({
+    env: { PAPERCLIP_RUN_ID: "31ac41ce-f6d4-4533-aa82-169fb93a90df", PAPERCLIP_MCP_LAUNCHER: "off" },
+  });
+  assert.equal(onServer.bypassHub, false);
+  assert.deepEqual(onServer.codexConfigArgs, []);
 });
 
 for (const [wakeReason, proof, expectedStatus] of [

@@ -259,7 +259,7 @@ export function workerKeyDates(env, store, nowMs) {
     // A wrong or hidden path looks the same as an empty file, so no keys is only fine if none are expected.
     const hasKeys = store.hasKeys();
     if (store.loadError || (!hasKeys && (env.PAPERCLIP_WORKER_KEYS_FILE || !sharedInUse))) unsure = true;
-    const seat = (k) => `${k.agent || '*'} ${k.profile === 'cloud' ? 'cloud' : 'pc'}`;
+    const seat = (k) => `${k.agent || '*'} ${k.profile === 'cloud' || k.profile === 'coder' ? k.profile : 'pc'}`;
     const live = store.keys.filter((k) => !k.revoked).map((k) => ({ seat: seat(k), exp: Date.parse(k.expiresAt || '') }));
     for (const k of live) {
       if (!Number.isFinite(k.exp)) unsure = true; // the sidecar refuses a key without a date

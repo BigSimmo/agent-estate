@@ -27,9 +27,12 @@ import {
 } from "./paperclip-run-helper.mjs";
 import { codexSessionId, reportRunUsage } from "./run-usage.mjs";
 
-const NODE_EXE = "C:\\Program Files\\nodejs\\node.exe";
-const CODEX_JS =
-  "C:\\Users\\joshs\\AppData\\Roaming\\npm\\node_modules\\@openai\\codex\\bin\\codex.js";
+// Off Windows this runs under the server's coder worker, which has its own root-owned copy of Codex.
+const IS_WINDOWS = process.platform === "win32";
+const NODE_EXE = IS_WINDOWS ? "C:\\Program Files\\nodejs\\node.exe" : process.execPath;
+const CODEX_JS = IS_WINDOWS
+  ? "C:\\Users\\joshs\\AppData\\Roaming\\npm\\node_modules\\@openai\\codex\\bin\\codex.js"
+  : process.env.PAPERCLIP_CODEX_JS?.trim() || "/opt/paperclip/coder/node_modules/@openai/codex/bin/codex.js";
 const DEFAULT_CODEX_MODEL = switchboardModel("codex", "default");
 // Preserve JOSA-636 installed routing for review and read-only tasks.
 const LIGHT_CODEX_MODEL = switchboardModel("codex", "light");

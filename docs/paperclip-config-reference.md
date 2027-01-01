@@ -19,6 +19,9 @@ As recorded in [money-and-limits.md](money-and-limits.md) (20 Dec 2026), two sid
 | `PAPERCLIP_PC_GLOBAL_WIP` | `int` | `2` | `1..32` | **`4`** | Concurrent PC leases across all PC agents. Matches the 4-slot PC worker. |
 | `PAPERCLIP_PROJECT_WIP` | `int` | `2` | `1..32` | **`4`** | Concurrent leases per Paperclip project (repo/issue locks still serialize checkouts). |
 | `PAPERCLIP_CLOUD_LANE_WIP` | `int` | `2` | `1..32` | — | Concurrent cloud-lane leases on the PC worker. |
+| `PAPERCLIP_CODER_WIP` | `int` | `1` | `1..4` | — | Jobs at once on the server's [coder worker](paperclip-coder-worker.md). |
+| `PAPERCLIP_CODER_REPO_JOBS` | `boolean` | `false` | — | — | Let the coder worker take repository jobs other than reviews. |
+| `PAPERCLIP_CODER_FIRST_MS` | `ms` | `20000` | `0..300000` | — | Head start a live, free coder worker gets before the PC takes a new run. |
 | `PAPERCLIP_OPENCLAW_LOCAL_WIP` | `int` | `1` | `1..16` | — | Concurrent `openclaw-local` leases. |
 | `PAPERCLIP_PC_CLAIMS_CLOUD_AGENTS` | `boolean` | `true` | — | `false` after cutover | Rollback switch (`1` lets PC claim cloud seats again). |
 | `PAPERCLIP_QUEUE_TTL_MS` | `ms` | `300000` (5 min) | `1000..3600000` | — | Single remote-run registration wait TTL (capped by `maxQueueMs`). |

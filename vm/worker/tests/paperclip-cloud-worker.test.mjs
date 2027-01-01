@@ -8,7 +8,7 @@ import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { createLeaseSidecarServer } from "../../services/paperclip-lease-sidecar.mjs";
 import {
-  CLOUD_AGENT_SLUGS, PaperclipCloudWorker, STRIPPED_ENV_KEYS, buildSanitizedChildEnv, originForLease, reapOldRunDirs,
+  CLOUD_AGENT_SLUGS, CODER_AGENT_ADAPTERS, PaperclipCloudWorker, adaptersForRole, STRIPPED_ENV_KEYS, buildSanitizedChildEnv, originForLease, reapOldRunDirs,
   resolveAgentAdapterScript, resolveRunDir, runIsolatedChild,
 } from "../paperclip-cloud-worker.mjs";
 
@@ -231,6 +231,27 @@ test("the worker runs exactly the two cloud seats", () => {
   assert.throws(() => resolveAgentAdapterScript("codex"));
   assert.throws(() => resolveAgentAdapterScript(""));
   assert.match(resolveAgentAdapterScript("openclaw-cloud", "/a"), /run-openclaw\.mjs$/);
+});
+
+test("coder role: runs codex and claude-cli only, hands cloud seats back, and refuses an unknown role", async () => {
+  assert.deepEqual(Object.keys(CODER_AGENT_ADAPTERS).sort(), ["claude-cli", "codex"]);
+  assert.equal(adaptersForRole(undefined).role, "cloud");
+  assert.throws(() => adaptersForRole("codr"), /Unknown worker role/);
+  const sb = sandbox();
+  try {
+    const out = join(sb.root, "out.json");
+    writeAdapter(sb.adapters, "run-codex.mjs", echoAdapter(out));
+    writeAdapter(sb.adapters, "run-hermes-cloud.mjs", echoAdapter(out));
+    const sidecar = fakeSidecar();
+    const worker = makeWorker(sb, { fetchFn: sidecar.fetchFn, role: "coder" });
+    assert.match(worker.workerId, /^coder-/);
+    const refused = await worker.executeLease(remoteLease());
+    assert.equal(refused.reason, "agent_not_cloud_executable");
+    assert.equal(existsSync(out), false);
+    const ran = await worker.executeLease(remoteLease({ agentSlug: "codex" }));
+    assert.equal(ran.status, "completed");
+    assert.equal("PAPERCLIP_WORKER_TOKEN" in JSON.parse(readFileSync(out, "utf8")).env, false);
+  } finally { sb.done(); }
 });
 
 test("child env: secrets and the worker key are stripped, the lease id is added", () => {

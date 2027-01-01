@@ -27,7 +27,7 @@ const WRAPPER = join(ADAPTERS, "run-codex.mjs");
 const source = readFileSync(WRAPPER, "utf8");
 const patched = source
   .replace(/const NODE_EXE = .*;/, () => `const NODE_EXE = ${JSON.stringify(process.execPath)};`)
-  .replace(/const CODEX_JS =\s*".*";/, () => `const CODEX_JS = ${JSON.stringify(FAKE)};`);
+  .replace(/const CODEX_JS =[^;]*;/, () => `const CODEX_JS = ${JSON.stringify(FAKE)};`);
 assert.ok(patched.includes(JSON.stringify(FAKE)), "scratch wrapper must not launch the real Codex");
 writeFileSync(WRAPPER, patched);
 

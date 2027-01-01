@@ -8,6 +8,9 @@
 // work; this process only runs it and reports. Nothing here reads or prints a secret: the worker key comes from a
 // root-only file (or env) and is stripped from the child environment.
 //
+// The same program is also the coder worker (PAPERCLIP_WORKER_ROLE=coder, unit paperclip-coder-worker): codex and
+// claude-cli, under its own Linux user with its own key. See docs/paperclip-coder-worker.md.
+//
 // Rollback = set PAPERCLIP_PC_CLAIMS_CLOUD_AGENTS=1 on the sidecar (the PC worker claims these seats again) and stop
 // this unit. See docs/paperclip-cloud-worker-runbook.md.
 
@@ -54,6 +57,19 @@ export const CLOUD_AGENT_ARGS = Object.freeze({
   "openclaw-cloud": ["--target", "cloud"],
 });
 export const CLOUD_AGENT_SLUGS = new Set(Object.keys(CLOUD_AGENT_ADAPTERS));
+/** The seats of the coder worker. The two roles never share a seat. */
+export const CODER_AGENT_ADAPTERS = Object.freeze({
+  "codex": "run-codex.mjs",
+  "claude-cli": "run-claude.mjs",
+});
+
+/** An unknown role stops the worker: guessing could run the wrong seats under the wrong user. */
+export function adaptersForRole(role) {
+  const name = String(role ?? "").trim().toLowerCase() || "cloud";
+  if (name === "cloud") return { role: name, adapters: CLOUD_AGENT_ADAPTERS };
+  if (name === "coder") return { role: name, adapters: CODER_AGENT_ADAPTERS };
+  throw new Error(`Unknown worker role: ${name}`);
+}
 
 export function readTokenFile(file) {
   if (!file) return "";
@@ -64,10 +80,10 @@ export function readTokenFile(file) {
   }
 }
 
-export function resolveAgentAdapterScript(agentSlug, adaptersDir = DEFAULT_ADAPTERS_DIR) {
+export function resolveAgentAdapterScript(agentSlug, adaptersDir = DEFAULT_ADAPTERS_DIR, adapters = CLOUD_AGENT_ADAPTERS) {
   const slug = String(agentSlug ?? "").trim().toLowerCase();
-  if (!CLOUD_AGENT_SLUGS.has(slug)) throw new Error(`Unsupported cloud agent slug: ${slug || "(empty)"}`);
-  return path.join(adaptersDir, CLOUD_AGENT_ADAPTERS[slug]);
+  if (!Object.hasOwn(adapters, slug)) throw new Error(`Unsupported cloud agent slug: ${slug || "(empty)"}`);
+  return path.join(adaptersDir, adapters[slug]);
 }
 
 /** The brief handed over when the server did not create the run (no run identity): same shape as the PC worker's. */
@@ -269,7 +285,8 @@ export class PaperclipCloudWorker {
       options.workerToken || env.PAPERCLIP_WORKER_TOKEN ||
       readTokenFile(options.workerTokenFile ?? env.PAPERCLIP_WORKER_TOKEN_FILE ?? DEFAULT_TOKEN_FILE) || "",
     ).trim();
-    this.workerId = String(options.workerId || `cloud-${os.hostname()}`);
+    ({ role: this.role, adapters: this.adapters } = adaptersForRole(options.role ?? env.PAPERCLIP_WORKER_ROLE));
+    this.workerId = String(options.workerId || `${this.role}-${os.hostname()}`);
     this.runsDir = options.runsDir || env.PAPERCLIP_CLOUD_WORKER_RUNS_DIR || DEFAULT_RUNS_DIR;
     this.adaptersDir = options.adaptersDir || env.PAPERCLIP_CLOUD_WORKER_ADAPTERS_DIR || DEFAULT_ADAPTERS_DIR;
     this.estopPath = options.estopPath || estopFile();
@@ -407,8 +424,8 @@ export class PaperclipCloudWorker {
     const slug = String(lease.agentSlug || "").trim().toLowerCase();
 
     // Defence in depth: the sidecar already routes only cloud seats here. Anything else goes back untouched.
-    if (!CLOUD_AGENT_SLUGS.has(slug)) {
-      this.logFn(`[cloud-worker] Lease ${leaseId} is for "${slug || "(none)"}", not a cloud seat; releasing it unrun`);
+    if (!Object.hasOwn(this.adapters, slug)) {
+      this.logFn(`[cloud-worker] Lease ${leaseId} is for "${slug || "(none)"}", not a ${this.role} seat; releasing it unrun`);
       return this._release(lease, { exitCode: 3, reason: "agent_not_cloud_executable" });
     }
 
@@ -447,7 +464,7 @@ export class PaperclipCloudWorker {
     }
 
     const executable = process.execPath;
-    const args = [resolveAgentAdapterScript(slug, this.adaptersDir), ...(CLOUD_AGENT_ARGS[slug] || []), ...(Array.isArray(lease.args) ? lease.args : [])];
+    const args = [resolveAgentAdapterScript(slug, this.adaptersDir, this.adapters), ...(CLOUD_AGENT_ARGS[slug] || []), ...(Array.isArray(lease.args) ? lease.args : [])];
 
     if (this.estopActive().active) return { status: "frozen", reason: "estop_freeze_active", leaseId, closed: false };
     const abortController = new AbortController();
@@ -625,7 +642,7 @@ async function main() {
   const worker = new PaperclipCloudWorker();
 
   if (flags.has("--dry-run")) {
-    const adapters = Object.fromEntries([...CLOUD_AGENT_SLUGS].map((s) => [s, existsSync(resolveAgentAdapterScript(s, worker.adaptersDir))]));
+    const adapters = Object.fromEntries(Object.keys(worker.adapters).map((s) => [s, existsSync(resolveAgentAdapterScript(s, worker.adaptersDir, worker.adapters))]));
     const health = await worker.fetchFn(`${worker.sidecarUrl}/healthz`).then((r) => r.ok, () => false);
     process.stdout.write(`${JSON.stringify({
       ok: true, mode: "dry-run", workerId: worker.workerId, sidecar: worker.sidecarUrl, sidecarHealthy: health,
