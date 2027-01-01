@@ -126,7 +126,7 @@ test('stops at the cap', async () => {
   assert.equal(out.held.filter((h) => h.reason === 'close_cap_reached').length, 2);
 });
 
-test('saves his alert choices for the alert job: no key in the file, nothing on a dry run, old copy kept on failure', async () => {
+test('saves his alert choices for the alert job: no key in the file, nothing on a dry run, old copy kept on failure', { skip: process.platform === 'win32' && 'checks Linux file ownership' }, async () => {
   const file = path.join(dir, 'alert-choices.json');
   const until = NOW + 60 * 60_000;
   const settings = { version: 1, note: 'made-up-extra', alerts: { 'main-disk': { route: 'telegram', hours: 'day', silencedUntil: until, x: 'made-up-extra' }, stop: { silencedUntil: until } } };
