@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import {
-  asksForSignIn, FIXED, LOUD_TEST_TEXT, MESSAGES, SERVER_PARTS, serverFaults, SITES, TEST_TEXT, fetchChoices, loudTest, readChoices, pushoverRoute, renderMessage, runPass, telegramRoute, watcherAddress,
+  asksForSignIn, FIXED, LOUD_TEST_TEXT, MESSAGES, SERVER_PARTS, serverFaults, SITES, TEST_TEXT, fetchChoices, loudTest, readChoices, SAVED_CHOICES_MAX_AGE_MS, pushoverRoute, renderMessage, runPass, telegramRoute, watcherAddress,
 } from './paperclip-alert-routes.mjs';
 import { WorkerKeyStore } from './paperclip-ops-common.mjs';
 
@@ -769,4 +769,34 @@ test('a planned restart says nothing, and a server that cannot check itself is r
   await w.pass(NOON + 25 * MIN);
   assert.deepEqual(w.take(), [{ name: 'telegram', text: renderMessage('server-part-check:1'), level: 'amber' }]);
   assert.ok(Object.keys(JSON.parse(readFileSync(w.stateFile, 'utf8')).serverFaults).includes('server-part-check'), 'kept where an older version will not look');
+});
+
+test('a missing, old, future or damaged choices file means the alert is sent as standard', async () => {
+  const file = path.join(mkdtempSync(path.join(tmpdir(), 'alert-choices-')), 'c.json');
+  const alerts = { 'main-disk': { silencedUntil: NOON + 24 * 60 * MIN } };
+  const saved = (savedAt) => JSON.stringify({ version: 1, savedAt, alerts });
+  const sent = async (content) => {
+    if (content !== null) writeFileSync(file, content);
+    const w = rig({ main: 0.9 });
+    // A silence used on the pass before must not linger either.
+    await w.pass(NOON - 5 * MIN, { choices: async () => pick(alerts) });
+    assert.deepEqual(w.take(), []);
+    await w.pass(NOON, { env: { ...ENV, PAPERCLIP_ALERT_CHOICES_FILE: file }, choices: undefined });
+    return w.take().length;
+  };
+  assert.equal(await sent(null), 2, 'missing');
+  assert.equal(await sent(saved(NOON - 30 * MIN)), 0, 'fresh: his silence holds');
+  for (const bad of [saved(NOON - SAVED_CHOICES_MAX_AGE_MS - MIN), saved(NOON + 10 * MIN), saved('x'), '{broken', 'null', '{}', JSON.stringify({ version: 2, savedAt: NOON, alerts })]) assert.equal(await sent(bad), 2, bad);
+});
+
+test('a choices file can never quiet the stop, a nearly full data disk, sign-in or safety alerts', async () => {
+  const file = path.join(mkdtempSync(path.join(tmpdir(), 'alert-choices-')), 'c.json');
+  const quiet = { route: 'telegram', hours: 'day', silencedUntil: NOON + 24 * 60 * MIN };
+  const ids = ['stop', 'data-disk', ...new Set(Object.keys(MESSAGES).map((k) => k.split(':')[0]))];
+  writeFileSync(file, JSON.stringify({ version: 1, savedAt: NOON, alerts: Object.fromEntries(ids.map((id) => [id, quiet])) }));
+  const got = await fetchChoices({ PAPERCLIP_ALERT_CHOICES_FILE: file }, NOON, () => assert.fail('no hub call'));
+  assert.deepEqual(Object.keys(got).sort(), ['data-disk', 'disk-check', 'main-disk', 'pushover', 'telegram', 'watcher']);
+  const w = rig({ stop: true, data: 0.4 });
+  await w.pass(NOON, { env: { ...ENV, PAPERCLIP_ALERT_CHOICES_FILE: file }, choices: undefined });
+  assert.equal(w.take().filter((m) => m.level === 'now').length, 4);
 });
