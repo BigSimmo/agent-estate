@@ -1,0 +1,24 @@
+{
+  "name": "Paperclip nightly backup",
+  "source": "Read-only list of the scheduler itself, 2027-01-02 AWST",
+  "checker": {
+    "id": "vm-paperclip-r2-backup",
+    "aliases": [
+      "server-timer-paperclip-r2-backup.timer"
+    ],
+    "owner": "hermes-cloud",
+    "host": "paperclip-vm",
+    "schedule": {
+      "cron": "0 3 * * *",
+      "tz": "Australia/Perth"
+    },
+    "purpose": "Saves Paperclip to cloud storage",
+    "maxGapMinutes": 1680,
+    "evidence": "Last finished run in the hourly list of the server's own timers",
+    "evidenceFrom": "listing",
+    "status": "active",
+    "undo": "Set this record to paused",
+    "source": "paperclip-r2-backup.timer on the server"
+  },
+  "checkerOrder": 58
+}

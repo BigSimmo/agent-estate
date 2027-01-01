@@ -122,11 +122,11 @@ test('only a record that opts in takes run evidence from the listing', async (t)
   }
 });
 
-test('the real register carries `known` and ships the listing inactive', () => {
+test('the real register carries `known` and watches the installed server list', () => {
   const register = loadRegister(fileURLToPath(new URL('../../docs/automation-register.json', import.meta.url)));
-  assert.equal(register.jobs.find((j) => j.id === LISTING_JOB).status, 'paused');
+  assert.equal(register.jobs.find((j) => j.id === LISTING_JOB).status, 'active');
   const mine = register.known.server.find((r) => r.labels.includes('server-timer-paperclip-schedule-list.timer'));
-  assert.equal(mine.expected, false);
+  assert.equal(mine.expected, true);
 });
 
 const CLOUD = LISTINGS['hermes-cloud'];

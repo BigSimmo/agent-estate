@@ -1,0 +1,6 @@
+{
+  "name": "paperclip-cloud-schedule-list.timer",
+  "source": "Read-only list of the scheduler itself, 2027-01-02 AWST",
+  "host": "paperclip-vm",
+  "cadence": "every 6 hours"
+}

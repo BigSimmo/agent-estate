@@ -229,6 +229,9 @@
     },
     {
       "id": "paperclip-sweeper",
+      "aliases": [
+        "server-timer-paperclip-sweeper.timer"
+      ],
       "owner": "hermes-cloud",
       "host": "paperclip-vm",
       "schedule": {
@@ -692,8 +695,8 @@
       "purpose": "Compares the server's timers and cron jobs with this registry",
       "maxGapMinutes": 180,
       "evidence": "Read time inside the local server schedule list, accepted only when its digest matches",
-      "status": "paused",
-      "undo": "Timer not installed; once installed, disable paperclip-schedule-list.timer and set this record to paused",
+      "status": "active",
+      "undo": "Disable paperclip-schedule-list.timer and set this record to paused",
       "source": "vm/services/paperclip-schedule-list.timer"
     },
     {
@@ -746,6 +749,9 @@
     },
     {
       "id": "vm-paperclip-credit-balance",
+      "aliases": [
+        "server-timer-paperclip-credit-balance.timer"
+      ],
       "owner": "hermes-cloud",
       "host": "paperclip-vm",
       "schedule": {
@@ -753,14 +759,18 @@
         "tz": "UTC"
       },
       "purpose": "Read the latest ChatGPT credit balance so jobs skip agents that are out of credits; pauses nobody",
-      "maxGapMinutes": "unknown",
+      "maxGapMinutes": 300,
       "evidence": "Journal of paperclip-credit-balance.service on the server",
       "status": "active",
       "undo": "Disable paperclip-credit-balance.timer and set this record to paused",
-      "source": "vm/services/paperclip-credit-balance.timer"
+      "source": "vm/services/paperclip-credit-balance.timer",
+      "evidenceFrom": "listing"
     },
     {
       "id": "vm-paperclip-drive-copy",
+      "aliases": [
+        "server-timer-paperclip-drive-copy.timer"
+      ],
       "owner": "hermes-cloud",
       "host": "paperclip-vm",
       "schedule": {
@@ -768,11 +778,12 @@
         "tz": "Australia/Perth"
       },
       "purpose": "Fallback for the gateway's 04:45 copy: finds the newest backup already in Drive, or copies it",
-      "maxGapMinutes": "unknown",
+      "maxGapMinutes": 1680,
       "evidence": "Journal of paperclip-drive-copy.service on the server",
       "status": "active",
       "undo": "Disable paperclip-drive-copy.timer and set this record to paused",
-      "source": "vm/services/paperclip-drive-copy.timer"
+      "source": "vm/services/paperclip-drive-copy.timer",
+      "evidenceFrom": "listing"
     },
     {
       "id": "cloudflare-paperclip-drive-copy",
@@ -791,6 +802,9 @@
     },
     {
       "id": "vm-paperclip-cloudflare-export",
+      "aliases": [
+        "server-timer-paperclip-cloudflare-export.timer"
+      ],
       "owner": "hermes-cloud",
       "host": "paperclip-vm",
       "schedule": {
@@ -798,11 +812,13 @@
         "tz": "Australia/Perth"
       },
       "purpose": "Weekly read-only copy of Cloudflare settings, Worker code and database structure, kept on the server",
-      "maxGapMinutes": "unknown",
+      "maxGapMinutes": 11520,
       "evidence": "Journal of paperclip-cloudflare-export.service on the server",
-      "status": "paused",
+      "status": "active",
       "undo": "Disable paperclip-cloudflare-export.timer and set this record to paused",
-      "source": "vm/services/paperclip-cloudflare-export.timer"
+      "source": "vm/services/paperclip-cloudflare-export.timer",
+      "evidenceFrom": "listing",
+      "firstEvidenceDueAt": "2027-01-03T15:00:00+08:00"
     },
     {
       "id": "claude-daily-job-proof",
@@ -819,6 +835,272 @@
       "status": "active",
       "undo": "Set this record to paused",
       "source": "vm/services/paperclip-automation-direct-checks.mjs"
+    },
+    {
+      "id": "vm-paperclip-hub-estop-relay",
+      "aliases": [
+        "server-timer-paperclip-hub-estop-relay.timer"
+      ],
+      "owner": "hermes-cloud",
+      "host": "paperclip-vm",
+      "schedule": {
+        "cron": "* * * * *",
+        "tz": "UTC"
+      },
+      "purpose": "Carries an emergency stop from the Hub to the Paperclip server",
+      "maxGapMinutes": 300,
+      "evidence": "Last finished run in the hourly list of the server's own timers",
+      "evidenceFrom": "listing",
+      "status": "active",
+      "undo": "Set this record to paused",
+      "source": "paperclip-hub-estop-relay.timer on the server"
+    },
+    {
+      "id": "vm-paperclip-alert-routes",
+      "aliases": [
+        "server-timer-paperclip-alert-routes.timer"
+      ],
+      "owner": "hermes-cloud",
+      "host": "paperclip-vm",
+      "schedule": {
+        "cron": "*/5 * * * *",
+        "tz": "UTC"
+      },
+      "purpose": "Sends server alerts by Telegram and Pushover",
+      "maxGapMinutes": 300,
+      "evidence": "Last finished run in the hourly list of the server's own timers",
+      "evidenceFrom": "listing",
+      "status": "active",
+      "undo": "Set this record to paused",
+      "source": "paperclip-alert-routes.timer on the server"
+    },
+    {
+      "id": "vm-paperclip-watchdog",
+      "aliases": [
+        "server-timer-paperclip-watchdog.timer"
+      ],
+      "owner": "hermes-cloud",
+      "host": "paperclip-vm",
+      "schedule": {
+        "cron": "unknown",
+        "tz": "UTC"
+      },
+      "purpose": "Checks that the main parts of the Paperclip server are up",
+      "maxGapMinutes": 300,
+      "evidence": "Last finished run in the hourly list of the server's own timers",
+      "evidenceFrom": "listing",
+      "status": "active",
+      "undo": "Set this record to paused",
+      "source": "paperclip-watchdog.timer on the server"
+    },
+    {
+      "id": "vm-paperclip-runaway-stop",
+      "aliases": [
+        "server-timer-paperclip-runaway-stop.timer"
+      ],
+      "owner": "hermes-cloud",
+      "host": "paperclip-vm",
+      "schedule": {
+        "cron": "*/5 * * * *",
+        "tz": "UTC"
+      },
+      "purpose": "Stops an agent job that keeps repeating",
+      "maxGapMinutes": 300,
+      "evidence": "Last finished run in the hourly list of the server's own timers",
+      "evidenceFrom": "listing",
+      "status": "active",
+      "undo": "Set this record to paused",
+      "source": "paperclip-runaway-stop.timer on the server"
+    },
+    {
+      "id": "vm-paperclip-dot-reoffer",
+      "aliases": [
+        "server-timer-paperclip-dot-reoffer.timer"
+      ],
+      "owner": "hermes-cloud",
+      "host": "paperclip-vm",
+      "schedule": {
+        "cron": "*/3 * * * *",
+        "tz": "UTC"
+      },
+      "purpose": "Offers Dot jobs it has not picked up",
+      "maxGapMinutes": 300,
+      "evidence": "Last finished run in the hourly list of the server's own timers",
+      "evidenceFrom": "listing",
+      "status": "active",
+      "undo": "Set this record to paused",
+      "source": "paperclip-dot-reoffer.timer on the server"
+    },
+    {
+      "id": "vm-ai-rules-cloud-pull",
+      "aliases": [
+        "server-timer-ai-rules-cloud-pull.timer"
+      ],
+      "owner": "hermes-cloud",
+      "host": "paperclip-vm",
+      "schedule": {
+        "cron": "*/15 * * * *",
+        "tz": "UTC"
+      },
+      "purpose": "Brings the newest shared rules to the server",
+      "maxGapMinutes": 300,
+      "evidence": "Last finished run in the hourly list of the server's own timers",
+      "evidenceFrom": "listing",
+      "status": "active",
+      "undo": "Set this record to paused",
+      "source": "ai-rules-cloud-pull.timer on the server"
+    },
+    {
+      "id": "vm-paperclip-rules-digest",
+      "aliases": [
+        "server-timer-paperclip-rules-digest.timer"
+      ],
+      "owner": "hermes-cloud",
+      "host": "paperclip-vm",
+      "schedule": {
+        "cron": "*/30 * * * *",
+        "tz": "UTC"
+      },
+      "purpose": "Reports the server's rules version",
+      "maxGapMinutes": 300,
+      "evidence": "Last finished run in the hourly list of the server's own timers",
+      "evidenceFrom": "listing",
+      "status": "active",
+      "undo": "Set this record to paused",
+      "source": "paperclip-rules-digest.timer on the server"
+    },
+    {
+      "id": "vm-dot-subscription-keepalive",
+      "aliases": [
+        "server-timer-dot-subscription-keepalive.timer"
+      ],
+      "owner": "hermes-cloud",
+      "host": "paperclip-vm",
+      "schedule": {
+        "cron": "0 * * * *",
+        "tz": "UTC"
+      },
+      "purpose": "Renews Dot's link to Paperclip",
+      "maxGapMinutes": 360,
+      "evidence": "Last finished run in the hourly list of the server's own timers",
+      "evidenceFrom": "listing",
+      "status": "active",
+      "undo": "Set this record to paused",
+      "source": "dot-subscription-keepalive.timer on the server"
+    },
+    {
+      "id": "vm-paperclip-railway-snapshot-pull",
+      "aliases": [
+        "server-timer-paperclip-railway-snapshot-pull.timer"
+      ],
+      "owner": "hermes-cloud",
+      "host": "paperclip-vm",
+      "schedule": {
+        "cron": "0 * * * *",
+        "tz": "UTC"
+      },
+      "purpose": "Brings the hosting spend reading to the server",
+      "maxGapMinutes": 360,
+      "evidence": "Last finished run in the hourly list of the server's own timers",
+      "evidenceFrom": "listing",
+      "status": "active",
+      "undo": "Set this record to paused",
+      "source": "paperclip-railway-snapshot-pull.timer on the server"
+    },
+    {
+      "id": "vm-paperclip-orphan-reconciler",
+      "aliases": [
+        "server-timer-paperclip-orphan-reconciler.timer"
+      ],
+      "owner": "hermes-cloud",
+      "host": "paperclip-vm",
+      "schedule": {
+        "cron": "30 2 * * *",
+        "tz": "Australia/Perth"
+      },
+      "purpose": "Closes agent runs that lost their owner",
+      "maxGapMinutes": 1680,
+      "evidence": "Last finished run in the hourly list of the server's own timers",
+      "evidenceFrom": "listing",
+      "status": "active",
+      "undo": "Set this record to paused",
+      "source": "paperclip-orphan-reconciler.timer on the server"
+    },
+    {
+      "id": "vm-paperclip-r2-backup",
+      "aliases": [
+        "server-timer-paperclip-r2-backup.timer"
+      ],
+      "owner": "hermes-cloud",
+      "host": "paperclip-vm",
+      "schedule": {
+        "cron": "0 3 * * *",
+        "tz": "Australia/Perth"
+      },
+      "purpose": "Saves Paperclip to cloud storage",
+      "maxGapMinutes": 1680,
+      "evidence": "Last finished run in the hourly list of the server's own timers",
+      "evidenceFrom": "listing",
+      "status": "active",
+      "undo": "Set this record to paused",
+      "source": "paperclip-r2-backup.timer on the server"
+    },
+    {
+      "id": "vm-paperclip-trim-90d",
+      "aliases": [
+        "server-timer-paperclip-trim-90d.timer"
+      ],
+      "owner": "hermes-cloud",
+      "host": "paperclip-vm",
+      "schedule": {
+        "cron": "30 3 * * *",
+        "tz": "Australia/Perth"
+      },
+      "purpose": "Clears Paperclip run records past their keep time",
+      "maxGapMinutes": 1680,
+      "evidence": "Last finished run in the hourly list of the server's own timers",
+      "evidenceFrom": "listing",
+      "status": "active",
+      "undo": "Set this record to paused",
+      "source": "paperclip-trim-90d.timer on the server"
+    },
+    {
+      "id": "vm-paperclip-b10-gate",
+      "aliases": [
+        "server-timer-paperclip-b10-gate.timer"
+      ],
+      "owner": "hermes-cloud",
+      "host": "paperclip-vm",
+      "schedule": {
+        "cron": "50 6 * * *",
+        "tz": "Australia/Perth"
+      },
+      "purpose": "Checks the server's safety settings",
+      "maxGapMinutes": 1680,
+      "evidence": "Last finished run in the hourly list of the server's own timers",
+      "evidenceFrom": "listing",
+      "status": "active",
+      "undo": "Set this record to paused",
+      "source": "paperclip-b10-gate.timer on the server"
+    },
+    {
+      "id": "vm-paperclip-doctor",
+      "aliases": [
+        "server-timer-paperclip-doctor.timer"
+      ],
+      "owner": "hermes-cloud",
+      "host": "paperclip-vm",
+      "schedule": {
+        "cron": "45 7 * * *",
+        "tz": "Australia/Perth"
+      },
+      "purpose": "Checks that Paperclip is well",
+      "maxGapMinutes": 1680,
+      "evidence": "Last finished run in the hourly list of the server's own timers",
+      "evidenceFrom": "listing",
+      "status": "active",
+      "undo": "Set this record to paused",
+      "source": "paperclip-doctor.timer on the server"
     }
   ],
   "known": {
@@ -849,7 +1131,8 @@
       },
       {
         "labels": [
-          "paperclip-sweeper"
+          "paperclip-sweeper",
+          "server-timer-paperclip-sweeper.timer"
         ],
         "name": "paperclip sweeper daemon: leases, stale issues, stale execution-lock release, escalation, alert auto-close (cloud, no pc needed)",
         "expected": true,
@@ -873,24 +1156,198 @@
       },
       {
         "labels": [
+          "server-cron-crontab-5266c240"
+        ],
+        "name": "cron crontab",
+        "expected": true,
+        "checked": false
+      },
+      {
+        "labels": [
+          "server-cron-crontab-765a7846"
+        ],
+        "name": "cron crontab",
+        "expected": true,
+        "checked": false
+      },
+      {
+        "labels": [
+          "server-cron-crontab-8da32704"
+        ],
+        "name": "cron crontab",
+        "expected": true,
+        "checked": false
+      },
+      {
+        "labels": [
+          "server-cron-crontab-a6e659a1"
+        ],
+        "name": "cron crontab",
+        "expected": true,
+        "checked": false
+      },
+      {
+        "labels": [
+          "server-cron-daily-apport"
+        ],
+        "name": "apport (cron.daily)",
+        "expected": true,
+        "checked": false
+      },
+      {
+        "labels": [
+          "server-cron-daily-apt-compat"
+        ],
+        "name": "apt-compat (cron.daily)",
+        "expected": true,
+        "checked": false
+      },
+      {
+        "labels": [
+          "server-cron-daily-dpkg"
+        ],
+        "name": "dpkg (cron.daily)",
+        "expected": true,
+        "checked": false
+      },
+      {
+        "labels": [
+          "server-cron-daily-logrotate"
+        ],
+        "name": "logrotate (cron.daily)",
+        "expected": true,
+        "checked": false
+      },
+      {
+        "labels": [
+          "server-cron-daily-man-db"
+        ],
+        "name": "man-db (cron.daily)",
+        "expected": true,
+        "checked": false
+      },
+      {
+        "labels": [
+          "server-cron-daily-sysstat"
+        ],
+        "name": "sysstat (cron.daily)",
+        "expected": true,
+        "checked": false
+      },
+      {
+        "labels": [
+          "server-cron-e2scrub-all-23c26b59"
+        ],
+        "name": "cron e2scrub_all",
+        "expected": true,
+        "checked": false
+      },
+      {
+        "labels": [
+          "server-cron-e2scrub-all-bf183aac"
+        ],
+        "name": "cron e2scrub_all",
+        "expected": true,
+        "checked": false
+      },
+      {
+        "labels": [
+          "server-cron-sysstat-0d12f351"
+        ],
+        "name": "cron sysstat",
+        "expected": true,
+        "checked": false
+      },
+      {
+        "labels": [
+          "server-cron-sysstat-3515032c"
+        ],
+        "name": "cron sysstat",
+        "expected": true,
+        "checked": false
+      },
+      {
+        "labels": [
+          "server-cron-weekly-man-db"
+        ],
+        "name": "man-db (cron.weekly)",
+        "expected": true,
+        "checked": false
+      },
+      {
+        "labels": [
           "server-schedule-listing",
           "server-timer-paperclip-schedule-list.timer"
         ],
-        "name": "hourly list of server timers and cron jobs (not installed yet)",
-        "expected": false,
+        "name": "hourly list of server timers and cron jobs",
+        "expected": true,
         "checked": true
       },
       {
         "labels": [
-          "vm-paperclip-cloudflare-export"
+          "server-timer-paperclip-cloud-schedule-list"
+        ],
+        "name": "paperclip-cloud-schedule-list.timer",
+        "expected": true,
+        "checked": false
+      },
+      {
+        "labels": [
+          "server-timer-paperclip-credit-limit"
+        ],
+        "name": "paperclip-credit-limit.timer",
+        "expected": false,
+        "checked": false
+      },
+      {
+        "labels": [
+          "vm-ai-rules-cloud-pull",
+          "server-timer-ai-rules-cloud-pull.timer"
+        ],
+        "name": "fetch the latest agent rules",
+        "expected": true,
+        "checked": true
+      },
+      {
+        "labels": [
+          "vm-dot-subscription-keepalive",
+          "server-timer-dot-subscription-keepalive.timer"
+        ],
+        "name": "keep dot connected",
+        "expected": true,
+        "checked": true
+      },
+      {
+        "labels": [
+          "vm-paperclip-alert-routes",
+          "server-timer-paperclip-alert-routes.timer"
+        ],
+        "name": "server alerts by two routes",
+        "expected": true,
+        "checked": true
+      },
+      {
+        "labels": [
+          "vm-paperclip-b10-gate",
+          "server-timer-paperclip-b10-gate.timer"
+        ],
+        "name": "daily server safety gate",
+        "expected": true,
+        "checked": true
+      },
+      {
+        "labels": [
+          "vm-paperclip-cloudflare-export",
+          "server-timer-paperclip-cloudflare-export.timer"
         ],
         "name": "weekly cloudflare settings export (server)",
-        "expected": false,
+        "expected": true,
         "checked": true
       },
       {
         "labels": [
-          "vm-paperclip-credit-balance"
+          "vm-paperclip-credit-balance",
+          "server-timer-paperclip-credit-balance.timer"
         ],
         "name": "chatgpt credit balance reader",
         "expected": true,
@@ -898,9 +1355,37 @@
       },
       {
         "labels": [
-          "vm-paperclip-drive-copy"
+          "vm-paperclip-doctor",
+          "server-timer-paperclip-doctor.timer"
+        ],
+        "name": "server health check",
+        "expected": true,
+        "checked": true
+      },
+      {
+        "labels": [
+          "vm-paperclip-dot-reoffer",
+          "server-timer-paperclip-dot-reoffer.timer"
+        ],
+        "name": "offer waiting jobs to dot",
+        "expected": true,
+        "checked": true
+      },
+      {
+        "labels": [
+          "vm-paperclip-drive-copy",
+          "server-timer-paperclip-drive-copy.timer"
         ],
         "name": "daily drive copy of the paperclip backup (server fallback)",
+        "expected": true,
+        "checked": true
+      },
+      {
+        "labels": [
+          "vm-paperclip-hub-estop-relay",
+          "server-timer-paperclip-hub-estop-relay.timer"
+        ],
+        "name": "pass on the emergency stop",
         "expected": true,
         "checked": true
       },
@@ -914,10 +1399,73 @@
       },
       {
         "labels": [
+          "vm-paperclip-orphan-reconciler",
+          "server-timer-paperclip-orphan-reconciler.timer"
+        ],
+        "name": "clear abandoned runs",
+        "expected": true,
+        "checked": true
+      },
+      {
+        "labels": [
+          "vm-paperclip-r2-backup",
+          "server-timer-paperclip-r2-backup.timer"
+        ],
+        "name": "paperclip nightly backup",
+        "expected": true,
+        "checked": true
+      },
+      {
+        "labels": [
           "vm-paperclip-r2-restore-drill"
         ],
         "name": "monthly paperclip r2 restore drill",
         "expected": false,
+        "checked": true
+      },
+      {
+        "labels": [
+          "vm-paperclip-railway-snapshot-pull",
+          "server-timer-paperclip-railway-snapshot-pull.timer"
+        ],
+        "name": "fetch the railway spending reading",
+        "expected": true,
+        "checked": true
+      },
+      {
+        "labels": [
+          "vm-paperclip-rules-digest",
+          "server-timer-paperclip-rules-digest.timer"
+        ],
+        "name": "record which rules are installed",
+        "expected": true,
+        "checked": true
+      },
+      {
+        "labels": [
+          "vm-paperclip-runaway-stop",
+          "server-timer-paperclip-runaway-stop.timer"
+        ],
+        "name": "stop runaway jobs",
+        "expected": true,
+        "checked": true
+      },
+      {
+        "labels": [
+          "vm-paperclip-trim-90d",
+          "server-timer-paperclip-trim-90d.timer"
+        ],
+        "name": "trim run records",
+        "expected": true,
+        "checked": true
+      },
+      {
+        "labels": [
+          "vm-paperclip-watchdog",
+          "server-timer-paperclip-watchdog.timer"
+        ],
+        "name": "server watchdog",
+        "expected": true,
         "checked": true
       }
     ],

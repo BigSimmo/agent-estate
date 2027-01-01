@@ -1,0 +1,6 @@
+{
+  "name": "cron e2scrub_all",
+  "source": "Read-only list of the scheduler itself, 2027-01-02 AWST",
+  "host": "paperclip-vm",
+  "cadence": "30 3 * * 0"
+}
