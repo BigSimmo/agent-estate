@@ -35,14 +35,14 @@ function build(t, names) {
   return root
 }
 
-async function ask(root) {
+async function ask(root, text = 'Synthetic question. How many blocks are on the shelf?') {
   const { createHost } = await import(pathToFileURL(path.join(root, 'vm/switchboard/host.mjs')))
   const frames = []
   const host = createHost({
     agents: ['hermes-local'], loaded: () => false, stopped: () => false, safe: () => true,
     start: () => { throw new Error('synthetic: past the filter') }, send: frame => frames.push(frame),
   })
-  host.receive({ agent: 'hermes-local', id: randomUUID(), text: 'Synthetic question. How many blocks are on the shelf?' })
+  host.receive({ agent: 'hermes-local', id: randomUUID(), text })
   host.close()
   return frames.map(({ reason }) => reason)
 }
@@ -62,8 +62,12 @@ test('the installed host lets a harmless question past the filter', async t => {
   assert.deepEqual(await ask(build(t, files)), ['did not start'])
 })
 
-test('without the rules file the installed host still refuses', async t => {
-  assert.deepEqual(await ask(build(t, files.filter(name => name !== rules))), ['refused by filter'])
+// The filter falls back to its built-in rules, so the host keeps working and keeps hiding.
+test('without the rules file the installed host still hides a password', async t => {
+  const root = build(t, files.filter(name => name !== rules))
+  assert.deepEqual(await ask(root), ['did not start'])
+  const { lightText } = await import(pathToFileURL(path.join(root, 'pc/worker/vendor/light-filter.mjs')))
+  assert.equal(lightText('password: synthetic-bench-value'), 'password: [password hidden]')
 })
 
 test('the install list, its sources and the script fingerprints agree', () => {

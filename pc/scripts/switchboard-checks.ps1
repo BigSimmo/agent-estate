@@ -100,7 +100,7 @@ if (!$admin -and $CheckAction -ne 'TrialStart') {exit 40}
 $target='C:\Program Files\SwitchboardTrial\owner-v3'
 $pins=@{
     'switchboard-permit-install.ps1'='6768B5FBF2E1B3C1F1D0F5495EB3B18812035CD82A802525831223FF9373E041'
-    'switchboard-release.ps1'='C0E14BA3B9F24D5F4B9F0A418AB864185763779A6B1822CA1428E1FF0D4EB604'
+    'switchboard-release.ps1'='2A11F26F8D790C7B7249A3C4C437B16B92CB7DA1E6B691A9A529CCD28761C1D9'
     'switchboard-session-task.ps1'='A3390C9D1FB0F252230D9A0B58A25A102648F7BC4C22D2A6DDDB66C523EAB270'
     'switchboard-reader-proof.ps1'='C09EA63B05B9A15046238DFDC646BC648F83AE9137469BCEBB58F9E4F74CE710'
     'switchboard-isolation.ps1'='4240943160D4833D86B6C359BDAEFA29376E28A659677C5F798ED87573F7BA6F'
@@ -211,6 +211,7 @@ try {
     'SwitchboardSession.exe'=@{Source='D:\Worktrees\switchboard-host-7d630568\build\switchboard-host-fixes\SwitchboardSession.exe';Hash='0C5B184F0C2A47A319F05E493B164C9356D22542E65B3B2442ECBF5D2C82DD8C'}
     'SwitchboardSend.exe'=@{Source='D:\Worktrees\switchboard-host-7d630568\build\switchboard-host-fixes\SwitchboardSend.exe';Hash='AADC85DDC2F37B5BC0A7E533E4B65D00E10A5C741E79E144364B566A5FF01E07'}
     'release1\guards\sender-paths.txt'=@{Source='C:\Users\joshs\Documents\Codex\2026-12-21\build-job-the-switchboard-direct-agent\work\sender-paths.txt';Hash='52499605337213D7AC870A9845B9A74FEEA6602B5F64953ED90CC1B7AB5C729D'}
+    'release1\pc\worker\vendor\light-filter.mjs'=@{Source='D:\Worktrees\switchboard-host-7d630568\pc\worker\vendor\light-filter.mjs';Hash='EC0A423F5DFC417F2CF48C97CD49991A6D57ABB38BA7A6490D337698CFB3A7D2'}
     'release1\pc\worker\vendor\patient-filter.mjs'=@{Source='D:\Worktrees\switchboard-host-7d630568\pc\worker\vendor\patient-filter.mjs';Hash='7CA833C313E552EEFCBDF718FCC312E097789E2C6DB96F2272A305FC1623AB04'}
     'release1\pc\worker\vendor\sensitive-patterns.json'=@{Source='D:\Worktrees\switchboard-host-7d630568\pc\worker\vendor\sensitive-patterns.json';Hash='239560081FA3505E54B12ED05B603EE0D8E4618177E355D00F5FCD8538ECB6AA'}
     'release1\guards\hardstops.mjs'=@{Source='C:\Users\joshs\ai-rules\hardstops.mjs';Hash='C789FC63E58C67A9E7FE04726A16A040474D15673863B2FF9DB4F2701B300C7B'}

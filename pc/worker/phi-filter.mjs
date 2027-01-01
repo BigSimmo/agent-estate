@@ -25,6 +25,7 @@ import {
   redactPatientData,
 } from "./vendor/patient-filter.mjs";
 import { isFilterEnabled } from "./filter-switches.mjs";
+import { lightText } from "./vendor/light-filter.mjs";
 
 // JOSA-1095: the name+identifier verdict is ALSO taken from the canonical ai-rules filter
 // (vendored at pc/worker/vendor, source sha in its header). The local heuristics below stay
@@ -245,12 +246,8 @@ export function redactForStoreSend(rawText) {
     text = text.replace(re, "[SECRET_REDACTED]");
   }
 
-  const phi = checkPaperclipPhiTier(text);
-  if (!phi.allowed || WA_HEALTH_CLINICAL_RE.test(text)) {
-    return STORE_SEND_REDACTION_STUB;
-  }
-
-  return text;
+  // Labelled numbers, Medicare numbers and passwords are hidden; the rest is logged as is (Josh, 1 Jan 2027).
+  return lightText(text);
 }
 
 // Item 8: Explicit server-side allowlist of Josh's own agents (mirrors vm/services/paperclip-phi.mjs).

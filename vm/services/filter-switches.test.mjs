@@ -123,8 +123,55 @@ test('detectors never read the switches: the masking and route guards keep their
   });
 });
 
+// The VM rule is light (1 Jan 2027): every caller gets labelled numbers, Medicare numbers and passwords hidden and the
+// write goes on, whatever the patient and secret switches say. The one refusal left is a raw key saved into a setting.
+const vmHidden = (secret) => `${secret.slice(0, secret.indexOf(' '))} [password hidden]`;
+
+test('VM Item 8 with the Paperclip switches off (the default): every caller gets the same light rule', async () => {
+  await withTempSwitches(async () => {
+    for (const caller of [ownAgent(), unverified, null]) {
+      const secret = applyItem8RoutePolicy(`deploy note ${vmOnlySecret}`, caller);
+      assert.deepEqual([secret.allowed, secret.outcome, secret.value], [true, 'masked', `deploy note ${vmHidden(vmOnlySecret)}`]);
+      const patient = applyItem8RoutePolicy({ title: 'Review', body: samplePatient }, caller);
+      assert.deepEqual([patient.allowed, patient.outcome, patient.masked], [true, 'masked', true]);
+      assert.deepEqual(patient.value, { title: 'Review', body: 'Patient: Jane Citizen, UMRN [patient number hidden]' });
+      const password = applyItem8RoutePolicy(`deploy note ${sampleSecret}`, caller);
+      assert.equal(password.value, 'deploy note password: [password hidden]');
+    }
+  });
+});
+
+test('VM Item 8 hot-reloads paperclip_secret_filter for own agents only (a raw key in a setting)', async () => {
+  await withTempSwitches(async (file) => {
+    const setting = { adapterConfig: { env: { API_KEY: sampleToken } } };
+    writeFileSync(file, JSON.stringify({ paperclip_secret_filter: true }), 'utf8');
+    await sleep(300);
+    assert.equal(applyItem8RoutePolicy(setting, ownAgent()).outcome, 'blocked_secret');
+
+    writeFileSync(file, JSON.stringify({ paperclip_secret_filter: false, outbound_secret_filter: false }), 'utf8');
+    await sleep(300);
+    const own = applyItem8RoutePolicy(setting, ownAgent());
+    assert.deepEqual([own.allowed, own.value], [true, setting]);
+    const other = applyItem8RoutePolicy(setting, unverified);
+    assert.deepEqual([other.allowed, other.outcome, other.value], [false, 'blocked_secret', null], 'hard line holds');
+    assert.equal(applyItem8RoutePolicy(`deploy note ${vmOnlySecret}`, ownAgent()).value, `deploy note ${vmHidden(vmOnlySecret)}`);
+  });
+});
+
+test('VM Item 8 hides the number whatever paperclip_privacy_filter says', async () => {
+  await withTempSwitches(async (file) => {
+    for (const on of [true, false]) {
+      writeFileSync(file, JSON.stringify({ paperclip_privacy_filter: on }), 'utf8');
+      await sleep(300);
+      for (const caller of [ownAgent(), unverified, null, { ...ownAgent(), agentId: 'not-listed' }, { ...ownAgent(), expiresAt: Date.now() - 1 }]) {
+        const res = applyItem8RoutePolicy(samplePatient, caller);
+        assert.deepEqual([res.allowed, res.value], [true, 'Patient: Jane Citizen, UMRN [patient number hidden]']);
+      }
+    }
+  });
+});
+
 for (const [label, apply, own, onlySecret] of [
-  ['VM', applyItem8RoutePolicy, ownAgent, vmOnlySecret],
   ['PC', pcApplyItem8RoutePolicy, pcOwnAgent, pcOnlySecret],
 ]) {
   test(`${label} Item 8 with the Paperclip switches off (the default): own agents pass unmasked, every other guard stays on`, async () => {

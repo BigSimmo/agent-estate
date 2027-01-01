@@ -21,7 +21,7 @@ import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { HubCheckin } from "./hub-checkin.mjs";
 import { estopFile, readEstop } from "../services/paperclip-ops-common.mjs";
-import { checkPaperclipPhi, redactForStoreSend } from "../services/paperclip-phi.mjs";
+import { hidePrivate, redactForStoreSend } from "../services/paperclip-phi.mjs";
 
 const localLeaseClient = new URL("./paperclip-lease-client.mjs", import.meta.url);
 const { createLeaseClient } = await import(
@@ -597,20 +597,17 @@ export class PaperclipCloudWorker {
       return { status: "fenced", fencedStatus: fencedStatus || 409, leaseId, runDir, runDirPreserved: true, closed: false };
     }
 
-    // Option A patient-details tier on what goes back to Paperclip. A hit withholds the text; the run still closes.
+    // Labelled patient numbers, Medicare numbers and passwords are hidden; the rest of the result goes back as it is.
     let exitCode = runResult?.exitCode ?? 1;
     let summary = String(runResult?.stdout || "");
-    const phi = checkPaperclipPhi({ title: lease.issueTitle || issue?.title || "", body: summary, exitCode });
-    if (phi.blocked) {
-      this.logFn(`[cloud-worker] Lease ${leaseId}: result withheld by the patient-details filter (${phi.reasons.join(",")})`);
-      summary = "[cloud-worker] Result withheld: it matched the patient-details filter. The adapter's own issue comment is unaffected.";
-      exitCode = exitCode === 0 ? 1 : exitCode;
-    }
+    const shown = hidePrivate(summary);
+    if (shown.changed) this.logFn(`[cloud-worker] Lease ${leaseId}: ${shown.hits.length} private number(s) or password(s) hidden in the result`);
+    summary = shown.value;
 
     const completion = { workerId: this.workerId, exitCode, worktreePath: runDir, summary };
     let body = JSON.stringify(completion);
     const withheldForSize = Buffer.byteLength(body) > MAX_COMPLETION_BYTES;
-    if (withheldForSize && !phi.blocked) {
+    if (withheldForSize) {
       // The sidecar maps zero to done. Preserve the adapter result locally, not as delivery proof.
       if (completion.exitCode === 0) completion.exitCode = 1;
       completion.summary = "[cloud-worker] Result withheld: the completion exceeded the sidecar size limit.";
@@ -663,7 +660,7 @@ export class PaperclipCloudWorker {
     }
     if (exitCode === 0 && !withheldForSize && !this.keepRuns) rmSync(runDir, { recursive: true, force: true });
     return {
-      status: phi.blocked || withheldForSize ? "withheld" : exitCode === 0 ? "completed" : "failed",
+      status: withheldForSize ? "withheld" : exitCode === 0 ? "completed" : "failed",
       leaseId, runDir, exitCode, closed: true,
     };
     } finally {

@@ -467,7 +467,7 @@ test('guard requires inspectable payloads and retains PHI screening for authenti
   assert.equal(await send('/mcp', { cookie }, 'POST', JSON.stringify({
     method: 'tools/call', params: { name: 'paperclipAddComment', arguments: { body: sensitive.description } },
   })), 200);
-  const masked = '[patient details removed]. [patient details removed]';
+  const masked = 'patient: Jane Citizen. UMRN: [patient number hidden]';
   assert.deepEqual(payloads, [
     { description: masked },
     { method: 'tools/call', params: { name: 'paperclipAddComment', arguments: { body: masked } } },
@@ -548,15 +548,22 @@ test('sign-in requests (OAuth token, renewal, revoke and board login) reach Pape
   const doubled = JSON.stringify(login).replace('{', '{"email":"hidden free text",');
   assert.equal(await send(loginUrl, { type: json, body: doubled }), 200);
   assert.ok(!seen[0].body.includes('hidden'), 'a duplicate key does not carry text through');
-  seen.length = 0;
-  for (const [path, body] of [
+  // Bodies that miss the exact login shape go through the ordinary check, which now hides rather than refuses. On a
+  // sign-in route the password still arrives unchanged; on any other route it is hidden.
+  const hidden = { ...login, ['pass' + 'word']: '[password hidden]' };
+  for (const [path, body, want] of [
     [loginUrl, { ...login, note: 'extra' }],
     [loginUrl, { ...login, email: 'two words@example.invalid' }],
     [loginUrl, { ...login, callbackURL: 'free text here' }],
     [`${loginUrl}?x=1`, login],
-    ['/api/issues', login],
+    ['/api/issues', login, hidden],
     ['/api/issues/../auth/sign-in/email', login],
-  ]) assert.equal(await send(path, { type: json, body: JSON.stringify(body) }), 422, path);
+  ]) {
+    seen.length = 0;
+    assert.equal(await send(path, { type: json, body: JSON.stringify(body) }), 200, path);
+    assert.deepEqual(JSON.parse(seen[0].body), want ?? body, path);
+  }
+  seen.length = 0;
   assert.equal(await send(loginUrl), 415);
 
   writeFileSync(stopFile, 'synthetic stop');
@@ -947,15 +954,12 @@ test('guard allows a setup-test comment with a full name and non-UMRN ids, and s
   assert.equal(await send('/mcp/paperclip', { cookie }, 'POST', JSON.stringify(allowed)), 200);
   assert.deepEqual(payloads.at(-1), allowed);
 
-  const blocked = {
-    method: 'tools/call',
-    params: {
-      name: 'paperclip_add_comment',
-      arguments: { body: 'Jane Citizen A1234567' },
-    },
-  };
-  assert.equal(await send('/mcp/paperclip', { cookie }, 'POST', JSON.stringify(blocked)), 200);
-  assert.match(JSON.stringify(payloads.at(-1)), /patient details removed/);
+  const comment = (body) => ({ method: 'tools/call', params: { name: 'paperclip_add_comment', arguments: { body } } });
+  assert.equal(await send('/mcp/paperclip', { cookie }, 'POST', JSON.stringify(comment('Jane Citizen UMRN A1234567'))), 200);
+  assert.deepEqual(payloads.at(-1), comment('Jane Citizen UMRN [patient number hidden]'));
+  // Unlabelled: not one of the hidden kinds.
+  assert.equal(await send('/mcp/paperclip', { cookie }, 'POST', JSON.stringify(comment('Jane Citizen A1234567'))), 200);
+  assert.deepEqual(payloads.at(-1), comment('Jane Citizen A1234567'));
 });
 
 test('identity cache removes an expired entry on read', () => {
@@ -1349,7 +1353,7 @@ test('G31: an agent may reopen a cancelled/done issue with a reason; closing sti
   activityAfterWrite = null;
 });
 
-test('G32: uploads are scanned; patient details, secrets and unreadable content are refused; off-switch restores the block', {
+test('G32: uploads: text has the three kinds hidden, unreadable content passes untouched; off-switch restores the block', {
   skip: vendorStaged ? false : 'vendor patient filter not staged',
 }, async (t) => {
   const { createGuardProxyServer } = await import('./paperclip-guard-proxy.mjs');
@@ -1384,86 +1388,41 @@ test('G32: uploads are scanned; patient details, secrets and unreadable content 
     const b = 'XBOUNDARYX';
     return [Buffer.concat([Buffer.from(`--${b}\r\nContent-Disposition: form-data; name="file"; filename="${filename}"\r\nContent-Type: ${type}\r\n\r\n`), body, Buffer.from(`\r\n--${b}--\r\n`)]), `multipart/form-data; boundary=${b}`];
   };
-  // Incomplete PDF snippets without a valid Catalog/Pages/xref structure stay closed (fail closed as pdf_malformed).
+  // A file nobody can read as text goes through byte for byte: PDFs, images, other charsets, a multipart that will not parse.
+  const passes = async (body, type, label) => {
+    const r = await send(body, type);
+    assert.equal(r.status, 200, label);
+    assert.deepEqual(received.at(-1), Buffer.from(body), label);
+  };
+  await passes(pdf('BT (Weekly ward roster summary) Tj ET', true), 'application/pdf', 'compressed PDF');
   const clean = pdf('BT (Weekly ward roster summary) Tj ET', true);
-  { const r = await send(clean, 'application/pdf'); assert.equal(r.status, 422);
-    const j = await r.json(); assert.equal(j.error, 'attachment_unscannable'); assert.ok(j.reasons.includes('pdf_malformed')); }
-  const cleanText = Buffer.from('Weekly ward roster summary');
-  assert.equal((await send(cleanText, 'text/plain')).status, 200);
-  assert.deepEqual(received.at(-1), cleanText, 'bytes forwarded untouched');
-  const [mp, mpType] = multipart('notes.txt', 'text/plain', cleanText);
-  { const r = await send(mp, mpType); assert.equal(r.status, 200, await r.clone().text()); }
-  assert.equal((await send(Buffer.from('plain meeting notes'), 'text/plain')).status, 200);
-  const before = received.length;
-  // Patient name beside a hospital number, inside a compressed PDF: refused (cannot be masked in a binary).
-  const bad = await send(pdf('BT (Patient: Jane Citizen) Tj (UMRN: A1234567) Tj ET', true), 'application/pdf');
-  assert.equal(bad.status, 422);
-  assert.equal((await send(Buffer.from('Patient: Jane Citizen UMRN: A1234567'), 'text/plain')).status, 422);
-  // The same text written as PDF hex strings is decoded and refused too.
-  const hexBad = await send(pdf('BT <50617469656E743A204A616E6520436974697A656E> Tj [<554D524E3A20> -20 <4131323334353637>] TJ ET', true), 'application/pdf');
-  assert.equal(hexBad.status, 422);
-  // A UTF-16BE text string (FE FF mark) in a PDF dictionary is decoded and refused (Codex review of PR 293).
-  const u16 = (str) => { const b = Buffer.from(str, 'utf16le'); b.swap16(); return Buffer.concat([Buffer.from([0xfe, 0xff]), b]).toString('hex'); };
-  const titleBad = Buffer.from(`%PDF-1.4\n1 0 obj\n<< /Title <${u16('Patient: Jane Citizen UMRN: A1234567')}> >>\nendobj\n%%EOF`);
-  { const r = await send(titleBad, 'application/pdf'); assert.equal(r.status, 422); }
-  const litBad = Buffer.concat([Buffer.from('%PDF-1.4\n1 0 obj\n<< /Title ('), Buffer.from(u16('Patient: Jane Citizen UMRN: A1234567'), 'hex'), Buffer.from(') >>\nendobj\n%%EOF')]);
-  { const r = await send(litBad, 'application/pdf'); assert.equal(r.status, 422); }
-  // A filter name written with a #xx escape is still recognised, so the compressed patient text is read and refused.
-  const escData = deflateSync(Buffer.from('BT (Patient: Jane Citizen) Tj (UMRN: A1234567) Tj ET'));
-  const escBad = Buffer.concat([Buffer.from(`%PDF-1.4\n1 0 obj\n<< /Length ${escData.length} /Filter /FlateDecod#65 >>\nstream\n`), escData, Buffer.from('\nendstream\nendobj\n%%EOF')]);
-  { const r = await send(escBad, 'application/pdf'); assert.equal(r.status, 422); }
-  // An unknown or indirect filter fails closed.
-  assert.equal((await send(Buffer.from('%PDF-1.4\n<< /Filter /MadeUpDecode >>\nstream\nabc\nendstream'), 'application/pdf')).status, 422);
-  assert.equal((await send(Buffer.from('%PDF-1.4\n<< /Filter 5 0 R >>\nstream\nabc\nendstream'), 'application/pdf')).status, 422);
-  // Multipart must parse completely, or the forwarded bytes would include unscanned content (Codex review of PR 293).
-  const hidden = Buffer.from('Patient: Jane Citizen UMRN: A1234567');
-  const okPart = '--XB\r\nContent-Disposition: form-data; name="file"; filename="a.txt"\r\nContent-Type: text/plain\r\n\r\nok\r\n';
-  const mpType2 = 'multipart/form-data; boundary=XB';
-  for (const [label, body] of [
-    ['preamble before the first delimiter', Buffer.concat([hidden, Buffer.from(`\r\n${okPart}--XB--\r\n`)])],
-    ['bytes after the close delimiter', Buffer.concat([Buffer.from(`${okPart}--XB--\r\n`), hidden])],
-    ['delimiter line with trailing bytes', Buffer.concat([Buffer.from(okPart), Buffer.from('--XBjunk\r\n'), hidden, Buffer.from('\r\n--XB--\r\n')])],
-    ['header line without a colon', Buffer.from('--XB\r\nnot a header\r\n\r\nok\r\n--XB--\r\n')],
-    ['repeated header', Buffer.from('--XB\r\nContent-Type: text/plain\r\nContent-Type: image/png\r\n\r\nok\r\n--XB--\r\n')],
-    ['repeated disposition parameter', Buffer.from('--XB\r\nContent-Disposition: form-data; name="f"; filename="a.txt"; filename="b.txt"\r\n\r\nok\r\n--XB--\r\n')],
-    ['filename and filename*', Buffer.from("--XB\r\nContent-Disposition: form-data; name=\"f\"; filename=\"a.txt\"; filename*=UTF-8''b.txt\r\n\r\nok\r\n--XB--\r\n")],
-    ['invalid UTF-8 in part headers', Buffer.concat([Buffer.from('--XB\r\nContent-Disposition: form-data; name="f"; filename="a'), Buffer.from([0xff, 0xfe]), Buffer.from('.txt"\r\n\r\nok\r\n--XB--\r\n')])],
-  ]) {
-    const r = await send(body, mpType2);
-    assert.equal(r.status, 422, label);
-    assert.equal((await r.json()).error, 'attachment_unscannable', label);
-  }
-  // Secret in a text file.
-  assert.equal((await send(Buffer.from('api_key = sk-abcdefghijklmnopqrstuvwx0123456789'), 'text/plain')).status, 422);
-  // Unreadable content fails closed: image, encrypted PDF, undecodable stream.
+  await passes(pdf('BT (Patient: Jane Citizen) Tj (UMRN: A1234567) Tj ET', true), 'application/pdf', 'PDF content is not opened');
+  await passes(Buffer.from('%PDF-1.4\n/Encrypt 1 0 R\n'), 'application/pdf', 'encrypted PDF');
   const [img, imgType] = multipart('scan.png', 'image/png', Buffer.from([0x89, 0x50, 0x4e, 0x47, 0, 1, 2]));
-  const unreadable = await send(img, imgType);
-  assert.equal(unreadable.status, 422);
-  assert.equal((await unreadable.json()).error, 'attachment_unscannable');
-  assert.equal((await send(Buffer.from('%PDF-1.4\n/Encrypt 1 0 R\n'), 'application/pdf')).status, 422);
-  assert.equal((await send(Buffer.from('%PDF-1.4\n<< /Filter /FlateDecode >>\nstream\nnot zlib\nendstream'), 'application/pdf')).status, 422);
-  // The whole text body must be valid UTF-8 (Codex review of PR 293): a NUL past the first 8 KB, invalid bytes, or a
-  // declared charset the filter cannot read are refused, not decoded lossily.
-  const lateNul = Buffer.concat([Buffer.from('a'.repeat(9000)), Buffer.from([0]), Buffer.from('Patient: Jane Citizen')]);
-  assert.equal((await send(lateNul, 'text/plain')).status, 422);
-  const badUtf8 = Buffer.concat([Buffer.from('notes '), Buffer.from([0xff, 0xfe, 0xc3])]);
-  assert.equal((await send(badUtf8, 'text/plain')).status, 422);
-  assert.equal((await send(Buffer.from('plain notes'), 'text/plain; charset=utf-16le')).status, 422);
-  const [mpBad, mpBadType] = multipart('notes.txt', 'text/plain', badUtf8);
-  assert.equal((await send(mpBad, mpBadType)).status, 422);
-  // An RFC 5987 encoded file name is decoded and scanned.
-  { const r = await send(Buffer.from("--XB\r\nContent-Disposition: form-data; name=\"f\"; filename*=UTF-8''Patient%3A%20Jane%20Citizen%20UMRN%3A%20A1234567.txt\r\n\r\nok\r\n--XB--\r\n"), mpType2);
-    assert.equal(r.status, 422); assert.equal((await r.json()).error, 'phi_blocked'); }
-  assert.equal((await send(Buffer.from(`${okPart}--XB--\r\n`), 'multipart/form-data; boundary=XB; boundary=YB')).status, 422, 'two boundary parameters');
-  assert.equal(received.length, before, 'refused uploads never reach upstream');
-  assert.equal((await send(Buffer.from(`${okPart}--XB--\r\n`), mpType2)).status, 200, 'a well-formed multipart still passes');
-  assert.equal((await send(Buffer.from('café notes'), 'text/plain; charset=utf-8')).status, 200, 'valid UTF-8 still passes');
-  // Off-switch. There is no metadata-only exception: an unreadable file is refused whatever the options.
+  await passes(img, imgType, 'image');
+  await passes(Buffer.from('plain notes'), 'text/plain; charset=utf-16le', 'unsupported charset');
+  await passes(Buffer.from([0xff, 0xfe, 0xc3]), 'text/plain', 'invalid UTF-8');
+  await passes(Buffer.from('--XB\r\nnot a header\r\n\r\nok\r\n--XB--\r\n'), 'multipart/form-data; boundary=XB', 'unparseable multipart');
+  // Ordinary text passes unchanged.
+  const cleanText = Buffer.from('Weekly ward roster summary, 12.5 mg nocte');
+  await passes(cleanText, 'text/plain', 'clean text');
+  const [mp, mpType] = multipart('notes.txt', 'text/plain', cleanText);
+  await passes(mp, mpType, 'clean multipart');
+  await passes(Buffer.from('café notes'), 'text/plain; charset=utf-8', 'valid UTF-8');
+  // Text files have the three kinds hidden and everything else kept.
+  const note = 'Patient: Jane Citizen UMRN: A1234567, Medicare no: 2123 45678 1, api_key = sk-abcdefghijklmnopqrstuvwx0123456789, 5-10 mg';
+  const noteHidden = 'Patient: Jane Citizen UMRN: [patient number hidden], Medicare no: [Medicare number hidden], api_key = [password hidden], 5-10 mg';
+  assert.equal((await send(Buffer.from(note), 'text/plain')).status, 200);
+  assert.equal(received.at(-1).toString(), noteHidden);
+  const [mpNote, mpNoteType] = multipart('notes.txt', 'text/plain', Buffer.from(note));
+  assert.equal((await send(mpNote, mpNoteType)).status, 200);
+  assert.deepEqual(received.at(-1), multipart('notes.txt', 'text/plain', Buffer.from(noteHidden))[0]);
+  // Off-switch: uploads turned off still refuses everything. The old metadata-only option changes nothing.
   const off = await make({ uploads: false });
   assert.equal((await off(clean, 'application/pdf')).status, 422);
   assert.equal((await (await off(clean, 'application/pdf')).json()).error, 'attachment_upload_blocked');
   const meta = await make({ uploadMetadataOnly: true });
-  assert.equal((await meta(img, imgType)).status, 422);
+  assert.equal((await meta(img, imgType)).status, 200);
 });
 
 test('G32 switch: paperclip_upload_scan off (Josh #12, the default) skips the scan only for a verified own agent', {
@@ -1507,13 +1466,20 @@ test('G32 switch: paperclip_upload_scan off (Josh #12, the default) skips the sc
   const own = await send('own-key');
   assert.equal(own.status, 200);
   assert.equal(own.headers.get('x-paperclip-upload-scanned'), 'disabled');
-  // Any other caller is still scanned and refused.
-  assert.equal((await send('other-key')).status, 422);
+  const hidden = 'Patient: Test Person, UMRN: [patient number hidden]. Follow up plan unchanged.';
+  // Any other caller is still scanned: the number is hidden and the file goes on.
+  const other = await send('other-key');
+  assert.equal(other.status, 200);
+  assert.equal(other.headers.get('x-paperclip-upload-scanned'), 'hidden');
+  assert.equal(received.at(-1).toString(), hidden);
   // Switched on live: the own agent is scanned again.
   writeFileSync(process.env.JOSH_FILTER_SWITCHES_PATH, JSON.stringify({ paperclip_upload_scan: true }));
   await new Promise((resolve) => setTimeout(resolve, 300));
-  assert.equal((await send('own-key')).status, 422);
-  assert.equal(received.length, 1, 'only the own agent upload with the switch off reached upstream');
+  const scanned = await send('own-key');
+  assert.equal(scanned.status, 200);
+  assert.equal(scanned.headers.get('x-paperclip-upload-scanned'), 'hidden');
+  assert.equal(received.at(-1).toString(), hidden);
+  assert.equal(received.length, 3);
 });
 
 test('G32: PDF text extractor decodes UTF-16BE strings and #xx filter names (kept for a later coverage check)', async () => {
@@ -1910,7 +1876,7 @@ test('Dot, Grok and native finish calls, tasks taken from Josh, and blocking wit
   assert.equal(await send('PATCH', '/api/issues/x', { status: 'blocked', priority: 'low' }), 200);
 });
 
-test('Item 8: active guard proxy REST and MCP routes mask verified allowlisted own-agent and block unverified callers', { skip: !vendorStaged }, async (t) => {
+test('Item 8: active guard proxy REST and MCP routes hide the three kinds for every caller and forward the rest', { skip: !vendorStaged }, async (t) => {
   const { createGuardProxyServer } = await import('./paperclip-guard-proxy.mjs');
   const forwarded = [];
   const upstream = createServer(async (req, res) => {
@@ -1963,24 +1929,23 @@ test('Item 8: active guard proxy REST and MCP routes mask verified allowlisted o
   });
   const patientBody = { title: 'Synthetic note', description: 'Patient: Test Person, UMRN: Z9999999. Follow up plan unchanged.' };
 
-  // 1. Verified allowlisted own-agent on REST POST masks name+UMRN and forwards the rest.
+  const hiddenBody = { ...patientBody, description: 'Patient: Test Person, UMRN: [patient number hidden]. Follow up plan unchanged.' };
+
+  // 1. Verified allowlisted own-agent on REST POST: the number is hidden and the rest is forwarded.
   const okRest = await send('/api/issues', patientBody, { authorization: 'Bearer own-agent-tok' });
   assert.equal(okRest.status, 200);
   assert.equal(okRest.headers.get('x-paperclip-patient-masked'), '1');
   assert.equal(forwarded.length, 1);
-  assert.ok(forwarded[0].body.includes('Follow up plan unchanged.'));
-  assert.ok(!forwarded[0].body.includes('Test Person'));
-  assert.ok(!forwarded[0].body.includes('Z9999999'));
+  assert.deepEqual(JSON.parse(forwarded[0].body), hiddenBody);
 
   // 2. Verified allowlisted own-agent on /mcp tools/call masks name+UMRN and forwards the rest.
   const okMcp = await send('/mcp', { jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'noop_note', arguments: patientBody } }, { authorization: 'Bearer own-agent-tok' });
   assert.equal(okMcp.status, 200);
   assert.equal(okMcp.headers.get('x-paperclip-patient-masked'), '1');
   assert.equal(forwarded.length, 2);
-  assert.ok(!forwarded[1].body.includes('Test Person'));
-  assert.ok(!forwarded[1].body.includes('Z9999999'));
+  assert.deepEqual(JSON.parse(forwarded[1].body).params.arguments, hiddenBody);
 
-  // 2a. A name and number in separate fields are both masked, and the tool being called keeps its name.
+  // 2a. Numbers in any field are hidden, names stay, and the tool being called keeps its name.
   const okSplit = await send('/mcp', {
     jsonrpc: '2.0', id: 3, method: 'tools/call',
     params: { name: 'paperclip_add_comment', arguments: { title: 'Jane Citizen', body: 'UMRN Z1234567' } },
@@ -1990,61 +1955,48 @@ test('Item 8: active guard proxy REST and MCP routes mask verified allowlisted o
   assert.equal(okSplit.headers.get('x-paperclip-patient-masked'), '1');
   const split = JSON.parse(forwarded.pop().body);
   assert.equal(split.params.name, 'paperclip_add_comment');
-  assert.doesNotMatch(JSON.stringify(split.params.arguments), /jane|citizen|1234567/i);
-  assert.doesNotMatch(String(split.note || ''), /top level|7654321/i);
+  assert.deepEqual(split.params.arguments, { title: 'Jane Citizen', body: 'UMRN [patient number hidden]' });
+  assert.equal(split.note, 'Patient: Top Level, UMRN [patient number hidden]');
 
-  // 2b. UUID-only /api/agents/me resolved via /api/agents/<id> to canonical slug also masks and forwards.
+  // 2b. UUID-only /api/agents/me resolved via /api/agents/<id> to canonical slug also hides and forwards.
   const okResolved = await send('/api/issues', patientBody, { authorization: 'Bearer uuid-only-tok' });
   assert.equal(okResolved.status, 200);
   assert.equal(okResolved.headers.get('x-paperclip-patient-masked'), '1');
   assert.equal(forwarded.length, 3);
-  assert.ok(!forwarded[2].body.includes('Test Person'));
-  assert.ok(!forwarded[2].body.includes('Z9999999'));
+  assert.deepEqual(JSON.parse(forwarded[2].body), hiddenBody);
 
-  // 3. Unlisted verified agent, no token, and forged header are all blocked (422) and never reach upstream.
-  const before = forwarded.length;
+  // 3. Unlisted verified agent, no token and a forged header get the same hiding; nothing is refused.
   for (const hdrs of [
     { authorization: 'Bearer unlisted-tok' },
     {},
     { 'x-paperclip-agent-id': 'hermes-cloud', 'x-paperclip-actor-role': 'agent' },
   ]) {
     const rRest = await send('/api/issues', patientBody, hdrs);
-    assert.equal(rRest.status, 422, JSON.stringify(hdrs));
-    const jRest = await rRest.json();
-    assert.equal(jRest.error, 'phi_blocked');
-    assert.equal(jRest.outcome, 'hidden_unverified_caller');
-
+    assert.equal(rRest.status, 200, JSON.stringify(hdrs));
+    assert.deepEqual(JSON.parse(forwarded.at(-1).body), hiddenBody);
     const rMcp = await send('/mcp', { jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'noop_note', arguments: patientBody } }, hdrs);
-    assert.equal(rMcp.status, 422, JSON.stringify(hdrs));
-    assert.equal((await rMcp.json()).outcome, 'hidden_unverified_caller');
+    assert.equal(rMcp.status, 200, JSON.stringify(hdrs));
+    assert.deepEqual(JSON.parse(forwarded.at(-1).body).params.arguments, hiddenBody);
   }
 
-  // 4. Secret and Medicare stay blocked even for verified allowlisted own-agent. With paperclip_secret_filter off (Josh
-  // #12, the default) the Paperclip secret scanner skips own agents, and the shared core filter refuses the key instead.
-  const secretRes = await send('/api/issues', { description: 'api_key = sk-proj-AbCdEfGhIjKlMnOpQrStUvWx012345' }, { authorization: 'Bearer own-agent-tok' });
-  assert.equal(secretRes.status, 422);
-  const secretJson = await secretRes.json();
-  assert.equal(secretJson.error, 'phi_blocked');
-  assert.equal(secretJson.outcome, 'blocked_core');
-  assert.equal(forwarded.length, before, 'refused writes must never reach upstream');
-  // A lone Medicare number is held again (31 Dec 2026).
-  const medRes = await send('/api/issues', { description: 'Medicare: 2123 45678 1' }, { authorization: 'Bearer own-agent-tok' });
-  assert.equal(medRes.status, 422);
+  // 4. Keys and Medicare numbers are hidden, whatever the switches say.
+  const own = { authorization: 'Bearer own-agent-tok' };
+  assert.equal((await send('/api/issues', { description: 'api_key = sk-proj-AbCdEfGhIjKlMnOpQrStUvWx012345' }, own)).status, 200);
+  assert.deepEqual(JSON.parse(forwarded.at(-1).body), { description: 'api_key = [password hidden]' });
+  assert.equal((await send('/api/issues', { description: 'Medicare: 2123 45678 1' }, own)).status, 200);
+  assert.deepEqual(JSON.parse(forwarded.at(-1).body), { description: 'Medicare: [Medicare number hidden]' });
 
-  // 5. With paperclip_privacy_filter off (Josh #12, the default) an own agent's write is forwarded as written; an
-  // unverified caller is still refused.
+  // 5. The patient switch off changes nothing: the number is still hidden.
   writeFileSync(process.env.JOSH_FILTER_SWITCHES_PATH, JSON.stringify({ paperclip_privacy_filter: false }));
   t.after(() => {
     writeFileSync(process.env.JOSH_FILTER_SWITCHES_PATH, JSON.stringify({ paperclip_privacy_filter: true }));
     return new Promise((resolve) => setTimeout(resolve, 300));
   });
   await new Promise((resolve) => setTimeout(resolve, 300));
-  const offRest = await send('/api/issues', patientBody, { authorization: 'Bearer own-agent-tok' });
+  const offRest = await send('/api/issues', patientBody, own);
   assert.equal(offRest.status, 200);
-  assert.equal(offRest.headers.get('x-paperclip-patient-masked'), null);
-  assert.deepEqual(JSON.parse(forwarded.at(-1).body), patientBody);
-  assert.equal((await send('/api/issues', patientBody, { authorization: 'Bearer unlisted-tok' })).status, 422);
-  assert.equal(forwarded.length, before + 1);
+  assert.equal(offRest.headers.get('x-paperclip-patient-masked'), '1');
+  assert.deepEqual(JSON.parse(forwarded.at(-1).body), hiddenBody);
 });
 
 test('Item 8: the static board key still gets masked writes through when PAPERCLIP_BOARD_USER_ID is set', { skip: !vendorStaged }, async (t) => {
@@ -2061,15 +2013,16 @@ test('Item 8: the static board key still gets masked writes through when PAPERCL
       assert.equal(res.status, 200, `${path} boardUserId=${boardUserId || 'unset'}`);
       assert.equal(res.headers.get('x-paperclip-patient-masked'), '1');
       const sent = forwarded.pop();
-      assert.ok(sent.includes('Follow up plan unchanged.'));
-      assert.ok(!sent.includes('Test Person') && !sent.includes('Z9999999'));
+      assert.ok(sent.includes('Patient: Test Person, UMRN: [patient number hidden]. Follow up plan unchanged.'), sent);
+      assert.ok(!sent.includes('Z9999999'));
     }
-    // Medicare numbers stay refused for the board key; a wrong key or another user's session (even one named "board")
-    // gets nothing through.
-    const named = await send('/api/issues', { description: 'Patient: Avery Example Medicare: 2123 45678 1' }, key);
-    assert.equal(named.status, 422);
+    // Medicare numbers are hidden for the board key; a wrong key or another user's session is forwarded with the number
+    // hidden too, for Paperclip itself to accept or refuse.
+    assert.equal((await send('/api/issues', { description: 'Patient: Avery Example Medicare: 2123 45678 1' }, key)).status, 200);
+    assert.deepEqual(JSON.parse(forwarded.pop()), { description: 'Patient: Avery Example Medicare: [Medicare number hidden]' });
     for (const headers of [{ authorization: `Bearer ${'c'.repeat(32)}` }, { cookie: 'someone-else' }, { cookie: 'board' }]) {
-      assert.equal((await send('/api/issues', patient, headers)).status, 422, JSON.stringify(headers));
+      assert.equal((await send('/api/issues', patient, headers)).status, 200, JSON.stringify(headers));
+      assert.ok(!forwarded.pop().includes('Z9999999'), JSON.stringify(headers));
     }
     assert.equal(forwarded.length, 0);
   }
@@ -2105,7 +2058,13 @@ test('all 403/422 refusal paths emit safe structured console.warn without leakin
 }, async (t) => {
   const { createGuardProxyServer } = await import('./paperclip-guard-proxy.mjs');
   const issue = { id: 'issue-1', companyId: 'company-1', status: 'in_progress', assigneeAgentId: 'agent-1' };
-  const upstream = createServer((req, res) => {
+  const writes = [];
+  const upstream = createServer(async (req, res) => {
+    if (req.method === 'POST') {
+      const chunks = [];
+      for await (const chunk of req) chunks.push(chunk);
+      writes.push(Buffer.concat(chunks).toString());
+    }
     const url = new URL(req.url, 'http://127.0.0.1');
     if (req.method === 'GET' && url.pathname === '/api/agents/me' && req.headers.authorization === 'Bearer agent-tok-secret-value') {
       return res.end(JSON.stringify({ id: 'agent-1', slug: 'hermes-cloud' }));
@@ -2203,41 +2162,30 @@ test('all 403/422 refusal paths emit safe structured console.warn without leakin
   assert.equal(meta.status, 403);
   assert.equal(meta.error, 'forbidden_automation_scope');
 
-  // 6. MCP secret refused (422). The caller is a verified own agent, so with paperclip_secret_filter off (Josh #12, the
-  // default) the shared core filter refuses the key instead of the Paperclip secret scanner.
-  assert.equal((await send('/mcp', 'POST', {
-    method: 'tools/call',
-    params: { name: 'paperclip_add_comment', arguments: { body: `api_key=${secretTok}` } },
-  }, { authorization: `Bearer ${authTok}` })).status, 422);
-  meta = lastWarnJson();
-  assert.equal(meta.status, 422);
-  assert.equal(meta.error, 'phi_blocked');
-  assert.equal(meta.outcome, 'blocked_core');
-  assert.equal(meta.tool, 'paperclip_add_comment');
+  // 6-9. Secrets and labelled numbers in a body are no longer refused: they are hidden, forwarded and not logged.
+  const refusals = warn.mock.calls.length;
+  for (const [path, body, headers, want] of [
+    ['/mcp', { method: 'tools/call', params: { name: 'paperclip_add_comment', arguments: { body: `api_key=${secretTok}` } } },
+      { authorization: `Bearer ${authTok}` },
+      { method: 'tools/call', params: { name: 'paperclip_add_comment', arguments: { body: 'api_key=[password hidden]' } } }],
+    ['/mcp', { method: 'tools/call', params: { name: 'paperclip_add_comment', arguments: { body: `Patient: ${patientName}, UMRN: ${patientUmrn}` } } },
+      {}, { method: 'tools/call', params: { name: 'paperclip_add_comment', arguments: { body: `Patient: ${patientName}, UMRN: [patient number hidden]` } } }],
+    ['/api/issues', { description: `key=${secretTok}` }, {}, { description: 'key=[password hidden]' }],
+    ['/api/issues', { description: `Patient: ${patientName}, UMRN: ${patientUmrn}` }, {},
+      { description: `Patient: ${patientName}, UMRN: [patient number hidden]` }],
+  ]) {
+    assert.equal((await send(path, 'POST', body, headers)).status, 200);
+    assert.deepEqual(JSON.parse(writes.at(-1)), want);
+  }
+  assert.equal(warn.mock.calls.length, refusals);
 
-  // 7. MCP phi_blocked (422)
-  assert.equal((await send('/mcp', 'POST', {
-    method: 'tools/call',
-    params: { name: 'paperclip_add_comment', arguments: { body: `Patient: ${patientName}, UMRN: ${patientUmrn}` } },
-  })).status, 422);
-  meta = lastWarnJson();
-  assert.equal(meta.status, 422);
-  assert.equal(meta.error, 'phi_blocked');
-  assert.equal(meta.outcome, 'hidden_unverified_caller');
-
-  // 8. REST secret_blocked (422) and path-embedded secret redaction
-  assert.equal((await send(`/api/issues/${secretTok}`, 'POST', { description: `key=${secretTok}` })).status, 422);
-  meta = lastWarnJson();
-  assert.equal(meta.status, 422);
-  assert.equal(meta.error, 'secret_blocked');
-  assert.equal(meta.path, '/api/issues/[redacted]');
-
-  // 9. REST phi_blocked (422)
-  assert.equal((await send('/api/issues', 'POST', { description: `Patient: ${patientName}, UMRN: ${patientUmrn}` })).status, 422);
-  meta = lastWarnJson();
-  assert.equal(meta.status, 422);
-  assert.equal(meta.error, 'phi_blocked');
-  assert.equal(meta.outcome, 'hidden_unverified_caller');
+  // A secret or labelled number in a refused path is still redacted in the log.
+  for (const segment of [secretTok, `UMRN-${patientUmrn}`]) {
+    assert.equal((await send(`/api/board-api-keys/${segment}`, 'GET', undefined, { authorization: `Bearer ${authTok}` })).status, 403);
+    meta = lastWarnJson();
+    assert.ok(!meta.path.includes(segment), meta.path);
+    assert.match(meta.path, /\[redacted\]/);
+  }
 
   // 10. REST inspectIssueMutation refusal (422 missing_issue_wide_proof)
   assert.equal((await send('/api/issues/issue-1', 'PATCH', { status: 'done' }, {
@@ -2272,7 +2220,7 @@ test('all 403/422 refusal paths emit safe structured console.warn without leakin
   assert.equal(meta.error, 'forbidden_upgrade_route');
 
   // Ensure NONE of the emitted warnings leaked any secret, token, cookie, query secret, or PHI.
-  assert.ok(warn.mock.calls.length >= 12);
+  assert.ok(warn.mock.calls.length >= 10);
   const allLogs = warn.mock.calls.map((c) => c.arguments.join(' ')).join('\n');
   for (const forbidden of [
     secretTok, authTok, cookieVal, querySecret, 'NeverLogUaSecret',
@@ -2283,7 +2231,7 @@ test('all 403/422 refusal paths emit safe structured console.warn without leakin
   }
 });
 
-test('refusal logs drop caller-controlled path, sub-path, tool, method and user-agent text that holds patient details', {
+test('refusal logs drop caller-controlled path, sub-path, tool, method and user-agent text that holds a labelled patient number', {
   skip: !vendorStaged,
 }, async (t) => {
   const { createGuardProxyServer } = await import('./paperclip-guard-proxy.mjs');
@@ -2319,18 +2267,16 @@ test('refusal logs drop caller-controlled path, sub-path, tool, method and user-
     body: body === undefined ? undefined : JSON.stringify(body),
   });
   const agent = { authorization: 'Bearer agent-tok-secret-value' };
-  const phiBody = 'Patient: Jane Citizen, UMRN: A9876543';
 
   // REST path carrying a name and UMRN.
-  assert.equal((await send('/api/issues/Jane-Citizen-UMRN-A9876543', 'POST', { description: phiBody })).status, 422);
+  assert.equal((await send('/api/board-api-keys/Jane-Citizen-UMRN-A9876543', 'GET', undefined, agent)).status, 403);
   let meta = lastWarnJson();
-  assert.equal(meta.error, 'phi_blocked');
   assert.equal(meta.path, '[redacted]');
 
   // MCP sub-path (percent-encoded) and a free-text sub-method from the request body.
   assert.equal((await send('/mcp', 'POST', {
     method: 'tools/call',
-    params: { name: 'paperclipApiRequest', arguments: { method: 'Jane Citizen', path: '/api/board-api-keys/Jane Citizen UMRN A9876543' } },
+    params: { name: 'paperclipApiRequest', arguments: { method: 'UMRN-A9876543', path: '/api/board-api-keys/Jane Citizen UMRN A9876543' } },
   }, agent)).status, 403);
   meta = lastWarnJson();
   assert.equal(meta.error, 'forbidden_non_board_route');
@@ -2338,17 +2284,17 @@ test('refusal logs drop caller-controlled path, sub-path, tool, method and user-
   assert.equal(meta.subMethod, '[redacted]');
   assert.equal(meta.subPath, '[redacted]');
 
-  // Free-text tool name from the request body.
+  // Free-text tool name from the request body (a raw key in a setting is still refused).
   assert.equal((await send('/mcp', 'POST', {
     method: 'tools/call',
-    params: { name: 'Jane Citizen A9876543', arguments: { body: phiBody } },
+    params: { name: 'UMRN A9876543', arguments: { adapterConfig: { env: { API_KEY: 'sk-proj-NeverLogSecretToken0123456789' } } } },
   })).status, 422);
   meta = lastWarnJson();
-  assert.equal(meta.error, 'phi_blocked');
+  assert.equal(meta.error, 'secret_blocked');
   assert.equal(meta.tool, '[redacted]');
 
   // User-agent carrying a name and UMRN.
-  assert.equal((await send('/api/board-api-keys', 'GET', undefined, { ...agent, 'user-agent': 'Jane Citizen A9876543' })).status, 403);
+  assert.equal((await send('/api/board-api-keys', 'GET', undefined, { ...agent, 'user-agent': 'Jane Citizen UMRN A9876543' })).status, 403);
   meta = lastWarnJson();
   assert.equal(meta.path, '/api/board-api-keys');
   assert.equal(meta.client, '[redacted]');
@@ -2362,12 +2308,12 @@ test('refusal logs drop caller-controlled path, sub-path, tool, method and user-
   assert.equal(meta.client, 'node');
 
   const allLogs = warn.mock.calls.map((c) => c.arguments.join(' ')).join('\n');
-  for (const forbidden of ['Jane', 'Citizen', 'A9876543', 'agent-tok-secret-value']) {
+  for (const forbidden of ['A9876543', 'NeverLogSecretToken', 'agent-tok-secret-value']) {
     assert.ok(!allLogs.includes(forbidden), `warning log leaked forbidden value: ${forbidden}`);
   }
 });
 
-test('refusal logs catch a name and UMRN split across fields, double-encoded, or cut by the length limit', {
+test('refusal logs catch a labelled number split across fields, double-encoded, or cut by the length limit', {
   skip: !vendorStaged,
 }, async (t) => {
   const { createGuardProxyServer } = await import('./paperclip-guard-proxy.mjs');
@@ -2404,24 +2350,27 @@ test('refusal logs catch a name and UMRN split across fields, double-encoded, or
   });
   const agent = { authorization: 'Bearer agent-tok-secret-value' };
 
-  // Name in the path, UMRN in the user-agent: each passes alone, together they pair up in the one log line.
-  assert.equal((await send('/api/board-api-keys/Jane-Citizen', 'GET', undefined, {
-    ...agent, 'user-agent': 'UMRN A9876543',
-  })).status, 403);
+  // Label in the path, number in the user-agent: each passes alone, together they pair up in the one log line.
+  assert.equal((await send('/api/board-api-keys/UMRN', 'GET', undefined, { ...agent, 'user-agent': 'A9876543' })).status, 403);
   let meta = lastWarnJson();
   assert.equal(meta.error, 'forbidden_non_board_route');
   assert.equal(meta.path, '[redacted]');
   assert.equal(meta.client, '[redacted]');
 
-  // Name in the MCP sub-path, UMRN in the sub-method.
+  // A name alone shows; a labelled number beside it does not.
+  assert.equal((await send('/api/board-api-keys/Jane-Citizen', 'GET', undefined, { ...agent, 'user-agent': 'UMRN A9876543' })).status, 403);
+  meta = lastWarnJson();
+  assert.equal(meta.path, '/api/board-api-keys/Jane-Citizen');
+  assert.equal(meta.client, '[redacted]');
+
+  // A labelled number in the MCP sub-method is dropped.
   assert.equal((await send('/mcp', 'POST', {
     method: 'tools/call',
     params: { name: 'paperclipApiRequest', arguments: { method: 'UMRN-A9876543', path: '/api/board-api-keys/Jane-Citizen' } },
   }, agent)).status, 403);
   meta = lastWarnJson();
-  assert.equal(meta.tool, '[redacted]');
   assert.equal(meta.subMethod, '[redacted]');
-  assert.equal(meta.subPath, '[redacted]');
+  assert.equal(meta.subPath, '/api/board-api-keys/Jane-Citizen');
 
   // Double percent-encoding.
   assert.equal((await send('/api/board-api-keys/Jane%2520Citizen%2520UMRN%2520A9876543', 'GET', undefined, agent)).status, 403);
@@ -2446,7 +2395,7 @@ test('refusal logs catch a name and UMRN split across fields, double-encoded, or
   assert.equal(meta.client, 'claude-code/2.1.3 (external, cli)');
 
   const allLogs = warn.mock.calls.map((c) => c.arguments.join(' ')).join('\n');
-  for (const forbidden of ['Jane', 'Citizen', 'A9876543', 'A987', 'agent-tok-secret-value']) {
+  for (const forbidden of ['A9876543', 'agent-tok-secret-value']) {
     assert.ok(!allLogs.includes(forbidden), `warning log leaked forbidden value: ${forbidden}`);
   }
 });

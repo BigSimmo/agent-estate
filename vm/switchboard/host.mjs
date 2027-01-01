@@ -1,6 +1,6 @@
 import { spawn } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
-import { checkObjectCoreContent } from '../../pc/worker/vendor/patient-filter.mjs'
+import { lightText } from '../../pc/worker/vendor/light-filter.mjs'
 import { createBackoff } from './pc-pipe.mjs'
 import { answerLabel } from './agents.mjs'
 
@@ -84,12 +84,11 @@ export function createHost({
     return !closed
   }
 
+  // Labelled patient numbers, Medicare numbers and passwords are hidden and the message goes on. Null only for a
+  // message that is empty, too long or not plain text.
   function clean(text) {
-    return typeof text === 'string' && text.length <= 4096 && text.trim().length > 0 &&
-      confirmed(safe, true, text) && confirmed(value => {
-        const verdict = checkObjectCoreContent(value)
-        return verdict.blocked === false && verdict.degraded === false
-      }, true, text)
+    if (typeof text !== 'string' || text.length > 4096 || !text.trim() || !confirmed(safe, true, text)) return null
+    try { return lightText(text) } catch { return null }
   }
 
   function receive(frame) {
@@ -106,7 +105,8 @@ export function createHost({
       report({ id, status: reason === 'stopped' ? 'cancelled' : 'unresolved', reason })
       return false
     }
-    if (!clean(text)) return refuse('refused by filter')
+    const shown = clean(text)
+    if (shown === null) return refuse('refused by filter')
     if (!confirmed(signedIn, true, agent)) return refuse('signed out')
     if (!confirmed(limited, false, agent)) return refuse('limited')
     if (active.size >= maxRuns || !confirmed(loaded, false)) return refuse('host full')
@@ -139,7 +139,7 @@ export function createHost({
       if (!poll() || !active.has(id)) return
       // On the wire 'started' means only that the process exists, not that the model replied.
       report({ id, status: 'started' })
-      if (poll() && active.has(id)) child.stdin.end(text)
+      if (poll() && active.has(id)) child.stdin.end(shown)
     }
     function onClose(code) {
       if (!poll() || !active.has(id)) return
@@ -151,8 +151,9 @@ export function createHost({
       try { result = JSON.parse(output) } catch { return failed() }
       if (!Array.isArray(result?.tools) || result.tools.length || typeof result.text !== 'string' ||
           Object.keys(result).length !== 2) return failed()
-      if (!clean(result.text)) return finish('unresolved', 'refused by filter')
-      if (poll()) finish('answered', null, answerLabel(agent) + result.text)
+      const answer = clean(result.text)
+      if (answer === null) return finish('unresolved', 'refused by filter')
+      if (poll()) finish('answered', null, answerLabel(agent) + answer)
     }
     child.once('error', () => failed())
     // An unavailable runtime can exit before consuming stdin. Prefer its explicit exit status.

@@ -311,3 +311,35 @@ export function scanUploadBody({
   }
   return { ok: true, scanned: sawPdf ? 'pdf_text' : 'content' };
 }
+
+/** Hide the three kinds in an upload's text parts. Everything else, and anything unreadable, passes byte for byte. */
+export function lightUploadBody({ rawBody, contentType, contentEncoding, urlFilename = '', hide }) {
+  const same = { body: rawBody, changed: false };
+  if (contentEncoding && String(contentEncoding).toLowerCase() !== 'identity') return same;
+  const hidden = (body, type, filename) => {
+    if (classifyFile({ filename, contentType: type, body }) !== 'text' || !charsetSupported(type)) return null;
+    const text = strictText(body);
+    if (text === null) return null;
+    const out = hide(text);
+    return out.changed ? Buffer.from(out.value, 'utf8') : null;
+  };
+  const raw = String(contentType || '');
+  if (!raw.toLowerCase().startsWith('multipart/form-data')) {
+    const body = hidden(rawBody, raw.toLowerCase().split(';')[0].trim(), urlFilename);
+    return body ? { body, changed: true } : same;
+  }
+  const boundary = /boundary=(?:"([^"]+)"|([^;\s]+))/i.exec(raw)?.slice(1).find(Boolean);
+  const parts = boundary ? parseMultipart(rawBody, boundary) : null;
+  if (!parts) return same;
+  const pieces = [];
+  let from = 0;
+  for (const part of parts) {
+    const at = part.body.byteOffset - rawBody.byteOffset;
+    if (part.body.buffer !== rawBody.buffer || at < from) return same;
+    const body = hidden(part.body, part.contentType || (part.filename ? '' : 'text/plain'), part.filename || '');
+    if (!body) continue;
+    pieces.push(rawBody.subarray(from, at), body);
+    from = at + part.body.length;
+  }
+  return from ? { body: Buffer.concat([...pieces, rawBody.subarray(from)]), changed: true } : same;
+}

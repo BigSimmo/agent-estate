@@ -9,7 +9,7 @@ import { existsSync, readFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { pathToFileURL } from 'node:url';
 import { readEstop } from './paperclip-ops-common.mjs';
-import { checkPaperclipPhi, checkSecrets } from './paperclip-phi.mjs';
+import { hidePrivate } from './paperclip-phi.mjs';
 
 function sha256Short(input) {
   return createHash('sha256').update(String(input)).digest('hex').slice(0, 16);
@@ -159,18 +159,11 @@ export async function reconcileOrphans(orphans = [], options = {}) {
     if (item.kind === 'github_pr' && !String(item.repo || '').toLowerCase().startsWith('bigsimmo/')) {
       continue;
     }
-    const payload = normalizeOrphanToIssuePayload(item);
+    const payload = hidePrivate(normalizeOrphanToIssuePayload(item)).value;
     const dedupKey = payload.metadata.dedupKey;
 
     if (existingKeys.has(dedupKey)) {
       skippedDuplicate.push(dedupKey);
-      continue;
-    }
-
-    const phi = checkPaperclipPhi(payload);
-    const sec = checkSecrets(payload);
-    if (phi.blocked || sec.blocked) {
-      blockedSafety.push({ dedupKey, phi: phi.reasons, secrets: sec.reasons });
       continue;
     }
 

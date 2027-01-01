@@ -37,7 +37,7 @@ test('detached Windows adapter and VM sweeper both load the shipped evidence par
   const pc = stage('adapters', [[helper,new URL(`./pc/adapters/${helper}`, import.meta.url)], ['run-budget.mjs',new URL('./pc/adapters/run-budget.mjs', import.meta.url)], [shared,source(shared)]]);
   // paperclip-phi.mjs loads the patient filter from ./vendor/ beside it (/opt/paperclip/services/vendor/ on the VM)
   // and only falls back to the repository copy when run from a checkout, so the staged folder carries it too.
-  const vendor = ['patient-filter.mjs', 'sensitive-patterns.json']
+  const vendor = ['light-filter.mjs', 'patient-filter.mjs', 'sensitive-patterns.json']
     .map(name => [`vendor/${name}`, new URL(`./pc/worker/vendor/${name}`, import.meta.url)]);
   const vm = stage('services', [...sweeperModules().map(name=>[name,source(name)]), ...vendor]);
   assert.deepEqual(readFileSync(pc(shared)),readFileSync(vm(shared)));

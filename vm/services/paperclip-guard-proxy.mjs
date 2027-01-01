@@ -33,10 +33,10 @@ if (typeof redactObjectPatientData !== 'function') {
   throw fatal;
 }
 const {
-  applyItem8RoutePolicy, checkPaperclipPhi, checkSecrets, classifyItem8Caller, paperclipSwitchOn,
+  applyItem8RoutePolicy, checkPaperclipPhi, hidePrivate, classifyItem8Caller, paperclipSwitchOn,
 } = await import('./paperclip-phi.mjs');
 import { createMeCache } from './paperclip-me-cache.mjs';
-import { scanUploadBody } from './paperclip-upload-scan.mjs';
+import { lightUploadBody } from './paperclip-upload-scan.mjs';
 
 // The proof validators live in ops-common so the sweeper can use them without the patient filter.
 export { textHasValidProof, findStoredAssigneeProof, commentsSinceCheckout, storedAssigneeProofRefusal, isCompletionProof };
@@ -371,9 +371,7 @@ function logTextIsSensitive(value) {
   }
   const text = variants.join('\n');
   try {
-    if (checkSecrets(text).blocked || checkPaperclipPhi(text).blocked) return true;
-    const masked = redactObjectPatientData({ text }, { maskCore: false });
-    return Boolean(masked.blocked || masked.changed);
+    return checkPaperclipPhi(text).blocked;
   } catch {
     return true;
   }
@@ -1897,22 +1895,13 @@ export function createGuardProxyServer(userOptions = {}) {
           res.setHeader('x-paperclip-upload-scanned', 'disabled');
           return forwardToUpstream(req, rawBody, res, opts);
         }
-        const verdict = scanUploadBody({
-          rawBody, contentType: String(req.headers['content-type'] || ''), contentEncoding: req.headers['content-encoding'], pathname,
-          urlFilename: urlObj.searchParams.get('filename') || urlObj.searchParams.get('name') || '',
-          disposition: String(req.headers['content-disposition'] || ''),
-          checkers: { checkSecrets, redactObjectPatientData, checkPaperclipPhi },
+        // Hide the three kinds inside text files and carry on. A file nobody can read as text goes through as it is.
+        const upload = lightUploadBody({
+          rawBody, contentType: String(req.headers['content-type'] || ''), contentEncoding: req.headers['content-encoding'],
+          urlFilename: urlObj.searchParams.get('filename') || urlObj.searchParams.get('name') || '', hide: hidePrivate,
         });
-        if (!verdict.ok) {
-          return sendRefusal(
-            res,
-            422,
-            { error: verdict.error, message: verdict.message, reasons: verdict.reasons || [] },
-            { method, pathname, caller, req },
-          );
-        }
-        res.setHeader('x-paperclip-upload-scanned', verdict.scanned);
-        return forwardToUpstream(req, rawBody, res, opts);
+        res.setHeader('x-paperclip-upload-scanned', upload.changed ? 'hidden' : 'content');
+        return forwardToUpstream(req, upload.body, res, opts);
       }
 
       // 3. /mcp JSON-RPC inspection (PHI, secrets, route 403s, and [PROOF] 422s)
@@ -2044,7 +2033,7 @@ export function createGuardProxyServer(userOptions = {}) {
           ? String(parsedBody.params?.name || '').trim() || undefined
           : undefined;
         const refusalMeta = mcpTool ? { method, pathname, caller, req, tool: mcpTool } : { method, pathname, caller, req };
-        const policy = applyItem8RoutePolicy(parsedBody, toItem8CallerAuth(caller), item8OptionsFor(caller));
+        const policy = applyItem8RoutePolicy(parsedBody, toItem8CallerAuth(caller), { ...item8OptionsFor(caller), route: pathname });
         if (!policy.allowed) {
           if (policy.outcome === 'blocked_secret') {
             return sendRefusal(res, 422, { error: 'secret_blocked', reasons: policy.reasons }, refusalMeta);

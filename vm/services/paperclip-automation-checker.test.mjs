@@ -306,8 +306,12 @@ test('PHI filter blocks a write whose text carries patient detail', async () => 
   const reg = { hubIssue: 'JOSA-770', jobs: [job('x', { purpose: 'UMRN 1234567 patient John Smith DOB 01/02/1960 diagnosis schizophrenia' })] };
   const f = fakePaperclip({ directory: `| x | ${iso(500)} |` });
   const r = await runAutomationCheck({ ...args({ call: f.call, issues: [] }), register: reg, dryRun: false });
-  assert.equal(f.calls.filter((c) => c.method === 'POST').length, 0);
-  assert.ok(r.failures.some((x) => x.reason === 'phi_filter'));
+  const posts = f.calls.filter((c) => c.method === 'POST');
+  assert.ok(posts.length > 0, 'the alert is still written');
+  const written = JSON.stringify(f.calls.filter((c) => c.method !== 'GET'));
+  assert.ok(written.includes('UMRN [patient number hidden] patient John Smith DOB 01/02/1960 diagnosis schizophrenia'), written);
+  assert.ok(!written.includes('1234567'), written);
+  assert.ok(!r.failures.some((x) => x.reason === 'phi_filter'));
 });
 
 test('unreadable directory is reported, not treated as every job stale', async () => {

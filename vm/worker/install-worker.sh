@@ -62,7 +62,7 @@ run install -m 0644 "$ROOT/vm/services/paperclip-lease-sidecar.mjs" "$ROOT/vm/se
 for pf in paperclip-phi.mjs filter-switches.mjs; do
   install_protected_file "$ROOT/vm/services/$pf" "$SVC/$pf" "PHI safeguard"
 done
-for vf in patient-filter.mjs sensitive-patterns.json; do
+for vf in light-filter.mjs patient-filter.mjs sensitive-patterns.json; do
   install_protected_file "$ROOT/pc/worker/vendor/$vf" "$SVC/vendor/$vf" "patient filter"
 done
 # cloud-intake.mjs lives in ai-rules (not this repo); copy it when AI_RULES_DIR is supplied, otherwise warn if absent.

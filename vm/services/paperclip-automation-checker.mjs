@@ -14,7 +14,7 @@ import { SIGNIN_JOB, SIGNIN_UNREADABLE, readSignins, signinFindings, signinSecti
 import { DIRECT_UNREADABLE, directJobs, PROOF_JOB, readDirectChecks } from './paperclip-automation-direct-checks.mjs';
 import { LISTINGS, listingEvidence, listingFindings, listingSection, readListing,
   unreadableReason } from './paperclip-automation-listings.mjs';
-import { checkStoreSendEgress } from './paperclip-phi.mjs';
+import { redactForStoreSend } from './paperclip-phi.mjs';
 
 export const STALE_TITLE_PREFIX = 'Automation stale: ';
 export const DEFAULT_REGISTER_PATH = '/opt/paperclip/automation-register.json';
@@ -599,8 +599,7 @@ export async function runAutomationCheck({ call, companyPath, issues, agentsById
     const open = existing.get(entry.id);
     if (NEEDS_ALERT.has(entry.state)) {
       report[entry.state].push(entry.id);
-      const body = staleIssueBody(job, entry, register, nowMs);
-      if (checkStoreSendEgress(body).blocked) { report.failures.push({ id: entry.id, reason: 'phi_filter' }); continue; }
+      const body = redactForStoreSend(staleIssueBody(job, entry, register, nowMs));
       if (open) {
         // One issue per job: refresh the description only when the age moved, never a second issue.
         if (open.description === body) continue;
@@ -663,10 +662,9 @@ export async function runAutomationCheck({ call, companyPath, issues, agentsById
       comment: 'Cancelled by the automation checker: job is no longer in the register.' })));
   }
 
-  const overview = formatOverview(results, nowMs, { hub: register.hubIssue, registerCheck, paused: report.paused, unreadable, census, signins: signins.tests,
-    server: read.flatMap((l) => listingSection(l.listing, register.known?.[l.key], covered, l.spec)) });
+  const overview = redactForStoreSend(formatOverview(results, nowMs, { hub: register.hubIssue, registerCheck, paused: report.paused, unreadable, census, signins: signins.tests,
+    server: read.flatMap((l) => listingSection(l.listing, register.known?.[l.key], covered, l.spec)) }));
   const finish = () => { report.complete = report.failures.every((f) => REPORTED_ONLY.has(f.reason)); return report; };
-  if (checkStoreSendEgress(overview).blocked) { report.failures.push({ id: OVERVIEW_KEY, reason: 'phi_filter' }); return report; }
   if (dryRun) { report.overview = overview; return report; }
   if (!writerKey) { report.failures.push({ id: OVERVIEW_KEY, reason: 'writer credential required' }); return report; }
   try {
