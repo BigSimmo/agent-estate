@@ -68,6 +68,12 @@ test('a 1Password failure never shows its output', () => {
   const { env } = setup();
   assert.throws(() => readKey({ env, exec: () => { throw new Error(`denied ${SIGN_IN}`); } }), (e) => /could not read/.test(e.message) && !e.message.includes(SIGN_IN));
 });
+test('1Password is told which user it runs as, or it refuses to start', () => {
+  const { env } = setup();
+  let given;
+  readKey({ env: { ...env, USER: 'exporter' }, exec: (_cmd, _args, options) => { given = options.env; return 'key'; } });
+  assert.equal(given.USER, 'exporter');
+});
 test('the service runs as its own user, away from the other keys', () => {
   const unit = fs.readFileSync(new URL('./paperclip-cloudflare-export.service', import.meta.url), 'utf8');
   for (const line of ['DynamicUser=true', 'NoNewPrivileges=true', 'ProtectSystem=strict', 'ProtectHome=true', 'InaccessiblePaths=-/run/paperclip-secrets', 'OnFailure=paperclip-alert@%n.service']) assert.ok(unit.split('\n').includes(line), line);

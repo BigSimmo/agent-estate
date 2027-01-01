@@ -1,5 +1,5 @@
 [Unit]
-Description=Copy the newest encrypted Paperclip backup from R2 to Google Drive
+Description=Copy the newest encrypted Paperclip and Hermes Cloud backups from R2 to Google Drive
 # If a Hub check-in key is ever installed, the cloud worker's start fetches it.
 After=network-online.target tailscaled.service paperclip-cloud-worker.service
 Wants=network-online.target tailscaled.service

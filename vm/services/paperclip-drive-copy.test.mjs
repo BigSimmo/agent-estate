@@ -12,18 +12,24 @@ import { backupTime, chooseBackup, hermesInput, parseArgs } from './paperclip-dr
 
 const SCRIPT = fileURLToPath(new URL('./paperclip-drive-copy.mjs', import.meta.url));
 const FOLDER = '1Xf_aSrSOS-QY5TmUm7BQPm9JJen3AudT';
+const HERMES_FOLDER = '1Yq6hgldnl4KyOYUUFeL-aBOC_tYDIRDS';
 const LINK = 'https://acct.r2.cloudflarestorage.com/b/o?X-Amz-Signature=LINKSECRET&a=%22';
 const BODY = 'age-encryption.org/v1\nsynthetic';
 const stamp = (ms) => new Date(ms + 8 * 3600_000).toISOString().slice(0, 19).replace(/[-:]/g, '').replace('T', '-');
 const named = (ms) => `paperclip-cloud-${stamp(ms)}.tar.gz.age`;
 const FRESH = named(Date.now() - 3600_000);
+const hermesNamed = (ms) => `hermes-daily-${new Date(ms).toISOString().slice(0, 19).replace(/[-:]/g, '')}Z.enc`;
+const HERMES = hermesNamed(Date.now() - 2 * 3600_000);
+const HERMES_BODY = `${'manifest.txt'.padEnd(512, '.')}format: HERMES-BACKUP-V1\nmode: daily\n`;
 const OLD = named(Date.now() - 27 * 3600_000);
 const drive = (name, body = BODY, more = {}) => ({ id: 'x', name, size: String(body.length), parents: [FOLDER],
   md5Checksum: createHash('md5').update(body).digest('hex'), ...more });
 
-async function setup(t, { names = [FRESH], body = BODY, files = [], upload, find, hub = 200, composio = true } = {}) {
+const inDrive = (name) => (name.startsWith('hermes-') ? drive(name, HERMES_BODY, { parents: [HERMES_FOLDER] }) : drive(name));
+
+async function setup(t, { names = [FRESH], body = BODY, files = [], hermes = HERMES, hermesBody = HERMES_BODY, hermesFiles = [inDrive(HERMES)], upload, find, hub = 200, composio = true } = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'drive-copy-'));
-  const state = { files: [...files], calls: [], checkins: [], auth: [] };
+  const state = { files: [...files], hermesFiles: [...hermesFiles], calls: [], checkins: [], auth: [] };
   const server = http.createServer(async (req, res) => {
     let text = '';
     for await (const chunk of req) text += chunk;
@@ -37,7 +43,9 @@ async function setup(t, { names = [FRESH], body = BODY, files = [], upload, find
     state.calls.push({ slug, args: json });
     let data = {};
     let error = null;
-    if (slug === 'GOOGLEDRIVE_LIST_FILES') data = find ? find(state) : { files: state.files };
+    if (slug === 'GOOGLEDRIVE_LIST_FILES' && json.q.includes(HERMES_FOLDER)) data = { files: state.hermesFiles };
+    else if (slug === 'GOOGLEDRIVE_LIST_FILES') data = find ? find(state) : { files: state.files };
+    else if (json.parent_folder_id === HERMES_FOLDER) state.hermesFiles.push(inDrive(json.name));
     else if (upload) error = upload(state, json) ?? null;
     else state.files.push(drive(json.name));
     return res.end(JSON.stringify({ successful: !error, data, error }));
@@ -48,12 +56,14 @@ async function setup(t, { names = [FRESH], body = BODY, files = [], upload, find
   const file = (name, text, mode) => fs.writeFileSync(path.join(dir, name), text, { mode });
   file('list', `${names.join('\n')}\n${names[0]}.sha256\n`);
   file('body', body);
+  file('hermes-list', `${hermes}\n${hermes}.sha256\n`);
+  file('hermes-body', hermesBody);
   file('hub.key', 'HUBSECRET\n');
   if (composio) file('composio', `#!/bin/sh
 echo "composio $*" >> ${dir}/argv
 exec curl -s --data-binary @- "${base}$2"
 `, 0o755);
-  file('rclone', `#!/bin/sh\necho "rclone $*" >> ${dir}/argv\ncase $1 in lsf) cat ${dir}/list;; cat) cat ${dir}/body;; link) echo '${LINK}';; esac\n`, 0o755);
+  file('rclone', `#!/bin/sh\necho "rclone $*" >> ${dir}/argv\np=; case "$*" in *:paperclip-backups/hermes*) p=hermes-;; esac\ncase $1 in lsf) cat ${dir}/$p"list";; cat) cat ${dir}/$p"body";; link) echo '${LINK}';; esac\n`, 0o755);
   file('ssh', `#!/bin/sh\necho "ssh $*" >> ${dir}/argv\necho banner\nsed -e "s#^HOME = .*#HOME = '${dir}'#" -e "s#^COMPOSIO = .*#COMPOSIO = '${dir}/composio'#" -e 's/^LOOKS, WAIT = .*/LOOKS, WAIT = 2, 0/' | python3 -I -B -\n`, 0o755);
   const env = { PATH: `${dir}:${process.env.PATH}`, DRIVE_COPY_LOCK: path.join(dir, 'lock'), EDGE_HUB_CHECKIN_URL: `${base}checkin`,
     EDGE_HUB_CHECKIN_KEY_FILE: path.join(dir, 'hub.key') };
@@ -176,4 +186,42 @@ test('with no Hub key the copy still succeeds and says the Hub was not told', as
   assert.equal(code, 0, out);
   assert.match(out, /the Hub was not told/);
   assert.deepEqual([uploads(state).length, state.checkins.length], [1, 0]);
+});
+
+test('the Hermes Cloud backup is copied to its own folder, and only the Paperclip row is reported', async (t) => {
+  const { state, go } = await setup(t, { files: [drive(FRESH)], hermesFiles: [] });
+  const { code, out, argv } = await go();
+  assert.equal(code, 0, out);
+  assert.deepEqual(uploads(state).map((c) => [c.args.name, c.args.parent_folder_id]), [[HERMES, HERMES_FOLDER]]);
+  assert.match(argv, /rclone link --expire 1h r2:paperclip-backups\/hermes\//);
+  assert.deepEqual(state.checkins.map((c) => [c.agent, c.status]), [['backup-paperclip-drive', 'ok']]);
+});
+
+const hermesFailures = {
+  'an old one': [{ hermes: hermesNamed(Date.now() - 27 * 3600_000), hermesFiles: [] }, /FAILED \(hermes\): newest backup is over 24 hours old/],
+  'one that is not encrypted': [{ hermesBody: 'plain text', hermesFiles: [] }, /FAILED \(hermes\): backup is not an encrypted Hermes/],
+  'a different file with its name': [{ hermesFiles: [drive(HERMES, 'other', { parents: [HERMES_FOLDER] })] }, /FAILED \(hermes\): Drive has a different file/],
+};
+for (const [title, [options, line]] of Object.entries(hermesFailures)) {
+  test(`a Hermes Cloud backup problem fails the run: ${title}`, async (t) => {
+    const { state, go } = await setup(t, options);
+    const { code, out } = await go();
+    assert.equal(code, 1, out);
+    assert.match(out, line);
+    assert.equal(uploads(state).length, 1, 'the Paperclip copy still goes');
+    assert.equal(state.checkins[0].status, 'ok');
+  });
+}
+
+test('a Paperclip problem does not stop the Hermes Cloud copy', async (t) => {
+  const { state, go } = await setup(t, { names: [OLD], hermesFiles: [] });
+  assert.equal((await go()).code, 1);
+  assert.deepEqual(uploads(state).map((c) => c.args.name), [HERMES]);
+});
+
+test('Hermes Cloud names are in UTC, and backfill finds the right set', async (t) => {
+  assert.equal(backupTime('hermes-daily-20261231T192501Z.enc'), Date.parse('2026-12-31T19:25:01Z'));
+  const { state, go } = await setup(t, { hermesFiles: [] });
+  assert.equal((await go('--backfill', HERMES)).code, 0);
+  assert.deepEqual(uploads(state).map((c) => c.args.parent_folder_id), [HERMES_FOLDER]);
 });

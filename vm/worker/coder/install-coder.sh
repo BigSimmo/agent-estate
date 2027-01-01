@@ -31,7 +31,7 @@ install -m 0644 "$ROOT/vm/services/paperclip-ops-common.mjs" "$C/services/"
 install -m 0644 "$ROOT/vm/worker/paperclip-cloud-worker.mjs" "$ROOT/vm/worker/hub-checkin.mjs" "$ROOT/vm/services/paperclip-lease-client.mjs" "$C/worker/"
 install -m 0644 "$ROOT/vm/services/paperclip-completion-evidence.mjs" "$C/worker/adapters/"
 for f in run-codex run-claude paperclip-run-helper run-budget run-usage spawn-wrapper model-switchboard codex-api-lane \
-         codex-task-disposition codex-github-job codex-sandbox agents-browser claude-quota claude-weekly-monitor claude-allowance board-notice; do
+         codex-task-disposition codex-github-job codex-sandbox codex-memory-space agents-browser claude-quota claude-weekly-monitor claude-allowance board-notice; do
   install -m 0644 "$ROOT/pc/adapters/$f.mjs" "$C/worker/adapters/"
 done
 install -m 0644 "$ROOT/pc/adapters/model-switchboard.json" "$C/worker/adapters/"

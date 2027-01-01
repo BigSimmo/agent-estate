@@ -1,5 +1,6 @@
 #!/usr/bin/env node
-// Daily copy of the newest encrypted backup from R2 to josh's private Google Drive, with no PC involved.
+// Daily copy of the newest encrypted Paperclip and Hermes Cloud backups from R2 to josh's private Google Drive, with no
+// PC involved.
 // This server reads the backup's bytes to check them, then hands Hermes Cloud a one-hour download link. Google Drive
 // fetches the file through the Composio connection Hermes Cloud already holds. Nothing in Drive is replaced or deleted.
 // The link and keys are never printed, logged, put on a command line or written to disk.
@@ -16,8 +17,14 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const MINUTE = 60_000;
 const MAX_AGE_MS = 24 * 60 * MINUTE;
-const AGE_HEADER = 'age-encryption.org/v1';
-const NAME = /^paperclip-cloud-(\d{4})(\d{2})(\d{2})-(\d{2})(\d{2})(\d{2})\.tar\.gz\.age$/;
+// What each set looks like in R2. `head` is the text every encrypted file of that kind holds at `at`.
+const SETS = {
+  paperclip: { dir: 'daily', zone: '+08:00', at: 0, head: 'age-encryption.org/v1', wrong: 'not_age',
+    name: /^paperclip-cloud-(\d{4})(\d{2})(\d{2})-(\d{2})(\d{2})(\d{2})\.tar\.gz\.age$/ },
+  hermes: { dir: 'hermes', zone: 'Z', at: 512, head: 'format: HERMES-BACKUP-V1\n', wrong: 'not_hermes',
+    name: /^hermes-daily-(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})(\d{2})Z\.enc$/ },
+};
+const setOf = (name) => Object.keys(SETS).find((set) => SETS[set].name.test(name ?? ''));
 // Hermes Cloud ends the run itself, even if this connection drops.
 export const HERMES_COMMAND = 'exec timeout -k 5 840 /opt/hermes/.venv/bin/python -I -B -X utf8 -';
 
@@ -31,6 +38,7 @@ const REASONS = {
   future_date: 'newest backup is dated in the future',
   read_failed: 'could not read the backup from R2',
   not_age: 'backup is not age-encrypted',
+  not_hermes: 'backup is not an encrypted Hermes Cloud backup',
   link_failed: 'could not make the download link',
   hermes_failed: 'Hermes Cloud did not finish the copy',
   composio_not_configured: 'Composio program not found on Hermes Cloud',
@@ -50,20 +58,21 @@ export function parseArgs(argv) {
   const options = { dryRun: false, backfill: null };
   for (let i = 0; i < argv.length; i += 1) {
     if (argv[i] === '--dry-run') options.dryRun = true;
-    else if (argv[i] === '--backfill' && NAME.test(argv[i + 1] ?? '')) options.backfill = argv[i += 1];
-    else throw new Error('usage: paperclip-drive-copy.mjs [--dry-run] [--backfill paperclip-cloud-YYYYMMDD-HHMMSS.tar.gz.age]');
+    else if (argv[i] === '--backfill' && setOf(argv[i + 1])) options.backfill = argv[i += 1];
+    else throw new Error('usage: paperclip-drive-copy.mjs [--dry-run] [--backfill BACKUP-FILE-NAME]');
   }
   return options;
 }
 
-/** The time in a backup's name, which backup-to-r2.sh writes in Perth time. */
+/** The time in a backup's name: Perth time for Paperclip (backup-to-r2.sh), UTC for Hermes Cloud. */
 export function backupTime(name) {
-  const m = NAME.exec(name);
-  return m ? Date.parse(`${m[1]}-${m[2]}-${m[3]}T${m[4]}:${m[5]}:${m[6]}+08:00`) : NaN;
+  const kind = SETS[setOf(name)];
+  const m = kind?.name.exec(name);
+  return m ? Date.parse(`${m[1]}-${m[2]}-${m[3]}T${m[4]}:${m[5]}:${m[6]}${kind.zone}`) : NaN;
 }
 
-export function chooseBackup(listing, { backfill = null, nowMs = Date.now() } = {}) {
-  const names = listing.split('\n').map((line) => line.trim()).filter((name) => NAME.test(name)).sort();
+export function chooseBackup(listing, { set = 'paperclip', backfill = null, nowMs = Date.now() } = {}) {
+  const names = listing.split('\n').map((line) => line.trim()).filter((name) => SETS[set].name.test(name)).sort();
   if (backfill) {
     if (!names.includes(backfill)) throw new Failure('not_found');
     return backfill;
@@ -98,17 +107,18 @@ async function output(command, args, options) {
 }
 
 /** Read the whole object once: its size, md5 and first bytes all come from what R2 really holds. */
-async function fingerprint(object, env) {
+async function fingerprint(object, kind, env) {
   const md5 = createHash('md5');
   let size = 0;
   let head = Buffer.alloc(0);
+  const need = kind.at + kind.head.length;
   const ok = await run('rclone', ['cat', object], { env, timeoutMs: 15 * MINUTE, onData: (chunk) => {
-    if (head.length < AGE_HEADER.length) head = Buffer.concat([head, chunk]).subarray(0, AGE_HEADER.length);
+    if (head.length < need) head = Buffer.concat([head, chunk]).subarray(0, need);
     md5.update(chunk);
     size += chunk.length;
   } });
   if (!ok) throw new Failure('read_failed');
-  if (head.toString('latin1') !== AGE_HEADER) throw new Failure('not_age');
+  if (head.toString('latin1', kind.at) !== kind.head) throw new Failure(kind.wrong);
   return { size, md5: md5.digest('hex') };
 }
 
@@ -142,14 +152,14 @@ async function askHermes(request, env) {
   return answer;
 }
 
-export async function copyBackup({ dryRun = false, backfill = null, env = process.env, nowMs = Date.now() } = {}) {
-  const folder = `${env.R2_REMOTE || 'r2'}:${env.R2_BUCKET || 'paperclip-backups'}/daily`;
+export async function copyBackup({ set = 'paperclip', dryRun = false, backfill = null, env = process.env, nowMs = Date.now() } = {}) {
+  const folder = `${env.R2_REMOTE || 'r2'}:${env.R2_BUCKET || 'paperclip-backups'}/${SETS[set].dir}`;
   const listing = await output('rclone', ['lsf', '--files-only', folder], { env, timeoutMs: 2 * MINUTE });
   if (listing === null) throw new Failure('list_failed');
-  const name = chooseBackup(listing, { backfill, nowMs });
+  const name = chooseBackup(listing, { set, backfill, nowMs });
   const object = `${folder}/${name}`;
-  const expected = await fingerprint(object, env);
-  const request = { name, ...expected };
+  const expected = await fingerprint(object, SETS[set], env);
+  const request = { set, name, ...expected };
   if (!dryRun) {
     const link = (await output('rclone', ['link', '--expire', '1h', object], { env, timeoutMs: MINUTE }))?.trim();
     if (!/^https:\/\/[a-z0-9.-]+\.r2\.cloudflarestorage\.com\/[\x21-\x7e]+$/i.test(link ?? '')) throw new Failure('link_failed');
@@ -182,27 +192,30 @@ export async function checkIn(status, note, { env = process.env, fetchFn = fetch
   return false;
 }
 
-export async function main(options, { env = process.env, ...rest } = {}) {
-  // Only the daily run reports to the Hub: an old file or a dry run says nothing about today's copy.
-  const reports = !options.dryRun && !options.backfill;
+/** One set. Prints what happened, and returns the reason when it failed. */
+async function copySet(set, options, env) {
   try {
-    const { name, result } = await copyBackup({ ...options, env });
+    const { name, result } = await copyBackup({ ...options, set, env });
     console.log(`${options.dryRun ? 'dry run: ' : ''}${name}: ${{ present: 'already in Drive, checked',
       uploaded: 'copied to Drive, checked', absent: 'readable and not in Drive yet' }[result]}`);
+    return null;
   } catch (error) {
-    console.error(`FAILED: ${reasonOf(error)}`);
-    if (reports && !await checkIn('fail', reasonOf(error), { env, ...rest })) console.error('Hub check-in did not arrive');
-    return 1;
+    console.error(`FAILED (${set}): ${reasonOf(error)}`);
+    return reasonOf(error);
   }
-  if (reports) {
-    const arrived = await checkIn('ok', 'Drive copy checked', { env, ...rest });
-    if (arrived === null) console.log('no Hub key on this server, so the Hub was not told');
-    if (arrived === false) {
-      console.error('Hub check-in did not arrive');
-      return 3;
-    }
-  }
-  return 0;
+}
+
+export async function main(options, { env = process.env, ...rest } = {}) {
+  if (options.backfill) return await copySet(setOf(options.backfill), options, env) ? 1 : 0;
+  const failed = await copySet('paperclip', options, env);
+  // A dry run says nothing about today's copy, so only the daily run reports to the Hub.
+  const arrived = options.dryRun ? true : await checkIn(failed ? 'fail' : 'ok', failed ?? 'Drive copy checked', { env, ...rest });
+  if (arrived === null) console.log('no Hub key on this server, so the Hub was not told');
+  if (arrived === false) console.error('Hub check-in did not arrive');
+  // The Hub row above is Paperclip's. A failed Hermes Cloud copy fails this run, which raises the server's own alert.
+  const hermesFailed = await copySet('hermes', options, env);
+  if (failed || hermesFailed) return 1;
+  return arrived === false ? 3 : 0;
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
