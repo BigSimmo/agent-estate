@@ -1,0 +1,14 @@
+# Nightly Paperclip VM drift check timer (runs after 03:00 AWST backup-to-r2.sh).
+# Reconcile schedule via `# NEEDS-LIVE-CONFIRMATION` before enabling on the live VM.
+
+[Unit]
+Description=Run Paperclip VM drift check nightly
+
+[Timer]
+# NEEDS-LIVE-CONFIRMATION: confirm preferred nightly window (03:30 AWST follows backup-to-r2.sh at 03:00 AWST).
+OnCalendar=*-*-* 03:30:00 Australia/Perth
+RandomizedDelaySec=300
+Persistent=true
+
+[Install]
+WantedBy=timers.target
