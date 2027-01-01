@@ -241,6 +241,22 @@ test("workerSource downloads each script to workers/<name>.js via GET only; 204 
   assert.ok(!fs.readFileSync(path.join(dir, "workers", "a1", "with-repo.js"), "utf8").includes(TOKEN));
 });
 
+test("a program that answers 204 is marked files-only; one with code, or known to have no files, is not", async () => {
+  const marks = async (fetchImpl) => {
+    const dir = tmp();
+    await runExport({ fetch: fetchImpl, token: TOKEN, outDir: dir, workerSource: true });
+    return JSON.parse(fs.readFileSync(path.join(dir, "workers.json"), "utf8")).filter((w) => w.assetsOnly).map((w) => w.name);
+  };
+  const base = extrasFetch([]);
+  assert.deepEqual(await marks(base), ["orphan"]);
+  assert.deepEqual(await marks(async (url, init) => {
+    const res = await base(url, init);
+    if (!new URL(url).pathname.endsWith("/workers/scripts")) return res;
+    const body = await res.json();
+    return new Response(JSON.stringify({ ...body, result: body.result.map((s) => ({ ...s, has_assets: false })) }), { status: 200 });
+  }), []);
+});
+
 test("d1Schema writes schema SQL only, with a single fixed SELECT as the only non-GET call", async () => {
   const dir = tmp(), log = [];
   await runExport({ fetch: extrasFetch(log), token: TOKEN, outDir: dir, d1Schema: true });

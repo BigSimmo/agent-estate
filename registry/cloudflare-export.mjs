@@ -251,7 +251,8 @@ export async function runExport({ fetch, token, outDir = "registry/cloudflare", 
     }
     for (const s of await c.list(`/accounts/${a.id}/workers/scripts`)) {
       const name = s.id || s.name;
-      workers.push({ account: a.name, name, routes: (routesByScript[name] || []).sort(), repo: githubTag(s.tags) });
+      const worker = { account: a.name, name, routes: (routesByScript[name] || []).sort(), repo: githubTag(s.tags) };
+      workers.push(worker);
       const script = `/accounts/${encodeURIComponent(a.id)}/workers/scripts/${encodeURIComponent(name)}`;
       // Two accounts can each hold a program of the same name; keep them apart when comparing.
       const where = accounts.length > 1 ? `${name} (account ${a.name || a.id}, ${a.id.slice(0, 8)})` : name;
@@ -267,6 +268,8 @@ export async function runExport({ fetch, token, outDir = "registry/cloudflare", 
       }) });
       if (workerSource) {
         const src = await c.requestRaw(`/accounts/${encodeURIComponent(a.id)}/workers/scripts/${encodeURIComponent(name)}/content/v2`);
+        // HTTP 204: files only, no program. Marked so that a check can tell it from code that went missing.
+        if (!src && s.has_assets !== false) worker.assetsOnly = true;
         if (src && isMultipart(src.contentType)) {
           const form = await new Response(src.buffer, { headers: { "content-type": src.contentType } }).formData();
           for (const [key, part] of form.entries()) {

@@ -63,6 +63,18 @@ test("checkExport rejects an empty list, a Worker without code and a missing D1 
   assert.throws(() => checkExport(dir, []), /D1 table structure/);
 });
 
+test("checkExport accepts a files-only program, and only when it is marked as one", () => {
+  const dir = goodExport();
+  const before = checkExport(dir, []);
+  const save = (other) => fs.writeFileSync(path.join(dir, "workers.json"), JSON.stringify([{ name: "made-up" }, { name: "files-only", ...other }]));
+  save({ assetsOnly: true });
+  assert.equal(checkExport(dir, []), before);
+  for (const other of [{}, { assetsOnly: false }, { assetsOnly: "true" }]) {
+    save(other);
+    assert.throws(() => checkExport(dir, []), /Worker files-only/);
+  }
+});
+
 test("redact and stamp", () => {
   assert.equal(redact("a sekrit b sekrit", ["sekrit", undefined]), "a <redacted> b <redacted>");
   assert.equal(stamp(new Date(2027, 0, 3, 9, 5)), "20270103-0905");
