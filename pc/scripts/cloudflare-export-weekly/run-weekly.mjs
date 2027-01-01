@@ -67,7 +67,8 @@ export function checkExport(dir, secrets) {
   }
   const hasText = (f) => fs.statSync(f).size > 0;
   const code = files.map((f) => ({ f, parts: path.relative(path.join(dir, "workers"), f).split(path.sep) })).filter((x) => x.parts[0] !== "..");
-  for (const { name } of data["workers.json"]) {
+  for (const { name, assetsOnly } of data["workers.json"]) {
+    if (assetsOnly === true) continue; // the exporter saw that it has no program
     const found = code.some(({ f, parts }) => (parts.length === 2 ? parts[1] === `${name}.js` : parts[1] === name) && hasText(f));
     if (!found) throw new Error(`no program code was saved for Worker ${name}`);
   }
