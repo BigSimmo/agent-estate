@@ -1,6 +1,6 @@
 # Vendored canonical patient filter
 
-- `light-filter.mjs`: the light filter every agent shares (Josh, 1 Jan 2027). It hides labelled patient numbers, Medicare numbers and passwords, and refuses nothing. SHA-256 `3685ba8c027d511c760cdd6d5a500c4997d76390b638e3adae83f8b03da219af`.
+- `light-filter.mjs`: the light filter every agent shares (Josh, 1 Jan 2027). It hides labelled patient numbers, Medicare numbers and passwords, and refuses nothing. SHA-256 `ead5549491991bcf8c831f37ab748306c6b5955766c17a76aa5e5af0116d77c5`.
 - `light-finder.mjs`: finds numbers and passwords for the light filter only, so the filter gives the same result wherever it is installed. SHA-256 `c0a73d48e230d6b6009df472fa9828327322cfc25b1383bca28bcfdfd3db6fbe`.
 - `patient-filter.mjs` (the older, stricter check, still used where a write can only be allowed or refused), `sensitive-patterns.json`: exact byte-for-byte copies from `BigSimmo/ai-rules` at `5cf30ead2d040a702cbb19f59525fc6cfe406f3d` (ai-rules #1005, 31 Dec 2026) (no added header line, so SHA-256 matches canonical directly):
   - `patient-filter.mjs`: `38a1daca5a7c19bc3b70aa7ae9fc6b4b7416d267ea8fb8c3ee5df9ae3b404919`

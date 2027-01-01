@@ -589,3 +589,12 @@ test('a password written with bold or code marks is hidden', () => {
     assert.ok(out.includes('[password hidden]'), out);
   }
 });
+
+test('a Medicare number written with dots is hidden in text and in a named field', () => {
+  for (const input of ['Medicare 2345.67890.1', { medicare: '2345.67890.1' }, { medicare_number: '2345.67890.1/2' }, '{"medicare":"2345.67890.1"}']) {
+    const out = JSON.stringify(hidePrivate(input).value);
+    assert.ok(!out.includes('67890'), out);
+    assert.ok(out.includes('[Medicare number hidden]'), out);
+  }
+  assert.deepEqual(hidePrivate({ medicare: 'yes', version: '2345.67890.1', dose: '12.5 mg' }).value, { medicare: 'yes', version: '2345.67890.1', dose: '12.5 mg' });
+});
