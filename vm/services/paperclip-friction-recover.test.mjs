@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
   EXHAUSTED_NOTICE, PROOF_REQUEST_MARKER, RETRY_RECOVER_MARKER, hasProofRequest, isRetryStrand,
-  missingProofBlock, recoverCount, runMissingProofPass, runRetryRecoverPass, boardUserHold,
+  closesWithoutReviewer, missingProofBlock, recoverCount, runMissingProofPass, runRetryRecoverPass, boardUserHold,
 } from './paperclip-friction-recover.mjs';
 
 const NOW = Date.parse('2026-12-30T06:00:00Z');
@@ -466,4 +466,32 @@ test('missing proof: valid proof closes; unrelated blocked tasks are unchanged; 
   assert.deepEqual(lateWait.writes, []);
   assert.equal(lateWait.report.missingProof.held[0].reason, 'owner_closes_only');
   lateWait.cleanup();
+});
+
+test('a finished read-only task needs no reviewer: proof closes it, no proof is asked for once; clinical, patient and stop tasks keep one', async () => {
+  const action = 'Needs a reviewer: assign one or give a review path before resuming.';
+  const readOnly = (over = {}) => blocked({ title: 'Check the backup list', unblockDescriptor: { action }, kvLabels: { read_only: 'true' }, ...over });
+  const answer = (body) => [{ id: 'p', authorAgentId: 'a1', createdAt: ago(1), body }];
+  const parked = '[paperclip-wrapper] Completion not recorded: explicit task proof or approval is missing. Waiting for review.';
+  const go = async (issue, comments, extra = {}) => { const h = harness({ issue, comments, ...extra }); await h.proof(); h.cleanup(); return h; };
+
+  assert.equal((await go(readOnly(), answer(`Status: done\nTwelve backups.\n${PROOF}`))).writes[0][2].status, 'done');
+  assert.equal((await go(readOnly({ kvLabels: {}, labels: [{ name: 'read-only' }] }), answer('Twelve backups.'))).writes[0][2].status, 'todo');
+  assert.equal((await go(readOnly({ status: 'in_review', unblockDescriptor: null }), answer(`Twelve backups.\n\n${parked}`))).writes[0][2].status, 'todo');
+  assert.deepEqual((await go(readOnly(), [{ id: 'q', body: PROOF_REQUEST_MARKER, createdAt: ago(1) }])).writes, [], 'asked once only');
+  assert.deepEqual((await go(readOnly(), answer('Twelve.'), { estop: true })).writes, []);
+
+  const waiting = await go(readOnly({ status: 'in_review', unblockDescriptor: null }), answer('[paperclip-wrapper] Waiting for review.'));
+  assert.deepEqual(waiting.writes, []);
+  assert.equal(waiting.report.missingProof.held[0].reason, 'in_review_for_another_reason');
+
+  for (const over of [{ kvLabels: {} }, { title: 'Check the patient list' }, { title: 'Check the emergency stop' }, { description: 'Is ESTOP clear?' },
+    { description: 'Stop-test sheet' }, { title: 'Clinical wording check' }, { description: 'lithium 400 mg' }, { labels: [{ name: 'Clinical' }] },
+    { project: { name: 'Clinical library' } }, { visibility: 'private' }, { kvLabels: { read_only: 'true', needs: 'josh' } },
+    { kvLabels: { read_only: 'true', reviewer: 'codex' } }, { executionPolicy: { stages: [{ type: 'approval' }] } }, { reviewPolicy: 'human_only' },
+    { assigneeUserId: 'josh' }]) {
+    const held = await go(readOnly(over), answer(`Status: done\n${PROOF}`));
+    assert.deepEqual(held.writes, [], JSON.stringify(over));
+    assert.equal(closesWithoutReviewer(readOnly(over)), false, JSON.stringify(over));
+  }
 });
