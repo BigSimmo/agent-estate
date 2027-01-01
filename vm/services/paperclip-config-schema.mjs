@@ -21,7 +21,7 @@ export const CONFIG_SCHEMA = Object.freeze({
   PAPERCLIP_PC_GLOBAL_WIP: { type: 'int', default: 2, min: 1, max: 32, service: 'sidecar', liveOverride: 4, description: 'Concurrent PC leases across all PC agents (live VM: 4)' },
   PAPERCLIP_CLOUD_LANE_WIP: { type: 'int', default: 2, min: 1, max: 32, service: 'sidecar', description: 'Concurrent cloud-lane leases on the PC worker' },
   PAPERCLIP_CODER_WIP: { type: 'int', default: 1, min: 1, max: 4, service: 'sidecar', description: 'Concurrent leases on the VM coder worker (codex, claude-cli)' },
-  PAPERCLIP_CODER_REPO_JOBS: { type: 'boolean', default: false, service: 'sidecar', description: 'Let the VM coder worker take repository jobs other than reviews' },
+  PAPERCLIP_CODER_REPO_JOBS: { type: 'boolean', default: false, service: 'sidecar', description: 'Let the VM coder worker take jobs that use a repository or a PC folder' },
   PAPERCLIP_CODER_FIRST_MS: { type: 'ms', default: 20_000, min: 0, max: 300_000, service: 'sidecar', description: 'Head start a live, free coder worker gets on new runs in ms' },
   PAPERCLIP_OPENCLAW_LOCAL_WIP: { type: 'int', default: 1, min: 1, max: 16, service: 'sidecar', description: 'Concurrent openclaw-local leases' },
   PAPERCLIP_PROJECT_WIP: { type: 'int', default: 2, min: 1, max: 32, service: 'sidecar', liveOverride: 4, description: 'Concurrent leases per Paperclip project (live VM: 4)' },

@@ -20,7 +20,7 @@ RestartSec=30
 TimeoutStopSec=30
 
 Environment=PAPERCLIP_WORKER_ROLE=coder
-Environment=PAPERCLIP_CLOUD_WORKER_SLOTS=1
+Environment=PAPERCLIP_WORKER_READY_CMD=/opt/paperclip/coder/coder-ready.sh
 Environment=PAPERCLIP_WORKER_TOKEN_FILE=%d/worker-key
 Environment=PAPERCLIP_CLOUD_WORKER_ADAPTERS_DIR=/opt/paperclip/coder/worker/adapters
 Environment=PAPERCLIP_CLOUD_WORKER_RUNS_DIR=/var/lib/paperclip-coder/runs
@@ -58,8 +58,11 @@ RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
 # Everything in /etc/paperclip is hidden except the patient filter's on/off settings, so it filters as it does elsewhere.
 TemporaryFileSystem=/etc/paperclip:ro
 BindReadOnlyPaths=-/etc/paperclip/filter-switches.json
-InaccessiblePaths=-/run/paperclip-secrets -/var/lib/paperclip-data -/var/lib/paperclip-worker -/var/log/paperclip-worker -/run/postgresql -/var/run/docker.sock -/run/tailscale
-ReadOnlyPaths=/var/lib/paperclip-control
+# The same for /var/lib: only its own folder and the emergency stop folder exist for it.
+TemporaryFileSystem=/var/lib:ro
+BindPaths=/var/lib/paperclip-coder
+BindReadOnlyPaths=/var/lib/paperclip-control
+InaccessiblePaths=-/var/backups -/var/log -/run/paperclip-secrets -/run/postgresql -/var/run/docker.sock -/run/tailscale -/mnt -/srv
 # Second lock on the network, kept by systemd itself (see coder-firewall.sh for the first).
 IPAddressDeny=169.254.0.0/16 100.64.0.0/10 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 fc00::/7 fe80::/10
 # Paperclip itself runs here, so a heavy job must never starve it.

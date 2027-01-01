@@ -22,10 +22,11 @@ for f in services/paperclip-phi.mjs services/filter-switches.mjs services/vendor
 done
 
 install -d -m 0755 "$C" "$C/worker" "$C/worker/adapters" "$C/services" "$C/services/vendor"
-install -m 0644 "$LIVE/services/paperclip-phi.mjs" "$LIVE/services/filter-switches.mjs" "$C/services/"
-install -m 0644 "$LIVE/services/vendor/patient-filter.mjs" "$LIVE/services/vendor/sensitive-patterns.json" "$C/services/vendor/"
-install -m 0644 "$LIVE/worker/adapters/owner-approval.mjs" "$C/worker/adapters/"
-install -m 0644 "$LIVE/worker/cloud-intake.mjs" "$C/worker/"
+# Links, so a later update of a guard file reaches this worker too (after a restart).
+for f in services/paperclip-phi.mjs services/filter-switches.mjs services/vendor/patient-filter.mjs services/vendor/sensitive-patterns.json \
+         worker/adapters/owner-approval.mjs worker/cloud-intake.mjs; do
+  ln -sfn "$LIVE/$f" "$C/$f"
+done
 install -m 0644 "$ROOT/vm/services/paperclip-ops-common.mjs" "$C/services/"
 install -m 0644 "$ROOT/vm/worker/paperclip-cloud-worker.mjs" "$ROOT/vm/worker/hub-checkin.mjs" "$ROOT/vm/services/paperclip-lease-client.mjs" "$C/worker/"
 install -m 0644 "$ROOT/vm/services/paperclip-completion-evidence.mjs" "$C/worker/adapters/"
@@ -34,13 +35,13 @@ for f in run-codex run-claude paperclip-run-helper run-budget run-usage spawn-wr
   install -m 0644 "$ROOT/pc/adapters/$f.mjs" "$C/worker/adapters/"
 done
 install -m 0644 "$ROOT/pc/adapters/model-switchboard.json" "$C/worker/adapters/"
-install -m 0755 "$ROOT/vm/worker/coder/coder-firewall.sh" "$ROOT/vm/worker/coder/coder-selfcheck.sh" "$C/"
+install -m 0755 "$ROOT/vm/worker/coder/coder-firewall.sh" "$ROOT/vm/worker/coder/coder-selfcheck.sh" "$ROOT/vm/worker/coder/coder-ready.sh" "$C/"
 [ "$FILES_ONLY" = 1 ] && { echo "Files installed in $C."; exit 0; }
 
 id paperclip-coder >/dev/null 2>&1 || useradd --system --user-group --no-create-home --home-dir /var/lib/paperclip-coder --shell /usr/sbin/nologin paperclip-coder
 # Exact versions, owned by root, so a job can't change the program it runs under.
 npm install --prefix "$C" --no-save --no-audit --no-fund --omit=dev "@openai/codex@$CODEX_VERSION" "@anthropic-ai/claude-code@$CLAUDE_VERSION"
-chown -R root:root "$C"; chmod -R go-w "$C"
+chown -hR root:root "$C"; chmod -R go-w "$C/node_modules"
 install -m 0644 "$ROOT/vm/worker/coder/paperclip-coder-worker.service" "$SYSTEMD_DIR/"
 systemctl daemon-reload
 echo "Installed, not started. Next: the worker key, the two sign-ins, then the checks in docs/paperclip-coder-worker.md."

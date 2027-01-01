@@ -131,6 +131,12 @@ export const CLOUD_RUN_AGENTS = new Set(['hermes-cloud', 'openclaw-cloud']);
 // "coder" claims only these, and only server-created runs that do not need the PC (see coderCanRun). The PC worker
 // keeps both seats: it takes whatever the coder worker declines, is too busy for, or is not there to take.
 export const CODER_RUN_AGENTS = new Set(['codex', 'claude-cli']);
+// All a coder key may call. Its jobs run as the user that holds the key, so a job could use it: it must not be able to
+// see or end anyone else's work. Each lease route also checks that the lease is its own (workerMayUseLease).
+const CODER_ROUTES = [
+  ['GET', /^\/worker-leases\/poll$/], ['GET', /^\/estop$/], ['POST', /^\/admin\/estop$/], ['POST', /^\/worker-leases\/[^/]+\/(?:heartbeat|complete|release)$/],
+];
+const REPO_MENTION = /\bBigSimmo\/[A-Za-z0-9._-]+|\bgithub\.com\/[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+/i;
 const CODER_ALIVE_MS = 45_000; // A coder worker that has not polled for this long is treated as gone.
 
 function sendJson(res, statusCode, payload) {
@@ -1361,11 +1367,15 @@ export function createLeaseSidecarServer(userOptions = {}) {
     }
   }
 
-  /** A run the coder worker can finish without the PC: not marked for the PC, and no repository work it could not push. */
-  function coderCanRun(issue, resources, wakeReason) {
+  /** A run the coder worker can finish without the PC: not marked for the PC, no PC folder, and no repository it can't use. */
+  function coderCanRun(issue, project, resources) {
     const labels = (Array.isArray(issue.labels) ? issue.labels : []).map((l) => String(l?.name ?? l).trim().toLowerCase());
     if (labels.includes('needs-pc')) return false;
-    return opts.coderRepoJobs || wakeReason === REVIEW_WAKE || !resources.length;
+    const src = project || issue.project || {};
+    const spaces = [src.primaryWorkspace, ...(Array.isArray(src.workspaces) ? src.workspaces : [])];
+    if (opts.coderRepoJobs) return true;
+    return !resources.length && !spaces.some((w) => String(w?.metadata?.pcCwd || '').trim()) &&
+      !REPO_MENTION.test(`${issue.title || ''}\n${issue.description || ''}`);
   }
 
   /** True while a new run should be left for a live coder worker with a free slot. */
@@ -1696,7 +1706,7 @@ export function createLeaseSidecarServer(userOptions = {}) {
         const ws = workspaceResources(project && typeof project === 'object' ? project : null, issue);
         const resources = ws.resources;
         // An unreadable project proves nothing about its repository, so that run is left to the PC too.
-        if (profile === 'coder' && ((!noProject && ws.folderUnknown) || !coderCanRun(issue, resources, candidate.env.PAPERCLIP_WAKE_REASON))) {
+        if (profile === 'coder' && ((!noProject && ws.folderUnknown) || !coderCanRun(issue, project, resources))) {
           rec.coderDeclined = true;
           noteSkip('coder_declined');
           continue;
@@ -2086,6 +2096,9 @@ export function createLeaseSidecarServer(userOptions = {}) {
         worker = authenticateWorker(req.headers.authorization);
         if (!worker.ok) {
           return sendJson(res, 401, { error: 'unauthorized_worker_token', reason: worker.reason });
+        }
+        if (worker.profile === 'coder' && !CODER_ROUTES.some(([m, re]) => m === method && re.test(pathname))) {
+          return sendJson(res, 403, { error: 'not_for_coder_key' });
         }
       }
 

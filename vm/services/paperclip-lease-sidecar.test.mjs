@@ -139,7 +139,7 @@ async function withFakePaperclip(fn, beforeIssueReply) {
           const proj = runProjects.get(runId);
           body = { id: issueId, identifier: issueId, projectId: proj && 'projectId' in proj ? proj.projectId : `project-${runId}`, status: 'in_progress',
             assigneeAgentId: slug, executionRunId: runId,
-            ...(proj?.labels ? { labels: proj.labels } : {}),
+            ...(proj?.labels ? { labels: proj.labels } : {}), ...(proj?.description ? { description: proj.description } : {}),
             ...(proj?.repoUrl || proj?.cwd
               ? { project: { primaryWorkspace: { repoUrl: proj.repoUrl, cwd: proj.cwd, metadata: { pcCwd: proj.pcCwd } } } }
               : {}) };
@@ -1150,7 +1150,8 @@ test('coder head start: the PC waits for a live coder worker, and not for a miss
 });
 
 test('coder worker leaves PC jobs, repository jobs and unreadable projects to the PC at once', async () => {
-  const cases = { 'r-pc': { labels: [{ name: 'needs-pc' }] }, 'r-repo': { repoUrl: 'https://github.com/x/y' }, 'r-unread': { unreadable: true } };
+  const cases = { 'r-pc': { labels: [{ name: 'needs-pc' }] }, 'r-repo': { repoUrl: 'https://github.com/x/y' }, 'r-unread': { unreadable: true },
+    'r-folder': { pcCwd: 'D:\\Work' }, 'r-named': { projectId: null, description: 'Please push the fix to BigSimmo/some-repo.' } };
   for (const [runId, proj] of Object.entries(cases)) {
     await withSidecar({}, async (call) => {
       runProjects.set(runId, proj);
@@ -1164,6 +1165,27 @@ test('coder worker leaves PC jobs, repository jobs and unreadable projects to th
     await register(call, 'codex', 'r-repo');
     assert.equal((await poll(call, 'coder-key')).json.lease.runId, 'r-repo');
   });
+});
+
+test('a coder key can set the emergency stop but cannot see or end anyone else\'s work', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'coder-stop-'));
+  await withSidecar({ estopFile: join(dir, 'ESTOP') }, async (call) => {
+    await register(call, 'openclaw-local', 'r-pc');
+    const pc = (await poll(call, 'pc-key')).json.lease;
+    const token = 'coder-key';
+    for (const [method, path, body] of [
+      ['POST', '/admin/force-release', { leaseId: pc.leaseId }], ['POST', '/admin/settle-orphan-run', { runId: 'r-pc' }],
+      ['POST', '/admin/collect-lease-loss', { runId: 'r-pc' }], ['GET', '/worker-leases/status'], ['GET', '/worker-leases/drain-readiness'],
+      ['POST', '/worker-leases/notify', {}], ['GET', '/ops/config'],
+    ]) assert.equal((await call(method, path, { token, body })).status, 403, path);
+    for (const action of ['heartbeat', 'complete', 'release']) {
+      assert.ok((await call('POST', `/worker-leases/${pc.leaseId}/${action}`, { token, body: { workerId: 'x', exitCode: 0 } })).status >= 400, action);
+    }
+    assert.equal((await call('POST', `/worker-leases/${pc.leaseId}/heartbeat`, { token: 'pc-key', body: { workerId: 'test' } })).status, 200);
+    assert.equal((await call('GET', '/estop', { token })).status, 200);
+    assert.equal((await call('POST', '/admin/estop', { token, body: { reason: 'test' } })).status, 200);
+  });
+  rmSync(dir, { recursive: true, force: true });
 });
 
 test('worker key store: coder is its own profile and an unknown profile is still a PC key', () => {

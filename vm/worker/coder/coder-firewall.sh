@@ -17,7 +17,11 @@ delete table inet paperclip_coder
 table inet paperclip_coder {
   chain out {
     type filter hook output priority 0; policy accept;
-    meta skuid != $ID accept
+    meta skuid $ID jump limits
+  }
+  # Only packets owned by that user get here. Packets with no owner (resets, data still going out after a program closed
+  # its connection) belong to everyone on this server and must never be refused.
+  chain limits {
     ip daddr 127.0.0.53 meta l4proto { tcp, udp } th dport 53 accept
     ip daddr 127.0.0.1 tcp dport { 3101, 3102 } accept
     oifname "lo" reject
@@ -30,6 +34,6 @@ table inet paperclip_coder {
 RULES
 RULES_NOW="$("$NFT" list table inet paperclip_coder)"
 case "$RULES_NOW" in
-  *"skuid != "*reject*) ;;
+  *"jump limits"*reject*) ;;
   *) echo "coder-firewall: rules are not in place" >&2; exit 1 ;;
 esac
