@@ -18,6 +18,8 @@ test("everything else keeps the plugin's own choice", () => {
     assert.deepEqual(pick(cwd), {});
   }
   assert.deepEqual(pick("D:\\jobs\\JOSA-1", { projectName: "Ward Flow" }), {});
+  // A direct prompt run has the project name only in its environment.
+  assert.deepEqual(pick("D:\\jobs\\JOSA-1", { projectName: undefined, env: { PAPERCLIP_PROJECT_NAME: "Ward Flow" } }), {});
   assert.deepEqual(pick("D:\\jobs\\JOSA-1", { remote: () => "origin" }), {});
   assert.deepEqual(pick("D:\\jobs\\JOSA-1", { env: { SUPERMEMORY_REPO_TAG: "chosen" } }), {});
 });

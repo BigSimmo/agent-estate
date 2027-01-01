@@ -19,6 +19,6 @@ function remoteOf(cwd) {
 export function codexMemorySpaceEnv({ cwd, projectName = "", env = process.env, remote = remoteOf }) {
   if (env.SUPERMEMORY_REPO_TAG || !cwd) return {};
   const folder = path.win32.basename(cwd);
-  if (!JOB_FOLDER.test(folder) || ISOLATED.test(`${folder} ${projectName}`) || remote(cwd)) return {};
+  if (!JOB_FOLDER.test(folder) || ISOLATED.test(`${folder} ${projectName} ${env.PAPERCLIP_PROJECT_NAME || ""}`) || remote(cwd)) return {};
   return { SUPERMEMORY_REPO_TAG: AGENT_SPACE };
 }
