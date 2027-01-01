@@ -91,6 +91,10 @@ Each new OpenClaw job checks that OpenClaw's safety guards are loaded and saves 
 
 The file is `/var/lib/paperclip-worker/openclaw-guards.json`. To move it, set `PAPERCLIP_OPENCLAW_GUARDS_FILE` to the same path for the cloud worker and the sweeper; the sweeper's account must be able to read it. If it can't, the sweeper's log line says so under `openclawGuards`. Turn the alert off with `PAPERCLIP_OPENCLAW_GUARD_ALERT=off`.
 
+## Waiting tasks in the sweeper
+
+Tasks that are blocked, unassigned or without an owner for too long are for the agents to pick up, so Josh gets one line a day after 7 am with a count. Ones found later that day wait for the next day's line. Still sent by name: agent changes, reviews waiting too long, and a first notice whose title touches safety, security, backups, approvals, clinical work, keys, payments or an outage. A repeat of one of those joins the count.
+
 ## OpenClaw version notice in the sweeper
 
 The same saved file carries the OpenClaw version its server reported to the job. The sweeper sends one Telegram message when that version changes, up or down, outside quiet hours. The first version it sees is only remembered, and a check that couldn't read a version changes nothing. It is noticed when the next OpenClaw job runs, not at the moment of the update. Turn it off with `PAPERCLIP_OPENCLAW_VERSION_NOTICE=off`.
