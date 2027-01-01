@@ -94,6 +94,8 @@ This repository is the reviewable source snapshot. Merging a pull request update
 | `vm/scripts/paperclip-r2-restore-drill.service`, `vm/scripts/paperclip-r2-restore-drill.timer` | `/etc/systemd/system/` |
 | `vm/services/paperclip-failed-run-notes.mjs` | `/opt/paperclip/services/paperclip-failed-run-notes.mjs` (imported by the sweeper; install it first) |
 | `vm/services/paperclip-hub-cleared-alerts.mjs` | `/opt/paperclip/services/paperclip-hub-cleared-alerts.mjs` (imported by the sweeper; install it first) |
+| `vm/services/paperclip-alert-routes.mjs` | `/opt/paperclip/services/paperclip-alert-routes.mjs` (the alert routes job; also imported by `paperclip-hub-cleared-alerts.mjs`, so install it first) |
+| `vm/services/quiet-hours.mjs` | `/opt/paperclip/services/quiet-hours.mjs` (imported by `paperclip-alert-routes.mjs`; install it first) |
 | `vm/services/paperclip-spend-meter.mjs` | `/opt/paperclip/services/paperclip-spend-meter.mjs` (imported by the sweeper) |
 | `vm/services/paperclip-spend-readers.mjs` | `/opt/paperclip/services/paperclip-spend-readers.mjs` (imported by the sweeper) |
 | `vm/services/paperclip-shadow.mjs` | `/opt/paperclip/services/paperclip-shadow.mjs` (imported by the sweeper) |

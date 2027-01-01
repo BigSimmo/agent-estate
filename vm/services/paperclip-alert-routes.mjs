@@ -11,7 +11,7 @@
 // Only the fixed wording below is ever sent. Never add task titles, error text or stop reasons.
 import { execFile } from 'node:child_process';
 import https from 'node:https';
-import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { closeSync, fstatSync, mkdirSync, openSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { statfs } from 'node:fs/promises';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -30,6 +30,7 @@ const HUB = 'https://edge.joshsimpson.me';
 const STATUS_FILE = '/var/lib/paperclip-control/status.json'; // written every 5 minutes by the server's watchdog
 const STATUS_STALE_MS = 30 * 60 * 1000;
 const MAX_SILENCE_MS = 90 * 24 * HOUR_MS;
+export const SAVED_CHOICES_MAX_AGE_MS = 2 * HOUR_MS; // the sweeper saves them every 30 minutes
 
 export const DEFAULT_STATE_FILE = '/var/lib/paperclip-alert-routes/state.json';
 // `any` levels: 1 = low, 2 = nearly full (daytime), 3 = any hour. clearGb stops a reading that hovers from flapping.
@@ -255,10 +256,32 @@ export function readChoices(json, nowMs) {
 }
 
 /**
+ * His choices as the sweeper last saved them (PAPERCLIP_ALERT_CHOICES_FILE), so this job needs no hub key.
+ * Missing, old, damaged, or not written by this job's own account: no choices, so every alert follows the standard rules.
+ */
+export function savedChoices(file, nowMs) {
+  let fd;
+  try {
+    fd = openSync(file, 'r');
+    const info = fstatSync(fd);
+    if (!info.isFile() || info.uid !== process.getuid() || info.size > 64 * 1024) return {};
+    const saved = JSON.parse(readFileSync(fd, 'utf8'));
+    const age = nowMs - saved.savedAt;
+    if (!Number.isFinite(saved.savedAt) || age < -2 * 60_000 || age > SAVED_CHOICES_MAX_AGE_MS) return {};
+    return readChoices(saved, nowMs) ?? {};
+  } catch {
+    return {};
+  } finally {
+    if (fd !== undefined) closeSync(fd);
+  }
+}
+
+/**
  * Asks the hub for his choices. A failure gives null, and the last good copy stays in use. With no token file
  * set the link is turned off, so old choices are dropped and the standard behaviour applies.
  */
 export async function fetchChoices(env, nowMs, call = httpsCall) {
+  if (env.PAPERCLIP_ALERT_CHOICES_FILE) return savedChoices(env.PAPERCLIP_ALERT_CHOICES_FILE, nowMs);
   if (!env.EDGE_HUB_TOKEN_FILE) return {};
   let token = '';
   try { token = readFileSync(env.EDGE_HUB_TOKEN_FILE, 'utf8').trim(); } catch { return null; }

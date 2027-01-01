@@ -34,6 +34,10 @@ Added 2 Jan 2027 so that a failed server job no longer needs Josh's PC to be not
 
 ## Josh's choices from the hub
 
+**The live setup gives this job no hub key.** The sweeper already holds one, so with `PAPERCLIP_ALERT_CHOICES_FILE` set for both services it saves his choices there after each full sweep (every 30 minutes), and this job reads the file. The file holds only the checked choices. If it is missing, more than two hours old, damaged or written by another account, no choice applies and every alert follows the table above. So a new choice, or ending a silence, can take about half an hour to reach the server. Undo: remove the setting from both services; the alert job then ignores the file.
+
+The rest of this section also covers the older direct link, which needs the hub's main key and is not used:
+
 If `EDGE_HUB_TOKEN_FILE` names a readable token file, each pass asks the hub's `/api/alert-settings` for his choices: silenced until a date, which route, and daytime only or any hour. Without that setting, nothing is asked, any saved choices are dropped and the table above applies. If the hub gives no answer, the last good copy stays in use. The emergency stop, a data disk under 0.5 GB and the worker key warnings ignore every choice, and a silence never lasts more than 90 days. If his chosen route refuses a message, the other route carries it.
 
 ## Healthchecks.io

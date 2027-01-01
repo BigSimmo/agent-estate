@@ -83,6 +83,7 @@ export const CONFIG_SCHEMA = Object.freeze({
 // Other legitimate PAPERCLIP_* vars used in /etc/paperclip/paperclip.env or child processes by sibling services.
 const SIBLING_PAPERCLIP_KEYS = [
   'PAPERCLIP_AGENT_ID',
+  'PAPERCLIP_ALERT_CHOICES_FILE',
   'PAPERCLIP_ALERT_ROUTES_STATE_FILE',
   'PAPERCLIP_API_KEY',
   'PAPERCLIP_API_URL',
