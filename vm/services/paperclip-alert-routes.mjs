@@ -110,7 +110,7 @@ export const MESSAGES = {
     'It is one that guards the server or passes on the emergency stop.', 'Ask Claude in the main chat to check the server safety services now.'],
   'server-part:1': ['urgent', 'RED: A main part of the Paperclip server is not working.',
     'Agents on the server may not be able to take or finish jobs.', 'Ask Claude in the main chat to check the server now.'],
-  'server-backup:1': ['red', 'RED: A backup on the server failed.',
+  'server-backup:1': ['urgent', 'RED: A backup on the server failed.',
     'The newest copy may be missing. Older copies are not changed.', 'Ask Claude in the main chat to run the server backup again.'],
   'server-job:1': ['amber', 'AMBER: A background job on the server failed.',
     'It is not a backup or a safety service. Other work carries on.', 'Nothing yet. Ask Claude in the main chat to check the server jobs.'],
