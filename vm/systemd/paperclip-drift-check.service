@@ -1,0 +1,24 @@
+# Nightly Paperclip VM drift check service (runs vm/scripts/drift-check.mjs).
+# Reports secret-free drift counts to Edge Hub /api/checkin when EDGE_HUB_CHECKIN_URL and key are configured.
+# Reconcile every line marked `# NEEDS-LIVE-CONFIRMATION` when enabling on the live VM.
+
+[Unit]
+Description=Paperclip VM nightly drift check (repo manifest vs live files)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+# NEEDS-LIVE-CONFIRMATION: confirm service account can read /opt/paperclip/{services,worker} and /etc/systemd/system plus Edge Hub check-in key file.
+User=paperclip-auto
+Group=paperclip-auto
+# NEEDS-LIVE-CONFIRMATION: create /etc/paperclip/paperclip-drift-check.env (0640 root:paperclip-auto) with EDGE_HUB_CHECKIN_URL and EDGE_HUB_CHECKIN_KEY_FILE.
+EnvironmentFile=-/etc/paperclip/paperclip-drift-check.env
+# NEEDS-LIVE-CONFIRMATION: confirm installed script and manifest paths on the live VM.
+ExecStart=/usr/bin/node /opt/paperclip/scripts/drift-check.mjs --check --manifest /opt/paperclip/estate-manifest.json --live-root / --report-hub --fail-on-drift
+TimeoutStartSec=2min
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ReadOnlyPaths=/opt/paperclip /etc/systemd/system
