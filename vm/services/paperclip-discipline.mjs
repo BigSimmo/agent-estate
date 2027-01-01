@@ -77,6 +77,8 @@ export function requiredSkills(issue) {
   const out = new Set();
   const add = (v) => { const s = String(v ?? '').trim().toLowerCase(); if (/^[a-z0-9-]{1,40}$/.test(s)) out.add(s); };
   for (const s of Array.isArray(issue?.metadata?.skills) ? issue.metadata.skills : []) add(s);
+  // The Paperclip connector can set kvLabels but not labels, so `skill=code-review` (comma-separated for several) counts too.
+  for (const s of String(kvOf(issue).skill ?? '').split(',')) add(s);
   for (const l of Array.isArray(issue?.labels) ? issue.labels : []) {
     const name = typeof l === 'string' ? l : l?.name;
     const m = /^skill:(.+)$/i.exec(String(name ?? '').trim());
@@ -208,6 +210,7 @@ export function inNightWindow(utcMs, window = DEFAULT_NIGHT_WINDOW) {
 const NIGHT_LABELS = new Set(['heavy', 'non-urgent', 'nonurgent', 'night']);
 export function isNightTask(issue) {
   if (String(issue?.priority ?? '').toLowerCase() === 'urgent') return false; // urgent work is never made to wait
+  if (['ok', 'yes', 'true', 'on', 'only'].includes(String(kvOf(issue).night ?? '').trim().toLowerCase())) return true;
   return labelNamesOf(issue).some((l) => NIGHT_LABELS.has(l));
 }
 // hold: queue it (do not start) because it is night work and the window is closed. priority: night work inside the window.
