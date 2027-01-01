@@ -20,6 +20,7 @@
 // Off switch: PAPERCLIP_FRESHNESS=off (also restores the sweeper's original 48 h, one-time escalation).
 
 import fs from 'node:fs';
+import { closesWithoutReviewer } from './paperclip-friction-recover.mjs';
 
 const HOUR_MS = 60 * 60 * 1000;
 
@@ -30,6 +31,7 @@ export const FRESHNESS_LIMITS = {
   resumeEveryMs: 6 * HOUR_MS,
   maxPcResumesPerSweep: 3, // do not flood a PC that has just come back
   reviewCaseAfterMs: HOUR_MS,
+  readOnlyProofWaitMs: 3 * HOUR_MS,
   silentBlockAfterMs: HOUR_MS,
   handoffRewakeMs: 2 * HOUR_MS,
   handoffReassignMs: 6 * HOUR_MS,
@@ -353,6 +355,9 @@ export function planFreshness({ issues, agents, nowMs, state = {}, pcHealth = nu
       if (named && !recently(id, 'reviewer_label', 24 * HOUR_MS)) push('reviewer_label', { kvLabels: { ...kv, reviewer: named } });
       continue;
     }
+    // A finished read-only task closes on its own proof (Josh, 1 Jan 2027): the missing-proof pass asks the agent for it once.
+    // If three hours pass with nothing new, a reviewer is asked as before, so none is left stuck.
+    if (reviewCase && closesWithoutReviewer(issue) && idle < limits.readOnlyProofWaitMs) continue;
     if (owner && (reviewerBlock || issue.status === 'in_review') && !hasReviewStage(issue)) {
       // The router only sees cases with a PR link or a reviewer label; anything else keeps the old stage-adding path.
       const routerCanSee = /https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/pull\/\d+/.test(String(issue.description ?? '')) || Boolean(kv.reviewer);

@@ -87,6 +87,51 @@ export function missingProofBlock(issue) {
   return issue?.status === 'blocked' && MISSING_PROOF_ACTION.test(String(action));
 }
 
+// Josh, 1 Jan 2027 23:08 AWST: "Agents may close finished read-only checks and reviews without another reviewer, except
+// clinical, patient and emergency stop tasks." The task must be marked read-only. Any sign of those three, of Josh or of a
+// reviewer someone chose keeps the old review path. Words are matched widely: a false match only means a reviewer is asked.
+const KEEPS_REVIEWER = /clinic|patient|medic|prescri|diagnos|discharge|referral|\bward\b|wa[\s_-]*health|(?:^|[^a-z])(?:phi|u?mrns?)(?:[^a-z]|$)|e[\s_-]?stop|(?:emergency|safety)[\s_-]*(?:stop|brake)|stop[\s_-]*(?:test|drill|check)|kill[\s_-]*switch/i;
+const REVIEWER_BLOCK = 'Needs a reviewer: assign one or give a review path before resuming.';
+const REVIEW_PARKED = '[paperclip-wrapper] Completion not recorded: explicit task proof or approval is missing.';
+export function closesWithoutReviewer(issue) {
+  const kv = issue?.kvLabels && typeof issue.kvLabels === 'object' ? issue.kvLabels : {};
+  const names = (Array.isArray(issue?.labels) ? issue.labels : []).map((l) => String(l?.name ?? l ?? '').trim().toLowerCase());
+  if (String(kv.read_only ?? '').toLowerCase() !== 'true' && !names.includes('read-only')) return false;
+  if (kv.reviewer || kv.reviewPolicy || kv.review_policy || issue.reviewPolicy || issue.executionPolicy?.stages?.length) return false;
+  if (!issue.assigneeAgentId || issue.assigneeUserId || trackingOnly(issue)) return false;
+  if (issue.projectId && !issue.project?.name) return false; // it could be a clinical project
+  if (clinicalOrPrivateMarks(issue).length > 0 || ownerMarks(issue).length > 0) return false;
+  return !KEEPS_REVIEWER.test(JSON.stringify([issue.title, issue.description, issue.acceptanceCriteria, kv, names, issue.project?.name]));
+}
+
+/** A read-only task parked for a reviewer only because its finished reply carried no proof line. */
+function readOnlyParked(issue) {
+  return closesWithoutReviewer(issue) && (issue.status === 'in_review' ||
+    (issue.status === 'blocked' && String(issue.unblockDescriptor?.action ?? '').trim() === REVIEWER_BLOCK));
+}
+
+/**
+ * The agent's finished reply, when it is the newest word on the task. Anything newer from a person or another agent, a reply
+ * that asks for a review, or one that does not say it is finished returns null, and the task keeps its usual review path.
+ */
+function finishedReply(issue, comments) {
+  const last = liveComments(comments).filter((c) => c.authorAgentId || c.authorUserId).sort((a, b) => commentMs(a) - commentMs(b)).at(-1);
+  if (!last || last.authorUserId || last.authorAgentId !== issue.assigneeAgentId) return null;
+  if (/^[\s*_`]*status[*_`]*\s*:[\s*_`]*(?:in[_ ]review|blocked)\b/im.test(last.body)) return null;
+  return last.body.includes(REVIEW_PARKED) || /^[\s*_`]*status[*_`]*\s*:[\s*_`]*done\b/im.test(last.body) ? last : null;
+}
+
+/** True only when both lists were read and nothing on them is waiting for an answer. */
+async function nothingToApprove(call, route) {
+  for (const list of ['interactions', 'approvals']) {
+    const res = await call('GET', `${route}/${list}`).catch(() => null);
+    if (res?.statusCode === 404) continue;
+    if (res?.statusCode !== 200 || !Array.isArray(res.json)) return false;
+    if (res.json.some((item) => ['pending', 'revision_requested'].includes(item?.status))) return false;
+  }
+  return true;
+}
+
 function assignmentProved(issue, comments) {
   return liveComments(comments).some((c) => c.authorAgentId === issue?.assigneeAgentId &&
     Boolean(assignmentCompletionEvidence(c.body, issue)));
@@ -366,7 +411,7 @@ export async function runMissingProofPass({ report, issues, call, dryRun, writer
   const boardUserId = boardUserIdFrom(options);
   const ownerHold = { enforceOwnerHold: !allowAgentTaskOps(options) };
   try {
-    const blocked = issues.filter((i) => missingProofBlock(i) && i.assigneeAgentId && !trackingOnly(i))
+    const blocked = issues.filter((i) => (missingProofBlock(i) || readOnlyParked(i)) && i.assigneeAgentId && !trackingOnly(i))
       .sort((a, b) => (Date.parse(b.updatedAt) || 0) - (Date.parse(a.updatedAt) || 0))
       .slice(0, MISSING_PROOF_MAX_READS);
     for (const issue of blocked) {
@@ -381,12 +426,15 @@ export async function runMissingProofPass({ report, issues, call, dryRun, writer
       if (boardUserHold(issue, comments, boardUserId, ownerHold)) { hold('owner_closes_only'); continue; }
       const waiting = await waitingOnOpenTask(issue, comments, issues, call);
       if (waiting) { hold(waiting); continue; }
+      const readOnly = !missingProofBlock(issue);
+      const reply = readOnly ? finishedReply(issue, comments) : null;
+      if (readOnly && !reply) { hold('no_finished_reply'); continue; }
 
       let proved = false;
-      if (allowAgentTaskOps(options) && assignmentProved(issue, comments)) {
+      if (allowAgentTaskOps(options) && assignmentProved(issue, readOnly ? [reply] : comments)) {
         const activityRes = await call('GET', `/api/issues/${encodeURIComponent(issue.id)}/activity`).catch(() => null);
         const activity = activityList(activityRes);
-        if (activity) proved = assignmentProved(issue, commentsSinceCheckout(issue, activity, comments));
+        if (activity) proved = assignmentProved(issue, commentsSinceCheckout(issue, activity, readOnly ? [reply] : comments));
       }
       const asked = hasProofRequest(comments);
       const action = proved ? 'close_done' : asked ? 'already_requested' : 'request_proof';
@@ -400,21 +448,24 @@ export async function runMissingProofPass({ report, issues, call, dryRun, writer
       const freshRes = await call('GET', route).catch(() => null);
       const current = freshRes?.json?.issue ?? freshRes?.json;
       if (freshRes?.statusCode !== 200 || current?.id !== issue.id) { out.failures.push({ issueId: issue.id, reason: 'issue_state_unavailable' }); continue; }
-      if (current.status !== 'blocked' || (current.assigneeAgentId ?? null) !== (issue.assigneeAgentId ?? null) || locked(current) ||
+      if (current.status !== issue.status || (current.assigneeAgentId ?? null) !== (issue.assigneeAgentId ?? null) || locked(current) ||
           revisionChanged(issue, current)) {
         hold('issue_changed'); continue;
       }
-      if (!missingProofBlock(current)) { hold('issue_changed'); continue; }
+      if (readOnly ? !readOnlyParked(current) : !missingProofBlock(current)) { hold('issue_changed'); continue; }
       commentCache.delete(issue.id);
       const freshComments = commentList(await readComments(call, current, commentCache));
       if (!freshComments) { hold('issue_changed'); continue; }
       if (boardUserHold(current, freshComments, boardUserId, ownerHold)) { hold('owner_closes_only'); continue; }
       const stillWaiting = await waitingOnOpenTask(current, freshComments, issues, call);
       if (stillWaiting) { hold(stillWaiting); continue; }
+      const freshReply = readOnly ? finishedReply(current, freshComments) : null;
+      if (readOnly && !freshReply) { hold('issue_changed'); continue; }
+      if (readOnly && !await nothingToApprove(call, route)) { hold('approval_waiting'); continue; }
       if (proved) {
         const activityRes = await call('GET', `/api/issues/${encodeURIComponent(current.id)}/activity`).catch(() => null);
         const activity = activityList(activityRes);
-        proved = Boolean(activity && assignmentProved(current, commentsSinceCheckout(current, activity, freshComments)));
+        proved = Boolean(activity && assignmentProved(current, commentsSinceCheckout(current, activity, readOnly ? [freshReply] : freshComments)));
       }
 
       if (proved) {

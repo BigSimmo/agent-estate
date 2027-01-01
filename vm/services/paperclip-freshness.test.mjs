@@ -96,6 +96,14 @@ test('"Needs a reviewer" block older than 1 h gets a review stage and goes to in
   assert.deepEqual(plan([{ ...blocked, updatedAt: ago(0.5) }]), []);
 });
 
+test('a finished read-only task gets no reviewer for three hours, then one as before; a patient or stop task gets one at once', () => {
+  const block = (over = {}) => issue({ status: 'blocked', assigneeAgentId: 'a-local', executionPolicy: null, title: 'Check the backup list', kvLabels: { read_only: 'true' },
+    unblockDescriptor: { owner: { agentId: 'a-local' }, action: 'Needs a reviewer: assign one or give a review path before resuming.' }, ...over });
+  assert.deepEqual(plan([block({ updatedAt: ago(2) }), block({ id: 'i2', updatedAt: ago(2), status: 'in_review', unblockDescriptor: null })]), []);
+  assert.equal(plan([block({ updatedAt: ago(4) })])[0].kind, 'review_path');
+  for (const title of ['Check the patient list', 'Check the emergency stop']) assert.equal(plan([block({ title, updatedAt: ago(2) })])[0].kind, 'review_path', title);
+});
+
 test('in_review with no review stage gets one without a status change', () => {
   const [a] = plan([issue({ status: 'in_review', executionPolicy: null })]);
   assert.equal(a.kind, 'review_path');

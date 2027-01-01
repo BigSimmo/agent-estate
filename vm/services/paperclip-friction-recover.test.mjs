@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
   EXHAUSTED_NOTICE, PROOF_REQUEST_MARKER, RETRY_RECOVER_MARKER, hasProofRequest, isRetryStrand,
-  missingProofBlock, recoverCount, runMissingProofPass, runRetryRecoverPass, boardUserHold,
+  closesWithoutReviewer, missingProofBlock, recoverCount, runMissingProofPass, runRetryRecoverPass, boardUserHold,
 } from './paperclip-friction-recover.mjs';
 
 const NOW = Date.parse('2026-12-30T06:00:00Z');
@@ -24,13 +24,14 @@ function blocked(over = {}) {
     assigneeUserId: null, createdAt: ago(10), updatedAt: ago(3), kvLabels: {}, ...over };
 }
 
-function harness({ issue = blocked(), comments = [exhausted()], activity = [], estop = false, options = {}, fresh = null } = {}) {
+function harness({ issue = blocked(), comments = [exhausted()], activity = [], estop = false, options = {}, fresh = null, pending = [] } = {}) {
   const writes = [];
   let current = { ...issue };
   const call = async (method, route, body) => {
     if (method !== 'GET') writes.push([method, route, body]);
     if (route.endsWith('/comments')) return { statusCode: 200, json: comments };
     if (route.endsWith('/activity')) return { statusCode: 200, json: activity };
+    if (/\/(?:interactions|approvals)$/.test(route)) return { statusCode: 200, json: pending };
     if (method === 'PATCH') { current = { ...current, ...body }; return { statusCode: 200, json: current }; }
     return { statusCode: 200, json: fresh ? { ...current, ...fresh } : current };
   };
@@ -466,4 +467,44 @@ test('missing proof: valid proof closes; unrelated blocked tasks are unchanged; 
   assert.deepEqual(lateWait.writes, []);
   assert.equal(lateWait.report.missingProof.held[0].reason, 'owner_closes_only');
   lateWait.cleanup();
+});
+
+test('a finished read-only task needs no reviewer: proof closes it, no proof is asked for once; clinical, patient and stop tasks keep one', async () => {
+  const action = 'Needs a reviewer: assign one or give a review path before resuming.';
+  const readOnly = (over = {}) => blocked({ title: 'Check the backup list', unblockDescriptor: { action }, kvLabels: { read_only: 'true' }, ...over });
+  const answer = (body) => [{ id: 'p', authorAgentId: 'a1', createdAt: ago(1), body }];
+  const parked = '[paperclip-wrapper] Completion not recorded: explicit task proof or approval is missing. Waiting for review.';
+  const go = async (issue, comments, extra = {}) => { const h = harness({ issue, comments, ...extra }); await h.proof(); h.cleanup(); return h; };
+
+  assert.equal((await go(readOnly(), answer(`Status: done\nTwelve backups.\n${PROOF}`))).writes[0][2].status, 'done');
+  assert.equal((await go(readOnly({ kvLabels: {}, labels: [{ name: 'read-only' }] }), answer('Status: done\nTwelve backups.'))).writes[0][2].status, 'todo');
+  assert.equal((await go(readOnly({ status: 'in_review', unblockDescriptor: null }), answer(`Twelve backups.\n\n${parked}`))).writes[0][2].status, 'todo');
+  assert.deepEqual((await go(readOnly(), [{ id: 'q', body: PROOF_REQUEST_MARKER, createdAt: ago(1) }])).writes, [], 'asked once only');
+  assert.deepEqual((await go(readOnly(), answer('Status: done\nTwelve.'), { estop: true })).writes, []);
+
+  const proved = answer(`Status: done\nTwelve backups.\n${PROOF}`);
+  const later = (over) => [...proved, { id: 'z', createdAt: ago(0.5), ...over }];
+  for (const [name, issue, comments, extra] of [
+    ['waiting for a review', readOnly({ status: 'in_review', unblockDescriptor: null }), answer('[paperclip-wrapper] Waiting for review.')],
+    ['asks for a decision', readOnly(), answer('Status: in_review\nPlease decide which copy to keep.')],
+    ["the agent's own block", readOnly({ unblockDescriptor: { action: 'Needs a reviewer to approve the firewall result.' } }), proved],
+    ['a person spoke after it', readOnly(), later({ authorUserId: 'josh', body: 'Leave this one open, I want to read it first.' })],
+    ['another agent spoke after it', readOnly(), later({ authorAgentId: 'a2', body: 'Two are missing.' })],
+    ['a newer reply says it is not finished', readOnly(), later({ authorAgentId: 'a1', body: 'Two more missing, not finished.' })],
+    ['an approval is waiting', readOnly(), proved, { pending: [{ status: 'pending' }] }],
+    ['approvals cannot be read', readOnly(), proved, { pending: null }],
+  ]) assert.deepEqual((await go(issue, comments, extra)).writes, [], name);
+  const newest = await go(readOnly(), later({ authorAgentId: 'a1', body: 'Status: done\nNow thirteen.' }));
+  assert.equal(newest.writes[0][2].status, 'todo', 'an older proof does not close a newer reply');
+
+  for (const over of [{ kvLabels: {} }, { title: 'Check the patient list' }, { title: 'Check the emergency stop' }, { title: 'Check readEstop handling' }, { title: 'Check the PHI filter' }, { description: 'estop_active' },
+    { description: 'PAPERCLIP_ESTOP_FILE' }, { description: 'List MRNs' }, { description: 'discharge summary' }, { description: 'medication chart' }, { projectId: 'p1' }, { description: 'Is ESTOP clear?' },
+    { description: 'Stop-test sheet' }, { title: 'Clinical wording check' }, { description: 'lithium 400 mg' }, { labels: [{ name: 'Clinical' }] },
+    { project: { name: 'Clinical library' } }, { visibility: 'private' }, { kvLabels: { read_only: 'true', needs: 'josh' } },
+    { kvLabels: { read_only: 'true', reviewer: 'codex' } }, { executionPolicy: { stages: [{ type: 'approval' }] } }, { reviewPolicy: 'human_only' },
+    { assigneeUserId: 'josh' }]) {
+    const held = await go(readOnly(over), answer(`Status: done\n${PROOF}`));
+    assert.deepEqual(held.writes, [], JSON.stringify(over));
+    assert.equal(closesWithoutReviewer(readOnly(over)), false, JSON.stringify(over));
+  }
 });

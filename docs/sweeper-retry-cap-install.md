@@ -80,3 +80,12 @@ sudo -u paperclip-auto bash -c 'set -a; . /etc/paperclip/paperclip.env; set +a; 
 - **Roll back the code:** restore `/opt/paperclip/services.bak-<date>`.
 
 Tests: `node --test vm/services/paperclip-sweeper.test.mjs`.
+
+## Read-only tasks without a reviewer (Josh, 1 Jan 2027, 23:08 AWST)
+
+"Agents may close finished read-only checks and reviews without another reviewer, except clinical, patient and emergency stop tasks."
+
+- A task counts when it is marked `read_only=true` or labelled `read-only`, has no reviewer or review stage of its own, and shows no clinical, patient, emergency stop, private or Josh mark (`closesWithoutReviewer`).
+- If such a task parks for a reviewer only because the reply had no proof line, `runMissingProofPass` closes it when the agent's newest reply says it is finished and carries valid proof, or asks the agent once. A newer comment from anyone, a reply that asks for a review, or a waiting approval leaves it on the usual review path. Proof is still required, and the emergency stop still pauses every write.
+- `paperclip-freshness.mjs` waits three hours before adding a reviewer, so a task whose agent never answers is not left stuck.
+- **Install:** `paperclip-friction-recover.mjs` and `paperclip-freshness.mjs` together, after comparing both with the live copies. **Undo:** put both saved copies back. No data changes shape.
