@@ -50,6 +50,8 @@ def row(job):
         'enabled': job.get('enabled') is not False,
         'oneShot': schedule.get('kind') == 'at' or job.get('deleteAfterRun') is True,
         'lastRunMs': number(state.get('lastRunAtMs')),
+        # A gated job skips on purpose when there is nothing to do: its gate's last look shows it is alive.
+        'lastLookMs': number(state.get('lastTriggerEvalAtMs')),
         'nextRunMs': number(state.get('nextRunAtMs')),
         'lastStatus': (text(state.get('lastRunStatus')) or text(state.get('lastStatus')))[:20],
         'broken': False,

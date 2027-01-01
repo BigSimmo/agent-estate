@@ -13,10 +13,11 @@ const LATE_MS = 3 * 60 * 60 * 1000;
 const HOUR_MS = 60 * 60 * 1000;
 /** A run that never ended blocks every later one. Usual length allowed ten times over, at least an hour, at most a day. */
 const stuckAfter = (usualMs) => Math.min(24 * HOUR_MS, Math.max(HOUR_MS, 10 * (Number(usualMs) || 0)));
-/** An "every N minutes" job whose last finished run is over three intervals old (never under LATE_MS) has gone quiet. */
+/** An "every N minutes" job whose last finished run, or last look by its gate, is over three intervals old (never under LATE_MS) has gone quiet. */
 const quiet = (job, nowMs) => {
   const minutes = Number(/^every (\d{1,7})m$/.exec(String(job.schedule ?? ''))?.[1]);
-  return minutes > 0 && Number.isFinite(job.lastRunMs) && nowMs - job.lastRunMs > Math.max(LATE_MS, 3 * minutes * 60_000);
+  const seen = Math.max(...[job.lastRunMs, job.lastLookMs].filter(Number.isFinite));
+  return minutes > 0 && Number.isFinite(seen) && nowMs - seen > Math.max(LATE_MS, 3 * minutes * 60_000);
 };
 // The worker owns only this subfolder. The checker reads links to it in the root-owned parent (see the .service file).
 const FOLDER = '/var/lib/paperclip-schedules/cloud';

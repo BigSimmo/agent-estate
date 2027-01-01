@@ -97,6 +97,8 @@ class OpenClawTest(unittest.TestCase):
         self.assertEqual((row['running'], row['runningSinceMs'], row['lastDurationMs']), (True, 5000, 900))
         idle = openclaw.row(claw_job('b'))
         self.assertEqual((idle['running'], idle['runningSinceMs']), (False, None))
+        gated = openclaw.row(claw_job('c', state={'lastRunAtMs': 1000, 'lastTriggerEvalAtMs': 7000}))
+        self.assertEqual((gated['lastRunMs'], gated['lastLookMs']), (1000, 7000))
 
     def test_reads_all_pages_with_only_cron_list(self):
         gateway = Gateway(page([claw_job('a')], total=2, hasMore=True, nextOffset=1),
