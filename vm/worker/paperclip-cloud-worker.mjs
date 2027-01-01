@@ -8,10 +8,13 @@
 // work; this process only runs it and reports. Nothing here reads or prints a secret: the worker key comes from a
 // root-only file (or env) and is stripped from the child environment.
 //
+// The same program is also the coder worker (PAPERCLIP_WORKER_ROLE=coder, unit paperclip-coder-worker): codex and
+// claude-cli, under its own Linux user with its own key. See docs/paperclip-coder-worker.md.
+//
 // Rollback = set PAPERCLIP_PC_CLAIMS_CLOUD_AGENTS=1 on the sidecar (the PC worker claims these seats again) and stop
 // this unit. See docs/paperclip-cloud-worker-runbook.md.
 
-import { spawn } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync, writeSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -42,6 +45,7 @@ const COMPLETION_RETRY_MS = 2_000;
 const COMPLETION_RETRY_FOR_MS = 150_000; // Well inside the lease, which outlives the last heartbeat by its TTL.
 const HEARTBEAT_TIMEOUT_MS = 10_000;
 const RELEASE_TIMEOUT_MS = 10_000;
+const READY_FOR_MS = 60_000; // How long a passed readiness check counts. A failed job or a failed clear-up cancels it.
 const UNRESOLVED_COMPLETION_MARKER = ".completion-unresolved";
 const UNRESOLVED_RELEASE_MARKER = ".release-unresolved";
 
@@ -54,6 +58,19 @@ export const CLOUD_AGENT_ARGS = Object.freeze({
   "openclaw-cloud": ["--target", "cloud"],
 });
 export const CLOUD_AGENT_SLUGS = new Set(Object.keys(CLOUD_AGENT_ADAPTERS));
+/** The seats of the coder worker. The two roles never share a seat. */
+export const CODER_AGENT_ADAPTERS = Object.freeze({
+  "codex": "run-codex.mjs",
+  "claude-cli": "run-claude.mjs",
+});
+
+/** An unknown role stops the worker: guessing could run the wrong seats under the wrong user. */
+export function adaptersForRole(role) {
+  const name = String(role ?? "").trim().toLowerCase() || "cloud";
+  if (name === "cloud") return { role: name, adapters: CLOUD_AGENT_ADAPTERS };
+  if (name === "coder") return { role: name, adapters: CODER_AGENT_ADAPTERS };
+  throw new Error(`Unknown worker role: ${name}`);
+}
 
 export function readTokenFile(file) {
   if (!file) return "";
@@ -64,10 +81,10 @@ export function readTokenFile(file) {
   }
 }
 
-export function resolveAgentAdapterScript(agentSlug, adaptersDir = DEFAULT_ADAPTERS_DIR) {
+export function resolveAgentAdapterScript(agentSlug, adaptersDir = DEFAULT_ADAPTERS_DIR, adapters = CLOUD_AGENT_ADAPTERS) {
   const slug = String(agentSlug ?? "").trim().toLowerCase();
-  if (!CLOUD_AGENT_SLUGS.has(slug)) throw new Error(`Unsupported cloud agent slug: ${slug || "(empty)"}`);
-  return path.join(adaptersDir, CLOUD_AGENT_ADAPTERS[slug]);
+  if (!Object.hasOwn(adapters, slug)) throw new Error(`Unsupported cloud agent slug: ${slug || "(empty)"}`);
+  return path.join(adaptersDir, adapters[slug]);
 }
 
 /** The brief handed over when the server did not create the run (no run identity): same shape as the PC worker's. */
@@ -201,6 +218,29 @@ function killTree(child, signal = "SIGKILL") {
   }
 }
 
+/** The other processes in this service's own control group: everything a job started, even in a session of its own. */
+export function strayPids({ pid = process.pid, readFn = (f) => readFileSync(f, "utf8") } = {}) {
+  const group = /^0::(\/.+\.service)$/m.exec(readFn("/proc/self/cgroup"))?.[1];
+  if (!group) return null; // Not running as a service: nothing here is known to be ours alone.
+  return readFn(`/sys/fs/cgroup${group}/cgroup.procs`).split("\n").map(Number).filter((p) => p > 0 && p !== pid);
+}
+
+/**
+ * Kill whatever a job left running. Claude Code and Codex start commands in sessions of their own, which killTree does
+ * not reach. Repeats because a process can start another while it is being stopped. Returns true when none is left.
+ */
+export async function killStrays({ listFn = strayPids, killFn = (p) => process.kill(p, "SIGKILL"), passes = 20, waitMs = 100 } = {}) {
+  for (let i = 0; i < passes; i += 1) {
+    let pids;
+    try { pids = listFn(); } catch { return false; }
+    if (!pids) return false;
+    if (!pids.length) return true;
+    for (const p of pids) { try { killFn(p); } catch { /* already gone */ } }
+    await new Promise((r) => setTimeout(r, waitMs));
+  }
+  return false;
+}
+
 const tail = (s, n = MAX_OUTPUT_CHARS) => (s.length > n ? s.slice(s.length - n) : s);
 
 /**
@@ -269,7 +309,8 @@ export class PaperclipCloudWorker {
       options.workerToken || env.PAPERCLIP_WORKER_TOKEN ||
       readTokenFile(options.workerTokenFile ?? env.PAPERCLIP_WORKER_TOKEN_FILE ?? DEFAULT_TOKEN_FILE) || "",
     ).trim();
-    this.workerId = String(options.workerId || `cloud-${os.hostname()}`);
+    ({ role: this.role, adapters: this.adapters } = adaptersForRole(options.role ?? env.PAPERCLIP_WORKER_ROLE));
+    this.workerId = String(options.workerId || `${this.role}-${os.hostname()}`);
     this.runsDir = options.runsDir || env.PAPERCLIP_CLOUD_WORKER_RUNS_DIR || DEFAULT_RUNS_DIR;
     this.adaptersDir = options.adaptersDir || env.PAPERCLIP_CLOUD_WORKER_ADAPTERS_DIR || DEFAULT_ADAPTERS_DIR;
     this.estopPath = options.estopPath || estopFile();
@@ -288,6 +329,14 @@ export class PaperclipCloudWorker {
       env, fetchFn: this.fetchFn, logFn: (m) => this.logFn(m),
       version: env.PAPERCLIP_CLOUD_WORKER_VERSION, activeCountFn: () => this.active.size,
     });
+    // Coder role only: clear up after every job, and check the limits and both sign-ins before taking one.
+    this.killStraysFn = options.killStraysFn || (this.role === "coder" ? killStrays : null);
+    const readyCmd = env.PAPERCLIP_WORKER_READY_CMD;
+    this.readyFn = options.readyFn || (readyCmd ? () => new Promise((resolve) => {
+      execFile(readyCmd, { timeout: 60_000 }, (err, stdout, stderr) => resolve({ ok: !err, detail: String(stderr || "").trim().slice(0, 300) }));
+    }) : null);
+    this.readyForMs = options.readyForMs ?? READY_FOR_MS;
+    this.readyAt = null;
     this.stopping = false;
     this.completionRetryMs = options.completionRetryMs ?? COMPLETION_RETRY_MS;
     this.completionRetryForMs = options.completionRetryForMs ?? COMPLETION_RETRY_FOR_MS;
@@ -340,6 +389,16 @@ export class PaperclipCloudWorker {
     if (estop.active) {
       this.logFn(`[cloud-worker] Poll skipped: ESTOP active (${estop.reason})`);
       return { status: "frozen", reason: "estop_freeze_active", estop };
+    }
+    if (this.readyFn && !(this.readyAt !== null && Date.now() - this.readyAt < this.readyForMs)) {
+      const ready = await this.readyFn();
+      if (this.stopping) return { status: "stopping" };
+      // Not polling is what hands the work back: the sidecar gives a quiet worker's jobs to the PC.
+      if (!ready.ok) {
+        this.logFn(`[cloud-worker] Not taking jobs: the readiness check failed (${ready.detail || "no detail"})`);
+        return { status: "not_ready" };
+      }
+      this.readyAt = Date.now();
     }
     const polled = await this._leaseClient().poll({ waitSec: this.pollWaitSec });
     if (polled.status === "poll_error") return { status: "poll_error", statusCode: polled.statusCode };
@@ -407,8 +466,8 @@ export class PaperclipCloudWorker {
     const slug = String(lease.agentSlug || "").trim().toLowerCase();
 
     // Defence in depth: the sidecar already routes only cloud seats here. Anything else goes back untouched.
-    if (!CLOUD_AGENT_SLUGS.has(slug)) {
-      this.logFn(`[cloud-worker] Lease ${leaseId} is for "${slug || "(none)"}", not a cloud seat; releasing it unrun`);
+    if (!Object.hasOwn(this.adapters, slug)) {
+      this.logFn(`[cloud-worker] Lease ${leaseId} is for "${slug || "(none)"}", not a ${this.role} seat; releasing it unrun`);
       return this._release(lease, { exitCode: 3, reason: "agent_not_cloud_executable" });
     }
 
@@ -447,7 +506,7 @@ export class PaperclipCloudWorker {
     }
 
     const executable = process.execPath;
-    const args = [resolveAgentAdapterScript(slug, this.adaptersDir), ...(CLOUD_AGENT_ARGS[slug] || []), ...(Array.isArray(lease.args) ? lease.args : [])];
+    const args = [resolveAgentAdapterScript(slug, this.adaptersDir, this.adapters), ...(CLOUD_AGENT_ARGS[slug] || []), ...(Array.isArray(lease.args) ? lease.args : [])];
 
     if (this.estopActive().active) return { status: "frozen", reason: "estop_freeze_active", leaseId, closed: false };
     const abortController = new AbortController();
@@ -498,6 +557,9 @@ export class PaperclipCloudWorker {
     }, this.heartbeatMs);
     hbTimer.unref?.();
 
+    // On a stop, do not wait for the adapter's own exit before stopping what it started.
+    const clearUp = () => { void this.killStraysFn?.(); };
+    abortController.signal.addEventListener("abort", clearUp, { once: true });
     let runResult;
     try {
       runResult = runnerOverride
@@ -509,6 +571,14 @@ export class PaperclipCloudWorker {
       if (this.estopActive().active) fence("estop");
       else if (Date.now() >= expiresAt) fence("lease_expired");
     } finally {
+      abortController.signal.removeEventListener("abort", clearUp);
+      if (this.killStraysFn && !(await this.killStraysFn())) {
+        // Never run a second job beside what is left of this one. The stop below ends the whole control group.
+        this.logFn(`[cloud-worker] Lease ${leaseId}: could not clear up after the job; taking no more jobs`);
+        this.readyFn = async () => ({ ok: false, detail: "the last job left something running" });
+        this.readyAt = null;
+      }
+      if (runResult?.exitCode !== 0) this.readyAt = null;
       // Heartbeats stay up through completion so a slow ownership proof cannot expire the lease.
     }
 
@@ -625,7 +695,7 @@ async function main() {
   const worker = new PaperclipCloudWorker();
 
   if (flags.has("--dry-run")) {
-    const adapters = Object.fromEntries([...CLOUD_AGENT_SLUGS].map((s) => [s, existsSync(resolveAgentAdapterScript(s, worker.adaptersDir))]));
+    const adapters = Object.fromEntries(Object.keys(worker.adapters).map((s) => [s, existsSync(resolveAgentAdapterScript(s, worker.adaptersDir, worker.adapters))]));
     const health = await worker.fetchFn(`${worker.sidecarUrl}/healthz`).then((r) => r.ok, () => false);
     process.stdout.write(`${JSON.stringify({
       ok: true, mode: "dry-run", workerId: worker.workerId, sidecar: worker.sidecarUrl, sidecarHealthy: health,
@@ -659,7 +729,8 @@ async function main() {
     return;
   }
 
-  const slots = Math.max(1, Math.min(8, Number(process.env.PAPERCLIP_CLOUD_WORKER_SLOTS) || 2));
+  // Clearing up after a coder job stops everything else in the service, so that role never runs two at once.
+  const slots = worker.role === "coder" ? 1 : Math.max(1, Math.min(8, Number(process.env.PAPERCLIP_CLOUD_WORKER_SLOTS) || 2));
   worker.logFn(`[cloud-worker] starting ${slots} poll slot(s)`);
   const loop = async (slot) => {
     if (slot > 0) await new Promise((r) => setTimeout(r, slot * 700));
@@ -669,6 +740,7 @@ async function main() {
         const r = await worker.pollOnce();
         worker.checkin.record(r); worker.checkin.tick();
         if (r.status === "frozen") pause = 10_000;
+        else if (r.status === "not_ready") pause = 60_000;
         else if (r.status === "poll_error") pause = r.statusCode === 401 || r.statusCode === 403 ? 30_000 : 5_000;
         if (r.status === "poll_error") worker.logFn(`[cloud-worker] poll error HTTP ${r.statusCode} (slot ${slot})`);
       } catch (err) {

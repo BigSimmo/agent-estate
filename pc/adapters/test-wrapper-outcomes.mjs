@@ -183,6 +183,8 @@ async function run(wrapper, { child = success, brief = {}, patch = "verified", r
       PAPERCLIP_SKIP_APPROVAL_NOTIFY: "1", PAPERCLIP_OPENCLAW_NO_REWAKE: "1",
       PAPERCLIP_OPENCLAW_NO_RETRY: scenario ? "0" : "1", PAPERCLIP_OPENCLAW_PENDING_DIR: dir,
       PAPERCLIP_OPENCLAW_GUARDS_FILE: path.join(dir, "openclaw-guards.json"),
+      // Off Windows, Codex comes from here; the stubbed existsSync reports it present.
+      PAPERCLIP_CODEX_JS: "C:\\fixture\\codex.js",
       // Linux route (JOSA-560): fixture-only key and token paths that the stubbed existsSync reports present.
       OPENCLAW_DEVICE_KEY_FILE: "C:\\fixture\\openclaw-device.key", OPENCLAW_CLOUD_TOKEN_FILE: "C:\\fixture\\openclaw-cloud.token",
       ...(tray ? { PAPERCLIP_OPENCLAW_ROUTE: "tray" } : {}),

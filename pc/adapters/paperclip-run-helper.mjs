@@ -1331,10 +1331,12 @@ export function resolvePaperclipMcpBypass({
     ? String(envKey).trim()
     : "PAPERCLIP_AGENT_KEY_CODEX";
   const launcherPath = "C:/Users/joshs/.gemini/config/launch-paperclip-mcp.mjs";
-  if (!runId) {
+  // The launcher is a PC file. The server's coder worker turns it off: a run there has no shared connection to replace
+  // and uses the API address and run token in its environment, and the adapter reports the result.
+  if (!runId || env?.PAPERCLIP_MCP_LAUNCHER === "off") {
     return {
       bypassHub: false,
-      runId: "",
+      runId,
       envKey: safeEnvKey,
       launcherPath,
       codexConfigArgs: [],

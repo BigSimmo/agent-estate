@@ -9,7 +9,8 @@ import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
 import { DatabaseSync } from 'node:sqlite';
-import { CLOUD_RUN_AGENTS, createLeaseSidecarServer, LeaseStore, NO_PROJECT_BUCKET } from './paperclip-lease-sidecar.mjs';
+import { CLOUD_RUN_AGENTS, CODER_RUN_AGENTS, createLeaseSidecarServer, LeaseStore, NO_PROJECT_BUCKET } from './paperclip-lease-sidecar.mjs';
+import { WorkerKeyStore } from './paperclip-ops-common.mjs';
 import { spawn } from 'node:child_process';
 
 test('saved lease state never treats corrupt, incomplete or unknown state as an empty startup', () => {
@@ -78,6 +79,7 @@ const verifyRunToken = async (token) => ({ agentId: token });
 
 const keys = {
   'cloud-key': { ok: true, keyId: 'cloud-1', agent: null, profile: 'cloud' },
+  'coder-key': { ok: true, keyId: 'coder-1', agent: null, profile: 'coder' },
   'pc-key': { ok: true, keyId: 'pc-1', agent: null, profile: 'pc' },
   'agent-key': { ok: true, keyId: 'codex-1', agent: 'codex', profile: 'pc' },
 };
@@ -137,6 +139,7 @@ async function withFakePaperclip(fn, beforeIssueReply) {
           const proj = runProjects.get(runId);
           body = { id: issueId, identifier: issueId, projectId: proj && 'projectId' in proj ? proj.projectId : `project-${runId}`, status: 'in_progress',
             assigneeAgentId: slug, executionRunId: runId,
+            ...(proj?.labels ? { labels: proj.labels } : {}), ...(proj?.description ? { description: proj.description } : {}),
             ...(proj?.repoUrl || proj?.cwd
               ? { project: { primaryWorkspace: { repoUrl: proj.repoUrl, cwd: proj.cwd, metadata: { pcCwd: proj.pcCwd } } } }
               : {}) };
@@ -1103,6 +1106,97 @@ test('cloud-profile worker claims only the cloud seats', async () => {
     const pc = await poll(call, 'pc-key');
     assert.equal(pc.json.lease.agentSlug, 'codex');
   });
+});
+
+test('coder worker: one job at a time, only its two seats, and the PC takes the overflow', async () => {
+  assert.deepEqual([...CODER_RUN_AGENTS].sort(), ['claude-cli', 'codex']);
+  await withSidecar({}, async (call) => {
+    assert.equal((await poll(call, 'coder-key')).json.lease, null); // alive
+    await register(call, 'hermes-cloud', 'r-h');
+    await register(call, 'openclaw-local', 'r-l');
+    await register(call, 'codex', 'r-1');
+    await register(call, 'claude-cli', 'r-2');
+    const mine = await poll(call, 'coder-key');
+    assert.equal(mine.json.lease.agentSlug, 'codex');
+    assert.equal(mine.json.lease.workerProfile, 'coder');
+    assert.equal((await poll(call, 'coder-key')).json.lease, null); // limit 1
+    const pc = [];
+    for (let r; (r = await poll(call, 'pc-key')).json.lease;) pc.push(r.json.lease.agentSlug);
+    assert.ok(pc.includes('claude-cli')); // no head start while the coder worker is full
+    assert.ok(!pc.includes('codex'));
+    // A PC or cloud key cannot touch the coder worker's lease.
+    for (const token of ['pc-key', 'cloud-key']) {
+      const beat = await call('POST', `/worker-leases/${mine.json.lease.leaseId}/heartbeat`, { token, body: { workerId: 'x' } });
+      assert.ok(beat.status >= 400, `${token} got ${beat.status}`);
+    }
+    assert.equal((await call('POST', `/worker-leases/${mine.json.lease.leaseId}/heartbeat`, { token: 'coder-key', body: { workerId: 'x' } })).status, 200);
+  });
+});
+
+test('coder head start: the PC waits for a live coder worker, and not for a missing or late one', async () => {
+  let now = Date.now();
+  await withSidecar({ nowFn: () => now, maxPcGlobalWip: 4 }, async (call) => {
+    await register(call, 'codex', 'r-none'); // no coder worker has ever polled
+    assert.equal((await poll(call, 'pc-key')).json.lease.runId, 'r-none');
+    await poll(call, 'coder-key');
+    await register(call, 'claude-cli', 'r-wait');
+    assert.equal((await poll(call, 'pc-key')).json.lease, null);
+    now += 20_001;
+    assert.equal((await poll(call, 'pc-key')).json.lease.runId, 'r-wait');
+    now += 60_000; // the coder worker has gone quiet
+    await register(call, 'claude-cli', 'r-dead');
+    assert.equal((await poll(call, 'pc-key')).json.lease.runId, 'r-dead');
+  });
+});
+
+test('coder worker leaves PC jobs, repository jobs and unreadable projects to the PC at once', async () => {
+  const cases = { 'r-pc': { labels: [{ name: 'needs-pc' }] }, 'r-repo': { repoUrl: 'https://github.com/x/y' }, 'r-unread': { unreadable: true },
+    'r-folder': { pcCwd: 'D:\\Work' }, 'r-named': { projectId: null, description: 'Please push the fix to BigSimmo/some-repo.' } };
+  for (const [runId, proj] of Object.entries(cases)) {
+    await withSidecar({}, async (call) => {
+      runProjects.set(runId, proj);
+      await register(call, 'codex', runId);
+      assert.equal((await poll(call, 'coder-key')).json.lease, null, runId);
+      assert.equal((await poll(call, 'pc-key')).json.lease.runId, runId);
+    });
+  }
+  await withSidecar({ coderRepoJobs: true }, async (call) => {
+    runProjects.set('r-repo', cases['r-repo']);
+    await register(call, 'codex', 'r-repo');
+    assert.equal((await poll(call, 'coder-key')).json.lease.runId, 'r-repo');
+  });
+});
+
+test('a coder key can set the emergency stop but cannot see or end anyone else\'s work', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'coder-stop-'));
+  await withSidecar({ estopFile: join(dir, 'ESTOP') }, async (call) => {
+    await register(call, 'openclaw-local', 'r-pc');
+    const pc = (await poll(call, 'pc-key')).json.lease;
+    const token = 'coder-key';
+    for (const [method, path, body] of [
+      ['POST', '/admin/force-release', { leaseId: pc.leaseId }], ['POST', '/admin/settle-orphan-run', { runId: 'r-pc' }],
+      ['POST', '/admin/collect-lease-loss', { runId: 'r-pc' }], ['GET', '/worker-leases/status'], ['GET', '/worker-leases/drain-readiness'],
+      ['POST', '/worker-leases/notify', {}], ['GET', '/ops/config'],
+    ]) assert.equal((await call(method, path, { token, body })).status, 403, path);
+    for (const action of ['heartbeat', 'complete', 'release']) {
+      assert.ok((await call('POST', `/worker-leases/${pc.leaseId}/${action}`, { token, body: { workerId: 'x', exitCode: 0 } })).status >= 400, action);
+    }
+    assert.equal((await call('POST', `/worker-leases/${pc.leaseId}/heartbeat`, { token: 'pc-key', body: { workerId: 'test' } })).status, 200);
+    assert.equal((await call('GET', '/estop', { token })).status, 200);
+    assert.equal((await call('POST', '/admin/estop', { token, body: { reason: 'test' } })).status, 200);
+  });
+  rmSync(dir, { recursive: true, force: true });
+});
+
+test('worker key store: coder is its own profile and an unknown profile is still a PC key', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'coder-keys-'));
+  const file = join(dir, 'keys.json');
+  const expiresAt = new Date(Date.now() + 3600_000).toISOString();
+  const key = (id, profile) => ({ id, agent: '*', profile, expiresAt, sha256: createHash('sha256').update(id).digest('hex') });
+  writeFileSync(file, JSON.stringify({ keys: [key('a', 'coder'), key('b', 'cloud'), key('c', 'other')] }));
+  const store = new WorkerKeyStore(file);
+  assert.deepEqual(['a', 'b', 'c'].map((t) => store.match(t).profile), ['coder', 'cloud', 'pc']);
+  rmSync(dir, { recursive: true, force: true });
 });
 
 test('with the default rollback switch on, a PC worker still claims the cloud seats', async () => {

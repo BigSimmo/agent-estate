@@ -1,0 +1,80 @@
+[Unit]
+Description=Paperclip coder worker (codex and claude-cli seats, own user, one job at a time)
+Documentation=https://github.com/BigSimmo/agent-estate/blob/review-base/docs/paperclip-coder-worker.md
+After=network-online.target paperclip-lease-sidecar.service paperclip-guard-proxy.service
+Wants=network-online.target
+StartLimitIntervalSec=1h
+StartLimitBurst=5
+OnFailure=paperclip-alert@%n.service
+
+[Service]
+Type=simple
+User=paperclip-coder
+Group=paperclip-coder
+# Both must pass before anything runs: the network limits (as root), then the proof that they hold (as the user).
+ExecStartPre=+/opt/paperclip/coder/coder-firewall.sh
+ExecStartPre=/opt/paperclip/coder/coder-selfcheck.sh
+ExecStart=/usr/bin/node /opt/paperclip/coder/worker/paperclip-cloud-worker.mjs
+Restart=always
+RestartSec=30
+TimeoutStopSec=30
+
+Environment=PAPERCLIP_WORKER_ROLE=coder
+Environment=PAPERCLIP_WORKER_READY_CMD=/opt/paperclip/coder/coder-ready.sh
+Environment=PAPERCLIP_WORKER_TOKEN_FILE=%d/worker-key
+Environment=PAPERCLIP_CLOUD_WORKER_ADAPTERS_DIR=/opt/paperclip/coder/worker/adapters
+Environment=PAPERCLIP_CLOUD_WORKER_RUNS_DIR=/var/lib/paperclip-coder/runs
+Environment=PAPERCLIP_CLOUD_INTAKE=/opt/paperclip/coder/worker/cloud-intake.mjs
+Environment=PAPERCLIP_BRIDGE_TELEMETRY_LOG=/var/lib/paperclip-coder/logs/bridge-telemetry.jsonl
+Environment=PAPERCLIP_CODEX_JS=/opt/paperclip/coder/node_modules/@openai/codex/bin/codex.js
+Environment=PAPERCLIP_CLAUDE_EXE=/opt/paperclip/coder/node_modules/.bin/claude
+Environment=PAPERCLIP_MCP_LAUNCHER=off
+Environment=HOME=/var/lib/paperclip-coder
+# Root owns both programs, so a job can't change them and they don't update themselves.
+Environment=DISABLE_AUTOUPDATER=1
+# The only key it is given. It can do no more than take and finish codex and claude-cli jobs.
+LoadCredential=worker-key:/etc/paperclip/coder-worker.key
+
+StateDirectory=paperclip-coder
+StateDirectoryMode=0700
+UMask=0077
+NoNewPrivileges=true
+CapabilityBoundingSet=
+ProtectSystem=strict
+ProtectHome=true
+ProtectProc=invisible
+ProtectClock=true
+ProtectControlGroups=true
+ProtectHostname=true
+ProtectKernelLogs=true
+ProtectKernelModules=true
+ProtectKernelTunables=true
+PrivateDevices=true
+PrivateTmp=true
+RestrictSUIDSGID=true
+RestrictRealtime=true
+LockPersonality=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+# Everything in /etc/paperclip is hidden except the patient filter's on/off settings, so it filters as it does elsewhere.
+TemporaryFileSystem=/etc/paperclip:ro
+BindReadOnlyPaths=-/etc/paperclip/filter-switches.json
+# The same for /var/lib: only its own folder and the emergency stop folder exist for it.
+TemporaryFileSystem=/var/lib:ro
+BindPaths=/var/lib/paperclip-coder
+BindReadOnlyPaths=/var/lib/paperclip-control
+InaccessiblePaths=-/var/backups -/var/log -/run/paperclip-secrets -/run/postgresql -/var/run/docker.sock -/run/tailscale -/mnt -/srv
+# Second lock on the network, kept by systemd itself (see coder-firewall.sh for the first).
+IPAddressDeny=169.254.0.0/16 100.64.0.0/10 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 fc00::/7 fe80::/10
+# Paperclip itself runs here, so a heavy job must never starve it.
+MemoryHigh=2G
+MemoryMax=2500M
+MemorySwapMax=0
+CPUQuota=100%
+CPUWeight=20
+IOWeight=20
+TasksMax=512
+OOMPolicy=continue
+OOMScoreAdjust=800
+
+[Install]
+WantedBy=multi-user.target

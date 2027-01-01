@@ -127,6 +127,18 @@ export const REMOTE_RUN_PC_AGENTS = new Set([
 // profile "cloud" claims only these; every other worker is a PC worker.
 export const CLOUD_RUN_AGENTS = new Set(['hermes-cloud', 'openclaw-cloud']);
 
+// The two seats the VM coder worker runs, under its own Linux user (paperclip-coder). A worker whose key has profile
+// "coder" claims only these, and only server-created runs that do not need the PC (see coderCanRun). The PC worker
+// keeps both seats: it takes whatever the coder worker declines, is too busy for, or is not there to take.
+export const CODER_RUN_AGENTS = new Set(['codex', 'claude-cli']);
+// All a coder key may call. Its jobs run as the user that holds the key, so a job could use it: it must not be able to
+// see or end anyone else's work. Each lease route also checks that the lease is its own (workerMayUseLease).
+const CODER_ROUTES = [
+  ['GET', /^\/worker-leases\/poll$/], ['GET', /^\/estop$/], ['POST', /^\/admin\/estop$/], ['POST', /^\/worker-leases\/[^/]+\/(?:heartbeat|complete|release)$/],
+];
+const REPO_MENTION = /\bBigSimmo\/[A-Za-z0-9._-]+|\bgithub\.com\/[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+/i;
+const CODER_ALIVE_MS = 45_000; // A coder worker that has not polled for this long is treated as gone.
+
 function sendJson(res, statusCode, payload) {
   const body = JSON.stringify(payload);
   res.writeHead(statusCode, {
@@ -622,6 +634,12 @@ export function createLeaseSidecarServer(userOptions = {}) {
     // JOSA-996 (interim until the JOSA-925 cutover): cloud-to-cloud runs claimed by a PC worker do not count
     // against, or wait for, the PC slots above. They have their own small cap instead.
     maxCloudLaneWip: userOptions.maxCloudLaneWip ?? cfg.PAPERCLIP_CLOUD_LANE_WIP,
+    coderAgents: userOptions.coderAgents ? new Set(userOptions.coderAgents) : CODER_RUN_AGENTS,
+    maxCoderWip: userOptions.maxCoderWip ?? cfg.PAPERCLIP_CODER_WIP,
+    // Off until the coder worker has its own GitHub sign-in: a repository job there could not push its work.
+    coderRepoJobs: userOptions.coderRepoJobs ?? cfg.PAPERCLIP_CODER_REPO_JOBS,
+    // How long the PC leaves a new run for a live, free coder worker. 0 = no head start.
+    coderFirstMs: userOptions.coderFirstMs ?? cfg.PAPERCLIP_CODER_FIRST_MS,
     maxQueueWaitMs: userOptions.maxQueueWaitMs ?? cfg.PAPERCLIP_MAX_QUEUE_WAIT_MS ?? DEFAULT_MAX_QUEUE_WAIT_MS,
     queueAlertHoldMs: userOptions.queueAlertHoldMs ?? DEFAULT_QUEUE_ALERT_HOLD_MS,
     maxQueueMs: userOptions.maxQueueMs ?? MAX_QUEUE_MS,
@@ -661,6 +679,9 @@ export function createLeaseSidecarServer(userOptions = {}) {
     PAPERCLIP_PC_CLAIMS_CLOUD_AGENTS: opts.pcClaimsCloudAgents,
     PAPERCLIP_PC_GLOBAL_WIP: opts.maxPcGlobalWip,
     PAPERCLIP_CLOUD_LANE_WIP: opts.maxCloudLaneWip,
+    PAPERCLIP_CODER_WIP: opts.maxCoderWip,
+    PAPERCLIP_CODER_REPO_JOBS: opts.coderRepoJobs,
+    PAPERCLIP_CODER_FIRST_MS: opts.coderFirstMs,
     PAPERCLIP_OPENCLAW_LOCAL_WIP: opts.maxOpenclawLocalWip,
     PAPERCLIP_PROJECT_WIP: opts.maxProjectWip,
     PAPERCLIP_QUEUE_TTL_MS: opts.queueTtlMs,
@@ -1158,6 +1179,7 @@ export function createLeaseSidecarServer(userOptions = {}) {
   // Which remote-run seats a polling worker may claim. null = any (no per-profile limit).
   function claimScopeFor(worker, lane = null) {
     if (worker?.profile === 'cloud') return { profile: 'cloud', agents: opts.cloudAgents, remoteOnly: true };
+    if (worker?.profile === 'coder') return { profile: 'coder', agents: opts.coderAgents, remoteOnly: true };
     // JOSA-996: a PC worker's cloud lane takes only cloud-to-cloud runs, and only while PCs still claim them.
     if (lane === 'cloud') {
       return { profile: 'pc', agents: opts.pcClaimsCloudAgents ? opts.cloudAgents : new Set(), remoteOnly: true };
@@ -1345,6 +1367,25 @@ export function createLeaseSidecarServer(userOptions = {}) {
     }
   }
 
+  /** A run the coder worker can finish without the PC: not marked for the PC, no PC folder, and no repository it can't use. */
+  function coderCanRun(issue, project, resources) {
+    const labels = (Array.isArray(issue.labels) ? issue.labels : []).map((l) => String(l?.name ?? l).trim().toLowerCase());
+    if (labels.includes('needs-pc')) return false;
+    const src = project || issue.project || {};
+    const spaces = [src.primaryWorkspace, ...(Array.isArray(src.workspaces) ? src.workspaces : [])];
+    if (opts.coderRepoJobs) return true;
+    return !resources.length && !spaces.some((w) => String(w?.metadata?.pcCwd || '').trim()) &&
+      !REPO_MENTION.test(`${issue.title || ''}\n${issue.description || ''}`);
+  }
+
+  /** True while a new run should be left for a live coder worker with a free slot. */
+  function leaveForCoder(rec, now) {
+    if (!opts.coderFirstMs || rec.coderDeclined || !opts.coderAgents.has(rec.agentSlug)) return false;
+    if (!(now - rec.queuedAt < opts.coderFirstMs)) return false;
+    if (!(now - (lastPoll.coder?.at ?? -Infinity) < CODER_ALIVE_MS)) return false;
+    return canClaimUnderWip({ targetAgentSlug: rec.agentSlug }, null, now, 'coder').ok;
+  }
+
   function canClaimUnderWip(candidate, agentFilterSlug, now, profile = 'pc') {
     const active = store.getActiveLeases(now);
     const targetSlug = agentFilterSlug || candidate.targetAgentSlug;
@@ -1357,6 +1398,8 @@ export function createLeaseSidecarServer(userOptions = {}) {
       if (mine.filter((l) => opts.cloudAgents.has(l.agentSlug)).length >= opts.maxCloudLaneWip) {
         return { ok: false, reason: 'wip_cloud_lane_limit' };
       }
+    } else if (profile === 'coder') {
+      if (mine.length >= opts.maxCoderWip) return { ok: false, reason: 'wip_coder_limit' };
     } else if (mine.filter((l) => profile !== 'pc' || !opts.cloudAgents.has(l.agentSlug)).length >= opts.maxPcGlobalWip) {
       return { ok: false, reason: 'wip_pc_global_limit' };
     }
@@ -1616,6 +1659,8 @@ export function createLeaseSidecarServer(userOptions = {}) {
         if (agentFilterSlug && rec.agentSlug !== agentFilterSlug) continue;
         if (scope.agents && !scope.agents.has(rec.agentSlug)) continue;
         if (rec.agentSlug === 'claude-desktop') continue;
+        if (profile === 'coder' && rec.coderDeclined) continue;
+        if (profile === 'pc' && leaveForCoder(rec, now)) { noteSkip('left_for_coder'); continue; }
         const preWip = canClaimUnderWip({targetAgentSlug:rec.agentSlug}, agentFilterSlug, now, profile);
         if (!preWip.ok) { noteSkip(preWip.reason); continue; }
         const lookupSignal = AbortSignal.any([signal, rec.queueFence.signal]);
@@ -1660,6 +1705,12 @@ export function createLeaseSidecarServer(userOptions = {}) {
         if (remoteRuns.get(rec.runId) !== rec || rec.status !== 'queued' || readEstop(opts.estopFile).active) continue;
         const ws = workspaceResources(project && typeof project === 'object' ? project : null, issue);
         const resources = ws.resources;
+        // An unreadable project proves nothing about its repository, so that run is left to the PC too.
+        if (profile === 'coder' && ((!noProject && ws.folderUnknown) || !coderCanRun(issue, project, resources))) {
+          rec.coderDeclined = true;
+          noteSkip('coder_declined');
+          continue;
+        }
         // No project means no project folder to fail to read: the bucket's own cap applies, not the unknown-folder rule.
         const folderUnknown = noProject ? false : ws.folderUnknown;
         if (store.hasActiveIssueLease(issue.id, claimedAt)) { noteSkip('issue_lease_held'); continue; }
@@ -2045,6 +2096,9 @@ export function createLeaseSidecarServer(userOptions = {}) {
         worker = authenticateWorker(req.headers.authorization);
         if (!worker.ok) {
           return sendJson(res, 401, { error: 'unauthorized_worker_token', reason: worker.reason });
+        }
+        if (worker.profile === 'coder' && !CODER_ROUTES.some(([m, re]) => m === method && re.test(pathname))) {
+          return sendJson(res, 403, { error: 'not_for_coder_key' });
         }
       }
 

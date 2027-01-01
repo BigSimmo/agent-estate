@@ -720,7 +720,7 @@ export function keyExpiryWarnings(store, prev = {}, nowMs = Date.now()) {
   }
   next.seen = true;
   const live = store.keys.filter((k) => !k.revoked)
-    .map((k) => ({ seat: `${k.profile === 'cloud' ? 'cloud' : 'PC'} worker${k.agent && k.agent !== '*' ? ` (${k.agent})` : ''}`, exp: Date.parse(k.expiresAt || '') }));
+    .map((k) => ({ seat: `${k.profile === 'cloud' || k.profile === 'coder' ? k.profile : 'PC'} worker${k.agent && k.agent !== '*' ? ` (${k.agent})` : ''}`, exp: Date.parse(k.expiresAt || '') }));
   for (const { seat, exp } of live) {
     const id = `${seat}|${exp}`;
     if (!Number.isFinite(exp)) {

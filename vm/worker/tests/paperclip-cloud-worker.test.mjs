@@ -8,7 +8,7 @@ import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { createLeaseSidecarServer } from "../../services/paperclip-lease-sidecar.mjs";
 import {
-  CLOUD_AGENT_SLUGS, PaperclipCloudWorker, STRIPPED_ENV_KEYS, buildSanitizedChildEnv, originForLease, reapOldRunDirs,
+  CLOUD_AGENT_SLUGS, CODER_AGENT_ADAPTERS, PaperclipCloudWorker, adaptersForRole, killStrays, strayPids, STRIPPED_ENV_KEYS, buildSanitizedChildEnv, originForLease, reapOldRunDirs,
   resolveAgentAdapterScript, resolveRunDir, runIsolatedChild,
 } from "../paperclip-cloud-worker.mjs";
 
@@ -231,6 +231,70 @@ test("the worker runs exactly the two cloud seats", () => {
   assert.throws(() => resolveAgentAdapterScript("codex"));
   assert.throws(() => resolveAgentAdapterScript(""));
   assert.match(resolveAgentAdapterScript("openclaw-cloud", "/a"), /run-openclaw\.mjs$/);
+});
+
+test("coder role: runs codex and claude-cli only, hands cloud seats back, and refuses an unknown role", async () => {
+  assert.deepEqual(Object.keys(CODER_AGENT_ADAPTERS).sort(), ["claude-cli", "codex"]);
+  assert.equal(adaptersForRole(undefined).role, "cloud");
+  assert.throws(() => adaptersForRole("codr"), /Unknown worker role/);
+  const sb = sandbox();
+  try {
+    const out = join(sb.root, "out.json");
+    writeAdapter(sb.adapters, "run-codex.mjs", echoAdapter(out));
+    writeAdapter(sb.adapters, "run-hermes-cloud.mjs", echoAdapter(out));
+    const sidecar = fakeSidecar();
+    const worker = makeWorker(sb, { fetchFn: sidecar.fetchFn, role: "coder", killStraysFn: async () => true });
+    assert.match(worker.workerId, /^coder-/);
+    const refused = await worker.executeLease(remoteLease());
+    assert.equal(refused.reason, "agent_not_cloud_executable");
+    assert.equal(existsSync(out), false);
+    const ran = await worker.executeLease(remoteLease({ agentSlug: "codex" }));
+    assert.equal(ran.status, "completed");
+    assert.equal("PAPERCLIP_WORKER_TOKEN" in JSON.parse(readFileSync(out, "utf8")).env, false);
+  } finally { sb.done(); }
+});
+
+test("coder role: a command left in a session of its own is stopped, on a normal end and on an abort", { skip: process.platform === "win32" }, async () => {
+  for (const abort of [false, true]) {
+    const sb = sandbox();
+    try {
+      const pidFile = join(sb.root, "pid");
+      // The grandchild leaves the adapter's process group, as Claude Code's shell commands do.
+      writeAdapter(sb.adapters, "run-codex.mjs", `import { spawn } from "node:child_process"; import { writeFileSync } from "node:fs";
+const c = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { detached: true, stdio: "ignore" }); c.unref();
+writeFileSync(${JSON.stringify(pidFile)}, String(c.pid)); ${abort ? "setInterval(() => {}, 1000);" : ""}`);
+      const alive = (p) => { try { return !/^State:\s+Z/m.test(readFileSync(`/proc/${p}/status`, "utf8")); } catch { return false; } };
+      const listFn = () => existsSync(pidFile) ? [Number(readFileSync(pidFile, "utf8"))].filter(alive) : [];
+      let beats = 0;
+      const sidecar = fakeSidecar({ heartbeat: () => (abort && ++beats > 1 && existsSync(pidFile) ? 409 : 200) });
+      const worker = makeWorker(sb, { fetchFn: sidecar.fetchFn, role: "coder", heartbeatMs: 100, killStraysFn: () => killStrays({ listFn, waitMs: 20 }) });
+      const done = await worker.executeLease(remoteLease({ agentSlug: "codex" }));
+      assert.equal(done.status, abort ? "fenced" : "completed");
+      assert.equal(alive(Number(readFileSync(pidFile, "utf8"))), false);
+    } finally { sb.done(); }
+  }
+});
+
+test("coder role: takes no job while the readiness check fails or after a clear-up that did not work", async () => {
+  const sb = sandbox();
+  try {
+    writeAdapter(sb.adapters, "run-codex.mjs", "");
+    const sidecar = fakeSidecar();
+    let ok = false;
+    const worker = makeWorker(sb, { fetchFn: sidecar.fetchFn, role: "coder", readyFn: async () => ({ ok, detail: "x" }), killStraysFn: async () => false });
+    assert.equal((await worker.pollOnce()).status, "not_ready");
+    assert.equal(sidecar.calls.length, 0);
+    ok = true;
+    assert.notEqual((await worker.pollOnce()).status, "not_ready");
+    await worker.executeLease(remoteLease({ agentSlug: "codex" }));
+    assert.equal((await worker.pollOnce()).status, "not_ready");
+  } finally { sb.done(); }
+});
+
+test("stray processes: only this service's own group counts, and never this process", () => {
+  const files = { "/proc/self/cgroup": "0::/system.slice/paperclip-coder-worker.service\n", "/sys/fs/cgroup/system.slice/paperclip-coder-worker.service/cgroup.procs": "10\n11\n12\n" };
+  assert.deepEqual(strayPids({ pid: 10, readFn: (f) => files[f] }), [11, 12]);
+  assert.equal(strayPids({ readFn: () => "0::/user.slice/session-1.scope\n" }), null);
 });
 
 test("child env: secrets and the worker key are stripped, the lease id is added", () => {

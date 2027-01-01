@@ -47,6 +47,9 @@ function compareSemverDesc(a, b) {
 }
 
 function resolveClaudeExe() {
+  // The server's coder worker names its own root-owned copy of Claude Code.
+  const named = process.platform === "win32" ? "" : process.env.PAPERCLIP_CLAUDE_EXE?.trim();
+  if (named) return named;
   const candidates = [];
   const direct = "C:\\Users\\joshs\\.local\\bin\\claude.exe";
   if (existsSync(direct)) {
