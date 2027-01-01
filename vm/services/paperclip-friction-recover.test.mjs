@@ -511,3 +511,27 @@ test('a finished read-only task needs no reviewer: proof closes it, no proof is 
     assert.equal(closesWithoutReviewer(readOnly(over)), false, JSON.stringify(over));
   }
 });
+
+test('a read-only answer parked by the wrapper as "no usable result" is asked for proof once, then closes on it', async () => {
+  const action = 'Read the last result, then close this task, ask for a review, or say what to do next.';
+  const notice = { id: 'n', authorAgentId: 'a1', createdAt: ago(1),
+    body: '[paperclip-wrapper] The last run ended without a usable result, so this task is waiting. The job was not run again.' };
+  const reply = (body) => ({ id: 'r', authorAgentId: 'a1', createdAt: ago(2), body: `[codex] Run result:\n${body}` });
+  const go = async (comments, over = {}, fresh = null) => {
+    const h = harness({ fresh, issue: blocked({ title: 'Count the backups', unblockDescriptor: { action }, kvLabels: { read_only: 'true' }, ...over }), comments });
+    await h.proof(); h.cleanup();
+    return h.writes.map((w) => w[2].status);
+  };
+  assert.deepEqual(await go([reply('Status: done\nTwelve.'), notice]), ['todo']);
+  assert.deepEqual(await go([reply(`Status: done\nTwelve.\n${PROOF}`), notice]), ['done']);
+  assert.deepEqual(await go([reply('Status: blocked\nNo access.'), notice]), []);
+  assert.deepEqual(await go([notice]), [], 'no finished answer');
+  assert.deepEqual(await go([reply('Status: done\nTwelve.'), { ...notice, authorAgentId: 'a2' }]), [], 'another agent wrote last');
+  assert.deepEqual(await go([reply(`Status: done\n${PROOF}`), notice], { kvLabels: {} }), [], 'not marked read-only');
+  assert.deepEqual(await go([reply(`Status: done\n${PROOF}`), notice], { title: 'Count the patient lists' }), [], 'patient task');
+  // The live list gives only projectId; the full task gives the name.
+  const done = [reply(`Status: done\n${PROOF}`), notice];
+  assert.deepEqual(await go(done, { projectId: 'p1' }, { project: { name: 'Agent Ops' } }), ['done']);
+  assert.deepEqual(await go(done, { projectId: 'p1' }, { project: { name: 'Clinical library' } }), [], 'clinical project');
+  assert.deepEqual(await go(done, { projectId: 'p1' }), [], 'project unreadable');
+});
