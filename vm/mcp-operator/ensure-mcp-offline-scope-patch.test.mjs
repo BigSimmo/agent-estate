@@ -23,8 +23,8 @@ function setup(t, { discovery = DISCOVERY, routes = ROUTES } = {}) {
   for (const f of [d, r]) fs.mkdirSync(path.dirname(f), { recursive: true });
   fs.writeFileSync(path.join(dist, "package.json"), '{"type":"module"}');
   fs.writeFileSync(d, discovery);
-  fs.writeFileSync(r, routes, { mode: 0o640 });
-  fs.chmodSync(r, 0o640);
+  fs.writeFileSync(r, routes);
+  fs.chmodSync(r, 0o664);
   const run = (...args) => spawnSync(process.execPath, [SCRIPT, ...args], { env: { ...process.env, PAPERCLIP_RUNTIME_DIR: root }, encoding: "utf8" }).status;
   return { d, r, run, text: () => [fs.readFileSync(d, "utf8"), fs.readFileSync(r, "utf8")] };
 }
@@ -42,7 +42,7 @@ test("advertises renewal in both places, twice is the same as once, and undo res
   assert.deepEqual(resource(true).scopes_supported, ["paperclip:agent", "offline_access"]);
   assert.match(header(false), /scope="paperclip:read paperclip:write paperclip:configure offline_access", error/);
   assert.match(header(true), /scope="paperclip:agent offline_access", error/);
-  assert.equal(fs.statSync(f.r).mode & 0o777, 0o640);
+  assert.equal(fs.statSync(f.r).mode & 0o777, 0o664);
   assert.equal(f.run("--undo"), 0);
   assert.deepEqual(f.text(), [DISCOVERY, ROUTES]);
   assert.deepEqual(fs.readdirSync(path.dirname(f.r)), ["public-mcp.js"]);
@@ -62,4 +62,19 @@ test("changed upstream text: nothing is written, Paperclip may still start, and 
   assert.equal(f.run(), 0);
   assert.deepEqual(f.text(), before);
   assert.equal(f.run("--check"), 1);
+});
+
+test("a failed replacement leaves valid files and no leftovers, lets Paperclip start, and the next run finishes", (t) => {
+  const f = setup(t);
+  const fault = path.join(path.dirname(f.d), "fault.cjs");
+  fs.writeFileSync(fault, `const fs = require("node:fs"); const real = fs.renameSync; let n = 0;
+fs.renameSync = (...a) => { if (++n === 2) throw Object.assign(new Error("x"), { code: "EIO" }); return real(...a); };`);
+  const env = { ...process.env, PAPERCLIP_RUNTIME_DIR: path.resolve(f.d, "../../../../../../../"), NODE_OPTIONS: "--require " + fault };
+  const out = spawnSync(process.execPath, [SCRIPT], { env, encoding: "utf8" });
+  assert.match(out.stderr, /could not be replaced \(EIO\)/);
+  assert.equal(out.status, 0);
+  assert.equal(f.text()[1], ROUTES);
+  assert.deepEqual(fs.readdirSync(path.dirname(f.r)), ["public-mcp.js"]);
+  assert.equal(f.run(), 0);
+  assert.equal(f.run("--check"), 0);
 });

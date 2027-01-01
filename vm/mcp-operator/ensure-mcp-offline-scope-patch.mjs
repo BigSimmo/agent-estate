@@ -48,11 +48,18 @@ for (const f of todo) {
   try {
     fs.writeFileSync(f.tmp, mode === "undo" ? f.text.replace(f.patched, () => f.plain) : f.text.replace(f.plain, () => f.patched), { mode: st.mode & 0o777 });
     fs.chownSync(f.tmp, st.uid, st.gid);
+    fs.chmodSync(f.tmp, st.mode & 0o777);
     execFileSync(process.execPath, ["--check", f.tmp], { stdio: "pipe" });
   } catch (e) {
     for (const t of todo) if (t.tmp) fs.rmSync(t.tmp, { force: true });
     giveUp(`${f.name} could not be prepared (${e.code || "syntax check failed"}); nothing changed`);
   }
 }
-for (const f of todo) fs.renameSync(f.tmp, f.file);
+try {
+  for (const f of todo) fs.renameSync(f.tmp, f.file);
+} catch (e) {
+  // Each file is replaced whole, so both stay valid; the next start finishes the job.
+  for (const f of todo) fs.rmSync(f.tmp, { force: true });
+  giveUp(`a file could not be replaced (${e.code}); run again to finish`);
+}
 say(mode === "undo" ? "taken out" : "applied");
