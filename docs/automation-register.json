@@ -759,12 +759,11 @@
         "tz": "UTC"
       },
       "purpose": "Read the latest ChatGPT credit balance so jobs skip agents that are out of credits; pauses nobody",
-      "maxGapMinutes": 300,
-      "evidence": "Journal of paperclip-credit-balance.service on the server",
+      "maxGapMinutes": "unknown",
+      "evidence": "The hourly list of the server's own timers names it if it fails, is switched off or is gone",
       "status": "active",
       "undo": "Disable paperclip-credit-balance.timer and set this record to paused",
-      "source": "vm/services/paperclip-credit-balance.timer",
-      "evidenceFrom": "listing"
+      "source": "vm/services/paperclip-credit-balance.timer"
     },
     {
       "id": "vm-paperclip-drive-copy",
@@ -848,9 +847,8 @@
         "tz": "UTC"
       },
       "purpose": "Carries an emergency stop from the Hub to the Paperclip server",
-      "maxGapMinutes": 300,
-      "evidence": "Last finished run in the hourly list of the server's own timers",
-      "evidenceFrom": "listing",
+      "maxGapMinutes": "unknown",
+      "evidence": "The hourly list of the server's own timers names it if it fails, is switched off or is gone",
       "status": "active",
       "undo": "Set this record to paused",
       "source": "paperclip-hub-estop-relay.timer on the server"
@@ -867,9 +865,8 @@
         "tz": "UTC"
       },
       "purpose": "Sends server alerts by Telegram and Pushover",
-      "maxGapMinutes": 300,
-      "evidence": "Last finished run in the hourly list of the server's own timers",
-      "evidenceFrom": "listing",
+      "maxGapMinutes": "unknown",
+      "evidence": "The hourly list of the server's own timers names it if it fails, is switched off or is gone",
       "status": "active",
       "undo": "Set this record to paused",
       "source": "paperclip-alert-routes.timer on the server"
@@ -886,9 +883,8 @@
         "tz": "UTC"
       },
       "purpose": "Checks that the main parts of the Paperclip server are up",
-      "maxGapMinutes": 300,
-      "evidence": "Last finished run in the hourly list of the server's own timers",
-      "evidenceFrom": "listing",
+      "maxGapMinutes": "unknown",
+      "evidence": "The hourly list of the server's own timers names it if it fails, is switched off or is gone",
       "status": "active",
       "undo": "Set this record to paused",
       "source": "paperclip-watchdog.timer on the server"
@@ -905,9 +901,8 @@
         "tz": "UTC"
       },
       "purpose": "Stops an agent job that keeps repeating",
-      "maxGapMinutes": 300,
-      "evidence": "Last finished run in the hourly list of the server's own timers",
-      "evidenceFrom": "listing",
+      "maxGapMinutes": "unknown",
+      "evidence": "The hourly list of the server's own timers names it if it fails, is switched off or is gone",
       "status": "active",
       "undo": "Set this record to paused",
       "source": "paperclip-runaway-stop.timer on the server"
@@ -924,9 +919,8 @@
         "tz": "UTC"
       },
       "purpose": "Offers Dot jobs it has not picked up",
-      "maxGapMinutes": 300,
-      "evidence": "Last finished run in the hourly list of the server's own timers",
-      "evidenceFrom": "listing",
+      "maxGapMinutes": "unknown",
+      "evidence": "The hourly list of the server's own timers names it if it fails, is switched off or is gone",
       "status": "active",
       "undo": "Set this record to paused",
       "source": "paperclip-dot-reoffer.timer on the server"
@@ -943,9 +937,8 @@
         "tz": "UTC"
       },
       "purpose": "Brings the newest shared rules to the server",
-      "maxGapMinutes": 300,
-      "evidence": "Last finished run in the hourly list of the server's own timers",
-      "evidenceFrom": "listing",
+      "maxGapMinutes": "unknown",
+      "evidence": "The hourly list of the server's own timers names it if it fails, is switched off or is gone",
       "status": "active",
       "undo": "Set this record to paused",
       "source": "ai-rules-cloud-pull.timer on the server"
@@ -962,9 +955,8 @@
         "tz": "UTC"
       },
       "purpose": "Reports the server's rules version",
-      "maxGapMinutes": 300,
-      "evidence": "Last finished run in the hourly list of the server's own timers",
-      "evidenceFrom": "listing",
+      "maxGapMinutes": "unknown",
+      "evidence": "The hourly list of the server's own timers names it if it fails, is switched off or is gone",
       "status": "active",
       "undo": "Set this record to paused",
       "source": "paperclip-rules-digest.timer on the server"
@@ -981,9 +973,8 @@
         "tz": "UTC"
       },
       "purpose": "Renews Dot's link to Paperclip",
-      "maxGapMinutes": 360,
-      "evidence": "Last finished run in the hourly list of the server's own timers",
-      "evidenceFrom": "listing",
+      "maxGapMinutes": "unknown",
+      "evidence": "The hourly list of the server's own timers names it if it fails, is switched off or is gone",
       "status": "active",
       "undo": "Set this record to paused",
       "source": "dot-subscription-keepalive.timer on the server"
@@ -1000,9 +991,8 @@
         "tz": "UTC"
       },
       "purpose": "Brings the hosting spend reading to the server",
-      "maxGapMinutes": 360,
-      "evidence": "Last finished run in the hourly list of the server's own timers",
-      "evidenceFrom": "listing",
+      "maxGapMinutes": "unknown",
+      "evidence": "The hourly list of the server's own timers names it if it fails, is switched off or is gone",
       "status": "active",
       "undo": "Set this record to paused",
       "source": "paperclip-railway-snapshot-pull.timer on the server"
@@ -1038,9 +1028,8 @@
         "tz": "Australia/Perth"
       },
       "purpose": "Saves Paperclip to cloud storage",
-      "maxGapMinutes": 1680,
-      "evidence": "Last finished run in the hourly list of the server's own timers",
-      "evidenceFrom": "listing",
+      "maxGapMinutes": "unknown",
+      "evidence": "The hourly list of the server's own timers names it if it fails, is switched off or is gone",
       "status": "active",
       "undo": "Set this record to paused",
       "source": "paperclip-r2-backup.timer on the server"
@@ -1101,6 +1090,79 @@
       "status": "active",
       "undo": "Set this record to paused",
       "source": "paperclip-doctor.timer on the server"
+    },
+    {
+      "id": "server-cron-e2scrub-all-23c26b59",
+      "aliases": [
+        "server-cron-e2scrub_all-23c26b59"
+      ],
+      "owner": "hermes-cloud",
+      "host": "paperclip-vm",
+      "schedule": {
+        "cron": "30 3 * * 0",
+        "tz": "UTC"
+      },
+      "purpose": "Operating system upkeep: weekly disk check",
+      "maxGapMinutes": "unknown",
+      "evidence": "The hourly list of the server's own timers names it if it fails, is switched off or is gone",
+      "status": "active",
+      "undo": "Set this record to paused",
+      "source": "The server's own schedule list"
+    },
+    {
+      "id": "server-cron-e2scrub-all-bf183aac",
+      "aliases": [
+        "server-cron-e2scrub_all-bf183aac"
+      ],
+      "owner": "hermes-cloud",
+      "host": "paperclip-vm",
+      "schedule": {
+        "cron": "10 3 * * *",
+        "tz": "UTC"
+      },
+      "purpose": "Operating system upkeep: daily disk check clean-up",
+      "maxGapMinutes": "unknown",
+      "evidence": "The hourly list of the server's own timers names it if it fails, is switched off or is gone",
+      "status": "active",
+      "undo": "Set this record to paused",
+      "source": "The server's own schedule list"
+    },
+    {
+      "id": "server-timer-paperclip-credit-limit",
+      "aliases": [
+        "server-timer-paperclip-credit-limit.timer"
+      ],
+      "owner": "hermes-cloud",
+      "host": "paperclip-vm",
+      "schedule": {
+        "cron": "4-59/10 * * * *",
+        "tz": "UTC"
+      },
+      "purpose": "Credit limit watch, off on purpose",
+      "maxGapMinutes": "unknown",
+      "evidence": "The hourly list of the server's own timers names it if it fails, is switched off or is gone",
+      "status": "paused",
+      "undo": "Set this record to paused",
+      "source": "The server's own schedule list"
+    },
+    {
+      "id": "server-timer-paperclip-cloud-schedule-list",
+      "aliases": [
+        "server-timer-paperclip-cloud-schedule-list.timer"
+      ],
+      "owner": "hermes-cloud",
+      "host": "paperclip-vm",
+      "schedule": {
+        "cron": "20 */6 * * *",
+        "tz": "Australia/Perth"
+      },
+      "purpose": "Lists the cloud agents' jobs every 6 hours",
+      "maxGapMinutes": 900,
+      "evidence": "Last finished run in the hourly list of the server's own timers",
+      "evidenceFrom": "listing",
+      "status": "active",
+      "undo": "Set this record to paused",
+      "source": "The server's own schedule list"
     }
   ],
   "known": {
@@ -1236,19 +1298,21 @@
       },
       {
         "labels": [
-          "server-cron-e2scrub-all-23c26b59"
+          "server-cron-e2scrub-all-23c26b59",
+          "server-cron-e2scrub_all-23c26b59"
         ],
         "name": "cron e2scrub_all",
         "expected": true,
-        "checked": false
+        "checked": true
       },
       {
         "labels": [
-          "server-cron-e2scrub-all-bf183aac"
+          "server-cron-e2scrub-all-bf183aac",
+          "server-cron-e2scrub_all-bf183aac"
         ],
         "name": "cron e2scrub_all",
         "expected": true,
-        "checked": false
+        "checked": true
       },
       {
         "labels": [
@@ -1285,19 +1349,21 @@
       },
       {
         "labels": [
-          "server-timer-paperclip-cloud-schedule-list"
+          "server-timer-paperclip-cloud-schedule-list",
+          "server-timer-paperclip-cloud-schedule-list.timer"
         ],
         "name": "paperclip-cloud-schedule-list.timer",
         "expected": true,
-        "checked": false
+        "checked": true
       },
       {
         "labels": [
-          "server-timer-paperclip-credit-limit"
+          "server-timer-paperclip-credit-limit",
+          "server-timer-paperclip-credit-limit.timer"
         ],
         "name": "paperclip-credit-limit.timer",
         "expected": false,
-        "checked": false
+        "checked": true
       },
       {
         "labels": [

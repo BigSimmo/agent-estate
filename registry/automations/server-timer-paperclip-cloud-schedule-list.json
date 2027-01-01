@@ -1,6 +1,24 @@
 {
   "name": "paperclip-cloud-schedule-list.timer",
   "source": "Read-only list of the scheduler itself, 2027-01-02 AWST",
-  "host": "paperclip-vm",
-  "cadence": "every 6 hours"
+  "checker": {
+    "id": "server-timer-paperclip-cloud-schedule-list",
+    "aliases": [
+      "server-timer-paperclip-cloud-schedule-list.timer"
+    ],
+    "owner": "hermes-cloud",
+    "host": "paperclip-vm",
+    "schedule": {
+      "cron": "20 */6 * * *",
+      "tz": "Australia/Perth"
+    },
+    "purpose": "Lists the cloud agents' jobs every 6 hours",
+    "maxGapMinutes": 900,
+    "evidence": "Last finished run in the hourly list of the server's own timers",
+    "evidenceFrom": "listing",
+    "status": "active",
+    "undo": "Set this record to paused",
+    "source": "The server's own schedule list"
+  },
+  "checkerOrder": 65
 }

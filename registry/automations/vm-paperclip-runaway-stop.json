@@ -13,9 +13,8 @@
       "tz": "UTC"
     },
     "purpose": "Stops an agent job that keeps repeating",
-    "maxGapMinutes": 300,
-    "evidence": "Last finished run in the hourly list of the server's own timers",
-    "evidenceFrom": "listing",
+    "maxGapMinutes": "unknown",
+    "evidence": "The hourly list of the server's own timers names it if it fails, is switched off or is gone",
     "status": "active",
     "undo": "Set this record to paused",
     "source": "paperclip-runaway-stop.timer on the server"

@@ -129,6 +129,32 @@ test('the real register carries `known` and watches the installed server list', 
   assert.equal(mine.expected, true);
 });
 
+test('the real server records take evidence only from timers the hourly list cannot catch mid-run', async (t) => {
+  // The list is taken on the hour. A timer caught running has no finished run to show, which would read as stale.
+  const register = loadRegister(fileURLToPath(new URL('../../docs/automation-register.json', import.meta.url)));
+  const listed = register.jobs.filter((j) => j.evidenceFrom === 'listing');
+  assert.ok(listed.length > 0);
+  for (const j of listed) assert.match(j.schedule.cron, /^([1-9]|[1-5]\d) /, j.id);
+  const railway = register.jobs.find((j) => j.id === 'vm-paperclip-railway-snapshot-pull');
+  const doctor = register.jobs.find((j) => j.id === 'vm-paperclip-doctor');
+  const rows = (lastRunAt) => listing([row(railway.aliases[0], { lastRunAt: null, lastResult: 'unknown' }), row(doctor.aliases[0], { lastRunAt, lastResult: 'worked' })]);
+  const states = async (age) => Object.fromEntries((await check(file(t, render(rows(iso(age)))), { jobs: [job(), railway, doctor] })).report.results.map((r) => [r.id, r.state]));
+  assert.deepEqual([(await states(60))[railway.id], (await states(60))[doctor.id]], ['unmonitored', 'fresh']);
+  assert.equal((await states(Number(doctor.maxGapMinutes) + 60))[doctor.id], 'stale'); // really overdue
+});
+
+test('the real register tells twin cron rows apart by their own ids', () => {
+  const known = loadRegister(fileURLToPath(new URL('../../docs/automation-register.json', import.meta.url))).known.server
+    .filter((r) => r.name.includes('e2scrub'));
+  const twins = ['server-cron-e2scrub_all-23c26b59', 'server-cron-e2scrub_all-bf183aac'];
+  assert.equal(known.length, 2);
+  for (const [gone, left] of [twins, [...twins].reverse()]) {
+    const out = text(listingFindings(listing([row(left, { name: 'cron e2scrub_all' })]), known));
+    assert.ok(out.includes(gone.slice(-8)), out);
+    assert.ok(!out.includes(left.slice(-8)), out);
+  }
+});
+
 const CLOUD = LISTINGS['hermes-cloud'];
 const cloudListing = (jobs, problem = null) => listing(jobs, { sources: [{ name: 'Hermes Cloud cron', jobs: jobs.length, problem }] });
 const cloudRow = (native, name, extra = {}) => ({ ...row(`hermes-cloud-${native}`, { name, ...extra }), ...nameKey(name) });

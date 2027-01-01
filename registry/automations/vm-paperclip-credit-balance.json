@@ -13,12 +13,11 @@
       "tz": "UTC"
     },
     "purpose": "Read the latest ChatGPT credit balance so jobs skip agents that are out of credits; pauses nobody",
-    "maxGapMinutes": 300,
-    "evidence": "Journal of paperclip-credit-balance.service on the server",
+    "maxGapMinutes": "unknown",
+    "evidence": "The hourly list of the server's own timers names it if it fails, is switched off or is gone",
     "status": "active",
     "undo": "Disable paperclip-credit-balance.timer and set this record to paused",
-    "source": "vm/services/paperclip-credit-balance.timer",
-    "evidenceFrom": "listing"
+    "source": "vm/services/paperclip-credit-balance.timer"
   },
   "checkerOrder": 43
 }
