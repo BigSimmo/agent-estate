@@ -14,6 +14,9 @@ $cases = @(
   @('RED', ($watch + '- 2 agent run(s) failed in the last hour. Latest: ESTOP text'), 'list'),
   @('RED', '{"alarm":"raised","items":["disk-space-low: C","pc-ram-amber: x"]}', 'list'),
   @('RED', '{"alarm":"raised","items":["disk-space-low: C","no R2 backup run since boot"]}', 'phone'),
+  @('RED', '{"alarm":"raised","items":["cloud-jobs-failed: Cloud is up but reports job or health-check problems"]}', 'list'),
+  @('RED', '{"alarm":"raised","items":["cloud-jobs-failed: nightly backup failed"]}', 'phone'),
+  @('RED', '{"alarm":"raised","items":["cloud-jobs-failed: made-up new wording"]}', 'phone'),
   @('AMBER', 'AMBER: SQLite store >1 GB (x=2GB). Where: y. Since: z. What to do: w.', 'list'))
 foreach ($c in $cases) { Check $c[1] (Get-AlertDecision $c[1] $c[0] $root).route $c[2] }
 $b = 'RED: Nightly backup failed. Where: PC. Since: {0}. What to do: look.'; $now = [datetime]::UtcNow

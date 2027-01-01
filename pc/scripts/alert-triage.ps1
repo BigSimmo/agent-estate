@@ -53,7 +53,7 @@ function Get-TriageLineRule([string]$line, [string]$source) {
     if ($l -match '^functional board check') { return New-TriageRule 'list' "The Paperclip watch couldn't read the task board" }
     if ($l -match '(?i)unreachable|not active|health HTTP|status is stale') { return New-TriageRule 'phone' "Paperclip isn't answering. Agents can't pick up work until it's back." 'paperclip-down' 6 '' 'paperclip' 'paperclip' }
   }
-  if ($source -eq 'pc' -and $l -match '^cloud-jobs-failed') { return New-TriageRule 'list' 'Hermes Cloud had a background job problem' }
+  if ($source -eq 'pc' -and $l -match '^cloud-jobs-failed: Cloud is up but (?:reports job or health-check problems|its status snapshot is not reaching the PC)\W*$') { return New-TriageRule 'list' 'Hermes Cloud had a background job problem' }
   $plain = if ($l -cmatch '^([a-z0-9]+(?:-[a-z0-9]+)+):\s*(.+)$') { $w = $Matches[1] -replace '-', ' '; "$($w.Substring(0, 1).ToUpperInvariant() + $w.Substring(1)): $($Matches[2])" } else { $l.Substring(0, 1).ToUpperInvariant() + $l.Substring(1) }
   if (Test-TriageSafety $l 'RED') { return New-TriageRule 'phone' $plain (Get-TriageKey $l) 24 }
   if ($source -eq 'pc') {
