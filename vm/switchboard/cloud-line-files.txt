@@ -1,5 +1,6 @@
 pc/worker/vendor/patient-filter.mjs
 pc/worker/vendor/sensitive-patterns.json
+vm/services/paperclip-agent-credits.mjs
 vm/services/paperclip-ops-common.mjs
 vm/switchboard/agents.mjs
 vm/switchboard/agy-answer.mjs

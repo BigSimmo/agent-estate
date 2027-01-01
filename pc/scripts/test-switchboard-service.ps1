@@ -176,7 +176,8 @@ foreach ($name in 'isolation','store','owner','release','trial-tasks','desktop-t
 # The files that an update changes, as three made-up earlier releases. Only the newest has the Antigravity files, and none has Claude's.
 $added='agy-answer.mjs','agy-signin.mjs','claude-answer.mjs','claude-signin.mjs'
 $earlierSets=[ordered]@{'earlier-release-antigravity'=@('agents.mjs','pc-line.mjs');'earlier-release-grok'=@('agents.mjs','hermes-answer.py','host.mjs','pc-line.mjs');'earlier-release'=@('agents.mjs','hermes-answer.py','hermes-signin.mjs','host.mjs','pc-line.mjs')}
-$text2=[IO.File]::ReadAllText("$work\pc\scripts\switchboard-update.ps1")
+$text2=[IO.File]::ReadAllText("$work\pc\scripts\switchboard-update.ps1").
+    Replace('07562BC88F6E1A9BA3D96C3C71D9753524552329645EE0DEC36CA2AEF92F2705',(Get-FileHash "$work\vm\switchboard\agy-answer.mjs").Hash) # The made-up releases keep today's Antigravity file.
 $start=0
 foreach ($set in $earlierSets.Keys) {
     $null=New-Item -ItemType Directory -Force "$work\$set"

@@ -9,7 +9,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { BUILT_IN } from './claude-answer.mjs';
 import { hermesArgs, ask } from './cloud-hermes.mjs';
-import { CLOUD_AGENTS, cloudStop, createCloudRecipes, full, startCloudLine } from './cloud-line.mjs';
+import { CLOUD_AGENTS, cloudStop, createCloudRecipes, full, readLimits, startCloudLine } from './cloud-line.mjs';
 import { hasPolicy } from './cloud-plans.mjs';
 import { cookieStore, gatewayOrigin, openGateway, readCloudDevice, readSecret } from './cloud-openclaw.mjs';
 import { REMOTE_COMMAND } from './hermes-cloud-ssh.mjs';
@@ -143,6 +143,7 @@ test('the real Claude program file answers with this server\'s login only, leave
     const say = event => console.log(JSON.stringify(event));
     if (process.env.SECRET || !process.env.CLAUDE_CODE_OAUTH_TOKEN) process.exit(9);
     say({ type: 'system', subtype: 'init', tools: [], mcp_servers: [], skills: [], slash_commands: [], plugins: ${JSON.stringify(BUILT_IN.map(source => ({ source })))} });
+    if (require('node:fs').existsSync(process.argv[1] + '-limited')) { say({ type: 'result', is_error: true, api_error_status: 429, result: "You've hit your weekly limit · resets in 2 hours" }); process.exit(1); }
     say({ type: 'assistant', message: { content: [{ type: 'text', text: 'four' }] } });
     say({ type: 'result', subtype: 'success', is_error: false, num_turns: 1, permission_denials: [], result: 'four' });`, { mode: 0o755 });
   const run = agent => spawnSync(process.execPath, [fileURLToPath(new URL('./cloud-plans.mjs', import.meta.url)), agent],
@@ -151,6 +152,11 @@ test('the real Claude program file answers with this server\'s login only, leave
   writeFileSync(join(root, 'claude', 'claude-login'), `sk-ant-oat01-${'synthetic-'.repeat(10)}`);
   assert.deepEqual(JSON.parse(run('claude-cli').stdout), { text: 'four', tools: [] });
   assert.deepEqual(readdirSync(join(root, 'claude', 'runs')), []);
+  writeFileSync(join(root, 'claude', 'claude-limited'), '');
+  const limited = run('claude-cli');
+  assert.equal(limited.status, 75);
+  assert.deepEqual(Object.keys(JSON.parse(limited.stdout)), ['until']);
+  assert.ok(Math.abs(JSON.parse(limited.stdout).until - Date.now() - 7_200_000) < 30_000);
   assert.equal(run('antigravity').status, 77);
   assert.equal(run('hermes-cloud').status, 1);
   assert.equal(hasPolicy(file => file === '/etc/claude-code/managed-settings.json'), true);
@@ -201,6 +207,29 @@ test('a busy processor never refuses, but low memory and an unreadable or old lo
   assert.equal(after(), false);
   time += 3001;
   assert.equal(full(pressure), true);
+});
+
+test('the server record says who is out of credit, and an old, missing or odd one says nothing', t => {
+  const file = join(folder(t), 'status.json');
+  const now = 1_800_000_000_000;
+  const agent = (name, availability) => ({ name, availability });
+  const save = (checkedAt, agents) => writeFileSync(file, JSON.stringify({ checkedAt, agents }));
+  const agents = [
+    agent('grokbot', { blocked: true, reason: 'no_credit', until: null }), agent('codex', { blocked: false, reason: 'low', until: now + 9 }),
+    agent('hermes-cloud', { blocked: true, reason: 'plan_limit', until: now + 5000 }), agent('claude-cli', { blocked: true, reason: 'plan_limit' }), agent('antigravity', { blocked: true, reason: 'no_credit', until: now - 1 }),
+    agent('hermes-local', { blocked: true, reason: 'rate_limited', until: now + 5000 }), agent('someone-else', { blocked: true, reason: 'no_credit' }),
+  ];
+  save(now - 60_000, agents);
+  assert.deepEqual(readLimits(file, now), { limits: [{ name: 'grok-bot' }, { name: 'hermes-cloud', until: now + 5000 }] });
+  save(now, []);
+  assert.deepEqual(readLimits(file, now), { limits: [] });
+  for (const at of [now - 46 * 60_000, now + 46 * 60_000, undefined]) {
+    save(at, agents);
+    assert.equal(readLimits(file, now), null);
+  }
+  writeFileSync(file, '{');
+  assert.equal(readLimits(file, now), null);
+  assert.equal(readLimits(join(folder(t), 'none'), now), null);
 });
 
 test('the server emergency stop covers every agent here, and anything unclear means stopped', t => {

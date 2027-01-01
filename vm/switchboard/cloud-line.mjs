@@ -3,7 +3,7 @@
 // so they reply with the PC busy, asleep or off.
 // host.mjs applies the same patient filter, limits and answer rules here as on the PC, which stays the backup.
 import { spawn } from 'node:child_process';
-import { statSync } from 'node:fs';
+import { readFileSync, statSync } from 'node:fs';
 import { cpus, freemem } from 'node:os';
 import { dirname } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -73,6 +73,27 @@ export function cloudStop(file) {
   };
 }
 
+// Who is out of credit, from the record that the Paperclip server keeps for every agent (paperclip-availability.mjs).
+// It is only read here. Without a fresh one nothing is said, and a question finds out by asking.
+const AVAILABILITY = '/var/lib/paperclip-control/agent-availability/status.json';
+const AVAILABILITY_MAX_AGE_MS = 45 * 60_000;
+const BOARD_NAMES = { grokbot: 'grok-bot' };
+export function readLimits(file = AVAILABILITY, now = Date.now()) {
+  try {
+    const { checkedAt, agents } = JSON.parse(readFileSync(file, 'utf8'));
+    if (!(Math.abs(now - checkedAt) <= AVAILABILITY_MAX_AGE_MS)) return null;
+    const limits = [];
+    for (const { name, availability: { blocked, reason, until } } of agents) {
+      const agent = BOARD_NAMES[name] ?? name;
+      // That record is about the PC's Claude login. This line has its own, and finds out by asking.
+      if (agent === 'claude-cli' || blocked !== true || !['no_credit', 'plan_limit'].includes(reason) || !CLOUD_AGENTS.includes(agent)) continue;
+      if (!Number.isSafeInteger(until)) limits.push({ name: agent });
+      else if (until > now) limits.push({ name: agent, until });
+    }
+    return { limits };
+  } catch { return null; }
+}
+
 export function readServerLoad() {
   const cores = cpus();
   let total = 0, idle = 0;
@@ -98,7 +119,7 @@ export function startCloudLine({
   const line = runLine({
     ...createCloudRecipes(env), dial, stopped, agents: [...CLOUD_AGENTS], loaded: () => full(pressure), load: pressure.load, onRecord,
     safe: text => text.isWellFormed(), // One for each slot above, so no agent or the board waits for another.
-    maxRuns: 8, ...options,
+    maxRuns: 8, notice: () => readLimits(env.SWITCHBOARD_AVAILABILITY), ...options,
     onRefused(reason) { clearInterval(timer); onRefused(reason); },
   });
   return { close() { clearInterval(timer); line.close(); } };

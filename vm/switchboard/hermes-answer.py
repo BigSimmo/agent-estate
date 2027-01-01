@@ -108,8 +108,9 @@ def answer_once(prompt, transport, create_client, runtime, endpoint):
 
 def is_grok_limit(error):
     status, detail = getattr(error, "status_code", None), f"{error} {getattr(error, 'body', None)}".lower()
-    used_up = any(words in detail for words in ("spending-limit", "run out of", "usage-exhausted", "resource-exhausted"))
-    return status == 429 or (status in (None, 402, 403) and used_up)
+    used_up = any(words in detail for words in ("spending-limit", "run out of", "usage-exhausted", "resource-exhausted", "balance exhausted"))
+    # 402 means payment required. On 1 Jan 2027 it came with "Grok Build usage balance exhausted".
+    return status in (402, 429) or (status in (None, 403) and used_up)
 
 
 def is_grok_signed_out(error):

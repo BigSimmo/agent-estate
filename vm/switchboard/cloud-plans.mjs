@@ -3,6 +3,7 @@
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { parseReset } from '../services/paperclip-agent-credits.mjs';
 import { LOGIN as AGY_LOGIN, answerAgy, clearRuns } from './agy-answer.mjs';
 import { LOGIN as CLAUDE_LOGIN, answerClaude } from './claude-answer.mjs';
 
@@ -48,5 +49,9 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     if (question.length > MAX_BYTES) throw new Error('Invalid question');
     const text = await answer(process.argv[2], new TextDecoder('utf-8', { fatal: true }).decode(question));
     process.stdout.write(`${JSON.stringify({ text, tools: [] })}\n`);
-  } catch (error) { process.exitCode = error.exit ?? 1; } // The reason may hold the question, so it isn't shown.
+  } catch (error) { // The reason may hold the question, so it isn't shown. Only the time that the plan comes back is.
+    process.exitCode = error.exit ?? 1;
+    const until = typeof error.notice === 'string' ? parseReset(error.notice.slice(0, 2000), Date.now()) : null;
+    if (until) process.stdout.write(JSON.stringify({ until }));
+  }
 }
