@@ -1,10 +1,10 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { applyTaskChanges, changesProof, MAX_TASK_CHANGES } from "./peer-task-changes.mjs";
+import { applyTaskChanges, changesProof, MAX_TASK_CHANGES, notAsked } from "./peer-task-changes.mjs";
 import { completionProof } from "./paperclip-run-helper.mjs";
 
 const job = { id: "j1", identifier: "JOSA-1", companyId: "c1", assigneeAgentId: "me", title: "Tidy", description: "Close JOSA-20 (made up) and hand JOSA-21 to codex." };
-function fake(target = {}, { patchStatus = 200, jobNow = {} } = {}) {
+function fake(target = {}, { patchStatus = 200, jobNow = {}, activity = [], interactions = [], approvals } = {}) {
   const writes = [];
   const task = { id: "t20", identifier: "JOSA-20", companyId: "c1", status: "backlog", priority: "medium", assigneeAgentId: "a1", ...target };
   const fetchImpl = async (route, { method = "GET", body } = {}) => {
@@ -14,6 +14,9 @@ function fake(target = {}, { patchStatus = 200, jobNow = {} } = {}) {
       const found = [{ id: "c-woke", issueId: "j1", body: "Please close JOSA-20.", authorAgentId: "a9" }, { id: "c-own", issueId: "j1", body: "JOSA-20", derivedAuthorAgentId: "me" }].find((c) => c.id === woke);
       return found ? { ok: true, status: 200, body: found } : { ok: false, status: 404 };
     }
+    if (route.endsWith("/interactions")) return { ok: Array.isArray(interactions), status: interactions ? 200 : 500, body: interactions };
+    if (route.endsWith("/approvals")) return approvals ? { ok: true, status: 200, body: approvals } : { ok: false, status: 404 };
+    if (route.endsWith("/activity")) return { ok: Array.isArray(activity), status: 200, body: activity };
     if (route.endsWith("/agents")) return { ok: true, status: 200, body: [{ id: "a2", name: "codex" }] };
     if (method === "PATCH") {
       writes.push({ route, body });
@@ -103,4 +106,51 @@ test("a job that was only the changes is proved by the adapter, and only when ev
   assert.equal(changesProof(reply.replace("CHANGES-ARE-THE-JOB", "I also fixed the report."), made), "");
   assert.equal(changesProof(`${reply.replace("CHANGES", "> CHANGES")}`, made), "");
   assert.equal(changesProof(reply, { lines: [], failed: false }), "");
+});
+
+test("never touches a task that is a person's, in review or waiting on Josh", async () => {
+  const josh = { assigneeUserId: "u1" };
+  for (const target of [josh, { ...josh, assigneeAgentId: null }, { status: "in_review" }, { needsJosh: true }, { labels: [{ name: "josh" }] },
+    { labels: [{ name: "hold" }] }, { labels: ["On hold"] }, { labels: [{ name: "waiting-on-josh" }] }, { kvLabels: { waiting: "josh" } }, { kvLabels: { needs: "approval" } },
+    { kvLabels: { needs: "josh_ask" } }, { metadata: { hold: "true" } }, { createdByUserId: "u1", assigneeAgentId: null }, { title: "Josh to decide the colour" },
+    { description: "This waits on Josh." }, { title: "Lithium dose table" }, { status: "blocked", unblockDescriptor: { owner: { userId: "u1" } } }]) {
+    const f = fake(target);
+    assert.equal((await apply(CLOSE, f)).failed, true, JSON.stringify(target));
+    assert.equal(f.writes.length, 0, JSON.stringify(target));
+  }
+  const taken = [{ action: "issue.updated", actorType: "agent", createdAt: "2026-12-31T00:00:00Z", details: { changes: { assigneeUserId: { from: "u1", to: null }, assigneeAgentId: { from: null, to: "a1" } } } }];
+  for (const around of [{ activity: taken }, { activity: null }, { interactions: null }, { interactions: [{ status: "pending" }] }, { approvals: [{ status: "revision_requested" }] }]) {
+    const f = fake({}, around);
+    assert.equal((await apply(CLOSE, f)).failed, true);
+    assert.equal(f.writes.length, 0);
+  }
+  const blind = fake();
+  assert.match((await apply(CLOSE, blind, { checks: async () => null })).lines[0], /isn't available/);
+  assert.equal(blind.writes.length, 0);
+  const waitsOnAgent = fake({ status: "blocked", unblockDescriptor: { owner: { agentId: "a1" } }, description: "Ask the owner agent's log for the code." });
+  assert.equal((await apply(CLOSE, waitsOnAgent)).failed, true); // in doubt, left alone
+  const ordinary = fake({ status: "blocked", unblockDescriptor: { owner: { agentId: "a1" } }, description: "The helper approves the build." });
+  assert.equal((await apply(CLOSE, ordinary)).failed, false);
+});
+
+test("a line in a code block or quote is not an instruction", async () => {
+  for (const reply of ["```\n" + CLOSE + "\n```", "~~~text\n" + CLOSE + "\n~~~", "```\n" + CLOSE, "````\n```\n" + CLOSE + "\n````", "- ```\n" + CLOSE + "\n  ```",
+    `> ${CLOSE}`, `<pre>\n${CLOSE}\n</pre>`, `<!--\n${CLOSE}\n-->`]) {
+    const f = fake();
+    assert.deepEqual(await apply(reply, f), { lines: [], failed: false }, reply);
+    assert.equal(f.writes.length, 0, reply);
+  }
+  const f = fake();
+  assert.equal((await apply("```\nexample\n```\n" + CLOSE, f)).failed, false);
+});
+
+test("changes only a task that the job asks to change", () => {
+  const why = (description, extra) => notAsked({ title: "Tidy", description, ...extra }, "JOSA-20");
+  for (const asked of ["Close JOSA-20.", "Please set JOSA-20 to done. Change nothing else.", "Close these:\n- JOSA-20\n- JOSA-21", "Close JOSA-20. Don't change JOSA-21.",
+    "Hand JOSA-20 to codex. Don't change any other task."]) assert.equal(why(asked), null, asked);
+  for (const left of ["Close JOSA-21. Don't change JOSA-20.", "Close JOSA-21, not JOSA-20.", "Don\u2019t close JOSA-20.", "Leave these alone:\n- JOSA-20", "Close all except JOSA-20.",
+    "Close JOSA-21. JOSA-20 is related. Don't change it.", "Read JOSA-20 and report.", "Close JOSA-200.", "Change nothing. Look at whether to close JOSA-20.",
+    "Check whether to close JOSA-20. Do not change anything.", "```\nClose JOSA-20.\n```", "Close JOSA-20. Keep JOSA-20 open until Monday."]) assert.ok(why(left), left);
+  assert.ok(why("Close JOSA-20.", { kvLabels: { read_only: "true" } }));
+  assert.ok(why("Close JOSA-20.", { wakeComment: "Actually, don't close JOSA-20." }));
 });
