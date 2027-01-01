@@ -31,7 +31,7 @@ export const FRESHNESS_LIMITS = {
   resumeEveryMs: 6 * HOUR_MS,
   maxPcResumesPerSweep: 3, // do not flood a PC that has just come back
   reviewCaseAfterMs: HOUR_MS,
-  readOnlyProofWaitMs: 24 * HOUR_MS,
+  readOnlyProofWaitMs: 3 * HOUR_MS,
   silentBlockAfterMs: HOUR_MS,
   handoffRewakeMs: 2 * HOUR_MS,
   handoffReassignMs: 6 * HOUR_MS,
@@ -356,7 +356,7 @@ export function planFreshness({ issues, agents, nowMs, state = {}, pcHealth = nu
       continue;
     }
     // A finished read-only task closes on its own proof (Josh, 1 Jan 2027): the missing-proof pass asks the agent for it once.
-    // If a day passes with nothing new, a reviewer is asked as before, so none is left stuck.
+    // If three hours pass with nothing new, a reviewer is asked as before, so none is left stuck.
     if (reviewCase && closesWithoutReviewer(issue) && idle < limits.readOnlyProofWaitMs) continue;
     if (owner && (reviewerBlock || issue.status === 'in_review') && !hasReviewStage(issue)) {
       // The router only sees cases with a PR link or a reviewer label; anything else keeps the old stage-adding path.
