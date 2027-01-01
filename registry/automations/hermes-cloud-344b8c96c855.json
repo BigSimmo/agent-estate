@@ -1,0 +1,7 @@
+{
+  "name": "System ledger - JOSA done",
+  "source": "Read-only list of the scheduler itself, 2027-01-02 AWST",
+  "host": "Hermes Cloud",
+  "cadence": "30 6 * * *",
+  "scheduled": false
+}

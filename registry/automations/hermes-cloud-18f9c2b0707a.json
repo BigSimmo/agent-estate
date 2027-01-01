@@ -1,0 +1,6 @@
+{
+  "name": "Cloud rules pull (ai-rules main, canary)",
+  "source": "Read-only list of the scheduler itself, 2027-01-02 AWST",
+  "host": "Hermes Cloud",
+  "cadence": "every 15 minutes"
+}

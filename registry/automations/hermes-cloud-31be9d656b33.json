@@ -1,0 +1,6 @@
+{
+  "name": "Cloud queue watchdog (PC inbox age + copy freshness)",
+  "source": "Read-only list of the scheduler itself, 2027-01-02 AWST",
+  "host": "Hermes Cloud",
+  "cadence": "8,18,28,38,48,58 * * * *"
+}

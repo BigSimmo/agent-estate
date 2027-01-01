@@ -1,0 +1,7 @@
+{
+  "name": "crosswalk-poll",
+  "source": "Read-only list of the scheduler itself, 2027-01-02 AWST",
+  "host": "OpenClaw Cloud",
+  "cadence": "every 30 minutes",
+  "scheduled": false
+}

@@ -218,12 +218,12 @@ test('a failed cloud read is unreadable, never healthy', async (t) => {
   assert.equal(report.results.find((r) => r.id === CLOUD.job).state, 'unreadable');
 });
 
-test('the real register: every listing has `known`, and no cloud record opts in', () => {
+test('the real register: every listing has `known`, and both cloud records opt in', () => {
   const register = loadRegister(fileURLToPath(new URL('../../docs/automation-register.json', import.meta.url)));
   assert.deepEqual(Object.keys(register.known), Object.keys(LISTINGS));
   for (const [key, spec] of Object.entries(LISTINGS)) {
     assert.ok(register.known[key].length, key);
     const mine = register.jobs.find((j) => j.id === spec.job);
-    assert.equal(mine?.listing, undefined, key);
+    assert.equal(mine?.listing, key.endsWith('-cloud') ? true : undefined, key);
   }
 });

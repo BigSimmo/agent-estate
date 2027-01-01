@@ -1,0 +1,6 @@
+{
+  "name": "OpenClaw daily copy to Google Drive",
+  "source": "Read-only list of the scheduler itself, 2027-01-02 AWST",
+  "host": "OpenClaw Cloud",
+  "cadence": "40 3 * * *"
+}

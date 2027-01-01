@@ -93,7 +93,7 @@ After repairing a connector, run the task by hand so its alert closes without wa
 
 ## Cloud and PC job lists
 
-`vm/services/paperclip-cloud-schedule-list.mjs` lists the Hermes Cloud and OpenClaw Cloud jobs every 6 hours. The checker reads a list only when `hermes-cloud-cron-jobs` or `openclaw-cloud-cron-jobs` is `active` and has `"listing": true`; neither has it yet. It compares each list with every record on that host (the register's `known` section) by id or alias, with or without the `hermes-cloud-` or `openclaw-cloud-` prefix, then name. A record on that host is expected in the list unless it is paused or retired. One-shot jobs are never reported as unlisted, gone or not scheduled. A list that could not be read at all is unreadable, and alerts after a day; a partial list reports nothing as gone.
+`vm/services/paperclip-cloud-schedule-list.mjs` lists the Hermes Cloud and OpenClaw Cloud jobs every 6 hours. The checker reads a list only when `hermes-cloud-cron-jobs` or `openclaw-cloud-cron-jobs` is `active` and has `"listing": true`; both have it (2 Jan 2027). It compares each list with every record on that host (the register's `known` section) by id or alias, with or without the `hermes-cloud-` or `openclaw-cloud-` prefix, then name. A record on that host is expected in the list unless it is paused or retired. One-shot jobs are never reported as unlisted, gone or not scheduled. A list that could not be read at all is unreadable, and alerts after a day; a partial list reports nothing as gone.
 
 The register also carries `known.pc`, and the checker holds its comparison settings, but no PC list is read: how to upload it is undecided.
 

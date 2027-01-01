@@ -249,9 +249,10 @@ test('Atlas waits for its first evidence deadline and keeps existing alerts open
   for (const retired of [id, 'codex-atlas-tuesday-recovery']) {
     assert.equal(reg.jobs.find(j => j.id === retired).status, 'retired');
   }
+  // Both replacements were switched off on 1 January 2027: a weekly review run elsewhere took over.
   for (const replacement of ['cloud-sunday-review', 'cloud-quarterly-rule-prune']) {
     const current = reg.jobs.find(j => j.id === replacement);
-    assert.equal(current.status, 'active');
+    assert.equal(current.status, 'paused');
     assert.ok(current.maxGapMinutes > 0 && Date.parse(current.firstEvidenceDueAt));
   }
   // Replay the old active policy to retain deadline regression coverage.
