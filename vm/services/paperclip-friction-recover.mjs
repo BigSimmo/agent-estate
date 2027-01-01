@@ -92,6 +92,10 @@ export function missingProofBlock(issue) {
 // reviewer someone chose keeps the old review path. Words are matched widely: a false match only means a reviewer is asked.
 const KEEPS_REVIEWER = /clinic|patient|medic|prescri|diagnos|discharge|referral|\bward\b|wa[\s_-]*health|(?:^|[^a-z])(?:phi|u?mrns?)(?:[^a-z]|$)|e[\s_-]?stop|(?:emergency|safety)[\s_-]*(?:stop|brake)|stop[\s_-]*(?:test|drill|check)|kill[\s_-]*switch/i;
 const REVIEWER_BLOCK = 'Needs a reviewer: assign one or give a review path before resuming.';
+// Codex's "done" without a proof line stays open; the follow-up wake then parks it with this action and this notice, both
+// written by pc/adapters/paperclip-run-helper.mjs (seen live 2 Jan 2027).
+const NO_RESULT_BLOCK = 'Read the last result, then close this task, ask for a review, or say what to do next.';
+const NO_RESULT_NOTICE = '[paperclip-wrapper] The last run ended without a usable result';
 const REVIEW_PARKED = '[paperclip-wrapper] Completion not recorded: explicit task proof or approval is missing.';
 // Put off until later, by key or label. Any such mark keeps the old path, even once its date has passed.
 const PUT_OFF = /^(?:revisit|deferred(?:-until:.*)?|put[-_]?off|parked|snoozed)$/i;
@@ -111,7 +115,7 @@ export function closesWithoutReviewer(issue) {
 /** A read-only task parked for a reviewer only because its finished reply carried no proof line. */
 function readOnlyParked(issue) {
   return closesWithoutReviewer(issue) && (issue.status === 'in_review' ||
-    (issue.status === 'blocked' && String(issue.unblockDescriptor?.action ?? '').trim() === REVIEWER_BLOCK));
+    (issue.status === 'blocked' && [REVIEWER_BLOCK, NO_RESULT_BLOCK].includes(String(issue.unblockDescriptor?.action ?? '').trim())));
 }
 
 /**
@@ -119,7 +123,8 @@ function readOnlyParked(issue) {
  * that asks for a review, or one that does not say it is finished returns null, and the task keeps its usual review path.
  */
 function finishedReply(issue, comments) {
-  const last = liveComments(comments).filter((c) => c.authorAgentId || c.authorUserId).sort((a, b) => commentMs(a) - commentMs(b)).at(-1);
+  const last = liveComments(comments).filter((c) => (c.authorAgentId || c.authorUserId) &&
+    !(!c.authorUserId && c.authorAgentId === issue.assigneeAgentId && c.body.startsWith(NO_RESULT_NOTICE))).sort((a, b) => commentMs(a) - commentMs(b)).at(-1);
   if (!last || last.authorUserId || last.authorAgentId !== issue.assigneeAgentId) return null;
   if (/^[\s*_`]*status[*_`]*\s*:[\s*_`]*(?:in[_ ]review|blocked)\b/im.test(last.body)) return null;
   if (ASKS_REVIEW.test(last.body.replace(/^\[paperclip-wrapper\] Completion not recorded:.*$/gm, ''))) return null; // the wrapper's own note says "Waiting for review"
@@ -416,7 +421,10 @@ export async function runMissingProofPass({ report, issues, call, dryRun, writer
   const boardUserId = boardUserIdFrom(options);
   const ownerHold = { enforceOwnerHold: !allowAgentTaskOps(options) };
   try {
-    const blocked = issues.filter((i) => (missingProofBlock(i) || readOnlyParked(i)) && i.assigneeAgentId && !trackingOnly(i))
+    // The task list can leave out the project name. Shortlist without it: the fresh read before any write must carry the
+    // name, and a clinical or private project is refused there.
+    const named = (i) => (i.projectId && !i.project?.name ? { ...i, project: { name: '-' } } : i);
+    const blocked = issues.filter((i) => (missingProofBlock(i) || readOnlyParked(named(i))) && i.assigneeAgentId && !trackingOnly(i))
       .sort((a, b) => (Date.parse(b.updatedAt) || 0) - (Date.parse(a.updatedAt) || 0))
       .slice(0, MISSING_PROOF_MAX_READS);
     for (const issue of blocked) {
