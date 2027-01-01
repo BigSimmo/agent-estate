@@ -11,7 +11,7 @@
 import fs from 'node:fs';
 import { CENSUS_JOB, CENSUS_KEY, censusEvidence, censusFindings, censusSection, parseCensus } from './paperclip-automation-census.mjs';
 import { SIGNIN_JOB, SIGNIN_UNREADABLE, readSignins, signinFindings, signinSection } from './paperclip-connector-signins.mjs';
-import { DIRECT_UNREADABLE, directJobs, readDirectChecks } from './paperclip-automation-direct-checks.mjs';
+import { DIRECT_UNREADABLE, directJobs, PROOF_JOB, readDirectChecks } from './paperclip-automation-direct-checks.mjs';
 import { LISTINGS, listingEvidence, listingFindings, listingSection, readListing,
   unreadableReason } from './paperclip-automation-listings.mjs';
 import { checkStoreSendEgress } from './paperclip-phi.mjs';
@@ -535,7 +535,8 @@ export async function runAutomationCheck({ call, companyPath, issues, agentsById
     [LOCAL_CHATS_JOB]: localChatsEvidence, [AGENT_MERGE_JOB]: agentMergeEvidence,
     [CENSUS_JOB]: census?.readAt, [SIGNIN_JOB]: signins.tests?.readAt, ...Object.fromEntries(listings.map((l) => [l.job.id, l.listing?.readAt])),
   }, { ignoreDirectory, failedRuns, reported: known, pcOffMs });
-  for (const [id, findings] of [[CENSUS_JOB, census ? censusFindings(census, new Set(direct.flatMap(jobLabels))) : []], [SIGNIN_JOB, signins.tests ? signinFindings(signins.tests) : []]]) {
+  for (const [id, findings] of [[CENSUS_JOB, census ? censusFindings(census, new Set(direct.flatMap(jobLabels))) : []], [SIGNIN_JOB, signins.tests ? signinFindings(signins.tests) : []],
+    [PROOF_JOB, directRead.evidence[PROOF_JOB]?.missing ?? []]]) {
     const entry = results.find((r) => r.id === id && r.state === 'fresh');
     if (entry && findings.length) Object.assign(entry, { state: 'attention', findings });
   }
