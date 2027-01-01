@@ -1,4 +1,4 @@
-// Direct checks for five jobs the Schedule directory cannot vouch for. A job is read only when it is active in
+// Direct checks for six jobs the Schedule directory cannot vouch for. A job is read only when it is active in
 // the register. A source that cannot be read is "unreadable", never healthy. Read-only.
 import { createHash } from 'node:crypto';
 
@@ -7,12 +7,15 @@ export const LIBRARY_JOB = 'gha-library-daily-test';
 export const WEEKLY_JOB = 'github-agent-estate-registry-weekly';
 export const DIGEST_JOB = 'paperclip-rules-digest';
 export const PC_JOB = 'pc-paperclip-pc-worker';
+export const PROOF_JOB = 'claude-daily-job-proof';
 
 const GITHUB_UNREADABLE = 'GitHub run results unreadable';
-export const DIRECT_UNREADABLE = Object.freeze([GITHUB_UNREADABLE, 'shared-rules copy unreadable', 'PC worker status unreadable']);
+export const DIRECT_UNREADABLE = Object.freeze([GITHUB_UNREADABLE, 'shared-rules copy unreadable', 'PC worker status unreadable',
+  'job proof unreadable']);
 
 const API = 'https://api.github.com/repos/BigSimmo/agent-estate';
 const RULES_URL = 'https://raw.githubusercontent.com/BigSimmo/ai-rules/main/core.md';
+const PROOF_DOC = '/api/issues/JOSA-770/documents/hub-jobs-claude';
 const RULES_DOC = '/api/issues/JOSA-1361/documents/shared-rules';
 // The header and marker that paperclip-rules-digest.mjs writes.
 const CHECKED = /, checked (\d{4}-\d\d-\d\dT[\d:]+Z)\./;
@@ -152,12 +155,33 @@ async function pc({ job, nowMs, saved, workerStatus }) {
   };
 }
 
+/**
+ * The daily proof check looks at what each scheduled job left behind (a file, a count, a dated record), not at whether
+ * it says it succeeded, and lists the jobs that left nothing. If that check itself stops, its own job goes late here.
+ */
+async function proof({ call, nowMs }) {
+  const doc = await call('GET', PROOF_DOC);
+  if (doc.statusCode !== 200) throw new Error(`HTTP ${doc.statusCode}`);
+  const body = doc.json?.body ?? doc.json?.latestBody ?? '';
+  const found = JSON.parse(/```json\s*([\s\S]*?)```/.exec(body)?.[1] ?? body).proof;
+  // Not written yet is ordinary missing evidence, judged by the job's first due date.
+  if (found === undefined) return {};
+  const checked = Date.parse(found?.checked);
+  const ids = found?.missing;
+  // Only plain job ids are passed on. A list that can't be trusted is unreadable, never "nothing missing".
+  if (!Number.isFinite(checked) || checked > nowMs + SKEW_MS || !(found.of > 0) || !Array.isArray(ids) || ids.length > 100
+      || !ids.every((id) => typeof id === 'string' && /^[a-z0-9][a-z0-9-]{2,59}$/.test(id))) throw new Error('bad proof');
+  return { lastRunAt: checked, missing: ids.length
+    ? [`No proof of work from: ${[...ids].sort().join(', ')}. Each may have started, but left nothing behind. Read its row in hub-jobs-claude.`] : [] };
+}
+
 const CHECKS = new Map([
   [BACKUP_JOB, [backup, GITHUB_UNREADABLE]],
   [LIBRARY_JOB, [(context) => workflow('library-daily-test.yml', context), GITHUB_UNREADABLE]],
   [WEEKLY_JOB, [(context) => workflow('registry-weekly.yml', context), GITHUB_UNREADABLE]],
   [DIGEST_JOB, [digest, DIRECT_UNREADABLE[1]]],
   [PC_JOB, [pc, DIRECT_UNREADABLE[2]]],
+  [PROOF_JOB, [proof, DIRECT_UNREADABLE[3]]],
 ]);
 
 export const directJobs = (register) => register.jobs.filter((job) => CHECKS.has(job.id) && job.status === 'active'

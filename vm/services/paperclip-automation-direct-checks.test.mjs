@@ -3,7 +3,7 @@ import { createHash } from 'node:crypto';
 import test from 'node:test';
 import { runAutomationCheck, staleIssueTitle, UNREADABLE_ALERT_MS } from './paperclip-automation-checker.mjs';
 import { censusFindings } from './paperclip-automation-census.mjs';
-import { BACKUP_JOB, DIGEST_JOB, LIBRARY_JOB, notePcLife, PC_JOB, WEEKLY_JOB } from './paperclip-automation-direct-checks.mjs';
+import { BACKUP_JOB, DIGEST_JOB, LIBRARY_JOB, notePcLife, PC_JOB, PROOF_JOB, WEEKLY_JOB } from './paperclip-automation-direct-checks.mjs';
 import { buildBody } from './paperclip-rules-digest.mjs';
 
 const NOW = Date.parse('2026-12-22T03:00:00Z'); // 11:00 in Perth
@@ -199,4 +199,35 @@ test('census run problems for these jobs are left to their own alert', () => {
   assert.match(text, /gha-r-3/);
   assert.doesNotMatch(text, /gha-r-[012]/);
   assert.match(censusFindings(census).join('\n'), /gha-r-0/);
+});
+
+test('proof: jobs that left nothing behind are named, a stopped check goes late, and a bad list is unreadable', async () => {
+  const at = async (proof, extra = {}, statusCode = 200) => {
+    const body = `# Readings\n\n\`\`\`json\n${JSON.stringify({ version: 1, jobs: [], ...(proof && { proof }) })}\n\`\`\`\n`;
+    const calls = [];
+    const report = await runAutomationCheck({ companyPath: '/api/companies/c', issues: [], agentsById: new Map(), hubIssueId: 'hub', projectId: 'ops',
+      register: { jobs: [job('other'), job(PROOF_JOB, { maxGapMinutes: 1800, ...extra })] }, nowMs: NOW, dryRun: false, docKeys: ['schedule'],
+      request: async () => { throw new Error('no outside request expected'); },
+      call: async (method, route, sent) => {
+        calls.push({ method, sent });
+        if (route.endsWith('/documents/hub-jobs-claude')) return { statusCode, json: { body } };
+        return { statusCode: 200, json: { body: `| id | last |\n|---|---|\n| other | ${iso(1)} |` } };
+      } });
+    return { report, state: report.results.find((r) => r.id === PROOF_JOB)?.state, alert: calls.find((c) => c.method === 'POST')?.sent };
+  };
+  assert.equal((await at({ checked: iso(60), of: 9, missing: [] })).state, 'fresh');
+  const missing = await at({ checked: iso(60), of: 9, missing: ['weekly-b', 'daily-a'] });
+  assert.equal(missing.state, 'attention');
+  assert.equal(missing.alert.title, staleIssueTitle(PROOF_JOB));
+  assert.match(missing.alert.description, /No proof of work from: daily-a, weekly-b\./);
+  assert.equal((await at({ checked: iso(1801), of: 9, missing: [] })).state, 'stale');
+  assert.equal((await at(null, { firstEvidenceDueAt: iso(-60) })).state, 'awaiting-first-evidence');
+  assert.equal((await at(null, { firstEvidenceDueAt: iso(60) })).state, 'stale');
+  const good = { checked: iso(60), of: 9, missing: [] };
+  for (const bad of [{ ...good, checked: 'x' }, { ...good, checked: iso(-60) }, { ...good, of: 0 }, { ...good, missing: 'none' }, { ...good, missing: ['Some free text'] }]) {
+    const { report, state } = await at(bad);
+    assert.equal(state, undefined);
+    assert.deepEqual(report.failures.map((f) => f.reason), ['job proof unreadable']);
+  }
+  assert.equal((await at(good, {}, 500)).state, undefined);
 });
