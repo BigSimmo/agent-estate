@@ -1,6 +1,7 @@
 """Tells the Hub once a day how many minor alerts the 7 am summary listed: fixed labels and counts, never alert text.
 
-Second step of the scheduled task Hermes_MorningQueue. Sends no message to Josh, and a failure changes nothing else.
+Runs as its own scheduled task, Hermes_MinorAlertsToHub, every 10 minutes from 7:05 to 8:05 am, and stops after one success.
+Kept apart from Hermes_MorningQueue so its result can't hide a failed summary. Sends no message to Josh.
 """
 import collections
 import datetime as dt
