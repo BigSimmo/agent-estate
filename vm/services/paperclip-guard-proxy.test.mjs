@@ -3108,7 +3108,8 @@ test('canonical v2 signed owner approval closes non-clinical owner tasks once ac
     status: 'todo', assigneeUserId: 'josh', projectId: 'proj-ops', labels: [], kvLabels: {},
   };
   let currentProject = { id: 'proj-ops', name: 'Agent Ops' };
-  let activityLog = [];
+  const unchanged = [{ action: 'issue.created', createdAt: '2020-01-01T00:00:00Z' }];
+  let activityLog = unchanged;
   let activityStatus = 200;
   const forwardedHeaders = [];
   const upstream = createServer(async (req, res) => {
@@ -3292,9 +3293,20 @@ test('canonical v2 signed owner approval closes non-clinical owner tasks once ac
   for (const field of ['title', 'description']) {
     currentIssue = ownerIssue('issue-owner-changed-' + field);
     activityLog = [{ action: 'issue.updated', createdAt: new Date(Date.now() - 60_000).toISOString(),
-      details: { _previous: { [field]: 'before the approval' } } }];
+      details: { _previous: { [field]: 'before the approval' } } }, ...unchanged];
     assert.equal((await sendClose(signedApproval('appr-changed-' + field))).status, 422, field + ' changed after approval');
   }
+  // So does a document or file added, edited, restored or removed since. An agent's comment does not.
+  const since = (action) => [{ action, createdAt: new Date(Date.now() - 60_000).toISOString(), details: { key: 'plan' } }, ...unchanged];
+  for (const action of ['issue.document_created', 'issue.document_updated', 'issue.document_restored', 'issue.document_deleted',
+    'issue.attachment_added', 'issue.work_product_updated']) {
+    currentIssue = ownerIssue('issue-owner-' + action);
+    activityLog = since(action);
+    assert.equal((await sendClose(signedApproval('appr-' + action))).status, 422, action);
+  }
+  currentIssue = ownerIssue('issue-owner-commented');
+  activityLog = since('issue.comment_added');
+  assert.equal((await sendClose(signedApproval('appr-commented'))).status, 200);
   // An edit made before the approval does not lapse it.
   currentIssue = ownerIssue('issue-owner-edited-before');
   activityLog = [{ action: 'issue.updated', createdAt: new Date(Date.now() - 7200_000).toISOString(),
@@ -3305,7 +3317,10 @@ test('canonical v2 signed owner approval closes non-clinical owner tasks once ac
   activityStatus = 503;
   assert.equal((await sendClose(signedApproval('appr-activity-down'))).status, 422);
   activityStatus = 200;
+  // Nor can an empty one.
+  currentIssue = ownerIssue('issue-owner-activity-empty');
   activityLog = [];
+  assert.equal((await sendClose(signedApproval('appr-activity-empty'))).status, 422);
 });
 
 test('an unverifiable close fails closed in both modes, because the task could be clinical or private (422 issue_lookup_failed)', {
@@ -3740,7 +3755,7 @@ test('interactive chat close-door consumes single-use signed owner approvals bef
     }
     if (req.method === 'GET' && url.pathname === `/api/issues/${issue.id}`) return res.end(JSON.stringify(issue));
     if (req.method === 'GET' && url.pathname === `/api/issues/${issue.id}/comments`) return res.end('[]');
-    if (req.method === 'GET' && url.pathname === `/api/issues/${issue.id}/activity`) return res.end('[]');
+    if (req.method === 'GET' && url.pathname === `/api/issues/${issue.id}/activity`) return res.end(JSON.stringify([{ action: 'issue.created', createdAt: '2020-01-01T00:00:00Z' }]));
     if (req.method === 'GET' && url.pathname === `/api/companies/${issue.companyId}/issues`) return res.end('[]');
     if (req.method === 'GET' && url.pathname === `/api/issues/${issue.id}/runs`) {
       events.push({ method: 'GET', url: url.pathname, auth });

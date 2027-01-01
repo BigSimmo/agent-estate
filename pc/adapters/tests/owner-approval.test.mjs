@@ -11,6 +11,9 @@ import {
 import { approvalNotice, claimDecision, evidenceComment, notifyApprovalUsed } from '../hermes-cloud-evidence.mjs';
 import { noticeOutcome, pendingApproval, relayApproval, waitingNote } from "../run-hermes-cloud.mjs";
 
+// A task that has not changed: its log holds only the creation entry.
+const UNCHANGED = [{ action: "issue.created", createdAt: "2020-01-01T00:00:00Z" }];
+
 const ISSUE = "issue-uuid-1";
 const NOW = Date.parse("2026-12-13T03:00:00Z");
 const EVENT = {
@@ -31,7 +34,7 @@ function comment(over = {}) {
     createdAt: "2026-12-13T02:41:00.000Z", body: body(), ...over };
 }
 const ACTIVITY_PATH = "/api/issues/" + ISSUE + "/activity";
-const opts = { issueId: ISSUE, issueIdentifier: "JOSA-500", event: EVENT, now: NOW, activity: [] };
+const opts = { issueId: ISSUE, issueIdentifier: "JOSA-500", event: EVENT, now: NOW, activity: UNCHANGED };
 
 test("prompt pair is read from the Hermes MCP prompt, namespaced tool names included", () => {
   assert.equal(promptPair(EVENT), "crosswalk/post");
@@ -85,6 +88,68 @@ test("an approval stays valid after two hours and lapses only when the task chan
   assert.match(checkComment(comment(), noActivity).reason, /task changed/);
   assert.match(checkComment(comment(), { ...opts, activity: null }).reason, /task changed/);
   assert.match(findCoveringApproval([comment()], noActivity).reason, /task changed/);
+});
+
+test("an approval older than two hours is cancelled by a document change, and not by ordinary activity", () => {
+  const later = "2026-12-13T03:10:00.000Z";
+  const old = { ...opts, now: NOW + 30 * 3600e3 };
+  const after = (...events) => checkComment(comment(), { ...old, activity: [...events.map((e) => ({ createdAt: later, ...e })), ...UNCHANGED] });
+  // Every document, attachment and deliverable entry Paperclip writes, and one a later version might add.
+  for (const action of ["issue.document_created", "issue.document_updated", "issue.document_upserted", "issue.document_restored",
+    "issue.document_deleted", "issue.document_annotation_comment_added", "issue.attachment_added", "issue.attachment_removed",
+    "issue.work_product_created", "issue.work_product_updated", "issue.work_product_deleted", "asset.created",
+    "issue.low_trust_output_promoted", "voice.transcript.updated", "issue.document_split", "document.replaced", "issue.file_replaced"]) {
+    assert.match(after({ action, details: { key: "plan" } }).reason ?? "", /task changed/, action);
+    assert.match(after({ action, createdAt: undefined }).reason ?? "", /task changed/, `undated ${action}`);
+  }
+  // Work on the task that leaves its text and documents alone.
+  for (const [action, details] of [["issue.comment_added", { bodySnippet: "I read the document and the file." }], ["issue.updated", { status: "in_progress" }],
+    ["issue.checked_out"], ["issue.released"], ["issue.reassigned"], ["issue.attachment.read"], ["issue.file_resource_download"],
+    ["issue.file_resource_list"], ["issue.accepted_plan_decomposition_updated"], ["issue.previous_run_files_waiting"]]) {
+    assert.equal(after({ action, details }).ok, true, action);
+  }
+  // A document changed before the approval was part of what Josh approved.
+  assert.equal(checkComment(comment(), { ...old, activity: [{ action: "issue.document_updated", createdAt: "2026-12-13T02:00:00.000Z" }] }).ok, true);
+  // An entry that cannot be read, an empty log and a log cut off before the approval cannot show the task is unchanged.
+  for (const activity of [[null, ...UNCHANGED], [{ createdAt: later }, ...UNCHANGED], [], [{ action: "issue.comment_added", createdAt: later }]]) {
+    assert.match(checkComment(comment(), { ...old, activity }).reason ?? "", /task changed/, JSON.stringify(activity));
+  }
+});
+
+test("a late relay does not hide a change made after Josh's own words", () => {
+  const DAY = 24 * 3600e3, day = (n) => new Date(Date.parse("2026-12-20T02:00:00.000Z") + (n - 20) * DAY).toISOString();
+  // Yes on the 20th, relayed on the 31st.
+  const relayed = comment({ createdAt: day(31), body: body({ said_at: "2026-12-20T10:00:00+08:00" }) });
+  const at = (n, ...events) => checkComment(relayed, { ...opts, now: Date.parse(day(31)) + 60_000,
+    activity: [...events.map((e) => ({ createdAt: day(n), ...e })), ...UNCHANGED] });
+  const edits = [{ action: "issue.updated", details: { changes: { title: { to: "New" } } } }, { action: "issue.updated", details: { changes: { description: { to: "New" } } } },
+    { action: "issue.document_updated", details: { key: "plan" } }, { action: "issue.document_created", details: { key: "plan" } }];
+  for (const e of edits) {
+    assert.match(at(25, e).reason ?? "", /task changed/, JSON.stringify(e));   // between the yes and the relay
+    assert.equal(at(19, e).ok, true, JSON.stringify(e));                       // before the yes
+  }
+  assert.equal(at(25, { action: "issue.comment_added" }).ok, true);
+  // A log that reaches back to the relay but not to the yes cannot show the task is unchanged.
+  assert.match(checkComment(relayed, { ...opts, now: Date.parse(day(31)) + 60_000, activity: [{ action: "issue.comment_added", createdAt: day(25) }] }).reason ?? "", /task changed/);
+  // The comment's time counts when it is the earlier one, and a time that cannot be read refuses.
+  const early = comment({ createdAt: "2026-12-13T02:41:00.000Z", body: body({ said_at: "2026-12-13T10:42:00+08:00" }) });
+  assert.match(checkComment(early, { ...opts, activity: [{ ...edits[2], createdAt: "2026-12-13T02:41:30.000Z" }, ...UNCHANGED] }).reason ?? "", /task changed/);
+  for (const bad of [comment({ createdAt: "soon" }), comment({ createdAt: undefined }), comment({ body: body({ said_at: "yesterday" }) })]) assert.equal(checkComment(bad, opts).ok, false);
+});
+
+test("both approval checkers read a task's activity the same way", async () => {
+  const [a, b] = await Promise.all(["../owner-approval.mjs", "../../../vm/services/paperclip-owner-approval-v2.mjs"].map((f) => import(f)));
+  const at = "2026-12-13T03:00:00.000Z", later = "2026-12-13T03:10:00.000Z";
+  const lists = [null, [], UNCHANGED, [null], ...["issue.document_created", "issue.document_updated", "issue.attachment_added", "issue.attachment.read",
+    "issue.work_product_deleted", "issue.comment_added", "issue.updated", "issue.plan_replaced", ""].map((action) => [{ action, createdAt: later }, ...UNCHANGED]),
+    [{ action: "issue.updated", createdAt: later, details: { title: "New" } }, ...UNCHANGED]];
+  const rule = (m) => String(m).replace(/\s+/g, " ").replaceAll("'", '"');
+  for (const activity of lists) assert.equal(a.taskChangedSinceApproval({ createdAt: at }, { activity }), b.taskChangedSinceApproval(at, activity), JSON.stringify(activity));
+  const [x, y] = ["../owner-approval.mjs", "../../../vm/services/paperclip-owner-approval-v2.mjs"].map((f) => {
+    const text = rule(readFileSync(new URL(f, import.meta.url), "utf8"));
+    return text.slice(text.indexOf("const DOCUMENT_ACTION_RE"), text.indexOf("export function taskChangedSinceApproval")).split("/**")[0];
+  });
+  assert.ok(x.length > 500); assert.equal(x, y);
 });
 
 test("block must be well formed", () => {
@@ -246,7 +311,7 @@ test("relay binds the run, generation and prompt, claims before sending, and nev
   const options = { notify: async (_issue, found) => { notices.push(found.approval.commentId); return true; }, claim: async () => true, windows: false, ledger: path.join(dir, "used"), freeze: () => ({ frozen: false }),
     ssh: async payload => { sent.push(payload); return { rc: 0, lines: [JSON.stringify(answer)] }; } };
   // The relay reads the task's activity log to see whether it changed after Josh approved. Serve it here.
-  let activity = [];
+  let activity = UNCHANGED;
   let activityStatus = 200;
   const activityReads = [];
   const server = createServer((req, res) => {
@@ -309,6 +374,12 @@ test("relay binds the run, generation and prompt, claims before sending, and nev
   const changed = await relay({}, "c7");
   assert.equal(changed.ok, false);
   assert.match(changed.reason, /task changed/);
+  // So is one with a document added since.
+  activity = [{ action: "issue.document_created", createdAt: new Date(Date.parse(createdAt) + 60_000).toISOString(), details: { key: "plan" } }, ...UNCHANGED];
+  assert.match((await relay({}, "c9")).reason, /task changed/);
+  // And one that arrives a page at a time.
+  activity = { activity: UNCHANGED, hasMore: true, nextCursor: "c2" };
+  assert.match((await relay({}, "c10")).reason, /task changed/);
   // An activity log that cannot be read is refused too.
   activity = [];
   activityStatus = 503;

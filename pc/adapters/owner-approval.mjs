@@ -129,34 +129,51 @@ function changeFields(event) {
   return { changes, previous };
 }
 
+// A task's documents are part of what Josh approved, and Paperclip counts attachments and deliverables beside them.
+// Matched by word, so a document action added by a later Paperclip version also counts as a change.
+const DOCUMENT_ACTION_RE = /document|transcript|attach|artifact|deliverable|work[._-]?product|upload|asset|(?:^|[._-])(?:files?|plans?|outputs?|revisions?)(?:[._-]|$)/i;
+// Named exactly: these only read a file, or note the run's own working files.
+const NOT_A_DOCUMENT_CHANGE = new Set([
+  "issue.attachment.read", "issue.file_resource_content_read", "issue.file_resource_download",
+  "issue.file_resource_download_denied", "issue.file_resource_list", "issue.file_resource_list_denied",
+  "issue.file_resource_resolve", "issue.file_resource_resolve_denied",
+  "issue.accepted_plan_decomposition_updated", "issue.previous_run_files_waiting", "issue.previous_run_files_lost",
+]);
+
+/** True when an activity entry changes the task: its text, its head SHA or a document on it. An unreadable entry counts. */
+function changesTask(event) {
+  if (typeof event?.action !== "string" || !event.action.trim()) return true;
+  if (DOCUMENT_ACTION_RE.test(event.action) && !NOT_A_DOCUMENT_CHANGE.has(event.action)) return true;
+  const { changes, previous } = changeFields(event);
+  return [changes, previous].some((f) => f.title != null || f.description != null || f.headSha != null);
+}
+
 /**
- * True when title, description or head SHA moved after the approval comment. An approval no longer lapses by time,
- * so missing activity cannot show the task is unchanged: it counts as changed (fail closed).
+ * True when title, description, head SHA or a document moved after the approval. An approval no longer lapses by
+ * time, so activity that is missing, or that does not reach back to the approval, counts as changed (fail closed).
  */
 export function taskChangedSinceApproval(comment, { activity } = {}) {
   if (!Array.isArray(activity)) return true;
   const approvedAt = Date.parse(comment?.createdAt);
   if (!Number.isFinite(approvedAt)) return true;
+  let reachesBack = false;
   for (const event of activity) {
     const at = Date.parse(event?.createdAt);
-    const { changes, previous } = changeFields(event);
-    // An undated edit to the task text cannot be placed before the approval, so it counts as a change.
-    if (!Number.isFinite(at)) {
-      if (changes.title != null || changes.description != null || changes.headSha != null ||
-          previous.title != null || previous.description != null || previous.headSha != null) return true;
-      continue;
-    }
-    if (at <= approvedAt) continue;
-    if (changes.title != null || changes.description != null || changes.headSha != null ||
-        previous.title != null || previous.description != null || previous.headSha != null) {
-      return true;
-    }
+    if (at <= approvedAt) { reachesBack = true; continue; }
+    // An undated change cannot be placed before the approval, so it counts as a later one.
+    if (changesTask(event)) return true;
   }
-  return false;
+  return !reachesBack;
+}
+
+/** The earlier of two times (ms) as ISO text. Either one unreadable gives null, which the check above refuses. */
+function earlierTime(a, b) {
+  const t = Math.min(a, b);
+  return Number.isFinite(t) ? new Date(t).toISOString() : null;
 }
 
 // Check one comment. Returns { ok: true, approval } or { ok: false, reason }.
-// An approval stays valid until it is used or the task changes materially, not because time passed.
+// An approval stays valid until it is used or the task or one of its documents changes, not because time passed.
 export function checkComment(comment, { issueId, issueIdentifier, now = Date.now(), issue, activity, approvedDigest, conditionMet: met } = {}) {
   if (!comment || typeof comment !== "object") return { ok: false, reason: "no comment" };
   if (!String(comment.body || "").includes(MARKER)) return { ok: false, reason: "no approval block" };
@@ -188,7 +205,8 @@ export function checkComment(comment, { issueId, issueIdentifier, now = Date.now
   if (approvedDigest && issue && taskMaterialDigest(issue) !== approvedDigest) {
     return { ok: false, reason: "task changed after approval" };
   }
-  if (taskChangedSinceApproval(comment, { activity })) {
+  // Changes count from Josh's own words, not from when an agent relayed them.
+  if (taskChangedSinceApproval({ createdAt: earlierTime(said, created) }, { activity })) {
     return { ok: false, reason: "task changed after approval" };
   }
   if (condition && !conditionMet(condition, met, said, now)) return { ok: false, reason: `condition not met yet: ${condition}` };
@@ -562,7 +580,9 @@ export function verifyOwnerApprovalV2(rec, request = {}, { publicKeys, agent, no
     }
     // verified-change binds the signed step to the full issue snapshot (title, description, version), so it passes
     // snapshotBound instead of activity.
-    if (request.snapshotBound !== true && taskChangedSinceApproval({ createdAt: rec.said_at }, { activity: request.activity })) {
+    // A record found in a comment brings that comment's time too: the earlier of the two counts, an unreadable one refuses.
+    const since = "commentCreatedAt" in request ? earlierTime(said, parseTime(request.commentCreatedAt)) : earlierTime(said, said);
+    if (request.snapshotBound !== true && taskChangedSinceApproval({ createdAt: since }, { activity: request.activity })) {
       throw new V2Refused("task-changed");
     }
     const text = truthy(rec.words) ? String(rec.words) : pyDumps(rec.card ?? null);
@@ -789,7 +809,7 @@ export function findOwnerApprovalForRun(comments, { issue, target = "cloud", pub
   for (const c of (Array.isArray(comments) ? comments : [])) {
     const rec = parseRecordComment(c?.body);
     if (!rec) continue;
-    const r = verifyOwnerApprovalV2(rec, request, { publicKeys, agent, now, acted });
+    const r = verifyOwnerApprovalV2(rec, { ...request, commentCreatedAt: c.createdAt }, { publicKeys, agent, now, acted });
     if (r.ok && (!heldReason || rec.kind === "typed")) {
       return { ok: true, record: rec, reason: null, request, heldReason, claimKey: `${rec.id}|${request.target}|${request.step}`, ledgerPath };
     }
