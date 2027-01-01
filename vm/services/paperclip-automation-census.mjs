@@ -10,6 +10,7 @@ const CORE_SOURCES = ['GitHub', 'Claude'];
 export const HEADINGS = [
   ['unlisted', 'Running but not in the automation list'],
   ['late', 'Missed its last scheduled run'],
+  ['stuck', 'Marked as running for far too long, so it does nothing'],
   ['not scheduled', 'No longer scheduled: switched off or no next run'],
   ['failed', 'Last run failed'],
   ['switched off by GitHub', 'Switched off by GitHub because its repository was inactive'],

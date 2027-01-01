@@ -54,6 +54,8 @@ def row(job):
         'lastStatus': (text(state.get('lastRunStatus')) or text(state.get('lastStatus')))[:20],
         'broken': False,
         'running': bool(state.get('runningAtMs')),
+        'runningSinceMs': number(state.get('runningAtMs')),
+        'lastDurationMs': number(state.get('lastDurationMs')),
     }
 
 

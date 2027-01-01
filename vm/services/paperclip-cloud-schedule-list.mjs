@@ -10,6 +10,14 @@ import { REMOTE_COMMAND, sshArgs } from '../worker/adapters/dispatch-cloud.mjs';
 import { isSafeLabel, isSafeName, nameKey } from './paperclip-automation-listings.mjs';
 
 const LATE_MS = 3 * 60 * 60 * 1000;
+const HOUR_MS = 60 * 60 * 1000;
+/** A run that never ended blocks every later one. Usual length allowed ten times over, at least an hour, at most a day. */
+const stuckAfter = (usualMs) => Math.min(24 * HOUR_MS, Math.max(HOUR_MS, 10 * (Number(usualMs) || 0)));
+/** An "every N minutes" job whose last finished run is over three intervals old (never under LATE_MS) has gone quiet. */
+const quiet = (job, nowMs) => {
+  const minutes = Number(/^every (\d{1,7})m$/.exec(String(job.schedule ?? ''))?.[1]);
+  return minutes > 0 && Number.isFinite(job.lastRunMs) && nowMs - job.lastRunMs > Math.max(LATE_MS, 3 * minutes * 60_000);
+};
 // The worker owns only this subfolder. The checker reads links to it in the root-owned parent (see the .service file).
 const FOLDER = '/var/lib/paperclip-schedules/cloud';
 export const CLOUDS = {
@@ -55,7 +63,10 @@ export function cloudRows(cloud, jobs, nowMs) {
     const failed = ['error', 'delivery_failed', 'blocked_config'].includes(job.lastStatus);
     const problems = [];
     if (enabled && failed) problems.push('failed');
-    if (enabled && next && !job.running && nowMs - next > LATE_MS) problems.push('late');
+    const stuck = enabled && job.running && Number.isFinite(job.runningSinceMs)
+      && nowMs - job.runningSinceMs > stuckAfter(job.lastDurationMs);
+    if (stuck) problems.push('stuck');
+    else if (enabled && !job.running && ((next && nowMs - next > LATE_MS) || quiet(job, nowMs))) problems.push('late');
     if (enabled && !job.running && (job.broken || (!next && job.oneShot !== true))) problems.push('not scheduled');
     return { id, name: safeName(job.name) ?? `unnamed job ${id}`, ...nameKey(job.name), schedule: safeSchedule(job.schedule), enabled,
       oneShot: job.oneShot === true, lastRunAt: last,

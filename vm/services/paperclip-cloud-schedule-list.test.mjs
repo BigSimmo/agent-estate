@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { parseCensus } from './paperclip-automation-census.mjs';
-import { LISTINGS } from './paperclip-automation-listings.mjs';
+import { LISTINGS, listingFindings } from './paperclip-automation-listings.mjs';
 import { CLOUDS, collectClouds, hermesCommand, readers } from './paperclip-cloud-schedule-list.mjs';
 
 const NOW = Date.parse('2026-12-19T03:00:00Z');
@@ -154,4 +154,28 @@ test('each list is written in the folder the worker owns, and the checker reads 
       assert.match(fs.readFileSync(link, 'utf8'), /"digest"/);
     }
   } finally { fs.chmodSync(parent, 0o755); }
+});
+
+test('a job stuck on "running" or gone quiet is named, and a long normal run is not', (t) => {
+  const { paths } = folder(t);
+  const minutes = (n) => ({ schedule: `every ${n}m` });
+  const open = [
+    // The real case: marked running for two days, so the next run never came due and nothing looked late.
+    job('watchdog', { ...minutes(5), lastRunMs: NOW - 48 * HOUR, running: true, runningSinceMs: NOW - 48 * HOUR, lastDurationMs: 2000 }),
+    job('long', { running: true, runningSinceMs: NOW - 2 * HOUR, lastDurationMs: HOUR }),
+    job('fresh', { running: true, runningSinceMs: NOW - HOUR / 2, lastDurationMs: 1000 }),
+    job('off', { enabled: false, running: true, runningSinceMs: NOW - 48 * HOUR }),
+    job('quiet', { ...minutes(5), lastRunMs: NOW - 4 * HOUR }),
+    job('six-hourly', { ...minutes(360), lastRunMs: NOW - 17 * HOUR }),
+    job('six-hourly-quiet', { ...minutes(360), lastRunMs: NOW - 19 * HOUR }),
+    job('new', { ...minutes(5), lastRunMs: null }),
+  ];
+  collectClouds({ paths, nowMs: NOW,
+    read: { hermes: () => ({ jobs: [job('a')], problem: null }), openclaw: () => ({ jobs: open, problem: null }) } });
+  const list = load(paths.openclaw);
+  const by = Object.fromEntries(list.jobs.map((j) => [j.id.replace('openclaw-cloud-', ''), j.problems]));
+  assert.deepEqual(by, { watchdog: ['stuck'], long: [], fresh: [], off: [], quiet: ['late'], 'six-hourly': [],
+    'six-hourly-quiet': ['late'], new: [] });
+  const text = listingFindings(list, undefined, new Set(), LISTINGS['openclaw-cloud']).join('\n');
+  assert.match(text, /Marked as running for far too long[^]*openclaw-cloud-watchdog/);
 });

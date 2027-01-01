@@ -92,6 +92,12 @@ def page(jobs, **extra):
 
 
 class OpenClawTest(unittest.TestCase):
+    def test_says_since_when_a_job_has_been_running(self):
+        row = openclaw.row(claw_job('a', state={'runningAtMs': 5000, 'lastDurationMs': 900}))
+        self.assertEqual((row['running'], row['runningSinceMs'], row['lastDurationMs']), (True, 5000, 900))
+        idle = openclaw.row(claw_job('b'))
+        self.assertEqual((idle['running'], idle['runningSinceMs']), (False, None))
+
     def test_reads_all_pages_with_only_cron_list(self):
         gateway = Gateway(page([claw_job('a')], total=2, hasMore=True, nextOffset=1),
                           page([claw_job('b', name=PROMPT[:40] + '…', payload={'message': PROMPT},
