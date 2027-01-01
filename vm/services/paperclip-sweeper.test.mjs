@@ -2436,6 +2436,10 @@ test('a read-only job the PC never started goes to a cloud agent once its queued
   assert.equal((await u.sweep()).stuckReassign.reassigned.length, 1);
   assert.deepEqual((await u.sweep()).escalated, [], 'the old run says nothing about the new owner');
 
+  // A move never starts spending: a paid agent is not a stand-in.
+  const paid = await setup({ ...free, updatedAt: ago(0.1) }, [failed]);
+  assert.notEqual((await paid.sweep({ stuckReassignApply: undefined, paidAgents: ['hermes-cloud'] })).stuckReassign.candidates[0]?.toAgentName, 'hermes-cloud');
+
   // Work that may have started, needs the PC, is not marked, or is not ours to move stays put, and nothing is cancelled.
   for (const [over, runs, reason] of [
     [{}, [{ ...queued, status: 'running', startedAt: ago(1) }], 'execution_locked'],

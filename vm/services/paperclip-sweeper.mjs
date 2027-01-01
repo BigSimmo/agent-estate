@@ -3561,11 +3561,13 @@ export async function sweepOnce(options = {}) {
       }
       const prevReassign = state.reassignments[issue.id] || { count: 0, priorOwners: [] };
       const select = (pool) => {
+        // A move never starts spending.
+        pool = new Map([...pool].filter(([id, a]) => id === currentOwner?.id || !isPaidTask(issue, a, paidAgentNames(options))));
         const eligible = (quotaMove || handoffBySkillEnabled(options)) ? [...pool.values()].filter((ag) => ag && ag.type !== 'user' && ag.kind !== 'user' && ag.isHuman !== true &&
           FALLBACK_LIVE_ROLE_SET.has(String(ag.name || '').trim().toLowerCase()) &&
           !NO_REWAKE_AGENT_NAMES.has(String(ag.name || '').trim().toLowerCase()) &&
           FALLBACK_ELIGIBLE_STATUSES.has(String(ag.status || '').trim().toLowerCase())) : [];
-        const permitted = quotaMove ? eligible.filter(a => !isPaidTask(issue, a, paidAgentNames(options))) : eligible;
+        const permitted = eligible.filter(a => !isPaidTask(issue, a, paidAgentNames(options)));
         const skillPick = pickAgentBySkill(issue, permitted, prevReassign.priorOwners || []);
         if (quotaMove && requiredSkills(issue).length) return skillPick;
         if (quotaMove) pool = new Map([currentOwner, ...permitted].map(a => [a.id, a]));
@@ -3574,8 +3576,8 @@ export async function sweepOnce(options = {}) {
       const picked = chooseFallback({ issue, agentsById, pcState, seatUnclaimed, outOfUsage, nowMs, select });
       const skillPick = picked?.reason ? picked : null;
       const target = picked?.agent;
-      if (!target || (quotaMove && (isPaidTask(issue, target, paidAgentNames(options)) ||
-          (requiredSkills(issue).length && !pickAgentBySkill(issue, [target]))))) {
+      if (!target || isPaidTask(issue, target, paidAgentNames(options)) ||
+          (quotaMove && requiredSkills(issue).length && !pickAgentBySkill(issue, [target]))) {
         sr.refused.push({ issueId: issue.id, identifier, reason: 'no_eligible_fallback_agent' });
         maybeEscalateAt24h();
         continue;

@@ -1233,7 +1233,9 @@ const reportFinal = async (res, envelope = "", evaluated = evaluateRes(res)) => 
       `reply_sha256=${createHash("sha256").update(summary).digest("hex").slice(0, 16)} verified_at=${new Date().toISOString()}`;
   }
   // Added last, as a quoted line under the header: the proof hash and every reader that judges the reply skip it.
-  if (guardAlert) summary = summary.replace(/^\[openclaw-.*$/m, (header) => `${header}\n> Safety alert: ${guardAlert} The job still ran.\n`);
+  // The server reads the line under a usage refusal's header as the provider's words, so there the alert goes last.
+  if (guardAlert && evaluated.outcome === "out_of_usage") summary += `\n\n> Safety alert: ${guardAlert}`;
+  else if (guardAlert) summary = summary.replace(/^\[openclaw-.*$/m, (header) => `${header}\n> Safety alert: ${guardAlert} The job still ran.\n`);
   return reportRunResult(brief.issue, summary, disposition, {
     wakeReason: brief.wakeReason,
     agentName: `openclaw-${target}`,
@@ -1243,6 +1245,21 @@ const reportFinal = async (res, envelope = "", evaluated = evaluateRes(res)) => 
     ...(evaluated.outcome === "out_of_usage" ? { unblockAction: evaluated.unblockAction } : {}),
     ...(evaluated.outcome === "blocked" && evaluated.earlyStop ? { unblockAction: evaluated.unblockAction ?? EARLY_STOP_UNBLOCK_ACTION } : {}),
   });
+};
+
+// Out of usage before doing anything: forget the dispatch, so the restart sends the job afresh. Safe for a read-only job,
+// or when the refusal came straight back. Otherwise some work may be done, so the dispatch stays and someone must look.
+const USAGE_QUICK_MS = 90_000;
+const reportOutOfUsage = async (res, envelope, evaluated, { file, token, sentAt, firstSend }) => {
+  const labels = brief.issue?.kvLabels ?? {};
+  const untouched = firstSend && (String(labels.read_only).toLowerCase() === "true" || Date.now() - sentAt <= USAGE_QUICK_MS);
+  const reported = await reportFinal(res, envelope, untouched ? evaluated : { ...evaluated,
+    unblockAction: `OpenClaw ${target} ran out of usage part way through. Check what it already did, then move the task back to todo.` });
+  if (reported && untouched && !res.dryRun) {
+    clearPendingRun(target, issueId);
+    if (file) releaseDispatch(file, token);
+  }
+  process.exit(1);
 };
 
 const parkPendingRun = async (summary, token) => {
@@ -1347,6 +1364,10 @@ if (pendingRun) {
       recordTelemetry(waitRes, out?.model ? String(out.model) : `openclaw-${target}`);
       // A collected answer is never followed up here, so an unfinished one goes to someone as blocked.
       const collected = await resolveEarlyStop({ res: waitRes, evaluate: evaluateRes, target, issueId, mayContinue: () => false });
+      if (collected.evaluated.outcome === "out_of_usage") {
+        await reportOutOfUsage(waitRes, "", collected.evaluated, { file: reservation ? reservationFile : null,
+          token: pendingRun.token, sentAt: Date.parse(pendingRun.startedAt || "") || 0, firstSend: runTarget === target });
+      }
       const reported = await reportFinal(waitRes, "", collected.evaluated);
       if (reported && !waitRes.dryRun) {
         // The shared reporter can return true for a stale no-op. Only retire the
@@ -1732,8 +1753,12 @@ const early = await resolveEarlyStop({
 });
 const kept = keepGoingOn
   ? await resolveKeepGoing({ ...early, evaluate: evaluateRes, target, issue: brief.issue, rerun: sendFollowUp }) : early;
-const reported = await reportFinal(kept.res, route.routePresent && route.envelope ? route.envelope : "", kept.evaluated);
-if (kept.evaluated.outcome === "out_of_usage") process.exit(1);
+const keptEnvelope = route.routePresent && route.envelope ? route.envelope : "";
+if (kept.evaluated.outcome === "out_of_usage") {
+  await reportOutOfUsage(kept.res, keptEnvelope, kept.evaluated,
+    { file: reservationFile, token: runToken, sentAt: Date.parse(startingRecord.startedAt), firstSend: currentToken === runToken });
+}
+const reported = await reportFinal(kept.res, keptEnvelope, kept.evaluated);
 
 process.exit(kept.res.exitCode || (reported ? 0 : 1));
 }
