@@ -1,5 +1,10 @@
 # Agent Estate project instructions
 
+> **WARNING: what is live is newer than this repository. Never release, install or rebuild straight from the default branch.**
+> Some files running on Josh's PC and the Paperclip server hold changes `review-base` lacks. Copying a file from here over the live one can undo them.
+> Read what is live that day, put only your own change on top of it, and note the undo first. Then bring the change back here too. The private `system-ledger` repository lists them, in `live-code/README.md`.
+> Merging here is fine. Remove this warning only when a fresh comparison shows no live-only changes. (2 Jan 2027)
+
 This is the `BigSimmo/agent-estate` repository: the reviewable source snapshot for Paperclip PC adapters, bridges, and scripts (`pc/`) and Paperclip VM services (`vm/`). `CLAUDE.md` and `GEMINI.md` import this file.
 
 ## Repository layout and authority
