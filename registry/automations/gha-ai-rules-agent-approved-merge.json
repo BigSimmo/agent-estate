@@ -7,7 +7,7 @@
       "b9a66de91059aaa6",
       "GitHub · ai-rules b9a66de91059aaa6"
     ],
-    "owner": "github-actions",
+    "owner": "codex",
     "host": "github-actions",
     "schedule": {
       "cron": "*/15 * * * *",

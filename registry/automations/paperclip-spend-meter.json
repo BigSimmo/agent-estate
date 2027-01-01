@@ -3,7 +3,7 @@
   "source": "https://github.com/BigSimmo/agent-estate/blob/27cfe481/docs/automation-register.json",
   "checker": {
     "id": "paperclip-spend-meter",
-    "owner": "paperclip-ops",
+    "owner": "hermes-cloud",
     "host": "paperclip-vm",
     "schedule": {
       "cron": "0 7 * * *",

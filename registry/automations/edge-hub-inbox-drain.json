@@ -3,7 +3,7 @@
   "source": "https://github.com/BigSimmo/agent-estate/blob/27cfe481/docs/automation-register.json",
   "checker": {
     "id": "edge-hub-inbox-drain",
-    "owner": "paperclip-ops",
+    "owner": "hermes-cloud",
     "host": "cloudflare",
     "schedule": {
       "cron": "*/5 * * * *",

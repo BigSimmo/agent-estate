@@ -3,7 +3,7 @@
   "source": "https://github.com/BigSimmo/josh-mcp-gateway/pull/127",
   "checker": {
     "id": "cloudflare-paperclip-drive-copy",
-    "owner": "paperclip-ops",
+    "owner": "hermes-cloud",
     "host": "cloudflare",
     "schedule": {
       "cron": "45 4 * * *",

@@ -3,7 +3,7 @@
   "source": "https://github.com/BigSimmo/agent-estate/blob/review-base/vm/services/paperclip-drive-copy.mjs",
   "checker": {
     "id": "vm-paperclip-drive-copy",
-    "owner": "paperclip-ops",
+    "owner": "hermes-cloud",
     "host": "paperclip-vm",
     "schedule": {
       "cron": "15 5 * * *",

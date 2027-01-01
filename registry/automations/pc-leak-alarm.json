@@ -7,7 +7,7 @@
       "5469e6e920660e81",
       "Josh leak alarm"
     ],
-    "owner": "hermes",
+    "owner": "hermes-local",
     "host": "pc",
     "schedule": {
       "cron": "0 13 * * * + @logon",

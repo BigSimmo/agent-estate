@@ -8,7 +8,7 @@
       "aliases": [
         "ae024a63ebf6"
       ],
-      "owner": "hermes",
+      "owner": "hermes-cloud",
       "host": "hermes-cloud",
       "schedule": {
         "cron": "0 10 * * 0",
@@ -26,7 +26,7 @@
       "aliases": [
         "b85939a4d266"
       ],
-      "owner": "hermes",
+      "owner": "hermes-cloud",
       "host": "hermes-cloud",
       "schedule": {
         "cron": "30 10 1 1,4,7,10 *",
@@ -214,7 +214,7 @@
     },
     {
       "id": "edge-hub-inbox-drain",
-      "owner": "paperclip-ops",
+      "owner": "hermes-cloud",
       "host": "cloudflare",
       "schedule": {
         "cron": "*/5 * * * *",
@@ -229,7 +229,7 @@
     },
     {
       "id": "paperclip-sweeper",
-      "owner": "paperclip-ops",
+      "owner": "hermes-cloud",
       "host": "paperclip-vm",
       "schedule": {
         "cron": "*/5 * * * *",
@@ -244,7 +244,7 @@
     },
     {
       "id": "paperclip-spend-meter",
-      "owner": "paperclip-ops",
+      "owner": "hermes-cloud",
       "host": "paperclip-vm",
       "schedule": {
         "cron": "0 7 * * *",
@@ -273,7 +273,7 @@
     },
     {
       "id": "paperclip-weekly-done-spot-audit",
-      "owner": "paperclip-ops",
+      "owner": "hermes-cloud",
       "host": "paperclip-vm",
       "schedule": {
         "cron": "0 9 * * 0",
@@ -288,7 +288,7 @@
     },
     {
       "id": "paperclip-automation-checker",
-      "owner": "paperclip-ops",
+      "owner": "hermes-cloud",
       "host": "paperclip-vm",
       "schedule": {
         "cron": "*/30 * * * *",
@@ -303,7 +303,7 @@
     },
     {
       "id": "paperclip-wa-health-trim-dry-run",
-      "owner": "paperclip-ops",
+      "owner": "hermes-cloud",
       "host": "paperclip-vm",
       "schedule": {
         "cron": "10 20 * * *",
@@ -322,7 +322,7 @@
         "b9a66de91059aaa6",
         "GitHub \u00b7 ai-rules b9a66de91059aaa6"
       ],
-      "owner": "github-actions",
+      "owner": "codex",
       "host": "github-actions",
       "schedule": {
         "cron": "*/15 * * * *",
@@ -361,7 +361,7 @@
         "e48a50b6600e5a04",
         "Josh AI rules daily check"
       ],
-      "owner": "hermes",
+      "owner": "hermes-local",
       "host": "pc",
       "schedule": {
         "cron": "50 8 * * *",
@@ -376,7 +376,7 @@
     },
     {
       "id": "pc-agent-admin-broker",
-      "owner": "hermes",
+      "owner": "hermes-local",
       "host": "pc",
       "schedule": {
         "cron": "* * * * *",
@@ -395,7 +395,7 @@
         "1ec45bdc96952b55",
         "PC_Monitor"
       ],
-      "owner": "hermes",
+      "owner": "hermes-local",
       "host": "pc",
       "schedule": {
         "cron": "@logon",
@@ -414,7 +414,7 @@
         "5469e6e920660e81",
         "Josh leak alarm"
       ],
-      "owner": "hermes",
+      "owner": "hermes-local",
       "host": "pc",
       "schedule": {
         "cron": "0 13 * * * + @logon",
@@ -484,7 +484,7 @@
       "aliases": [
         "OpenClaw Integration Health Alerts"
       ],
-      "owner": "openclaw",
+      "owner": "openclaw-local",
       "host": "pc",
       "schedule": {
         "cron": "0 9 * * *",
@@ -499,7 +499,7 @@
     },
     {
       "id": "pc-library-cloud-sync",
-      "owner": "hermes",
+      "owner": "hermes-local",
       "host": "pc",
       "schedule": {
         "cron": "30 3 * * 0",
@@ -518,7 +518,7 @@
         "7d189f586d809c6e",
         "SearchEverywhere_SavedAlerts"
       ],
-      "owner": "hermes",
+      "owner": "hermes-local",
       "host": "pc",
       "schedule": {
         "cron": "30 7 * * *",
@@ -537,7 +537,7 @@
         "48128d5c0f6c2b91",
         "Paperclip_R2_Backup_Pull"
       ],
-      "owner": "unknown",
+      "owner": "hermes-local",
       "host": "pc",
       "schedule": {
         "cron": "15 4 * * *",
@@ -552,7 +552,7 @@
     },
     {
       "id": "openclaw-cloud-cron-jobs",
-      "owner": "openclaw",
+      "owner": "openclaw-cloud",
       "host": "openclaw-cloud",
       "schedule": {
         "cron": "unknown",
@@ -568,7 +568,7 @@
     },
     {
       "id": "hermes-cloud-cron-jobs",
-      "owner": "hermes",
+      "owner": "hermes-cloud",
       "host": "hermes-cloud",
       "schedule": {
         "cron": "unknown",
@@ -612,7 +612,7 @@
     },
     {
       "id": "gha-library-daily-test",
-      "owner": "github-actions",
+      "owner": "codex",
       "host": "github-actions",
       "schedule": {
         "cron": "47 22 * * *",
@@ -627,7 +627,7 @@
     },
     {
       "id": "pc-file-tidy-weekly-sync-check",
-      "owner": "hermes",
+      "owner": "hermes-local",
       "host": "pc",
       "schedule": {
         "cron": "13 5 * * 0",
@@ -664,7 +664,7 @@
       "aliases": [
         "claude-routine-trig_01abg7qnzs8blynwg3fdj4ni"
       ],
-      "owner": "claude",
+      "owner": "claude-duet",
       "host": "claude-routine",
       "schedule": {
         "cron": "40 10 * * 0",
@@ -683,7 +683,7 @@
       "aliases": [
         "server-timer-paperclip-schedule-list.timer"
       ],
-      "owner": "paperclip-ops",
+      "owner": "hermes-cloud",
       "host": "paperclip-vm",
       "schedule": {
         "cron": "0 * * * *",
@@ -716,7 +716,7 @@
     },
     {
       "id": "vm-paperclip-r2-restore-drill",
-      "owner": "paperclip-ops",
+      "owner": "hermes-cloud",
       "host": "paperclip-vm",
       "schedule": {
         "cron": "0 2 1 * *",
@@ -731,7 +731,7 @@
     },
     {
       "id": "vm-paperclip-inbox-drain",
-      "owner": "paperclip-ops",
+      "owner": "hermes-cloud",
       "host": "paperclip-vm",
       "schedule": {
         "cron": "*/10 * * * *",
@@ -746,7 +746,7 @@
     },
     {
       "id": "vm-paperclip-credit-balance",
-      "owner": "paperclip-ops",
+      "owner": "hermes-cloud",
       "host": "paperclip-vm",
       "schedule": {
         "cron": "4-59/10 * * * *",
@@ -761,7 +761,7 @@
     },
     {
       "id": "vm-paperclip-drive-copy",
-      "owner": "paperclip-ops",
+      "owner": "hermes-cloud",
       "host": "paperclip-vm",
       "schedule": {
         "cron": "15 5 * * *",
@@ -776,7 +776,7 @@
     },
     {
       "id": "cloudflare-paperclip-drive-copy",
-      "owner": "paperclip-ops",
+      "owner": "hermes-cloud",
       "host": "cloudflare",
       "schedule": {
         "cron": "45 4 * * *",
@@ -791,7 +791,7 @@
     },
     {
       "id": "vm-paperclip-cloudflare-export",
-      "owner": "paperclip-ops",
+      "owner": "hermes-cloud",
       "host": "paperclip-vm",
       "schedule": {
         "cron": "20 11 * * 0",
@@ -806,7 +806,7 @@
     },
     {
       "id": "claude-daily-job-proof",
-      "owner": "paperclip-ops",
+      "owner": "hermes-cloud",
       "host": "claude-routine",
       "schedule": {
         "cron": "13 6 * * *",
