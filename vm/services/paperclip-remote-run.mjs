@@ -10,7 +10,7 @@
 // Exit code mirrors the PC adapter's exit code. SIGTERM (run cancelled/timed out) cancels
 // the PC lease. The run token is never logged.
 
-import { launchBlocked, launchOutOfUsage, refusedOutput } from "./paperclip-availability.mjs";
+import { launchBlocked, launchOutOfUsage, NEVER_STARTED, refusedOutput, usageParked } from "./paperclip-availability.mjs";
 import { setTimeout as delay } from "node:timers/promises";
 
 const SIDECAR = (process.env.PAPERCLIP_REMOTE_RUN_SIDECAR || "http://127.0.0.1:3102").replace(/\/+$/, "");
@@ -68,7 +68,7 @@ async function register(signal) {
 
 // This agent is out of usage. Mark its task blocked, or Paperclip restarts the same refused job several times over.
 // The sweeper then moves the task to an agent with usage, or gives it back when this one's usage returns.
-// Best effort: the run ends the same way whatever happens here.
+// Best effort. True only once the task is read back as parked.
 async function parkForUsage() {
   const agentId = process.env.PAPERCLIP_AGENT_ID;
   const board = async (method, path, body) => {
@@ -88,22 +88,33 @@ async function parkForUsage() {
       const context = run?.contextSnapshot || run?.context_snapshot || {};
       if (run?.id === runId && run.agentId === agentId) id = run.issueId || context.issueId || context.taskId;
     }
-    if (!id || !agentId) { log("task not parked: no task named"); return; }
+    if (!id || !agentId) { log("task not parked: no task named"); return false; }
     const path = `issues/${encodeURIComponent(id)}`;
     // Paperclip can lift the first block set during a task's own run, so look again and set it once more.
-    for (let attempt = 0; attempt < 2; attempt++) {
+    for (let attempt = 0; attempt < 3; attempt++) {
       const json = await board("GET", path);
       const issue = json?.issue ?? json;
+      if (attempt && issue?.id === id && issue.assigneeAgentId === agentId && usageParked(issue)) return true;
+      if (attempt === 2) return false;
       if (issue?.id !== id || issue.assigneeAgentId !== agentId || issue.assigneeUserId ||
           !["todo", "in_progress"].includes(issue.status)) {
         if (!attempt) log("task not parked: it is no longer this agent's open task");
-        return;
+        return false;
       }
       await board("PATCH", path, { status: "blocked", unblockDescriptor: { owner: { agentId },
         action: "This agent has run out of usage. The task moves to another agent, or restarts here when usage returns." } });
       log("task parked: out of usage");
     }
   } catch (err) { log(`task could not be parked${/^HTTP \d{3}$/.test(err?.message) ? `: ${err.message}` : ""}`); }
+  return false;
+}
+
+// The agent was never started and its task is safely parked, so this run ends cleanly. Ended as a failure, Paperclip
+// treats it as work with an unknown outcome and lets no other agent start the task (JOSA-2512).
+async function endUnstarted() {
+  if (!launchOutOfUsage(process.env) || !await parkForUsage()) return 69;
+  process.stderr.write(`${NEVER_STARTED}\n`);
+  return 0;
 }
 
 async function main() {
@@ -117,7 +128,7 @@ async function main() {
     });
     return res.ok ? res.json() : null;
   });
-  if (blocked) { log("availability_hold"); if (launchOutOfUsage(process.env)) await parkForUsage(); return 69; }
+  if (blocked) { log("availability_hold"); return endUnstarted(); }
   const stop = new AbortController();
   const path = `/remote-runs/${encodeURIComponent(runId)}`;
   let cancellation;
@@ -221,7 +232,7 @@ async function main() {
       }
       if (st === "done" || st === "failed" || st === "cancelled") {
         if (st === "failed" && code === 75 && ["queue_unclaimed", "queue_wait_exceeded"].includes(s.json.reason)) log("queue_unclaimed");
-        if (st === "failed" && code === 69 && s.json.reason === "availability_hold") log("availability_hold");
+        if (st === "failed" && code === 69 && s.json.reason === "availability_hold") { log("availability_hold"); return endUnstarted(); }
         // Process output becomes a durable log. Only the quota adapter's typed line belongs here.
         if (st === "failed" && code === 75 && !s.json.reason && typeof s.json.summary === "string") {
           const line = s.json.summary.trimEnd().split("\n").at(-1);
@@ -229,7 +240,7 @@ async function main() {
             process.stdout.write(line + "\n");
           }
         }
-        if (st === "failed" && (s.json.reason === "availability_hold" ? launchOutOfUsage(process.env) : refusedOutput(s.json.summary))) await parkForUsage();
+        if (st === "failed" && refusedOutput(s.json.summary)) await parkForUsage();
         return st === "done" ? 0 : Number.isInteger(code) && code > 0 && code <= 255 ? code : 1;
       }
     }

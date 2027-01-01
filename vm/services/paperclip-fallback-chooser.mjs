@@ -9,7 +9,7 @@
 import { readEstop, takenFromOwner } from './paperclip-ops-common.mjs';
 import { isNightTask } from './paperclip-discipline.mjs';
 import { agentRunnable } from './paperclip-freshness.mjs';
-import { refusalComment, usageParked } from './paperclip-availability.mjs';
+import { provedNeverStarted, refusalComment, usageParked } from './paperclip-availability.mjs';
 import { moveLimit, usesReviewHandover } from './paperclip-review-handover.mjs';
 import { fullList, handsOff, isLive, isLocked, kvOf, labelNames, lower, runIdOf } from './paperclip-recovery-guards.mjs';
 import { CLOUD_SEATS, PC_SEATS, pcOnlyJob, workingAgents, workingAgentsMode } from './paperclip-working-agents.mjs';
@@ -167,7 +167,14 @@ export async function cancelOldClaim({ issue, call, readLeases, estopFile, never
   const runs = fullList(await get(`${route}/runs`), 'runs');
   if (!runs) return 'run_history_unavailable';
   if (refusedOnly) {
-    const why = workedBeforeRefusal(issue, runs, fullList(await get(`${route}/comments`), 'comments')) ??
+    // A job that the launcher held ends cleanly. Its full record proves that its agent never started.
+    const attempts = [];
+    for (const run of runs) {
+      const detail = run.status === 'succeeded' && run.agentId === issue.assigneeAgentId
+        ? await get(`/api/heartbeat-runs/${encodeURIComponent(runIdOf(run))}`) : null;
+      if (!(detail?.statusCode === 200 && provedNeverStarted(run, detail.json))) attempts.push(run);
+    }
+    const why = workedBeforeRefusal(issue, attempts, fullList(await get(`${route}/comments`), 'comments')) ??
       (takenFromOwner(issue, fullList(await get(`${route}/activity`), 'activity')) ? 'josh_or_clinical' : null);
     if (why) return why;
   } else if (mustBeUnstarted) {

@@ -68,6 +68,13 @@ export const USAGE_PARKED = /^[\w .-]{1,60} has run out of usage\./;
 export const usageParked = issue => issue?.status === 'blocked' && Boolean(issue.assigneeAgentId) &&
   issue.unblockDescriptor?.owner?.agentId === issue.assigneeAgentId && USAGE_PARKED.test(issue.unblockDescriptor.action || '');
 
+/** The launcher's own last line when it held a job before its agent started and parked the task. */
+export const NEVER_STARTED = '[remote-run] never started: out of usage, task parked';
+/** True when this run's full record proves that. The launcher never logs a job's own output as its last line. */
+export const provedNeverStarted = (run, detail) => run?.status === 'succeeded' && detail?.status === 'succeeded' &&
+  detail.id === (run.runId || run.id) && detail.agentId === run.agentId &&
+  typeof detail.resultJson?.stderr === 'string' && detail.resultJson.stderr.trimEnd().split(/\r?\n/).at(-1) === NEVER_STARTED;
+
 /** True when a failed run's whole output is the provider's own refusal, so no work was done. */
 export function refusedOutput(text) {
   const lines = String(text ?? '').trim().split(/\r?\n/);
