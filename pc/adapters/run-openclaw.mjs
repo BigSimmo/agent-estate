@@ -23,7 +23,7 @@ import {
   setIssueMonitor,
 } from "./paperclip-run-helper.mjs";
 import { PENDING_UNBLOCK_ACTION } from "./openclaw-rewake.mjs";
-import { applyTaskChanges, TASK_CHANGE_NOTE } from "./peer-task-changes.mjs";
+import { applyTaskChanges, changesProof, TASK_CHANGE_NOTE } from "./peer-task-changes.mjs";
 import { claimOwnerApprovalOnTask, defaultRunLedgerPath, detectHardLine, detectHeldCommandReason, loadOwnerPublicKeys, neutraliseApprovalClaims, runQuestion, withOwnerApprovalLine } from "./owner-approval.mjs";
 
 // 13 Dec 2026 (Josh, decision card 03:49Z "Yes, all four"; replaces the blanket refusal from earlier that day):
@@ -1210,10 +1210,13 @@ const reportFinal = async (res, envelope = "", evaluated = evaluateRes(res)) => 
     summary = `[openclaw-${target}] Run completed (output redacted by secret/PHI guard).`;
   }
   // Changes the job asked for on other tasks, made once, after the reply is final.
+  const reply = neutraliseApprovalClaims(String(parseLastJsonLine(res.stdout)?.reply ?? ""));
   const changes = res.exitCode === 0 && !res.timedOut && ["done", "blocked"].includes(evaluated.disposition) &&
     brief.wakeReason !== "execution_review_requested" // a review changes no other task
-    ? await applyTaskChanges(neutraliseApprovalClaims(String(parseLastJsonLine(res.stdout)?.reply ?? "")), { job: brief.issue }) : { lines: [], failed: false };
+    ? await applyTaskChanges(reply, { job: brief.issue }) : { lines: [], failed: false };
   if (changes.lines.length) summary += `\n\nOther tasks, changed by the adapter:\n${changes.lines.map((line) => `- ${line}`).join("\n")}`;
+  const proof = evaluated.disposition === "done" ? changesProof(reply, changes) : "";
+  if (proof) summary += `\n${proof}`;
   const disposition = changes.failed && evaluated.disposition === "done" ? "blocked" : evaluated.disposition;
   if (envelope) summary = `${envelope}\n${summary}`;
   if (disposition === "done") {

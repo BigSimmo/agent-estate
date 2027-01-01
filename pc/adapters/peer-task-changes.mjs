@@ -11,7 +11,17 @@ export const MAX_TASK_CHANGES = 5;
 
 export const TASK_CHANGE_NOTE = "To change a different Paperclip task that this job names, put one line per task in your reply and the adapter "
   + "makes the change as you: TASK-CHANGE: JOSA-123 {\"status\":\"done\",\"priority\":\"low\",\"assignee\":\"codex\",\"comment\":\"why\"} "
-  + "Use only the fields you need; status is backlog, todo, done or cancelled. The outcome is added under your reply, so don't look for a key or another route. ";
+  + "Use only the fields you need; status is backlog, todo, done or cancelled. The outcome is added under your reply, so don't look for a key or another route. "
+  + "If those changes are the whole job, also write the line CHANGES-ARE-THE-JOB and end with Status: done: the adapter reads each change back, "
+  + "adds the proof itself and keeps your job open if any was not made, so don't say that one is still to come. ";
+
+// The agent can't see its own changes land, so it used to leave a finished job open (JOSA-2517). The adapter did see them: when
+// the agent says they are the whole job and every one was read back, this is that proof. Otherwise the ordinary rules apply.
+const WHOLE_JOB = /^CHANGES-ARE-THE-JOB[ \t\r]*$/m;
+export function changesProof(reply, { lines, failed }, now = new Date()) {
+  if (failed || !lines.length || !WHOLE_JOB.test(String(reply ?? ""))) return "";
+  return `[PROOF] command=paperclip-task-change targets=${lines.map((line) => line.split(":")[0]).join(",")} exit_code=0 verified_at=${now.toISOString()} scope=assignment`;
+}
 
 const named = (job, identifier) => new RegExp(`(^|[^A-Z0-9-])${identifier}(?![0-9])`, "i").test(`${job?.title ?? ""}\n${job?.description ?? ""}\n${job?.wakeComment ?? ""}`);
 // The comment that woke this run is part of the job (as in the brief). Other comments are not, nor is one the agent wrote itself.
