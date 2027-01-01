@@ -67,6 +67,7 @@ Credentials and renewals are shown as counts only.
 | Subscription Tracker weekly email sweep and renewal alerts | - | not checked |
 | Database blocker watch | - | not checked |
 | PR 1872 Merge Watch | - | not checked |
+| Daily proof check of scheduled Claude jobs and backups | - | 2027-01-01 |
 | estate-settings-notion-refresh | - | not checked |
 | deferred-ledger-review | - | not checked |
 | Claude scheduled task jiqs8g | - | 2026-12-22 |

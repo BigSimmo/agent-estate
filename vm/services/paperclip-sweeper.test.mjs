@@ -193,7 +193,7 @@ import { join } from 'node:path';
 import {
   CLOSE_REQUEST_DONE_NOTE,
   latestCloseRequest,
-  classifyStaleIssue, decideUsageRetry, FALLBACK_LIVE_ROLES, formatMorningBrief,
+  classifyStaleIssue, decideUsageRetry, FALLBACK_LIVE_ROLES, formatMorningBrief, repairLine, repairsIn,
   formatReassignHandoffComment, hasAssigneeProofSinceCheckout, NO_REWAKE_AGENT_NAMES,
   parseSweeperArgs, pingSweeperHealthcheck, selectFallbackAgent, staleDigestLists,
   OPEN_ISSUES_RETRY_WINDOW_MS, OPEN_ISSUES_RETRY_INTERVAL_MS,
@@ -2435,6 +2435,10 @@ test('a read-only job the PC never started goes to a cloud agent once its queued
   assert.equal(off.escalated[0].reason, 'queue_unclaimed');
   assert.equal((await u.sweep()).stuckReassign.reassigned.length, 1);
   assert.deepEqual((await u.sweep()).escalated, [], 'the old run says nothing about the new owner');
+
+  // A move never starts spending: a paid agent is not a stand-in.
+  const paid = await setup({ ...free, updatedAt: ago(0.1) }, [failed]);
+  assert.notEqual((await paid.sweep({ stuckReassignApply: undefined, paidAgents: ['hermes-cloud'] })).stuckReassign.candidates[0]?.toAgentName, 'hermes-cloud');
 
   // Work that may have started, needs the PC, is not marked, or is not ours to move stays put, and nothing is cancelled.
   for (const [over, runs, reason] of [
@@ -5687,4 +5691,20 @@ test('shared allowance exhaustion alone cannot replace an accepted reviewer', as
   const r = await m.sweep(45*RR_MIN);
   assert.deepEqual(r.reviewRouter.accepted,['JOSA-1']);
   assert.equal(m.writes().length,before);
+});
+
+test('the morning brief says in one line what was put right automatically', () => {
+  const now = at('06:00:00');
+  const repairs = repairsIn({
+    agentErrorRecover: { mode: 'on', recover: [{ agentId: 'a', action: 'clear_retry' }, { agentId: 'b', action: 'cleared' }], requeued: [{ issueId: 'i' }] },
+    usageReleased: [{ identifier: 'JOSA-1' }, { identifier: 'JOSA-2', held: 'lease_present' }],
+    stuckReassign: { reassigned: [{ identifier: 'JOSA-3' }] },
+  }, now);
+  const line = '1 agent restarted after a fault, 2 jobs started again, 1 job handed to another agent';
+  assert.equal(repairLine([...repairs, ...repairs], now), line);
+  assert.equal(repairLine(repairs, now + 25 * 3600_000), '');
+  assert.deepEqual(repairsIn({ agentErrorRecover: { mode: 'report', recover: [{ agentId: 'a', action: 'clear_retry' }] } }, now), []);
+  const brief = (r) => formatMorningBrief({ repairs: r, issues: [], completed: [], failures: [], agents: [], nowMs: now });
+  assert.ok(brief(repairs).includes(`## Put right automatically\n- ${line}`));
+  assert.ok(!brief([]).includes('Put right'));
 });

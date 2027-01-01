@@ -2440,7 +2440,26 @@ async function publishUnknownBrief({ call, issueId, projectId, nowMs }) {
   });
 }
 
-export function formatMorningBrief({ availability = [], issues, completed, failures, agents, joshUserId, cost, spendSummary, nowMs, held = {} }) {
+// What the sweeper put right by itself this sweep, kept a day for the one line in the morning brief.
+export function repairsIn(report, nowMs) {
+  const fixed = report.agentErrorRecover ?? {};
+  return [
+    ...(fixed.mode === 'on' ? fixed.recover ?? [] : []).filter((r) => r.action !== 'cleared').map((r) => ['restarted', r.agentId]),
+    ...(fixed.mode === 'on' ? fixed.requeued ?? [] : []).map((r) => ['retried', r.issueId]),
+    ...(report.usageReleased ?? []).filter((r) => !r.held).map((r) => ['retried', r.identifier]),
+    ...(report.stuckReassign?.reassigned ?? []).map((r) => ['moved', r.identifier]),
+  ].map(([kind, id]) => ({ kind, id, at: nowMs }));
+}
+const REPAIR_TEXT = { restarted: ['agent', 'restarted after a fault'], retried: ['job', 'started again'], moved: ['job', 'handed to another agent'] };
+export function repairLine(repairs = [], nowMs = Date.now()) {
+  const recent = repairs.filter((r) => nowMs - r.at < DAY_MS);
+  return Object.entries(REPAIR_TEXT).flatMap(([kind, [noun, text]]) => {
+    const n = new Set(recent.filter((r) => r.kind === kind).map((r) => r.id)).size;
+    return n ? [`${n} ${noun}${n > 1 ? 's' : ''} ${text}`] : [];
+  }).join(', ');
+}
+
+export function formatMorningBrief({ repairs = [], availability = [], issues, completed, failures, agents, joshUserId, cost, spendSummary, nowMs, held = {} }) {
   const { dateStr, dayOfWeek } = toAwstParts(nowMs);
   const yesterday = Date.parse(toAwstParts(nowMs - DAY_MS).dateStr) - AWST_OFFSET_MS;
   const counts = new Map();
@@ -2490,6 +2509,8 @@ export function formatMorningBrief({ availability = [], issues, completed, failu
     (Number.isFinite(a.remainingPercent) ? ' (' + a.remainingPercent + '% left)' : '') +
     (Number.isFinite(a.remainingCredits) ? ' (' + a.remainingCredits + ' credits left)' : '') +
     (a.until ? ' · reset ' + new Date(a.until).toLocaleString('en-AU', { timeZone: 'Australia/Perth' }) + ' AWST' : '')));
+  const fixedLine = repairLine(repairs, nowMs);
+  if (fixedLine) section('Put right automatically', [`- ${fixedLine}`]);
   section('What broke that agents could not fix', failures.slice(0, 3).map((entry) => `- ${entry}`));
   // JOSA-543 sweeper holds (formerly in the 08:30 digest): identifiers only, never comment text.
   const heldIds = (ids) => [...new Set((ids || []).filter((id) => /^[A-Z0-9-]+$/i.test(id ?? '')))];
@@ -2608,7 +2629,7 @@ async function publishMorningBrief({ call, companyPath, readIssues, issues, stat
         blocked: current.filter((i) => i.assigneeAgentId === agent.id && i.status === 'blocked').length });
     }
   }
-  report.morningBrief = formatMorningBrief({ availability: availabilityMode() === 'on' ? report.availability : [], issues: current, completed, failures, agents,
+  report.morningBrief = formatMorningBrief({ repairs: state.repairs, availability: availabilityMode() === 'on' ? report.availability : [], issues: current, completed, failures, agents,
     joshUserId: briefing.joshUserId, cost: briefing.cost, spendSummary: briefing.spendSummary, nowMs, held: {
       assignmentEvidence: report.provenButBlocked,
       usageRetryReconciliation: report.usageRetryReconciliation.map((entry) => entry.identifier),
@@ -3561,11 +3582,13 @@ export async function sweepOnce(options = {}) {
       }
       const prevReassign = state.reassignments[issue.id] || { count: 0, priorOwners: [] };
       const select = (pool) => {
+        // A move never starts spending.
+        pool = new Map([...pool].filter(([id, a]) => id === currentOwner?.id || !isPaidTask(issue, a, paidAgentNames(options))));
         const eligible = (quotaMove || handoffBySkillEnabled(options)) ? [...pool.values()].filter((ag) => ag && ag.type !== 'user' && ag.kind !== 'user' && ag.isHuman !== true &&
           FALLBACK_LIVE_ROLE_SET.has(String(ag.name || '').trim().toLowerCase()) &&
           !NO_REWAKE_AGENT_NAMES.has(String(ag.name || '').trim().toLowerCase()) &&
           FALLBACK_ELIGIBLE_STATUSES.has(String(ag.status || '').trim().toLowerCase())) : [];
-        const permitted = quotaMove ? eligible.filter(a => !isPaidTask(issue, a, paidAgentNames(options))) : eligible;
+        const permitted = eligible.filter(a => !isPaidTask(issue, a, paidAgentNames(options)));
         const skillPick = pickAgentBySkill(issue, permitted, prevReassign.priorOwners || []);
         if (quotaMove && requiredSkills(issue).length) return skillPick;
         if (quotaMove) pool = new Map([currentOwner, ...permitted].map(a => [a.id, a]));
@@ -3574,8 +3597,8 @@ export async function sweepOnce(options = {}) {
       const picked = chooseFallback({ issue, agentsById, pcState, seatUnclaimed, outOfUsage, nowMs, select });
       const skillPick = picked?.reason ? picked : null;
       const target = picked?.agent;
-      if (!target || (quotaMove && (isPaidTask(issue, target, paidAgentNames(options)) ||
-          (requiredSkills(issue).length && !pickAgentBySkill(issue, [target]))))) {
+      if (!target || isPaidTask(issue, target, paidAgentNames(options)) ||
+          (quotaMove && requiredSkills(issue).length && !pickAgentBySkill(issue, [target]))) {
         sr.refused.push({ issueId: issue.id, identifier, reason: 'no_eligible_fallback_agent' });
         maybeEscalateAt24h();
         continue;
@@ -4027,6 +4050,7 @@ export async function sweepOnce(options = {}) {
       report.agentErrorRecover = { error: String(error?.message || error).slice(0, 120) };
     }
   }
+  if (!dryRun) state.repairs = [...(state.repairs ?? []).filter((r) => nowMs - r.at < DAY_MS), ...repairsIn(report, nowMs)].slice(-500);
 
   if (availability === 'on') availabilityAlerts({ state, agents: [...agentsById.values()], nowMs,
     newEscalations: dryRun ? newEscalations : (state.pendingAllowanceNotices ??= []) });

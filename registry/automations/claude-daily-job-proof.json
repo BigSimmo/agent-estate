@@ -1,0 +1,22 @@
+{
+  "name": "Daily proof check of scheduled Claude jobs and backups",
+  "source": "https://github.com/BigSimmo/agent-estate/blob/review-base/vm/services/paperclip-automation-direct-checks.mjs",
+  "checkedOn": "2027-01-01",
+  "checker": {
+    "id": "claude-daily-job-proof",
+    "owner": "paperclip-ops",
+    "host": "claude-routine",
+    "schedule": {
+      "cron": "13 6 * * *",
+      "tz": "Australia/Perth"
+    },
+    "purpose": "Looks at what each scheduled job left behind, such as a file or a count, instead of trusting its own success report",
+    "maxGapMinutes": 1800,
+    "firstEvidenceDueAt": "2027-01-04T09:00:00+08:00",
+    "evidence": "The dated proof block in the hub-jobs-claude document on JOSA-770",
+    "status": "active",
+    "undo": "Set this record to paused",
+    "source": "vm/services/paperclip-automation-direct-checks.mjs"
+  },
+  "checkerOrder": 47
+}

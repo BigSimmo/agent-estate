@@ -29,9 +29,9 @@ function read(path, fallback) {
   try { return JSON.parse(fs.readFileSync(path, 'utf8')); }
   catch (e) { if (e.code === 'ENOENT') return fallback; throw e; }
 }
-function save(path, data) {
+function save(path, data, mode = 0o640) {
   const tmp = path + '.' + process.pid + '.tmp';
-  fs.writeFileSync(tmp, JSON.stringify(data), { mode: 0o640 });
+  fs.writeFileSync(tmp, JSON.stringify(data), { mode });
   fs.renameSync(tmp, path);
 }
 
@@ -222,7 +222,7 @@ export function refreshAvailability({agents, runs, nowMs, dryRun, root = launchR
     }
   }
   if (!dryRun) {
-    save(path, data);
+    save(path, data, 0o644); // The Switchboard runs as another user and reads who is out of usage.
     if (publish) {
       try {
         save(root + '/view/status.json', { checkedAt: data.checkedAt,

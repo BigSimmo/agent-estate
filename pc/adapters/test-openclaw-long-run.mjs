@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import http from "node:http";
 import { spawn } from "node:child_process";
-import { cpSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -113,7 +113,7 @@ async function setup(t) {
     let out = "";
     child.stdout.on("data", (d) => { out += d; });
     child.stderr.on("data", (d) => { out += d; });
-    await new Promise((r) => child.on("close", r));
+    wake.exitCode = await new Promise((r) => child.on("close", r));
     return out;
   };
   return { dir, issue, patches, posts, calls, wake };
@@ -356,4 +356,37 @@ test("with the Paperclip switches off, nothing private goes to the hosted gatewa
     assert.match(await s.wake("run-1", { target, change: (issue) => { issue.description = sample; } }), /Blocked dispatch due to sensitive marker/);
     assert.equal(s.calls().length, 0);
   })));
+});
+
+test("a job refused for lack of usage ends as a failed run, and is sent afresh when usage is back", opts, async (t) => {
+  const LIMIT = "⚠️ You have hit your ChatGPT usage limit (plus plan). Try again in ~120 min.";
+  for (const collected of [false, true]) {
+    const { patches, calls, wake, issue } = await setup(t);
+    if (collected) issue.kvLabels = { read_only: "true" };
+    if (collected) await wake("run-1");
+    const out = await wake("run-2", { script: collected ? [null, LIMIT] : [LIMIT] });
+    assert.equal(issue.status, "blocked", out);
+    assert.equal(wake.exitCode, 1, out);
+    assert.match(String(patches.at(-1).comment), /Run exited 1:\nUsage limit reached\./);
+    assert.match(JSON.stringify(patches.at(-1)), /has run out of usage\./);
+    const before = calls().length;
+    await wake("run-3", { change: (i) => { i.status = "in_progress"; i.statusVersion += 2; i.executionState = null; }, script: [...Array(before).fill(null), ANSWER] });
+    assert.equal(calls().at(-1).mode, "send", "the restart sends the job afresh");
+    assert.ok(patches.some((p) => String(p.comment).includes(ANSWER)));
+  }
+});
+
+test("a job that runs out of usage part way through waits for someone to look", opts, async (t) => {
+  const { patches, calls, wake, issue, dir } = await setup(t);
+  await wake("run-1");
+  const old = new Date(Date.now() - 10 * 60_000).toISOString();
+  const files = [];
+  const walk = (d) => { for (const e of readdirSync(d, { withFileTypes: true })) e.isDirectory() ? walk(path.join(d, e.name)) : files.push(path.join(d, e.name)); };
+  walk(path.join(dir, "pending"));
+  for (const f of files.filter((n) => n.endsWith(".json"))) writeFileSync(f, JSON.stringify({ ...JSON.parse(readFileSync(f, "utf8")), startedAt: old }));
+  await wake("run-2", { script: [null, "You have hit your ChatGPT usage limit (plus plan). Try again in ~120 min."] });
+  assert.equal(wake.exitCode, 1);
+  assert.match(JSON.stringify(patches.at(-1)), /ran out of usage part way through/);
+  await wake("run-3", { change: (i) => { i.status = "in_progress"; i.statusVersion += 2; i.executionState = null; } });
+  assert.equal(calls().filter((c) => c.mode === "send").length, 1, "nothing is sent twice");
 });

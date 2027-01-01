@@ -29,6 +29,7 @@ import {
   setIssueMonitor,
   withoutCompletionProof,
 } from "./paperclip-run-helper.mjs";
+import { usageAction, usageComment, usageRefusal } from "./out-of-usage.mjs";
 import { approvalTarget, defaultLedgerPath, findCoveringApproval, loadUsed, recordUsed } from "./owner-approval.mjs";
 import { checkHermesApiSpendGuard } from "./codex-api-lane.mjs";
 import { cloudDispatchJournal } from "./cloud-dispatch-journal.mjs";
@@ -1284,6 +1285,28 @@ export async function runHermesCloud() {
       if (pendingApproval(receipt) && !(await relayIfCovered())) break;
     }
   }
+  // Every provider Hermes Cloud can use refused because its usage has run out. That is a wait, not a fault.
+  const usageOut = useApi && !reviewWake && brief.issue?.id && receipt?.status === "failed" &&
+    /^run_[a-f0-9]{32}$/i.test(receipt.run_id ?? "") && matchesCloudDispatch(receipt, acceptedRunId || receipt.run_id, planId) ? usageRefusal(receipt.reply) : null;
+  if (usageOut) {
+    // Only a run that produced nothing may simply start again. One that stopped part way may already have changed something.
+    const untouched = !relayed && receipt.usage?.output_tokens === 0;
+    const body = untouched ? usageComment("hermes-cloud", usageOut)
+      : `[hermes-cloud] Hermes Cloud ran out of usage part way through (Cloud run ${receipt.run_id}). Nothing is broken, but it may have finished some steps.`;
+    const reported = await reportRunResult(brief.issue, route.routePresent && route.envelope ? `${route.envelope}\n${body}` : body, "blocked", {
+      wakeReason: brief.wakeReason, agentName: "hermes-cloud",
+      unblockAction: untouched ? usageAction("Hermes Cloud")
+        : "Hermes Cloud stopped part way when its usage ran out. Check what it finished, then move the task back to todo.",
+    });
+    // The cloud run has ended, so the next wake may send again.
+    if (reported) { try { releaseReservation?.(); } catch { park(); } }
+    const exitCode = untouched || !reported ? 1 : 0;
+    recordBridgeTelemetry({ adapter: "run-hermes-cloud", model: "hermes-cloud", transport: "ssh-api-8642", outcome: "out_of_usage", exitCode,
+      durationMs: Date.now() - startedAt, issueIdentifier: brief.issue.identifier || brief.issue.id, worker: "hermes-cloud" });
+    process.stdout.write(`${body}\n`);
+    process.exit(exitCode);
+  }
+
   const told = Promise.all(notices).then(results => results.every(Boolean));
   const { note, transport, exitCode: reportExitCode, outcome, reported, parked } = await reportCloudResult(brief, {
     res, receipt, useApi, acceptedRunId, planId, pendingDispatch, inboxStale, dispatchAvailable, relayRefusal, relayed,

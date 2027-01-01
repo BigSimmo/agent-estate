@@ -517,3 +517,25 @@ test("with the Paperclip switches off, nothing private goes to Hermes Cloud", { 
     assert.equal(f.cloud.filter(({ kind }) => kind !== "health" && kind !== "status").length, 0);
   }));
 });
+
+for (const [label, usage, code, parked] of [["nothing was done", { output_tokens: 0 }, 1, true], ["it stopped part way", { output_tokens: 90 }, 0, false], ["it can't be told", undefined, 0, false]]) {
+  test(`usage ran out on Hermes Cloud and ${label}`, { timeout: 45_000, skip: process.platform === "win32" }, async t => {
+    const f = await fixture(t);
+    const refused = plan => ({ ok: false, status: "failed", run_id: cloudRun, plan_id: plan, usage, exitCode: 1,
+      reply: "The model is rate limited after 3 attempts. To avoid this in future, add a backup provider.\n\nProvider said: HTTP 429: ChatGPT plan sharing limit reached. Manage usage at https://chatgpt.com/#settings/Usage" });
+    let plan;
+    f.send = args => { plan = args.plan; return refused(plan); };
+    f.status = () => ({ ...refused(plan), exitCode: 0 });
+    const result = await f.start().result;
+    assert.equal(result.code, code, result.stderr);
+    const written = JSON.stringify(f.writes);
+    assert.match(written, parked ? /\[hermes-cloud\] Run exited 1:\\n+Usage limit reached\./ : /ran out of usage part way through/);
+    assert.equal(/Hermes Cloud has run out of usage\. This restarts by itself/.test(written), parked);
+    assert.doesNotMatch(written, /pending reconciliation|did not return a verified result/);
+    // The next wake may send the work again, because the refused run has ended.
+    f.send = args => ({ ok: true, status: "completed", run_id: "run_" + "b".repeat(32), plan_id: args.plan, reply: "Synthetic diagnostic" });
+    f.issue.statusVersion += 1; f.issue.executionRunId = "wake-2";
+    await f.start().result;
+    assert.equal(f.cloud.filter(({ kind }) => kind === "submit").length, 2);
+  });
+}

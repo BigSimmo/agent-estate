@@ -123,7 +123,7 @@ This repository is the reviewable source snapshot. Merging a pull request update
 | `vm/worker/systemd/cloud-worker.env.example` | `/etc/paperclip/cloud-worker.env (first install only)` |
 | `vm/worker/cloud-secrets.map.example` | `template for /etc/paperclip/cloud-secrets.map (not installed)` |
 | `vm/worker/install-worker.sh` | `run once from the repository; not deployed` |
-| pc/adapters/run-hermes-cloud.mjs, run-openclaw.mjs, paperclip-run-helper.mjs, owner-approval.mjs, openclaw-dpapi-task.py, run-budget.mjs, codex-api-lane.mjs, hermes-cloud-evidence.mjs, cloud-dispatch-journal.mjs, dispatch-guard-retry.mjs, openclaw-rewake.mjs, peer-task-changes.mjs (same files as the PC copies) | `/opt/paperclip/worker/adapters/ on the VM, as well as the PC adapters folder` |
+| pc/adapters/run-hermes-cloud.mjs, run-openclaw.mjs, paperclip-run-helper.mjs, owner-approval.mjs, openclaw-dpapi-task.py, run-budget.mjs, codex-api-lane.mjs, hermes-cloud-evidence.mjs, out-of-usage.mjs, cloud-dispatch-journal.mjs, dispatch-guard-retry.mjs, openclaw-rewake.mjs, peer-task-changes.mjs (same files as the PC copies) | `/opt/paperclip/worker/adapters/ on the VM, as well as the PC adapters folder` |
 | `vm/services/paperclip-completion-evidence.mjs` | `/opt/paperclip/worker/adapters/paperclip-completion-evidence.mjs` (beside the VM cloud worker's copy of `paperclip-run-helper.mjs`; `vm/worker/install-worker.sh` installs it) |
 
 The cloud worker (JOSA-560, phase 1) is described in `docs/paperclip-cloud-worker-runbook.md`: install, verify, cut over and roll back.
