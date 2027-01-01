@@ -450,8 +450,9 @@ export function planFreshness({ issues, agents, nowMs, state = {}, pcHealth = nu
       if (!issue.unblockDescriptor && owner && idle >= limits.silentBlockAfterMs && !recently(id, 'silent_block', 24 * HOUR_MS)) {
         push('silent_block', {
           unblockDescriptor: { owner: { agentId: owner.id }, action: 'State the blocker and who owns it, or resume this task.' },
-        // Paperclip refused this descriptor and a comment in one PATCH (HTTP 422, 1 Jan 2027), so the comment follows on its own.
-        }, { note: `Sweeper: ${owner.name}, this task was blocked without a reason. Name the blocker and its owner, or resume it.` });
+        // No comment: a person's or the sweeper's comment on an assigned blocked task moves it to todo in Paperclip, which then
+        // refuses a descriptor in the same PATCH (HTTP 422, 1 Jan 2027). The action above already says what to do.
+        });
         continue;
       }
 
@@ -600,13 +601,6 @@ export async function applyFreshness({ actions, call, nowMs, state, dryRun, repl
       state.freshness[action.issueId] = { ...(state.freshness[action.issueId] || {}), [action.kind]: nowMs };
       report.applied.push(`${action.identifier}:${action.kind}`);
       if (todo.escalate) report.escalations.push({ identifier: action.identifier, reason: todo.escalate });
-      if (todo.note) {
-        // Sent once: the write above already ended the reason for this action, so a lost note is reported, never repeated.
-        if (typeof estopNow === 'function' && estopNow()) { report.skipped.push(`${action.identifier}:${action.kind}:note:estop_active`); continue; }
-        const noted = await call('POST', `${route}/comments`, { body: todo.note }).catch(() => null);
-        if (!noted) throw new Error('write outcome unknown');
-        if (noted.statusCode < 200 || noted.statusCode >= 300) throw new Error(`HTTP ${noted.statusCode}`);
-      }
     } catch (error) {
       report.failed.push({ id: action.identifier, kind: action.kind,
         reason: /^HTTP \d+$/.test(error.message) || ['read-back mismatch', 'write outcome unknown'].includes(error.message) ?

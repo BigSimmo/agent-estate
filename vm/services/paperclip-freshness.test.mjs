@@ -306,29 +306,23 @@ test('apply reports a write that does not read back, and report-only actions nev
   assert.equal(api.calls.length, before);
 });
 
-test('a silent block is written in two steps, because Paperclip refuses the reason and a comment together', async () => {
-  const i = issue({ status: 'blocked', unblockDescriptor: null });
-  const [action] = plan([i]);
-  const run = async ({ postStatus = 201, ...opts } = {}) => {
-    const api = fakeApi({ i1: { ...i } });
-    const writes = [];
-    const call = async (method, route, body) => {
-      if (method !== 'GET') writes.push([method, route, body]);
-      if (method === 'PATCH' && body.unblockDescriptor && 'comment' in body) return { statusCode: 422, json: {} };
-      if (method === 'POST') return { statusCode: postStatus, json: {} };
-      return api.call(method, route, body);
-    };
-    return { writes, r: await applyFreshness({ actions: [action], call, nowMs: NOW, state: {}, dryRun: false, ...opts }) };
+// Paperclip's own rule: a comment on an assigned blocked task moves it to todo, and a descriptor needs blocked status.
+test('a silent block gets its reason without a comment, so the task stays blocked', async () => {
+  const live = issue({ status: 'blocked', unblockDescriptor: null });
+  const [action] = plan([live]);
+  const api = fakeApi({ i1: live });
+  const call = async (method, route, body) => {
+    const commented = method === 'POST' || (method === 'PATCH' && body.comment);
+    const status = body?.status ?? (commented && live.status === 'blocked' && live.assigneeAgentId ? 'todo' : live.status);
+    if (method === 'PATCH' && body.unblockDescriptor && status !== 'blocked') return { statusCode: 422, json: { error: 'unblockDescriptor requires blocked status' } };
+    if (method !== 'GET') live.status = status;
+    return api.call(method, route, body);
   };
-  const ok = await run();
-  assert.deepEqual(ok.r.failed, []);
-  assert.deepEqual(ok.r.applied, ['JOSA-1:silent_block']);
-  assert.deepEqual(ok.writes.map(([m, route]) => [m, route]), [['PATCH', '/api/issues/i1'], ['POST', '/api/issues/i1/comments']]);
-  assert.match(ok.writes[1][2].body, /blocked without a reason/);
-  assert.deepEqual((await run({ postStatus: 422 })).r.failed, [{ id: 'JOSA-1', kind: 'silent_block', reason: 'HTTP 422' }]);
-  const stopped = await run({ estopNow: () => true });
-  assert.equal(stopped.writes.length, 1);
-  assert.deepEqual(stopped.r.skipped, ['JOSA-1:silent_block:note:estop_active']);
+  const r = await applyFreshness({ actions: [action], call, nowMs: NOW, state: {}, dryRun: false });
+  assert.deepEqual(r.failed, []);
+  assert.deepEqual(r.applied, ['JOSA-1:silent_block']);
+  assert.equal(live.status, 'blocked');
+  assert.match(live.unblockDescriptor.action, /State the blocker/);
 });
 
 // Review round 2 on #78.
