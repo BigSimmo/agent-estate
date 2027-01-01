@@ -738,7 +738,7 @@ test('server faults are told on the third pass, once each; a backup is not hidde
   assert.deepEqual(await pass([job]), [{ name: 'telegram', text: renderMessage('server-job:1'), level: 'amber' }]);
   assert.deepEqual(await pass([job, backup]), []);
   assert.deepEqual(await pass([job, backup]), []);
-  assert.deepEqual(await pass([job, backup]), ['telegram', 'pushover'].map((name) => ({ name, text: renderMessage('server-backup:1'), level: 'red' })));
+  assert.deepEqual(await pass([job, backup]), ['telegram', 'pushover'].map((name) => ({ name, text: renderMessage('server-backup:1'), level: 'urgent' })));
   assert.deepEqual(await pass([job, backup]), []);
   assert.deepEqual(await pass([]), []);
   assert.deepEqual(await pass(null), [], 'an unknown answer is not a fix');
@@ -748,12 +748,12 @@ test('server faults are told on the third pass, once each; a backup is not hidde
   assert.ok(!Object.keys(saved.faults).some((id) => id.startsWith('server-')));
 });
 
-test('at night a safety service or main part is told at once on both routes; a backup waits for the morning', async () => {
+test('at night a safety service, a main part or a failed backup is told at once on both routes; another job waits for the morning', async () => {
   const w = rig();
   const at = (t, problems) => { w.parts = { status: { problems, generatedAt: new Date(t).toISOString() }, failedUnits: [] }; return w.pass(t); };
-  const all = ['service paperclip-guard-proxy not active', 'service paperclip not active', 'last R2 backup 30h ago'];
+  const all = ['service paperclip-guard-proxy not active', 'service paperclip not active', 'last R2 backup 30h ago', 'job paperclip-trim-90d last result exit-code'];
   await at(NIGHT, all); await at(NIGHT + 5 * MIN, all); assert.deepEqual(w.take(), []); await at(NIGHT + 10 * MIN, all);
-  assert.deepEqual(w.take().map((m) => `${m.name} ${m.level} ${m.text}`).sort(), ['server-safety:1', 'server-part:1']
+  assert.deepEqual(w.take().map((m) => `${m.name} ${m.level} ${m.text}`).sort(), ['server-safety:1', 'server-part:1', 'server-backup:1']
     .flatMap((key) => ['telegram', 'pushover'].map((name) => `${name} urgent ${renderMessage(key)}`)).sort());
 });
 

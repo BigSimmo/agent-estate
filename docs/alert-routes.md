@@ -15,8 +15,8 @@ It is separate from the sweeper on purpose. The sweeper, and its outside ping, s
 | Event | Route | When |
 | --- | --- | --- |
 | Emergency stop on, data disk under 0.5 GB, or a private page that opens without sign-in | Both. Pushover repeats until tapped | Any hour |
-| A safety service (the guard, the stop relay, the runaway stop or the firewall) or a main part of the Paperclip server not working | Both, once | Any hour |
-| Either disk under 1 GB, disks unreadable, Telegram failing, a failed or overdue server backup, or the hub not answering or unable to read its stop | Both that work | 07:00 to 21:00 |
+| A safety service (the guard, the stop relay, the runaway stop or the firewall) a main part of the Paperclip server not working, or a failed or overdue server backup | Both, once | Any hour |
+| Either disk under 1 GB, disks unreadable, Telegram failing, or the hub not answering or unable to read its stop | Both that work | 07:00 to 21:00 |
 | Either disk under 2 GB, a worker key within 14 days of running out, worker key dates that can't be read, a failed server job that is not a backup or a safety service, services that can't be checked, Pushover failing, the tool gateway not answering, or no outside signal | Telegram, or Pushover if Telegram is down | 07:00 to 21:00 |
 | Fixed (two good checks in a row) | Telegram, or Pushover if Telegram is down | 07:00 to 21:00 |
 
