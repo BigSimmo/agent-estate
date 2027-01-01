@@ -435,6 +435,12 @@ export const CORE_REASONS = Object.freeze({
   passport: 'passport_number',
 });
 const CORE_NON_PATIENT_REASONS = new Set(Object.values(CORE_REASONS));
+// Josh, 31 Dec 2026 ("Keep them held"): a card, bank, tax file, passport or Medicare number is held on its own again, as it
+// was before 30 Dec. It is also listed in `notices`, so a route that masks and passes (maskNotices) can hide it and carry
+// on. A Medicare number next to a likely person name carries its own reason as well (medicare_and_name).
+export const NOTICE_REASONS = Object.freeze(new Set([
+  CORE_REASONS.card, CORE_REASONS.bank, CORE_REASONS.tfn, CORE_REASONS.passport, CORE_REASONS.medicare,
+]));
 
 export function coreFilterStrict(env = (typeof process !== 'undefined' ? process.env : {})) {
   return String(env?.HARDSTOPS_STRICT ?? '').trim() === '1';
@@ -510,17 +516,32 @@ const CORE_BSB_RE = /\bBSB\s*(?:(?:no\.?|number|#)\s*)?(?:[:#-]\s*)?\d{3}[- ]?\d
 const CORE_ACCOUNT_RE = /\b(?:bank\s+)?(?:account|acct|a\/c)\s*(?:no\.?|num(?:ber)?|#)\s*(?:[:#-]\s*)?\d(?:[ -]?\d){5,11}\b/gi;
 const CORE_IBAN_RE = /\bIBAN\s*(?:[:#-]\s*)?[A-Z]{2}\d{2}(?:\s?[A-Z0-9]{4}){2,7}(?:\s?[A-Z0-9]{1,4})?\b/gi;
 const CORE_TFN_RE = /\b(?:TFN|tax\s+file\s+(?:no\.?|num(?:ber)?|#))\s*(?:is\s+)?(?:[:#-]\s*)?\d{3}[ -]?\d{3}[ -]?\d{2,3}\b/gi;
-const CORE_MEDICARE_RE = /\bmedicare(?:\s*(?:card|no\.?|num(?:ber)?|#|id))*\s*(?:is\s+)?(?:[:#-]\s*)?[2-6]\d{3}[ -]?\d{5}[ -]?\d(?:[ /-]?\d)?\b/gi;
+const ID_WS = '[ \\t\\r\\n\\u00a0\\u2000-\\u200a\\u202f\\u3000]';
+const ID_GAP = '[ \\t\\u00a0\\u2000-\\u200a\\u202f\\u2010-\\u2015\\u2212-]';
+const ID_SPACE = '[ \\t\\u00a0\\u2000-\\u200a\\u202f]';
+const ID_JOIN = `${ID_GAP}{1,3}`;
+const ID_UNIT =
+  '(?:mg|mcg|micrograms?|milligrams?|grams?|\\u00b5g|\\u03bcg|\\u039cg|ug|kg|ml|mls|mmol|umol|units?|iu|tabs?|tablets?|caps?|capsules?|puffs?|drops?|doses?|ampoules?|' +
+  'hrs?|hours?|hourly|mins?|minutes?|days?|weeks?|wks?|months?|mths?|years?|yrs?|yo|times|nocte|mane|nightly|daily|weekly|bd|tds|qid|prn)(?![A-Za-z])';
+const ID_DOSE =
+  `(?:\\d{1,5}(?:[.,]\\d{1,3})?(?:${ID_WS}{0,2}(?:[\\u2010-\\u2015\\u2212-]|to)${ID_WS}{0,2}\\d{1,5}(?:\\.\\d{1,3})?)?${ID_WS}{0,2}(?:${ID_UNIT}|%)` +
+  `|\\d{1,2}(?:[:.]\\d{1,2})?${ID_WS}{0,2}(?:g|l|am|pm)(?![A-Za-z]))`;
+// Where a Medicare number stops: its last digit (the person's place on the card) may follow a space, but a figure that starts
+// a dose ("1 2.5 mg", "1 5 or 10 mg", "1 1/2 tablets") is the dose, and is never taken as part of the number.
+const MEDICARE_NEXT_DOSE = `(?:${ID_DOSE}|\\d+[.,]\\d|(?:\\d{1,2}[ ])?\\d[/\\u2044]\\d|\\d+[ ]?[\\u00bc-\\u00be\\u2150-\\u215e]|\\d+[ ]?(?:or|and|to)[ ]?${ID_DOSE})`;
+const MEDICARE_LAST = `(?:\\d|[ /-](?!${MEDICARE_NEXT_DOSE})\\d)?`;
+const withMedicareLast = (re) => new RegExp(re.source.replace('LAST', MEDICARE_LAST), re.flags);
+const CORE_MEDICARE_RE = withMedicareLast(/\bmedicare(?:\s*(?:card|no\.?|num(?:ber)?|#|id))*\s*(?:is\s+)?(?:[:#-]\s*)?[2-6]\d{3}[ .-]?\d{5}[ .-]?\dLAST\b/gi);
 // The same two numbers as a JSON key and value (`"tfn":"..."`, `"medicareNumber": 2...`), plain or escaped. Whole keys
 // only, so ids, counts and item codes under other names (`medicare_item`, `tfn_valid`) pass. The key's two quotes must
 // be the same kind, and both plain or both escaped: in `"note \"tfn":` the first belongs to another key's text. A list is taken whole
 // when any item is such a number, so masking it leaves nothing behind.
 const CORE_TFN_JSON_RE = /(?:(?<=")(?<!\\")(?:tfn|tax[ _-]?file[ _-]?(?:number|num|no))"|(?<=')(?<!\\')(?:tfn|tax[ _-]?file[ _-]?(?:number|num|no))'|(?<=\\")(?:tfn|tax[ _-]?file[ _-]?(?:number|num|no))\\"|(?<=\\')(?:tfn|tax[ _-]?file[ _-]?(?:number|num|no))\\')\s*:\s*(?:\\?["'][\s\u00a0]*)?\d{3}[ -]?\d{3}[ -]?\d{2,3}(?![\dA-Za-z.-])/gi;
-const CORE_MEDICARE_JSON_RE = /(?:(?<=")(?<!\\")medicare(?:[ _-]?card)?(?:[ _-]?(?:number|num|no|id))?"|(?<=')(?<!\\')medicare(?:[ _-]?card)?(?:[ _-]?(?:number|num|no|id))?'|(?<=\\")medicare(?:[ _-]?card)?(?:[ _-]?(?:number|num|no|id))?\\"|(?<=\\')medicare(?:[ _-]?card)?(?:[ _-]?(?:number|num|no|id))?\\')\s*:\s*(?:\\?["'][\s\u00a0]*)?[2-6]\d{3}[ -]?\d{5}[ -]?\d(?:[ /-]?\d)?(?![\dA-Za-z.-])/gi;
+const CORE_MEDICARE_JSON_RE = withMedicareLast(/(?:(?<=")(?<!\\")medicare(?:[ _-]?card)?(?:[ _-]?(?:number|num|no|id))?"|(?<=')(?<!\\')medicare(?:[ _-]?card)?(?:[ _-]?(?:number|num|no|id))?'|(?<=\\")medicare(?:[ _-]?card)?(?:[ _-]?(?:number|num|no|id))?\\"|(?<=\\')medicare(?:[ _-]?card)?(?:[ _-]?(?:number|num|no|id))?\\')\s*:\s*(?:\\?["'][\s\u00a0]*)?[2-6]\d{3}[ .-]?\d{5}[ .-]?\dLAST(?![\dA-Za-z.-])/gi);
 const CORE_TFN_JSON_LIST_RE = /(?:(?<=")(?<!\\")(?:tfn|tax[ _-]?file[ _-]?(?:number|num|no))"|(?<=')(?<!\\')(?:tfn|tax[ _-]?file[ _-]?(?:number|num|no))'|(?<=\\")(?:tfn|tax[ _-]?file[ _-]?(?:number|num|no))\\"|(?<=\\')(?:tfn|tax[ _-]?file[ _-]?(?:number|num|no))\\')\s*:\s*\[/gi;
 const CORE_MEDICARE_JSON_LIST_RE = /(?:(?<=")(?<!\\")medicare(?:[ _-]?card)?(?:[ _-]?(?:number|num|no|id))?"|(?<=')(?<!\\')medicare(?:[ _-]?card)?(?:[ _-]?(?:number|num|no|id))?'|(?<=\\")medicare(?:[ _-]?card)?(?:[ _-]?(?:number|num|no|id))?\\"|(?<=\\')medicare(?:[ _-]?card)?(?:[ _-]?(?:number|num|no|id))?\\')\s*:\s*\[/gi;
 const CORE_TFN_ITEM_RE = /[\[,]\s*(?:\\?["'][\s\u00a0]*)?\d{3}[ -]?\d{3}[ -]?\d{2,3}(?![\dA-Za-z.-])/i;
-const CORE_MEDICARE_ITEM_RE = /[\[,]\s*(?:\\?["'][\s\u00a0]*)?[2-6]\d{3}[ -]?\d{5}[ -]?\d(?:[ /-]?\d)?(?![\dA-Za-z.-])/i;
+const CORE_MEDICARE_ITEM_RE = withMedicareLast(/[\[,]\s*(?:\\?["'][\s\u00a0]*)?[2-6]\d{3}[ .-]?\d{5}[ .-]?\dLAST(?![\dA-Za-z.-])/i);
 const CORE_PASSPORT_RE = /\bpassport(?:\s*(?:no\.?|num(?:ber)?|#|id))*\s*(?:is\s+)?(?:[:#-]\s*)?[A-Z]{1,2}\d{6,8}\b/gi;
 
 function unquote(raw) {
@@ -771,105 +792,7 @@ function passcodePinSpans(text) {
 }
 
 /** Spans of core (non-patient) content: { reason: [[start, end], ...] }. Patient names and numbers are handled by the tiers. */
-// Formatting hides a label or value from the patterns: "**password:** x", "`api_key`: `x`", "F12**345**67". These read the
-// text as it looks once shown: paired *, _, ~~ and || marks, backticks, inline web tags and [text](url) links are taken out.
-// A mark counts only where it would format (snake_case, *.py and 2 * 3 stay). One pass, so long runs stay quick.
-// Mirrors _unformatted() in patient_filter.py.
-const FMT_GATE_RE = /[*`~<]|(?<![A-Za-z0-9])_|\]\(|\|\|/;
-const FMT_LINK_RE = /\[([^\[\]\n]{1,300})\]\([^() \t\r\n]{0,500}(?:[ \t]"[^"\n]{0,200}")?\)/g;
-const FMT_TOKEN_RE = new RegExp(
-  '\\n[ \\t\\r]*\\n' + // a mark is not paired across a blank line
-    '|(?<==)`[a-z][a-z0-9_.-]{0,60} [^`\\n]{0,200}`' + // a shell command (X=`tool args`) is not a value
-    '|```+[a-z]{1,12}(?=[ \\t]*\\r?\\n)|`+|\\*+|_+|~+|\\|\\|+' +
-    '|</?(?:a|abbr|b|big|code|del|em|font|i|ins|kbd|mark|pre|s|small|span|strike|strong|sub|sup|tg-spoiler|tt|u)(?![A-Za-z0-9])[^<>]{0,300}>',
-  'gi',
-);
-const isFmtSpace = (ch) => ch === undefined || ' \t\r\n\f\v\u00a0'.includes(ch);
-const isFmtWord = (ch) => ch !== undefined && /[A-Za-z0-9]/.test(ch);
-
-/** { text without its formatting marks, map: index of each kept character }, or null when there is nothing to take out. */
-function unformatted(text) {
-  if (!FMT_GATE_RE.test(text)) return null;
-  const gone = new Uint8Array(text.length);
-  let any = false;
-  const drop = (from, to) => { gone.fill(1, from, to); any = true; };
-  for (const m of text.matchAll(FMT_LINK_RE)) {
-    drop(m.index, m.index + 1);
-    drop(m.index + 1 + m[1].length, m.index + m[0].length);
-  }
-  const opened = { '*': [], _: [], '~': [], '|': [] };
-  // Text cut off or still arriving: a mark that opens a word is formatting before its partner is there.
-  const dropUnclosed = () => {
-    for (const [mark, waiting] of Object.entries(opened)) {
-      for (const [start, end] of waiting) if (!isFmtWord(text[start - 1]) && !(mark === '_' && isFmtWord(text[end]))) drop(start, end);
-      waiting.length = 0;
-    }
-  };
-  for (const m of text.matchAll(FMT_TOKEN_RE)) {
-    let start = m.index;
-    const end = start + m[0].length;
-    const mark = text[start];
-    if (gone[start]) continue;
-    if (mark === '\n') {
-      dropUnclosed();
-      continue;
-    }
-    if (mark === '<' || (mark === '`' && /^`+$/.test(m[0]))) {
-      drop(start, end);
-      continue;
-    }
-    if (mark === '`' && text[end - 1] !== '`') { // the word after an opening fence names its language
-      const opensLine = /^[ \t>-]*$/.test(text.slice(start ? text.lastIndexOf('\n', start - 1) + 1 : 0, start));
-      if (opensLine) drop(start, end);
-      else drop(start, start + /^`+/.exec(m[0])[0].length);
-      continue;
-    }
-    if (mark === '`' || end - start > 3 || (mark === '~' && end - start > 2) || (mark === '|' && end - start !== 2)) continue;
-    const before = text[start - 1];
-    const after = text[end];
-    let opens = !isFmtSpace(after);
-    let closes = !isFmtSpace(before);
-    if (mark === '_') {
-      opens = opens && !isFmtWord(before);
-      closes = closes && !isFmtWord(after);
-    }
-    const waiting = opened[mark];
-    while (closes && waiting.length && start < end) {
-      const last = waiting[waiting.length - 1];
-      const size = Math.min(end - start, last[1] - last[0]);
-      drop(last[1] - size, last[1]);
-      drop(start, start + size);
-      start += size;
-      last[1] -= size;
-      if (last[0] === last[1]) waiting.pop();
-    }
-    if (opens && start < end) waiting.push([start, end]);
-  }
-  dropUnclosed();
-  if (!any) return null;
-  const map = new Uint32Array(text.length);
-  const parts = [];
-  let kept = 0;
-  let from = 0;
-  for (let i = 0; i < text.length; i += 1) {
-    if (!gone[i]) { map[kept++] = i; continue; }
-    if (from < i) parts.push(text.slice(from, i));
-    from = i + 1;
-  }
-  parts.push(text.slice(from));
-  return { text: parts.join(''), map: map.subarray(0, kept) };
-}
-
-// `token=${name}` inside code marks is a template, not a value.
-const FMT_TEMPLATE_RE = /[:=][ \t]*(`?)[^ \t\r\n`]*\$\{[A-Za-z_][A-Za-z0-9_.]*\}[^ \t\r\n`]*`/g;
-const isTemplate = (text, [start, end]) => [...text.slice(start, end + 40).matchAll(FMT_TEMPLATE_RE)].some((m) => m[1] || m[0].startsWith('${', 1));
-
-const unformattedSpans = (spans, map) => spans.map(([s, e]) => [map[s], map[e - 1] + 1]);
-
-const FIXED_FORM_REASONS = new Set([CORE_REASONS.card, CORE_REASONS.tfn, CORE_REASONS.medicare]);
-
-/** Spans of core (non-patient) content by reason, in the text as typed and as it looks without its formatting. */
-function typedCoreSpans(text, knownOnly = false) {
+export function findCoreSpans(text, knownOnly = false) {
   const out = {};
   if (typeof text !== 'string' || !text) return out;
   const add = (reason, spans) => { if (spans.length) pushAll((out[reason] ??= []), spans); };
@@ -908,6 +831,7 @@ const SECRET_KEY_RE = /^(?:[A-Za-z0-9]+[_-])*(?:password|pass[_-]?phrase|passcod
 export function describeFilterReasons(reasons = []) {
   const words = {
     secret: 'a secret (password, key or token)',
+    medicare_and_name: 'a Medicare number next to a name',
     card_number: 'a card number',
     bank_account: 'a bank account number',
     tax_file_number: 'a tax file number',
@@ -935,6 +859,8 @@ export function hasCoreNonPatientReason(reasons = []) {
 // guards writes). Mirrors _PAPERCLIP_* in ./patient_filter.py.
 export const PAPERCLIP_WRITE_TIER = 'paperclip_write';
 const PAPERCLIP_REASON = 'paperclip_umrn_and_name';
+// A Medicare number next to a likely person name (30 Dec 2026). Every route, Colab included, holds it.
+export const MEDICARE_NAME_REASON = 'medicare_and_name';
 const PAPERCLIP_PROXIMITY_CHARS = 200;
 
 // Case-insensitive literal as character classes, so the capitalised word after it stays case-sensitive.
@@ -1036,6 +962,8 @@ const PAPERCLIP_NAME_STOPLIST = new Set(
     'Last First New Old All Our Your My We You And But Or For With From Not No Yes If When Then Is Are ' +
     // tech and task-ledger words
     'Paperclip Supabase Railway Cloudflare GitHub Notion Hermes Claude Codex Task Tasks Issue Issues ' +
+    // Josh's own tools, agents and product words: never a person's name (Josh, 30 Dec 2026: specific, not sensitive)
+    'Code Colab Pro Worker Hub Daily Switchboard Telegram Cloud Local Bot Copilot PsychSift Docling Zotero Gateway Desktop CLI Edge Estate Proxy Sidecar Runner Pipeline Library Server Portal Broker Notary Sweeper Watchdog Vault Drive Gmail Docs Sheets Wrangler Workers Fly Nous Ollama MiniMax Perplexity Firecrawl Composio Todoist Wispr Plaud Obsidian ' +
     'Project Projects Gemini Grok OpenClaw Supermemory Crosswalk Antigravity Cursor Anthropic OpenAI ' +
     'Google Microsoft Outlook Windows Linux Python Node JavaScript TypeScript JSON API MCP Hook Guard ' +
     'Filter Agent Agents Ledger Todo Backlog Progress Done Blocked Open Closed High Medium Low Critical ' +
@@ -1146,16 +1074,6 @@ function mapViewSpans(spans, { text, map, ends, decoded = false }, originalLengt
 // The rule is unchanged: a UMRN/MRN beside a likely name is hidden, either one alone passes. The two patterns in
 // sensitive-patterns.json miss some spellings of the number. This block adds those, and stops them before a dose typed
 // straight after. It only ever adds: what the two patterns take in is left exactly as it was. Mirrored in patient_filter.py.
-const ID_WS = '[ \\t\\r\\n\\u00a0\\u2000-\\u200a\\u202f\\u3000]';
-const ID_GAP = '[ \\t\\u00a0\\u2000-\\u200a\\u202f\\u2010-\\u2015\\u2212-]';
-const ID_SPACE = '[ \\t\\u00a0\\u2000-\\u200a\\u202f]';
-const ID_JOIN = `${ID_GAP}{1,3}`;
-const ID_UNIT =
-  '(?:mg|mcg|micrograms?|milligrams?|grams?|\\u00b5g|\\u03bcg|\\u039cg|ug|kg|ml|mls|mmol|umol|units?|iu|tabs?|tablets?|caps?|capsules?|puffs?|drops?|doses?|ampoules?|' +
-  'hrs?|hours?|hourly|mins?|minutes?|days?|weeks?|wks?|months?|mths?|years?|yrs?|yo|times|nocte|mane|nightly|daily|weekly|bd|tds|qid|prn)(?![A-Za-z])';
-const ID_DOSE =
-  `(?:\\d{1,5}(?:[.,]\\d{1,3})?(?:${ID_WS}{0,2}(?:[\\u2010-\\u2015\\u2212-]|to)${ID_WS}{0,2}\\d{1,5}(?:\\.\\d{1,3})?)?${ID_WS}{0,2}(?:${ID_UNIT}|%)` +
-  `|\\d{1,2}(?:[:.]\\d{1,2})?${ID_WS}{0,2}(?:g|l|am|pm)(?![A-Za-z]))`;
 const ID_DOSE_AT_RE = new RegExp(ID_DOSE, 'iy');
 const ID_RANGE_AT_RE = new RegExp(`(\\d+)(?:[.,]\\d{1,3})?${ID_WS}{0,2}(?:[\\u2010-\\u2015\\u2212-]|to)${ID_WS}{0,2}(\\d+)`, 'iy');
 // "5-10 mg" is a dose; "4567 - 5 mg" is the end of the number and then a dose.
@@ -1362,6 +1280,9 @@ function paperclipLowerLabelSpans(text) {
   return spans;
 }
 
+// Josh's product words (30 Dec 2026). A field labelled as a name ("Surname: Code") still counts them as a name.
+const PRODUCT_NAME_WORDS = new Set('Code Colab Pro Worker Hub Daily Switchboard Telegram Cloud Local Bot Copilot PsychSift Docling Zotero Gateway Desktop CLI Edge Estate Proxy Sidecar Runner Pipeline Library Server Portal Broker Notary Sweeper Watchdog Vault Drive Gmail Docs Sheets Wrangler Workers Fly Nous Ollama MiniMax Perplexity Firecrawl Composio Todoist Wispr Plaud Obsidian'.toLowerCase().split(' '));
+const LABELLED_NAME_START_RE = /^[\s"'(]*(?:patient(?:[ _-]?name)?|surname|family[ _-]?name|last[ _-]?name|given[ _-]?names?|first[ _-]?name|full[ _-]?name|name)[ \t]*[:=]/i;
 function isPaperclipStopword(word) {
   const w = word.toLowerCase().replace(/['’]s?$/, '');
   // Plurals of stoplisted words ("Drafts", "Reviews") are stoplisted too.
@@ -1499,233 +1420,6 @@ function pastCutDose(text, start, end, taken = 0, size = 120) {
   return whole && !unit ? from : from + cut.length + (unit ? unit[0].length : 0);
 }
 // cutDoses leaves part of a dose as before 23 Dec 2026, so that what was refused then is still refused.
-// Without its formatting a number runs straight into the dose after it ("F12345_67, **5 mg**", "**MRN:** 1234 5-10 mg",
-// "**MRN:** 123456 3 times daily"). A span found only there stops before the first figure after a gap that can start a dose,
-// range, fraction, rate, frequency or duration. When that is unclear the figure stays readable, never half of it.
-const SHOWN_AT = '(?<![0-9A-Za-z])(?<![0-9][.,/:\\u00b7])(?=[0-9.\\u00b7\\u00bc-\\u00be\\u2150-\\u215e])';
-// A unit stands on the same line as its figure, and a word with a colon is the next label: "**MRN:** 765 4321", then "**Dose:** 5 mg".
-const SHOWN_NO_LABEL = '(?![*_`~| \\t\\u00a0]*(?:(?:dose|total)[*_`~| \\t\\u00a0]*)?:)';
-const SHOWN_WS = CUT_WS.replace('\\r\\n', '');
-// The unit may wrap to the next line ("7654321 2.5", then "mg") only once the number before the figure is whole.
-const SHOWN_WRAP = `${CUT_WS}(?:>[ \\t]*)?`;
-const SHOWN_UNIT = `${CUT_UNIT}${SHOWN_NO_LABEL}`;
-const SHOWN_FIGURES = `${CUT_FIGURE}${CUT_REST}(?:(?:${CUT_WS}${CUT_UNIT})?${CUT_WS}${CUT_JOIN}${CUT_FIGURE}${CUT_REST}){0,4}`.replaceAll('\\r\\n', '');
-const SHOWN_DOSE_RE = new RegExp(`${SHOWN_AT}${SHOWN_FIGURES}${SHOWN_WS}${SHOWN_UNIT}`, 'iy');
-const SHOWN_TIMES_RE = new RegExp(
-  `${SHOWN_AT}(?:[0-9]{1,3}[ \\u00a0]?[/\\u2044][ \\u00a0]?[0-9]{1,3}(?![0-9A-Za-z/])|(?:1[ \\u00a0]?in[ \\u00a0]?|[0-9]{1,3}:)[1-9][0-9]{0,2}(?:[ ,]?000)*(?![0-9A-Za-z])|[1-9][ \\u00a0](?:before|after|with)[ \\u00a0](?:food|meals?|breakfast|lunch|dinner|water|bed)(?![A-Za-z])|1[ \\u00a0](?:film|strip|syringe|injection|course|cycle|session|repeat)(?![A-Za-z])|[1-9][ \\u00a0]?(?:po|im|iv|sc|sl|pr|pv)[ \\u00a0](?:od|bd|tds|qid|daily|nocte|mane|prn|stat|[0-9]{1,2}[ -]?hourly)(?![A-Za-z])|[0-9]{4}[ \\u00a0]?h(?:rs?|ours?)?(?![A-Za-z])${SHOWN_NO_LABEL}|(?![0-9]{4})${SHOWN_FIGURES}${SHOWN_WS}` +
-    '(?:[-\\u2010-\\u2015/][ \\u00a0]?)?(?:times?|x(?![ -]?rays?)|fold|[ap]m|\\u00b0 ?[cf]?|(?:st|nd|rd|th)|h|hrs?|hours?|hourly|hrly|d|days|daily|nights|nightly|(?:day|night|week|month)(?! ?(?:[0-9]|ward|unit|case|leave|shift|team|program))|w|wks?|weeks|weekly|fortnight(?:s|ly)?|mths?|months|monthly|yrs?|years?|yearly|min(?:ute)?s?|sec(?:ond)?s?|od|bd|bid|tds|tid|qid|qds|qhs|mane|midi|nocte|prn|stat|neb(?:ule)?s|inhalations?|pills?|lozenges?|wafers?|films|strips|suppositor(?:y|ies)|pessar(?:y|ies)|syringes|injections|courses|cycles|sessions|repeats|tsps?|tbsps?|teaspoons?|tablespoons?|lit(?:re|er)s?|l|u|cc|meq|mosm|mmhg|k?pa|bpm|k?cals?|k?j|mm|cm|per ?cent|per(?= ?(?:day|hour|hr|min|week|month|dose|kg))|an?(?= ?(?:day|night|week|month|hour))|every(?= ?(?:[0-9]|day|night|morning|evening|other|second|hour|week|month))|each(?= ?(?:day|night|morning|evening))|(?:once|twice)(?= ?(?:a|per|daily|weekly|monthly|nightly)(?![A-Za-z]))|at(?= ?(?:night|bed|bedtime)(?![A-Za-z]))|in the(?= ?(?:morning|evening|afternoon))|as(?= (?:needed|required|directed))|(?:when|if)(?= (?:needed|required))|(?:for|over)(?= [0-9]+ ?(?:h|hrs?|hours?|min(?:ute)?s?|days?|weeks?|months?)(?![A-Za-z])))(?![A-Za-z])' + `${SHOWN_NO_LABEL})`,
-  'iy',
-);
-const SHOWN_WRAPPED_RES = [SHOWN_DOSE_RE, SHOWN_TIMES_RE].map((re) => new RegExp(re.source.replaceAll(SHOWN_WS, SHOWN_WRAP), 'iy'));
-// "456 500 mg" and "4567 500 mg": groups of the number and then the dose, not one figure.
-const SHOWN_GROUPS_RE = new RegExp(
-  `(?:[0-9]{4,}[ ,'\\u2019\\u00a0][0-9]{3}(?![0-9])|(?![1-4][ ,'\\u2019\\u00a0][0-9](?:00|25|50|75)${SHOWN_WS}m?g)[0-9]{1,3}[ ,'\\u2019\\u00a0](?!000)[0-9]{3}(?![0-9])` +
-    `${SHOWN_WS}(?:m?c?gs?|[\\u00b5\\u03bc]g|ug|ng|m?ls?|tab(?:let)?s?|cap(?:sule)?s?|%)(?![A-Za-z])${SHOWN_NO_LABEL})`,
-  'iy',
-);
-// What stands between the figure and the next one. "456, 5 mg", "456. 5 mg" and "67 - 5 mg" are the end of the number and
-// then the dose; "5-10 mg", "5, 10 or 15 mg", "5 to 10 mg" and "2 x 500 mg" are doses.
-const SHOWN_NEXT_RE = /([0-9]+(?:[ ,][0-9]{3}(?![0-9]))*(?:\.[0-9]+)?)([ \t\r\n\u00a0]*(?:[,;]|[-/+&~>x*._:=|\u00b1\u00b7\u00d7\u2010-\u2015\u2026\u2192\u2212\u2044]{1,3}|&[a-z0-9#]{2,8};|(?:[a-z]{1,12}[ \t\r\n\u00a0]+){1,4})[ \t\r\n\u00a0]*)(?:[a-z]{2,8}[ \t\u00a0]+)?([.\u00b7]?[0-9]+(?:[ ,][0-9]{3}(?![0-9]))*(?:\.[0-9]+)?)/iy;
-const SHOWN_LIST_RE = /(?:[ \t\u00a0]?m?c?g)?[ \t\u00a0]*(?:,|or(?![a-z])|and(?![a-z]))[ \t\u00a0]*(?:(?:or|and)[ \t\u00a0]+)?[0-9]/iy;
-const SHOWN_DOWN_RE = /^[^a-z0-9]*(?:to|down|x|reduc|decreas|titrat|[/>*\u00d7\u2192\u2044])/i;
-// "456 1/2 tablet": only a single figure is the whole part of a mixed number.
-const SHOWN_ZERO_RE = new RegExp(`0[0-9]{1,2}(?![0-9.,:/\\u00b7])(?!${SHOWN_WS}${SHOWN_UNIT})`, 'iy');
-const SHOWN_MIXED_RE = /(?:[5-9]|[0-9]{2,})[ \t\r\n\u00a0]+(?:[0-9]+[/\u2044][0-9]|[\u00bc-\u00be\u2150-\u215e]|&frac)/y;
-// A range or a daily pattern with no unit ("5-10", "1-0-1").
-const SHOWN_RANGE_RE = new RegExp(`${SHOWN_AT}[0-9]{1,2}(?:(?:[-+\\u2010-\\u2015\\u2212]|[ \\u00a0]to[ \\u00a0])[0-9]{1,2}){1,3}(?![0-9A-Za-z]|[-./][0-9])`, 'iy');
-// The figure after the label is itself the dose ("MRN: 1500 mg", "MRN: 10 000 units").
-const SHOWN_ONLY_DOSE_RE = new RegExp(`(?:[0-9]{1,4}(?:[.,][0-9]+)?|[0-9]{1,3}(?:[ ,\\u00a0]000){1,2})${SHOWN_WS}${SHOWN_UNIT}`, 'iy');
-function matchAt(re, text, at) {
-  re.lastIndex = at;
-  return re.exec(text);
-}
-
-const SHOWN_MORE_RE = /(?:[ ,\u00a0][0-9]{1,4})+(?![0-9A-Za-z])/y;
-const shownFigure = (text) => Number(text.replace('\u00b7', '.').replace(/[ ,]/g, ''));
-
-// Whether the figure is a group of the number, and the one after it starts the dose.
-// apart: formatting already stands between a whole number and this figure, so "5 500 units" and "5 1/2 tablets" are doses.
-function endsNumber(text, at, apart = false) {
-  if (matchAt(SHOWN_ZERO_RE, text, at) || (!apart && (matchAt(SHOWN_GROUPS_RE, text, at) || matchAt(SHOWN_MIXED_RE, text, at)))) return true;
-  const m = matchAt(SHOWN_NEXT_RE, text.slice(at, at + 160), 0);
-  if (!m) return false;
-  const [whole, first, gap, next] = m;
-  const own = whole.slice(0, whole.length - next.length);
-  if (matchAt(SHOWN_TIMES_RE, own, 0) || matchAt(SHOWN_DOSE_RE, own, 0)) return false;
-  const sign = gap.replace(/^[ \t\r\n\u00a0]+|[ \t\r\n\u00a0]+$/g, '');
-  if ((gap === sign && gap !== ';') || (first === '1' && sign.toLowerCase() === 'in')) return false;
-  const up = shownFigure(first) < shownFigure(next);
-  if ([',', ';', '.', '_', ':', '|', '='].includes(sign)) return !(sign === ',' && up && matchAt(SHOWN_LIST_RE, text, at + whole.length));
-  return !up && !(first.length <= (apart && /^[a-z]/i.test(sign) ? 4 : 2) && SHOWN_DOWN_RE.test(gap));
-}
-
-// A number of five digits or more typed in one piece is whole, and "2.5" or "1,000" is never the next group of one. Then a
-// unit on the next line makes the figure a dose.
-const WHOLE_BEFORE_RE = /[0-9]{5}[^0-9A-Za-z]{1,8}$/;
-const WHOLE_FIGURE_RE = /^[0-9]+(?:[.\u00b7][0-9]|,[0-9]{3}(?![0-9]))/;
-// "825 667 10", then "mg" in small letters: wrapped text. A heading would start with a capital ("Units given").
-const WRAPPED_UNIT_RE = /^[0-9](?:[0-9 .,\/\u2010-\u2015-]|to|x){0,14}[ \t]*\r?\n[ \t>]*(?:m?c?g|kg|ng|\u00b5g|\u03bcg|micrograms?|milligrams?|grams?|mL|ml|mmol|units?|IU|tablets?|tabs?|capsules?|caps?|puffs?|drops?|sprays?|patch(?:es)?|ampoules?|vials?|sachets?|doses?|%)(?![A-Za-z:])/;
-function isNumberWhole(text, at, digits, full) {
-  return digits >= full || (digits >= 5 && full === 7
-    && (WHOLE_BEFORE_RE.test(text.slice(Math.max(0, at - 13), at)) || WHOLE_FIGURE_RE.test(text.slice(at, at + 16).replaceAll('\x01', ''))
-      || (digits >= 6 && WRAPPED_UNIT_RE.test(text.slice(at, at + 40).replaceAll('\x01', '')))));
-}
-function isShownDoseAt(text, at, digits, apart = false, wraps = false) {
-  if (endsNumber(text, at, apart)) return false;
-  if (digits >= 4 && matchAt(SHOWN_RANGE_RE, text, at)) return true;
-  const from = Math.max(0, at - 2);
-  const near = text.slice(from, at + 160);
-  return (wraps ? SHOWN_WRAPPED_RES : [SHOWN_DOSE_RE, SHOWN_TIMES_RE]).some((re) => matchAt(re, near, at - from));
-}
-
-// The last figure of a Medicare number: "2123 45670 1 - 5 mg".
-const SHOWN_LAST_RE = /[2-6][0-9]{3}[ -]?[0-9]{5} [0-9] +[-\u2013\u2014] +[0-9]/y;
-
-// Where formatting was taken out, figures that stood apart can run together: "**MRN 7654321**2.5 mg" reads "76543212.5 mg".
-// So a number ends at such an edge when what follows reads as a dose there, and a dose is also read up to the next edge
-// ("5 mg**nocte**"). Mirrors patient_filter.py.
-const EDGE = '\x01'; // stands at an edge in the second reading of shownTexts
-const SHOWN_GAP_RE = /[ \t\r\n\f\v\u00a0\u2000-\u200a\u202f\u3000]/;
-const EDGE_START_RE = /^[0-9.,/\u2044\u00b7\u00bc-\u00be\u2150-\u215e+~<>(\u2010-\u2015\u2212\u00b1\u2248\u2264\u2265-]/;
-const EDGE_SIGN_RE = /^[-+~<>(,/\u2044\u2010-\u2015\u2212\u00b1\u2248\u2264\u2265][ \u00a0]?/;
-// Whole figures even when what follows is no unit we know: "1\u00bd", "5-10 each".
-const EDGE_WHOLE_RE = new RegExp(`^(?:[0-9]{0,4}[\\u00bc-\\u00be\\u2150-\\u215e]|[0-9]{1,4}(?:\\.[0-9]+)?[-\\u2010-\\u2015][0-9]{1,4}(?:\\.[0-9]+)?[ \\u00a0]?[a-z]+(?![a-z])${SHOWN_NO_LABEL})`, 'i');
-const EDGE_LAST_RE = /^[0-9]{3}[ ,\u00a0](?!000)[0-9]{3}(?![0-9])/; // "**123456**782 100 mcg": the last three of nine
-const EDGE_TYPED_RE = /[*_`~]+|\|\|/g; // marks that were left as typed: "1 000mic_rogra_ms"
-const EDGE_LONG_RE = /^(?![0-9]+000(?![0-9]))[0-9]{6}/; // longer than a dose: the rest of a number
-
-/** How many characters were taken out before this one. */
-function takenOut(kept, at) {
-  let low = 0;
-  let high = kept.length;
-  while (low < high) {
-    const mid = (low + high) >> 1;
-    if (kept[mid] < at) low = mid + 1;
-    else high = mid;
-  }
-  return at - low;
-}
-
-/** Whether formatting was taken out just before this character. */
-function isEdge(text, at, map, kept) {
-  if (at <= 0 || at >= map.length) return false;
-  if (text[at - 1] === EDGE || '_*`~|'.includes(text[at - 1])) return true; // or beside marks that were left as typed
-  return map[at] - map[at - 1] > 1 && takenOut(kept, map[at]) !== takenOut(kept, map[at - 1]);
-}
-
-/** What follows, whole and up to each of the next edges. */
-function edgeReadings(text, at, map, kept, stop = at + 160) {
-  const part = text.slice(at, Math.min(stop, at + 80));
-  const out = [part.replaceAll(EDGE, '')];
-  const typed = out[0].replace(EDGE_TYPED_RE, '');
-  if (typed !== out[0]) out.push(typed);
-  for (let i = 1; i < Math.min(part.length, 60) && out.length <= 6; i += 1) {
-    if (part[i] === EDGE || !isEdge(text, at + i, map, kept) || /^[ \t\u00a0]*:/.test(part.slice(i))) continue;
-    const before = part.slice(0, i).replaceAll(EDGE, '');
-    if (!(/[0-9]$/.test(before) && /[0-9.,/\u00b7-]/.test(part[i]))) out.push(before);
-  }
-  return out;
-}
-
-function isDoseAfterEdge(text, at, digits, map, kept, full = 7) {
-  if (!EDGE_START_RE.test(text[at]) || SHOWN_GAP_RE.test(text[at - 1]) || !isEdge(text, at, map, kept)) return false;
-  return readsAsDose(text, at, digits, map, kept, full);
-}
-
-function readsAsDose(text, at, digits, map, kept, full, apart = true) {
-  const wraps = isNumberWhole(text, at, digits, full) || (digits >= 6 && full === 7 && isEdge(text, at, map, kept));
-  const dose = (reading) => {
-    const figure = reading.replace(EDGE_SIGN_RE, '');
-    return !EDGE_LONG_RE.test(figure)
-      && (isShownDoseAt(figure, 0, digits, apart && digits >= (EDGE_LAST_RE.test(figure) ? 7 : 6), wraps) || (digits >= 6 && EDGE_WHOLE_RE.test(figure)));
-  };
-  let stop = at + 160;
-  if (digits < full) {
-    // "112796*3**0.5 mL*": a later part is a dose by itself, so this figure still belongs to the number. Not for the
-    // parts of one figure or range ("2**.5 mg**", "5**-10 mg**").
-    const small = /^[0-9]{1,2}(?![0-9])/.test(text.slice(at, at + 3).replaceAll(EDGE, ''));
-    for (let i = at + 1; i < Math.min(text.length, at + 24); i += 1) {
-      if (!/^[0-9\x01]+[\s,;:/\u2010-\u2015\x01-]*$/.test(text.slice(at, i))) break;
-      const joint = text[i - 1] === EDGE ? text.slice(i - 2, i + 1) : text.slice(i - 1, i + 1);
-      if (!isEdge(text, i, map, kept) || text[i] === EDGE || /[.\u00b7]/.test(joint) || (small && /[-/\u2010-\u2015]/.test(joint))) continue;
-      const later = i + /^[\s,;:/\u2010-\u2015\x01-]*/.exec(text.slice(i, i + 160))[0].length;
-      if (edgeReadings(text, later, map, kept).some(dose)) {
-        stop = i;
-        break;
-      }
-    }
-  }
-  return edgeReadings(text, at, map, kept, stop).some(dose);
-}
-
-/** The text without its formatting, and once more with the parts held apart where a dose, label or name meets an edge. */
-function shownTexts({ text, map: kept }) {
-  const parts = [];
-  const map = [];
-  let cursor = 0;
-  for (let at = 1; at < text.length; at += 1) {
-    if (kept[at] - kept[at - 1] < 2 || SHOWN_GAP_RE.test(text[at]) || SHOWN_GAP_RE.test(text[at - 1])) continue;
-    if (!isDoseAfterEdge(text, at, 9, kept, kept) && !/[\p{L}\p{N}]\p{L}/u.test(text.slice(at - 1, at + 1))) continue;
-    parts.push(text.slice(cursor, at), EDGE);
-    for (let i = cursor; i < at; i += 1) map.push(kept[i]);
-    map.push(kept[at - 1] + 1);
-    cursor = at;
-  }
-  if (!parts.length) return [{ text, map: kept }];
-  for (let i = cursor; i < text.length; i += 1) map.push(kept[i]);
-  return [{ text, map: kept }, { text: parts.join('') + text.slice(cursor), map }];
-}
-
-// least: digits that must stand before the dose. A card, tax file or Medicare number has a fixed, longer form.
-function beforeShownDoses(text, spans, least = 1, map = null, kept = null) {
-  // least 0 is for a secret, which ends only at an edge. map and kept tell where the formatting was.
-  const edges = Boolean(map && kept);
-  const out = [];
-  for (const [start, spanEnd] of spans) {
-    let end = spanEnd;
-    let digits = 0;
-    // As in plain text, a last group that the pattern had no room for is hidden with the rest.
-    const more = least === 1 ? matchAt(SHOWN_MORE_RE, text.slice(0, Math.max(end, withoutDoses(text, [[start, end]])[0][1])), end) : null;
-    if (more) end += more[0].length;
-    let cut = false;
-    let apart = false; // formatting stands between the number so far and this figure, with only a gap beside it
-    for (let at = start; at < end; at += 1) {
-      const digit = text[at] >= '0' && text[at] <= '9';
-      const gap = at > start && SHOWN_GAP_RE.test(text[at - 1]);
-      if (edges) {
-        apart = isEdge(text, at, map, kept) || (apart && gap);
-        if (at > start && isDoseAfterEdge(text, at, digits, map, kept, least === 1 ? 7 : 10)) {
-          end = at;
-          cut = true;
-          break;
-        }
-      }
-      if (!least) continue;
-      if (digits >= (gap ? least : 5) && (isShownDoseAt(text, at, digits, false, isNumberWhole(text, at, digits, least === 1 ? 7 : 10)) || (edges && (gap || (digits >= 6 && /[-\u2013\u2014]/.test(text[at - 1]))) && EDGE_START_RE.test(text[at])
-        && readsAsDose(text, at, digits, map, kept, least === 1 ? 7 : 10, apart || digits >= (least === 1 ? 6 : 10))))
-        && !(least === 5 && digits === 9 && matchAt(SHOWN_LAST_RE, text, Math.max(start, at - 11)))) {
-        end = at;
-        cut = true;
-        break;
-      }
-      if (digit && !digits && least === 1) {
-        const only = matchAt(SHOWN_ONLY_DOSE_RE, text, at);
-        if ((only && at + only[0].length >= end) || (edges && edgeReadings(text, at, map, kept).some((r) => {
-          const found = matchAt(SHOWN_ONLY_DOSE_RE, r, 0);
-          return found && at + found[0].length >= end - (text.slice(at, end).split(EDGE).length - 1);
-        }))) {
-          end = start;
-          break;
-        }
-      }
-      if (digit) digits += 1;
-    }
-    while (cut && end > start && ' \t\r\n\u00a0-\u2013\u2014,;.\x01'.includes(text[end - 1])) end -= 1;
-    if (end > start) out.push([start, end]);
-  }
-  return out;
-}
-
 function withoutDoses(text, spans, cutDoses = false) {
   const pastDose = cutDoses ? (_text, _start, end, taken = 0) => end + taken : pastCutDose;
   return spans.map(([start, end, done]) => {
@@ -1792,8 +1486,10 @@ const READ_LABEL_WORDS = new Set(
 function readWideNameSpans(text, { broad, lower }) {
   const out = [];
   for (const [start, end] of [...broad, ...lower]) {
-    const words = (text.slice(start, end).match(/[A-Za-z][A-Za-z'’-]*/g) || []).filter((w) => !READ_LABEL_WORDS.has(w.toLowerCase()));
-    if (words.some((w) => !isPaperclipStopword(w) && !/^(?:u?mrn|urn|dob)$/i.test(w))) out.push([start, end]);
+    const span = text.slice(start, end);
+    const labelled = LABELLED_NAME_START_RE.test(span);
+    const words = (span.match(/[A-Za-z][A-Za-z'’-]*/g) || []).filter((w) => !READ_LABEL_WORDS.has(w.toLowerCase()));
+    if (words.some((w) => (!isPaperclipStopword(w) || (labelled && PRODUCT_NAME_WORDS.has(w.toLowerCase()))) && !/^(?:u?mrn|urn|dob)$/i.test(w))) out.push([start, end]);
   }
   return out;
 }
@@ -1810,7 +1506,7 @@ function resolveSwitchState(switchName) {
   return { patient: switchName ? isFilterEnabled(switchName) : true, secret: true };
 }
 
-function evaluateTyped(text, tier, spec, { switchName, switchState } = {}) {
+function evaluateText(text, tier, spec, { switchName, switchState } = {}) {
   const normalizedTier = normalizeTier(tier);
   const resolvedSpec = isValidPatientSpec(spec) ? spec : loadPatientSpec();
   const c = compileSpec(resolvedSpec);
@@ -1920,8 +1616,26 @@ function evaluateTyped(text, tier, spec, { switchName, switchState } = {}) {
     }
   }
 
+  const notices = [];
+  const noticeSpans = [];
   if (coreTier) {
-    for (const [reason, found] of Object.entries(typedCoreSpans(text, c.knownOnly))) {
+    for (const [reason, found] of Object.entries(findCoreSpans(text, c.knownOnly))) {
+      if (NOTICE_REASONS.has(reason)) {
+        notices.push(reason);
+        pushAll(noticeSpans, found);
+        // A Medicare number beside a likely person name identifies a patient, so it blocks like a UMRN beside a name.
+        if (reason === CORE_REASONS.medicare && patientCheckEnabled) {
+          const { broad, lower } = namesFor(text);
+          const names = [...findSpans(c.patientNameRe, text), ...readWideNameSpans(text, { broad, lower })];
+          const near = findProximitySpans(found, names, PAPERCLIP_PROXIMITY_CHARS);
+          if (near.length) {
+            reasons.push(MEDICARE_NAME_REASON);
+            pushAll(spans, near);
+          }
+        }
+        reasons.push(reason);
+        continue;
+      }
       reasons.push(reason);
       pushAll(spans, found);
     }
@@ -1953,119 +1667,14 @@ function evaluateTyped(text, tier, spec, { switchName, switchState } = {}) {
     blocked: uniqueReasons.length > 0,
     tier: normalizedTier,
     reasons: uniqueReasons,
-    spans: withoutDoses(text, spans, c.cutDoses),
+    notices: [...new Set(notices)],
+    noticeSpans,
+    // maskNotices masks these two apart, so a dose after a lone number still shows; everywhere else they are one list.
+    patientSpans: noticeSpans.length ? withoutDoses(text, spans, c.cutDoses) : undefined,
+    spans: withoutDoses(text, [...spans, ...noticeSpans], c.cutDoses),
     s1aCalibrated: c.s1aCalibrated,
     degraded: Boolean(resolvedSpec.degraded),
   };
-}
-
-// The reading without formatting may use names, labels and context to decide, but what it adds to the hidden text is only
-// the value of a secret or the digits of an identifier (with a letter typed straight onto them, or an IBAN's own letters).
-// addedSpans is the one place where that is settled. Mirrors _added_spans in patient_filter.py.
-const TYPED_ONLY = Symbol('typedOnly');
-const typedSpecs = new WeakMap();
-function typedSpec(spec) {
-  if (!typedSpecs.has(spec)) typedSpecs.set(spec, { ...spec, [TYPED_ONLY]: true });
-  return typedSpecs.get(spec);
-}
-const ID_NUMBER_RE = /((?<![A-Za-z0-9])(?<![0-9\u00bc-\u00be][ \u00a0])[A-Za-z]{1,2})?[0-9](?:[ \t\r\n\u00a0\u2000-\u200d\u202f\u2010-\u2015\u2212\x01._/\\-]{0,3}[0-9])*/g;
-const ID_IBAN_RE = /(?<![A-Za-z0-9])[A-Z]{2}[0-9]{2}(?:\s?[A-Z0-9]{4}){2,7}(?:\s?[A-Z0-9]{1,4})?(?<=[0-9])/i;
-const ID_SLASH_RE = /[^0-9]*[./\\][^0-9]*[0-9]+$/;
-const ID_SLASH_AFTER_RE = new RegExp(`[.,\\u00b7]?[0-9]|[\\u00bc-\\u00be\\u2150-\\u215e]|${SHOWN_WS}${SHOWN_UNIT}`, 'iy');
-const MASKED_RE = /^\[[a-z][a-z _]{2,40}\]?$/i; // already hidden: "password: [hidden]"
-const SECRET_LABEL_RE = /^[a-z][a-z0-9+.-]*:\/\/[^\s/@:]*:|^(?:\\*["']?[a-z_][\w .-]{0,80}?\\*["']?[ \t]*(?:=>|:=|[:=])\s*|[a-z_][\w .-]{0,40}?\sis\s+)?\\*["']?(?:bearer[ \t]+\\*["']?)?(?:(?:the\s+)?(?:pass(?:word|phrase|code)?|pwd|pin)(?:\s+(?:code|number|no\.?))?(?:\s+is)?[ \t]*[:=]?[ \t]+["']?)?(?:--?(?!-)[\w-]+[ =]+["']?)?/i;
-
-// What may be hidden of these spans of a reading, as spans of the text as typed.
-function addedSpans({ text, map, kept, typed }, spans, reason) {
-  const secret = reason === CORE_REASONS.secret;
-  const parts = [];
-  for (const [start, end] of spans) {
-    const value = text.slice(start, end);
-    if (secret) {
-      if (isTemplate(typed, [map[start], map[end - 1] + 1])) continue;
-      const found = SECRET_LABEL_RE.exec(value)[0].length;
-      const label = /[A-Za-z0-9]/.test(value.slice(found)) ? found : 0;
-      const shown = value.replace(/[@.,;]+$/, '');
-      if (!MASKED_RE.test(shown.slice(label))) parts.push([start + label, start + shown.length]);
-      continue;
-    }
-    const iban = reason === CORE_REASONS.bank ? ID_IBAN_RE.exec(value) : null;
-    // Read with the text before the span in view, so that the unit of a dose before it is not taken for the number's letter.
-    const from = Math.max(0, start - 2);
-    for (const m of iban ? [iban] : text.slice(from, end).matchAll(ID_NUMBER_RE)) {
-      let number = m[0];
-      let at = m.index + (iban ? start : from);
-      if (at < start) {
-        number = number.slice(start - at);
-        at = start;
-      }
-      const letters = iban ? 0 : /^[A-Za-z]*/.exec(number)[0].length;
-      if (map[at + letters] - map[at] !== letters) { // "BD**1234567**": not one word
-        at += letters;
-        number = number.slice(letters);
-      }
-      const line = new RegExp(`^(?:[^0-9]*[0-9]){${FIXED_FORM_REASONS.has(reason) ? 10 : 6},}?[^0-9]*[\\r\\n]`).exec(number);
-      if (line) number = line[0].trimEnd(); // then a list number
-      const tail = ID_SLASH_RE.exec(number);
-      if (tail && matchAt(ID_SLASH_AFTER_RE, text, at + number.length)) number = number.slice(0, tail.index); // "2123456701/2.5 g"
-      parts.push([at, at + number.length]);
-      if (!reason && number.replace(/[^0-9]/g, '').length >= 4) break; // what follows a hospital number is a dose: "12345 1 in 1 000"
-    }
-  }
-  return beforeShownDoses(text, parts, secret ? 0 : FIXED_FORM_REASONS.has(reason) ? 5 : 1, map, kept)
-    .filter(([start, end]) => secret || text.slice(start, end).replace(/[^0-9]/g, '').length >= 4)
-    .map(([start, end]) => [map[start], map[end - 1] + 1]);
-}
-
-function shownKey(key) {
-  return unformatted(key)?.text ?? key;
-}
-
-function shownReadings(text) {
-  const shown = typeof text === 'string' ? unformatted(text) : null;
-  return shown ? shownTexts(shown).map((reading) => ({ ...reading, kept: shown.map, typed: text })) : [];
-}
-
-export function findCoreSpans(text, knownOnly = false) {
-  const out = typedCoreSpans(text, knownOnly);
-  for (const reading of knownOnly ? [] : shownReadings(text)) {
-    for (const [reason, found] of Object.entries(typedCoreSpans(reading.text))) {
-      const added = addedSpans(reading, found, reason);
-      if (added.length) pushAll((out[reason] ??= []), added);
-    }
-  }
-  return out;
-}
-
-function evaluateText(text, tier, spec, options) {
-  const res = evaluateTyped(text, tier, spec, options);
-  if (spec?.[TYPED_ONLY] || spec?.[KNOWN_ONLY]) return res;
-  for (const reading of shownReadings(text)) {
-    const plain = reading.text;
-    const got = evaluateTyped(plain, tier, spec, options);
-    if (!got.blocked) continue;
-    const core = res.tier === 'read' ? {} : typedCoreSpans(plain);
-    const reasons = [];
-    const extra = [];
-    for (const [reason, found] of Object.entries(core)) {
-      const added = addedSpans(reading, found, reason);
-      if (!added.length) continue;
-      pushAll(extra, added);
-      reasons.push(reason);
-    }
-    const taken = mergeSpans(Object.values(core).flat());
-    const patient = got.spans.filter(([start, end]) => !taken.some(([s, e]) => s < end && start < e));
-    const added = addedSpans(reading, patient, '');
-    if (added.length) {
-      pushAll(extra, added);
-      reasons.push(...got.reasons.filter((r) => !CORE_NON_PATIENT_REASONS.has(r)));
-    }
-    pushAll(res.spans, extra);
-    res.added = [...(res.added ?? []), ...extra];
-    res.reasons = [...new Set([...res.reasons, ...reasons])];
-    res.blocked = res.reasons.length > 0;
-  }
-  return res;
 }
 
 export function checkPatientData(text, { tier = 'store_send', spec, sourcePath, switchName, switchState } = {}) {
@@ -2077,6 +1686,7 @@ export function checkPatientData(text, { tier = 'store_send', spec, sourcePath, 
     blocked: res.blocked,
     tier: res.tier,
     reasons: res.reasons,
+    notices: res.notices || [],
     s1aCalibrated: res.s1aCalibrated,
     degraded: res.degraded,
   };
@@ -2100,16 +1710,19 @@ function mergeSpans(spans) {
 
 export function redactPatientData(
   text,
-  { tier = 'store_send', spec, replacement = '[PATIENT_REDACTED]', switchName, switchState } = {},
+  { tier = 'store_send', spec, replacement = '[PATIENT_REDACTED]', switchName, switchState, maskNotices = false } = {},
 ) {
   if (typeof text !== 'string' || !text) {
     return { text: typeof text === 'string' ? text : '', redacted: false, reasons: [] };
   }
   const res = evaluateText(text, tier, spec, { switchName, switchState });
-  if (!res.blocked || !res.spans.length) {
+  // maskNotices (30 Dec 2026): a route that masks and passes (cloud mail) still hides a card, bank, tax file, passport
+  // or Medicare number on its own.
+  const spans = maskNotices && res.patientSpans ? [...res.patientSpans, ...res.noticeSpans] : res.spans;
+  if (!spans.length) {
     return { text, redacted: false, reasons: [] };
   }
-  const merged = mergeSpans(res.spans);
+  const merged = mergeSpans(spans);
   let out = '';
   let cursor = 0;
   for (const [start, end] of merged) {
@@ -2127,8 +1740,43 @@ function asLeafText(value) {
   return null;
 }
 
-function collectStrings(value, leaves, siblingGroups, seen, depth = 0, keyPath = [], shownKeys = false) {
-  if (depth > 64 || value === null || value === undefined) return;
+// Everything under a too-deep value as plain text, walked with an explicit stack (no recursion). Every leaf is read.
+function deepLeafText(value, info = {}) {
+  const parts = [];
+  let size = 0;
+  const stack = [value];
+  const seenObjects = new Set();
+  info.complete = true;
+  while (stack.length) {
+    const v = stack.pop();
+    if (v === null || v === undefined) continue;
+    const leaf = asLeafText(v);
+    if (typeof v === 'string' || leaf !== null) {
+      const t = typeof v === 'string' ? v : leaf;
+      if (t) { parts.push(t); size += t.length; }
+      continue;
+    }
+    if (typeof v !== 'object' || seenObjects.has(v)) continue;
+    seenObjects.add(v);
+    const entries = Array.isArray(v) ? v.map((x) => ['', x]) : Object.entries(v);
+    for (let i = entries.length - 1; i >= 0; i -= 1) {
+      const [k, x] = entries[i];
+      if (k && (typeof x === 'string' || asLeafText(x) !== null)) stack.push(`${k}: ${typeof x === 'string' ? x : asLeafText(x)}`);
+      else stack.push(x);
+    }
+  }
+  return parts.join('\n');
+}
+
+function collectStrings(value, leaves, siblingGroups, seen, depth = 0, keyPath = [], meta = null) {
+  if (value === null || value === undefined) return;
+  if (depth > 64) {
+    // Read what lies deeper as one text leaf instead of stopping (no stack overflow, nothing skipped).
+    const deepText = deepLeafText(value);
+    if (deepText) leaves.push(deepText);
+    if (meta) meta.depthExceeded = true;
+    return;
+  }
   if (asLeafText(value) !== null) value = asLeafText(value);
   if (typeof value === 'string') {
     if (value) {
@@ -2151,7 +1799,7 @@ function collectStrings(value, leaves, siblingGroups, seen, depth = 0, keyPath =
         leaves.push(formatted);
         directStrings.push(formatted);
       } else {
-        collectStrings(item, leaves, siblingGroups, seen, depth + 1, keyPath, shownKeys);
+        collectStrings(item, leaves, siblingGroups, seen, depth + 1, keyPath, meta);
       }
     }
     if (directStrings.length > 1) siblingGroups.push(directStrings);
@@ -2159,8 +1807,7 @@ function collectStrings(value, leaves, siblingGroups, seen, depth = 0, keyPath =
   }
 
   const directStrings = [];
-  for (const [typedKey, rawV] of Object.entries(value)) {
-    const k = shownKeys ? shownKey(typedKey) : typedKey;
+  for (const [k, rawV] of Object.entries(value)) {
     const nextPath = [...keyPath, k];
     const v = asLeafText(rawV) ?? rawV;
     if (typeof v === 'string' && v) {
@@ -2168,7 +1815,7 @@ function collectStrings(value, leaves, siblingGroups, seen, depth = 0, keyPath =
       leaves.push(formatted);
       directStrings.push(formatted);
     } else {
-      collectStrings(v, leaves, siblingGroups, seen, depth + 1, nextPath, shownKeys);
+      collectStrings(v, leaves, siblingGroups, seen, depth + 1, nextPath, meta);
     }
   }
   if (directStrings.length > 1) siblingGroups.push(directStrings);
@@ -2206,7 +1853,11 @@ export function checkObjectPatientData(value, { tier = 'store_send', spec, sourc
 
   const leaves = [];
   const siblingGroups = [];
-  collectStrings(value, leaves, siblingGroups, new Set(), 0, [], !resolvedSpec[TYPED_ONLY]);
+  const notices = new Set();
+  const meta = { depthExceeded: false };
+  collectStrings(value, leaves, siblingGroups, new Set(), 0, [], meta);
+  // Josh, 30 Dec 2026: deep nesting alone never blocks. collectStrings hands anything past depth 64 over as text, so it
+  // is still read in full and only real patient details or secrets in it block.
 
   // Reasons are a set for this call. Repeated, identically formatted
   // leaves add no new reasons. Keep every occurrence in both projections.
@@ -2216,17 +1867,20 @@ export function checkObjectPatientData(value, { tier = 'store_send', spec, sourc
     if (seenLeaves.size < 1024) seenLeaves.add(leaf);
     const res = evaluateText(leaf, normalizedTier, resolvedSpec, { switchState: state });
     for (const r of res.reasons) reasons.add(r);
+    for (const r of res.notices) notices.add(r);
   }
   for (const group of siblingGroups) {
     for (const chunk of chunkProjection(group)) {
       const res = evaluateText(chunk, normalizedTier, resolvedSpec, { switchState: state });
       for (const r of res.reasons) reasons.add(r);
+      for (const r of res.notices) notices.add(r);
     }
   }
   if (leaves.length > 1) {
     for (const chunk of chunkProjection(leaves)) {
       const res = evaluateText(chunk, normalizedTier, resolvedSpec, { switchState: state });
       for (const r of res.reasons) reasons.add(r);
+      for (const r of res.notices) notices.add(r);
     }
   }
 
@@ -2235,6 +1889,7 @@ export function checkObjectPatientData(value, { tier = 'store_send', spec, sourc
     blocked: list.length > 0,
     tier: normalizedTier,
     reasons: list,
+    notices: [...notices],
     s1aCalibrated: c.s1aCalibrated,
     degraded: Boolean(resolvedSpec.degraded),
   };
@@ -2260,13 +1915,35 @@ const IDENTIFIER_KEY_RE = /^(?:u?mrn|urn|umrn_?(?:no|number)|mrn_?(?:no|number))
 // Five or more digits in such a field, with the separators a person types; the second is the spelling known before.
 const KEYED_NUMBER_RE = /\d(?:[ \t\u00a0\u2000-\u200a\u202f\u2010-\u2015\u2212./-]{0,3}\d){4,}/;
 const KEYED_NUMBER_KNOWN_RE = /\d(?:[ \t\u00a0\u2000-\u200a\u202f\u2010-\u2013-]?\d){4,}/;
+// Medicare fields and labelled Medicare numbers in text. When a record is masked across fields because a name and a
+// Medicare number sit apart, the Medicare number is masked too, not only the name (30 Dec 2026 review).
+const MEDICARE_FIELD_KEY_RE = /^medicare(?:[ _-]?(?:card|number|num|no|id))*$/i;
+const MEDICARE_FIELD_NUMBER_RE = /\d(?:[ \t\u00a0\u2000-\u200a\u202f.\u2010-\u2015\u2212/-]{0,2}\d){8,10}/;
+const MEDICARE_TEXT_NUMBER_RE = withMedicareLast(/(\bmedicare\b[^\d\n]{0,24})(\d(?:[ \t\u00a0\u2000-\u200a\u202f.\u2010-\u2015\u2212/-]{0,2}\d){9}LAST|\d(?:[ \t\u00a0\u2000-\u200a\u202f.\u2010-\u2015\u2212/-]{0,2}\d){8})(?!\d)/gi);
+const maskMedicareInText = (s, replacement) => s.replace(MEDICARE_TEXT_NUMBER_RE, () => replacement);
 // Fields that hold a person's name outright (`patient_name`, `name`, `full_name`, `patient`).
 const NAME_KEY_RE = /^(?:(?:patient|person|client|full|given|first|last|family|sur)[-_ ]?name|name|patient|surname)$/i;
 
 function mapStrings(value, fn, key = '', depth = 0) {
-  if (depth > 64) return value;
+  if (value === null || value === undefined) return value;
   if (typeof value === 'string') return fn(value, key);
-  if (asLeafText(value) !== null && IDENTIFIER_KEY_RE.test(key)) return fn(asLeafText(value), key);
+  if (asLeafText(value) !== null && (IDENTIFIER_KEY_RE.test(key) || MEDICARE_FIELD_KEY_RE.test(key))) {
+    // A number that comes back unchanged keeps its own type.
+    const text = asLeafText(value);
+    const out = fn(text, key);
+    return out === text ? value : out;
+  }
+  if (depth > 64) {
+    // Too deep to rewrite field by field. Unchanged when its text holds nothing to mask; otherwise the deep part is
+    // replaced by its masked text, so the write still goes through. Depth alone never refuses.
+    if (typeof value !== 'object') return value;
+    const info = {};
+    const deepText = deepLeafText(value, info);
+    const masked = deepText ? fn(deepText, key) : deepText;
+    if (masked === deepText) return value;
+    // The scan stopped before the last leaf: never hand back a cut-short copy as if it were the whole part.
+    return info.complete ? masked : PATIENT_MASK;
+  }
   if (Array.isArray(value)) return value.map((item) => mapStrings(item, fn, key, depth + 1));
   if (value && typeof value === 'object') {
     const out = {};
@@ -2274,6 +1951,36 @@ function mapStrings(value, fn, key = '', depth = 0) {
     return out;
   }
   return value;
+}
+
+// maskNotices on a structured write: a lone number masks in place; a field whose value is a number only by its label
+// ({ medicareNumber: 2123456781 }, { tfn: "123 456 782" }) is masked whole, string or number, so the label is kept in view.
+function maskNoticeLeaves(value, maskOne, labelledHasNotice, replacement, key = '', keyPath = [], depth = 0) {
+  if (value === null || value === undefined) return value;
+  if (typeof value === 'string' || typeof value === 'number' || typeof value === 'bigint') {
+    const text = String(value);
+    if (typeof value === 'string') {
+      const masked = maskOne(text);
+      if (masked !== text) return masked;
+    }
+    if (key && labelledHasNotice(formatClinicalLeaf([...keyPath, key], key, text))) return replacement;
+    return value;
+  }
+  if (depth > 64) return mapStrings(value, (s) => maskOne(s), key, depth);
+  if (Array.isArray(value)) return value.map((item) => maskNoticeLeaves(item, maskOne, labelledHasNotice, replacement, key, keyPath, depth + 1));
+  if (typeof value === 'object') {
+    const out = {};
+    const path = key ? [...keyPath, key] : keyPath;
+    for (const [k, v] of Object.entries(value)) out[k] = maskNoticeLeaves(v, maskOne, labelledHasNotice, replacement, k, path, depth + 1);
+    return out;
+  }
+  return value;
+}
+
+// True when a name and a Medicare number still sit together once every field that holds both by itself is set aside.
+function medicareAndNameApart(value, opts) {
+  const rest = mapStrings(value, (s) => (checkPatientData(s, opts).reasons.includes(MEDICARE_NAME_REASON) ? '' : s));
+  return checkObjectPatientData(rest, opts).reasons.includes(MEDICARE_NAME_REASON);
 }
 
 // What redactPatientData would mask.
@@ -2305,60 +2012,31 @@ function maskIdentifiers(text, c, replacement, found = []) {
  * - changed=true, blocked=false: `value` is the input with the name and number masked; send that instead.
  * - blocked=true: masking could not clear it; refuse the call.
  */
-function redactTypedObject(value, { tier = PATIENT_WRITE_TIER, spec, replacement = PATIENT_MASK, maskCore = false, switchName, switchState } = {}) {
+export function redactObjectPatientData(value, { tier = PATIENT_WRITE_TIER, spec, replacement = PATIENT_MASK, maskCore = false, maskNotices = false, switchName, switchState } = {}) {
   const state = switchState ?? resolveSwitchState(switchName);
   const first = checkObjectPatientData(value, { tier, spec, switchState: state });
   if (!first.blocked) return { value, changed: false, blocked: false, reasons: [] };
+  // maskNotices (only the cloud mail route asks for it) hides a lone card, bank, tax file, passport or Medicare number
+  // first and passes the rest; a patient still found is masked below in what is left. A secret is refused as before.
+  let work = value;
+  // A name in one field and a Medicare number in another: hiding the number must not make the name look harmless.
+  const apart = first.reasons.includes(MEDICARE_NAME_REASON) && medicareAndNameApart(value, { tier, spec, switchState: state });
+  if (maskNotices && first.notices.length && (maskCore || !first.reasons.includes(CORE_REASONS.secret))) {
+    const maskOne = (s) => redactPatientData(s, { tier, spec, replacement, switchState: state, maskNotices: true }).text;
+    work = maskNoticeLeaves(value, maskOne, (labelled) => checkPatientData(labelled, { tier, spec, switchState: state }).notices.length > 0, replacement);
+    if (!apart && !checkObjectPatientData(work, { tier, spec, switchState: state }).blocked) return { value: work, changed: true, blocked: false, reasons: first.reasons };
+  }
   // Only a UMRN/MRN next to a name is masked; a secret, card, bank or ID number is refused (19 Dec 2026 core filter).
   // maskCore (internal routes, Josh 19 Dec 2026 20:10 AWST: mask and pass) masks those too; the default still refuses.
-  if (!maskCore && hasCoreNonPatientReason(first.reasons)) return { value, changed: false, blocked: true, reasons: first.reasons };
+  // A Medicare number that sits beside a name is a patient detail, so it is masked with the name rather than refused.
+  const refusable = first.reasons.filter((r) => !(r === CORE_REASONS.medicare && first.reasons.includes(MEDICARE_NAME_REASON)) && !(maskNotices && NOTICE_REASONS.has(r)));
+  if (!maskCore && hasCoreNonPatientReason(refusable)) return { value, changed: false, blocked: true, reasons: first.reasons };
   const resolvedSpec = isValidPatientSpec(spec) ? spec : loadPatientSpec();
-  const known = maskObjectFields(value, tier, knownSpellingsSpec(resolvedSpec), replacement, state);
+  const known = maskObjectFields(work, tier, knownSpellingsSpec(resolvedSpec), replacement, state, apart, maskNotices);
   // Refused before the newer spellings were read: still refused.
   if (known.blocked) return { value, changed: false, blocked: true, reasons: first.reasons };
-  const { out, blocked } = maskObjectFields(value, tier, resolvedSpec, replacement, state, known.acrossFields);
+  const { out, blocked } = maskObjectFields(work, tier, resolvedSpec, replacement, state, known.acrossFields, maskNotices);
   return { value: blocked ? value : keepHidden(out, known.out, replacement), changed: !blocked, blocked, reasons: first.reasons };
-}
-
-// What is hidden as typed stays hidden (redactTypedObject); the reading without formatting adds the numbers of identifiers
-// and nothing else.
-export function redactObjectPatientData(value, options = {}) {
-  const { tier = PATIENT_WRITE_TIER, replacement = PATIENT_MASK, maskCore = false } = options;
-  const spec = isValidPatientSpec(options.spec) ? options.spec : loadPatientSpec();
-  const opts = { tier, spec, switchState: options.switchState ?? resolveSwitchState(options.switchName) };
-  const first = checkObjectPatientData(value, opts);
-  const typed = redactTypedObject(value, { ...options, ...opts, spec: typedSpec(spec) });
-  if (typed.blocked || !first.blocked) return { ...typed, reasons: first.reasons };
-  const refusable = first.reasons;
-  if (!maskCore && hasCoreNonPatientReason(refusable)) return { value, changed: false, blocked: true, reasons: first.reasons };
-  // A name in one field and the number in another: the numbers of every field count.
-  const alone = mapStrings(value, (s) => redactPatientData(s, { ...opts, replacement }).text);
-  const across = checkObjectPatientData(alone, opts).blocked;
-  const c = compileSpec(spec);
-  const hide = [];
-  mapStrings(value, (s, key) => {
-    const name = shownKey(key);
-    let readings = shownReadings(s);
-    if (across && !readings.length) {
-      const map = Array.from({ length: s.length }, (_, i) => i);
-      readings = [{ text: s, map, kept: map, typed: s }];
-    }
-    const spans = [...(evaluateText(s, tier, spec, opts).added ?? [])];
-    for (const reading of across ? readings : []) {
-      const plain = reading.text;
-      const found = IDENTIFIER_KEY_RE.test(name) ? [[0, plain.length]] : paperclipViews(plain).flatMap((view) => {
-        const ids = identifierSpans(c, view, plain);
-        return mapViewSpans([...ids.bare, ...ids.labelled], view, plain.length);
-      });
-      pushAll(spans, addedSpans(reading, found, ''));
-    }
-    hide.push(mergeSpans(spans).map(([start, end]) => s.slice(start, end)).sort((a, b) => b.length - a.length));
-    return s;
-  });
-  let at = 0;
-  const out = mapStrings(typed.value, (s) => (hide[at++] ?? []).reduce((left, number) => left.split(number).join(replacement), s));
-  const { blocked } = checkObjectPatientData(out, opts);
-  return { value: blocked ? value : out, changed: !blocked, blocked, reasons: first.reasons };
 }
 
 // A field that would show anything the earlier result hid is masked whole. Example: a umrn field hidden whole because of a
@@ -2383,12 +2061,13 @@ function keepHidden(now, earlier, replacement, depth = 0) {
 }
 
 // { out, blocked, acrossFields }. `acrossFields` (in and out): the numbers and name fields were masked in every field.
-function maskObjectFields(value, tier, spec, replacement, switchState, acrossFields = false) {
+function maskObjectFields(value, tier, spec, replacement, switchState, acrossFields = false, maskNotices = false) {
   const c = compileSpec(spec);
   // Pass 1: mask the matched name and number inside each text field.
-  let out = mapStrings(value, (s) => redactPatientData(s, { tier, spec, replacement, switchState }).text);
+  let out = mapStrings(value, (s) => redactPatientData(s, { tier, spec, replacement, switchState, maskNotices }).text);
   let { blocked } = checkObjectPatientData(out, { tier, spec, switchState });
   const across = blocked || acrossFields;
+  const maskBoth = (s) => maskIdentifiers(maskIdentifiers(s, c, replacement, patientSpans(s, tier, spec)), c, replacement);
   if (across) {
     // Pass 2: the name and number sit in different fields (title and body, or `name` and `umrn` keys): mask the
     // numbers, and any field that holds the name outright. A name left in free text with no number beside it is
@@ -2396,11 +2075,12 @@ function maskObjectFields(value, tier, spec, replacement, switchState, acrossFie
     // A field masked whole is judged on what it first held, not on what pass 1 left of it. The known-only run keeps the
     // older judgement, so that it refuses exactly what was refused before.
     out = mapStrings(c.knownOnly ? out : value, (s, key) => (IDENTIFIER_KEY_RE.test(key) && (c.knownOnly ? KEYED_NUMBER_KNOWN_RE : KEYED_NUMBER_RE).test(s)) || (NAME_KEY_RE.test(key) && s.trim())
+      || (MEDICARE_FIELD_KEY_RE.test(key) && MEDICARE_FIELD_NUMBER_RE.test(s))
       ? replacement
       : c.knownOnly
-        ? maskIdentifiers(s, c, replacement)
+        ? maskIdentifiers(maskMedicareInText(s, replacement), c, replacement)
         // Numbers are looked for in the original text too: masking a name first can take the number's own letter with it.
-        : maskIdentifiers(maskIdentifiers(s, c, replacement, patientSpans(s, tier, spec)), c, replacement));
+        : maskBoth(maskMedicareInText(s, replacement)));
     ({ blocked } = checkObjectPatientData(out, { tier, spec, switchState }));
   }
   return { out, blocked, acrossFields: across };
@@ -2477,6 +2157,37 @@ function colabIsExampleNumber(num) {
 // name words). A staff or author name (a title or role just before it, such as "Dr", "Author:" or "Reviewed by") is left out.
 function colabNames(line) {
   const found = [];
+  // Memoize staff-role peel end positions along the line so repeated "By By By..." stays strictly O(N).
+  const staffPeelCache = new Map();
+  const patientAtLabelEndCache = new Map();
+  const resolveStaffPrefixEnd = (startPos) => {
+    const visited = [];
+    let labelEnd = startPos;
+    while (labelEnd > 0) {
+      if (staffPeelCache.has(labelEnd)) {
+        labelEnd = staffPeelCache.get(labelEnd);
+        break;
+      }
+      visited.push(labelEnd);
+      let trimmed = labelEnd;
+      while (trimmed > 0 && !/\w/.test(line[trimmed - 1])) trimmed -= 1;
+      const pStart = Math.max(0, trimmed - 80);
+      const rawPrefix = line.slice(pStart, trimmed);
+      const prefix = pStart > 0 && /\w/.test(line[pStart - 1]) ? rawPrefix.replace(/^\w+/, '') : rawPrefix;
+      const pTrim = rawPrefix.length - prefix.length;
+      const prevStaff = COLAB_STAFF_BEFORE_RE.exec(prefix);
+      if (!prevStaff) {
+        break;
+      }
+      const nextEnd = pStart + pTrim + prevStaff.index;
+      if (nextEnd >= trimmed) {
+        break;
+      }
+      labelEnd = nextEnd;
+    }
+    for (const v of visited) staffPeelCache.set(v, labelEnd);
+    return labelEnd;
+  };
   for (const m of line.matchAll(COLAB_NAME_RE)) {
     const toks = [...m[0].matchAll(COLAB_NAME_TOKEN_RE)].map((t) => [t[0], m.index + t.index, m.index + t.index + t[0].length]);
     let run = [];
@@ -2488,8 +2199,48 @@ function colabNames(line) {
       if (run.length >= 2) {
         const s = run[0][1];
         const e = run.at(-1)[2];
-        const before = line.slice(0, s);
-        if (!(COLAB_STAFF_BEFORE_RE.test(before) && !COLAB_PATIENT_LINE_TEST_RE.test(before.slice(-40)))) found.push([s, e]);
+        let roleEnd = s;
+        while (roleEnd > 0 && (line[roleEnd - 1] === ' ' || line[roleEnd - 1] === '\t')) roleEnd -= 1;
+        const hadSpace = roleEnd < s;
+        const beforeStart = Math.max(0, roleEnd - 80);
+        const rawBefore = line.slice(beforeStart, roleEnd);
+        let before = beforeStart > 0 && /\w/.test(line[beforeStart - 1])
+          ? rawBefore.replace(/^\w+/, '')
+          : rawBefore;
+        const trimOffset = rawBefore.length - before.length;
+        if (hadSpace) before += ' ';
+        const staffMatch = COLAB_STAFF_BEFORE_RE.exec(before);
+        let patientPrecedes = false;
+        if (staffMatch) {
+          const labelEnd = resolveStaffPrefixEnd(beforeStart + trimOffset + staffMatch.index);
+          const cachedPatient = patientAtLabelEndCache.get(labelEnd);
+          if (cachedPatient !== undefined) {
+            patientPrecedes = cachedPatient;
+          } else {
+            // Allow horizontal padding, intervening non-word punctuation (e.g. "(", "-", "["), and repeated/spaced ":" / "=" delimiters.
+            let kwEnd = labelEnd;
+            let delim = '';
+            while (kwEnd > 0 && !/\w/.test(line[kwEnd - 1])) {
+              if (!delim && (line[kwEnd - 1] === ':' || line[kwEnd - 1] === '=')) delim = line[kwEnd - 1];
+              kwEnd -= 1;
+            }
+            if (delim) {
+              const kwStart = Math.max(0, kwEnd - 40);
+              const kwSlice = kwStart > 0 && /\w/.test(line[kwStart - 1])
+                ? line.slice(kwStart, kwEnd).replace(/^\w+/, '')
+                : line.slice(kwStart, kwEnd);
+              patientPrecedes = COLAB_PATIENT_LINE_TEST_RE.test(`${kwSlice}${delim} `);
+            } else {
+              const labelStart = Math.max(0, labelEnd - 40);
+              const labelLookback = labelStart > 0 && /\w/.test(line[labelStart - 1])
+                ? line.slice(labelStart, labelEnd).replace(/^\w+/, '')
+                : line.slice(labelStart, labelEnd);
+              patientPrecedes = COLAB_PATIENT_LINE_TEST_RE.test(labelLookback);
+            }
+            patientAtLabelEndCache.set(labelEnd, patientPrecedes);
+          }
+        }
+        if (!(staffMatch && !patientPrecedes)) found.push([s, e]);
       }
       run = [];
     }
@@ -2521,23 +2272,30 @@ function colabPatientLineNames(line, anyCase = false) {
 export function colabPatientNamed(value) {
   const lines = [];
   colabLines(value, lines);
+  const anyNamesCache = new Map();
+  const anyNames = (idx) => {
+    if (idx < 0 || idx >= lines.length) return [];
+    let found = anyNamesCache.get(idx);
+    if (found === undefined) {
+      found = [...colabNames(lines[idx]), ...colabPatientLineNames(lines[idx], true)];
+      anyNamesCache.set(idx, found);
+    }
+    return found;
+  };
   for (let i = 0; i < lines.length; i += 1) {
     const line = lines[i];
     const window = lines.slice(Math.max(0, i - 1), i + 2);
     const isTemplate = window.some((w) => COLAB_TEMPLATE_RE.test(w));
     // 1. A labelled UMRN/MRN/URN with a person's name on the same line or the line either side.
-    let lineNames;
-    let adjHasName;
+    let adjFound;
     for (const m of line.matchAll(COLAB_LABELLED_ID_RE)) {
       if (isTemplate && colabIsExampleNumber(m[1])) continue;
-      if (!lineNames) lineNames = [...colabNames(line), ...colabPatientLineNames(line, true)];
-      if (lineNames.some((n) => !(n[0] <= m.index && m.index < n[1]))) return `a labelled patient number next to a name (line ${i + 1})`;
-      if (adjHasName === undefined) {
-        adjHasName = (i > 0 && (colabNames(window[0]).length > 0 || colabPatientLineNames(window[0], true).length > 0))
-          || (i + 1 < lines.length && (colabNames(window.at(-1)).length > 0 || colabPatientLineNames(window.at(-1), true).length > 0));
-      }
-      if (adjHasName) return `a labelled patient number next to a name (line ${i + 1})`;
+      const same = anyNames(i).filter((n) => !(n[0] <= m.index && m.index < n[1]));
+      if (same.length) return `a labelled patient number next to a name (line ${i + 1})`;
+      adjFound ??= anyNames(i - 1).length > 0 || anyNames(i + 1).length > 0;
+      if (adjFound) return `a labelled patient number next to a name (line ${i + 1})`;
     }
+    anyNamesCache.delete(i - 1);
     // 2. An unlabelled UMRN-style number on a patient line that also carries the name.
     const pNames = colabPatientLineNames(line);
     if (pNames.length) {

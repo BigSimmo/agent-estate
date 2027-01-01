@@ -567,3 +567,17 @@ test('real patient records next to the new exemptions have the labelled number h
     assert.equal(hidePrivate(record).value, out, record);
   }
 });
+
+test('a Medicare number is hidden with spaces, dots or none, and the dose beside it is unchanged', () => {
+  for (const number of ['2123 45670 1', '2123.45670.1', '2123456701']) {
+    assert.match(hidePrivate(`Medicare ${number}, olanzapine 10 mg`).value, /^(?:Medicare )?\[Medicare number hidden\], olanzapine 10 mg$/, number);
+  }
+});
+
+test('a labelled Medicare number deep inside nested data is hidden', () => {
+  let value = { b: 'Medicare: 2123 45678 1' };
+  for (let i = 0; i < 70; i++) value = { a: value };
+  const out = JSON.stringify(hidePrivate(value).value);
+  assert.ok(!out.includes('45678'));
+  assert.ok(out.includes('[Medicare number hidden]'));
+});
