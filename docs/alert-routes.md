@@ -15,8 +15,8 @@ It is separate from the sweeper on purpose. The sweeper, and its outside ping, s
 | Event | Route | When |
 | --- | --- | --- |
 | Emergency stop on, data disk under 0.5 GB, or a private page that opens without sign-in | Both. Pushover repeats until tapped | Any hour |
-| Either disk under 1 GB, disks unreadable, Telegram failing, or the hub not answering or unable to read its stop | Both that work | 07:00 to 21:00 |
-| Either disk under 2 GB, a worker key within 14 days of running out, worker key dates that can't be read, Pushover failing, the tool gateway not answering, or no outside signal | Telegram, or Pushover if Telegram is down | 07:00 to 21:00 |
+| Either disk under 1 GB, disks unreadable, Telegram failing, a main part of the Paperclip server not working, or the hub not answering or unable to read its stop | Both that work | 07:00 to 21:00 |
+| Either disk under 2 GB, a worker key within 14 days of running out, worker key dates that can't be read, a failed server job (a backup, copy or check), services that can't be checked, Pushover failing, the tool gateway not answering, or no outside signal | Telegram, or Pushover if Telegram is down | 07:00 to 21:00 |
 | Fixed (two good checks in a row) | Telegram, or Pushover if Telegram is down | 07:00 to 21:00 |
 
 A route, the hub or the tool gateway must fail twice in a row before it counts as broken. If a route passes its check but refuses a real message, the other route carries the message straight away, and the refusing route must pass a silent test before it is trusted again. Each problem is sent once, and again only if it gets worse. At 06:30 each route gets one silent test. Telegram's is deleted straight away and Pushover's expires after a minute. All wording is fixed in the script, so no task text, error text or stop reason leaves the server.
@@ -26,6 +26,10 @@ Each attempt is saved before it is sent, so a disk that fills part-way through c
 ## Worker key dates
 
 The job reads only the expiry dates in the worker key file, and the shared worker token's date if that token is in use. It warns once for each date, 14 days ahead. A key that has been replaced is still raised until it runs out or is marked revoked, because a worker may still be using it. A missing or empty key file, or a key without a good date, is raised after two passes. It can't tell which key a worker is really using.
+
+## Server services and jobs
+
+Added 2 Jan 2027 so that a failed server job no longer needs Josh's PC to be noticed. Each pass reads the watchdog's `status.json` and asks systemd for failed `paperclip*` units. A main service that is down is RED, a failed job or an overdue backup is AMBER, and an answer that is missing or over 30 minutes old is never taken as fine. Each needs two passes in a row, so a planned restart says nothing. Names and error text are never sent.
 
 ## Josh's choices from the hub
 
