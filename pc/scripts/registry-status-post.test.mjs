@@ -7,7 +7,8 @@ import { describe, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import {
   DEFAULT_URL, EXIT_BUILD, EXIT_ESTOP, EXIT_HUB, EXIT_OK, EXIT_TOKEN, EXIT_USAGE, TIMEOUT_MS,
-  assertHubContract, buildPayload, estopActive, estopPath, main, parseArgs,
+  assertHubContract, buildPayload, estopActive, estopPath, jobRow, main, parseArgs,
+  readJobs, withJobs, MAX_BODY_BYTES,
   readToken, sendBody, summariseItems,
 } from './registry-status-post.mjs';
 
@@ -34,6 +35,51 @@ function capture() {
 function stubBuild(view = sampleView()) {
   return async () => view;
 }
+
+describe('scheduled jobs', () => {
+  const row = (over = {}) => ({ n: 'Example_Copy', l: '2026-12-31T20:30:00Z', c: 0, s: 3, e: true, ...over });
+  test('only a finished zero code is ok', () => {
+    assert.deepEqual(jobRow(row()), { task: 'Example_Copy', last: '2026-12-31T20:30:00.000Z', result: 'ok', off: false });
+    assert.equal(jobRow(row({ c: 1 })).result, 'failed');
+    assert.equal(jobRow(row({ c: -2147024894 })).result, 'failed');
+    assert.equal(jobRow(row({ c: 267014 })).result, 'failed', 'stopped before it finished');
+    assert.equal(jobRow(row({ c: 267009 })).result, 'running');
+    assert.equal(jobRow(row({ s: 4, c: 0 })).result, 'running');
+    assert.deepEqual(jobRow(row({ c: 267011, l: '1999-11-29T16:00:00Z', e: false })), { task: 'Example_Copy', last: null, result: 'never', off: true });
+    for (const bad of [null, {}, row({ n: ' ' }), row({ c: '0' })]) assert.equal(jobRow(bad), null);
+  });
+
+  test('a failed or odd read gives nothing, and nothing beyond the four fields is passed on', () => {
+    const read = (stdout, ok = true) => readJobs({ platform: 'win32', run: () => ({ ok, stdout }) });
+    assert.equal(readJobs({ platform: 'linux', run: () => assert.fail('must not run') }), null);
+    for (const r of [read('', false), read('not json'), read('{}'), read('[]')]) assert.equal(r, null);
+    assert.deepEqual(Object.keys(read(JSON.stringify([row({ path: 'C:\\\\x', args: 'y' })]))[0]), ['task', 'last', 'result', 'off']);
+  });
+
+  test('a list that would not fit is left out', () => {
+    const body = buildPayload(sampleView());
+    assert.equal(withJobs(body, null), body);
+    assert.equal(withJobs(body, [{ task: 'x'.repeat(MAX_BODY_BYTES) }]), body);
+    assert.equal(withJobs(body, [jobRow(row())]).jobs.length, 1);
+  });
+
+  test('a broken job read never stops the registry post', async () => {
+    const c = capture();
+    const code = await main([], {
+      env: { HERMES_ESTOP_PATH: join(tmpdir(), 'no-such-estop-marker') }, buildStatus: stubBuild(), repoCommit: () => null,
+      jobs: () => { throw new Error('boom'); }, ...c.io,
+    });
+    assert.equal(code, EXIT_OK);
+    assert.equal(JSON.parse(c.out[0]).jobs, undefined);
+    assert.match(c.errs.join(' '), /sending the registry view only/);
+  });
+
+  test('reads the real Task Scheduler', { skip: process.platform !== 'win32' }, () => {
+    const jobs = readJobs();
+    assert.ok(Array.isArray(jobs) && jobs.length > 0, 'no tasks read');
+    for (const j of jobs) assert.match(j.result, /^(ok|failed|running|never)$/);
+  });
+});
 
 describe('payload', () => {
   test('matches the hub contract and includes counts, generated time, repo commit and ok/warn/fail', () => {

@@ -16,6 +16,8 @@ Required hub fields from `registry/views/status.json`:
 
 The hub ignores extra top-level keys. The poster also sends `repoCommit`, `summary` (`ok` / `warn` / `fail` over listed items), `source` and `scriptVersion`. Credentials stay counted and unlisted, matching `build.py`. No patient details.
 
+It also sends `jobs`, which the hub's job list uses: for each scheduled task outside Windows' own folder, its name, last run time, `ok` / `failed` / `running` / `never`, and whether it is switched off. Nothing else about a task is read or sent: no path, argument or message. If the tasks can't be read, the registry view is still posted.
+
 `ok` = listed item is not stale and not expiring within 14 days. `warn` = stale or expiring within 14 days. `fail` = `expiresOn` is before `generatedAt`.
 
 ## Dry run and `--apply`

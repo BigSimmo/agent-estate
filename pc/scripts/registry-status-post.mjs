@@ -8,7 +8,8 @@
 // Dry run reads `python registry/build.py status` from stdout and leaves the checkout unchanged.
 // --apply writes registry/views/status.json, then POSTs generatedAt, counts and items
 // (the hub contract in edge-platform src/registryStatus.ts) plus extra keys the hub ignores: repoCommit and an
-// ok/warn/fail summary. Default URL is the edge host, not hub.joshsimpson.me.
+// ok/warn/fail summary. It also sends `jobs`: each scheduled task's name, last run and result, for the hub's job list.
+// Default URL is the edge host, not hub.joshsimpson.me.
 //
 // Token: env EDGE_HUB_TOKEN, else the first line of EDGE_HUB_TOKEN_FILE (same as pc-health-metrics.mjs), else the
 // existing Windows Credential Manager entry HermesSecrets/CLOUDFLARE_EDGE_HUB_TOKEN. Never printed.
@@ -19,7 +20,7 @@ import { lstatSync, readFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
-export const SCRIPT_VERSION = '1.0.0';
+export const SCRIPT_VERSION = '1.1.0';
 export const DEFAULT_URL = 'https://edge.joshsimpson.me/api/registry-status';
 export const CRED_TARGET = 'HermesSecrets/CLOUDFLARE_EDGE_HUB_TOKEN';
 export const TIMEOUT_MS = 10_000;
@@ -30,6 +31,8 @@ export const EXIT_HUB = 3;
 export const EXIT_ESTOP = 4;
 export const EXIT_BUILD = 5;
 export const EXIT_TOKEN = 6;
+
+export const MAX_JOBS = 600;
 
 const TRANSIENT_FETCH_CODES = new Set([
   'EAI_AGAIN', 'ECONNREFUSED', 'ECONNRESET', 'EHOSTUNREACH', 'ENETUNREACH', 'EPIPE',
@@ -213,6 +216,54 @@ function compactItem(raw) {
   };
 }
 
+const CODE_RUNNING = new Set([0x41301, 0x41325, 0x8004131f]); // running, queued, already running
+const CODE_NEVER = 0x41303;
+
+/** One scheduler row to the hub's shape. Names, times and results only: never a path, argument or message. */
+export function jobRow(raw) {
+  if (!isObj(raw) || typeof raw.n !== 'string' || !raw.n.trim() || raw.n.length > 200 || typeof raw.c !== 'number') return null;
+  const code = raw.c >>> 0;
+  const at = typeof raw.l === 'string' ? Date.parse(raw.l) : NaN;
+  const ran = Number.isFinite(at) && at > Date.parse('2001-01-01T00:00:00Z'); // Task Scheduler gives 1899 or 1999 for "never"
+  const result = raw.s === 4 || CODE_RUNNING.has(code) ? 'running' : code === CODE_NEVER || !ran ? 'never' : code === 0 ? 'ok' : 'failed';
+  return { task: raw.n, last: ran ? new Date(at).toISOString() : null, result, off: raw.e === false };
+}
+
+/** Every scheduled task outside Windows' own folder. Reads only. Any fault gives null, and the registry still posts. */
+export function readJobs({ platform = process.platform, run = runFile } = {}) {
+  if (platform !== 'win32') return null;
+  const script = [
+    '$ErrorActionPreference = "Stop"',
+    '[Console]::OutputEncoding = [Text.Encoding]::UTF8',
+    '$svc = New-Object -ComObject Schedule.Service',
+    '$svc.Connect()',
+    '$rows = New-Object Collections.ArrayList',
+    'function Walk($folder) {',
+    '  foreach ($t in $folder.GetTasks(1)) {',
+    '    [void]$rows.Add(@{ n = [string]$t.Name; l = $t.LastRunTime.ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ"); c = [int64]$t.LastTaskResult; s = [int]$t.State; e = [bool]$t.Enabled })',
+    '  }',
+    '  foreach ($f in $folder.GetFolders(0)) { if ($f.Path -ne \'\\Microsoft\') { Walk $f } }',
+    '}',
+    'Walk $svc.GetFolder(\'\\\')',
+    'ConvertTo-Json -InputObject @($rows) -Compress',
+  ].join('\n');
+  const r = run('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script], { timeoutMs: 60000 });
+  if (!r.ok) return null;
+  try {
+    const rows = JSON.parse(String(r.stdout).replace(/^\uFEFF/, ''));
+    if (!Array.isArray(rows)) return null;
+    const jobs = rows.map(jobRow).filter(Boolean);
+    return jobs.length && jobs.length <= MAX_JOBS ? jobs : null;
+  } catch { return null; }
+}
+
+/** Adds the job list only when the whole body still fits the hub's limit. */
+export function withJobs(body, jobs) {
+  if (!Array.isArray(jobs) || !jobs.length) return body;
+  const next = { ...body, jobs };
+  return Buffer.byteLength(JSON.stringify(next), 'utf8') > MAX_BODY_BYTES ? body : next;
+}
+
 /** Hub-shaped body: required status.json fields plus extra keys the hub ignores. */
 export function buildPayload(view, { repoCommit = null } = {}) {
   if (!isObj(view)) throw new Error('invalid_status_view');
@@ -380,6 +431,7 @@ export async function main(argv, io = {}) {
     credMan = readCredManToken,
     buildStatus = defaultBuildStatus,
     repoCommit = defaultRepoCommit,
+    jobs = readJobs,
     timeoutMs = TIMEOUT_MS,
     python,
   } = io;
@@ -420,6 +472,11 @@ export async function main(argv, io = {}) {
     say(err, 'registry-status-post: status view is not valid for the hub');
     return EXIT_BUILD;
   }
+
+  let jobList = null;
+  try { jobList = await jobs(); } catch { /* optional */ }
+  body = withJobs(body, jobList);
+  if (!body.jobs) say(err, 'registry-status-post: scheduled jobs not read, sending the registry view only');
 
   if (!o.apply) {
     out(JSON.stringify(body, null, 2));
