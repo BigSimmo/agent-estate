@@ -581,3 +581,11 @@ test('a labelled Medicare number deep inside nested data is hidden', () => {
   assert.ok(!out.includes('45678'));
   assert.ok(out.includes('[Medicare number hidden]'));
 });
+
+test('a password written with bold or code marks is hidden', () => {
+  for (const [label, value] of [['**password:**', 'correcthorsebattery'], ['`secret`:', '`Zebra-Quartz-Lamp!`'], ['**token:**', 'hunter2-Example']]) {
+    const out = hidePrivate(`${label} ${value}`).value;
+    assert.ok(!out.includes(value.replace(/`/g, '')), out);
+    assert.ok(out.includes('[password hidden]'), out);
+  }
+});

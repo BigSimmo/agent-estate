@@ -1,4 +1,5 @@
 pc/worker/vendor/light-filter.mjs
+pc/worker/vendor/light-finder.mjs
 pc/worker/vendor/patient-filter.mjs
 pc/worker/vendor/sensitive-patterns.json
 vm/services/paperclip-agent-credits.mjs

@@ -13,7 +13,7 @@ $desktop = 'S-1-5-21-1-2-3-1001'
 $hash = 'BA7816BF8F01CFEA414140DE5DAE2223B00361A396177A9CB410FF61F20015AD'
 $entry = @{Source='C:\Synthetic\fixture';Hash=$hash}
 $manifest = @{ 'SwitchboardSession.exe'=$entry; 'SwitchboardSend.exe'=$entry;
-    'release1\pc\worker\vendor\light-filter.mjs'=$entry; 'release1\pc\worker\vendor\patient-filter.mjs'=$entry; 'release1\pc\worker\vendor\sensitive-patterns.json'=$entry }
+    'release1\pc\worker\vendor\light-filter.mjs'=$entry; 'release1\pc\worker\vendor\light-finder.mjs'=$entry; 'release1\pc\worker\vendor\patient-filter.mjs'=$entry; 'release1\pc\worker\vendor\sensitive-patterns.json'=$entry }
 foreach ($file in 'agents.mjs','pc-session.mjs','pc-line.mjs','pc-pipe.mjs','host.mjs','openclaw-answer.mjs','hermes-answer.py','hermes-cloud-ssh.mjs','hermes-cloud-answer.py','api-answer.mjs',
     'pc-send.mjs','trial-sender.mjs','trial.mjs') { $manifest["release1\vm\switchboard\$file"]=$entry }
 foreach ($file in 'hardstops.mjs','protect-ward-flow.mjs','save-before-delete.mjs') { $manifest["release1\guards\$file"]=$entry }
