@@ -771,7 +771,7 @@ test('a planned restart says nothing, and a server that cannot check itself is r
   assert.ok(Object.keys(JSON.parse(readFileSync(w.stateFile, 'utf8')).serverFaults).includes('server-part-check'), 'kept where an older version will not look');
 });
 
-test('a missing, old, future or damaged choices file means the alert is sent as standard', async () => {
+test('a missing, old, future or damaged choices file means the alert is sent as standard', { skip: process.platform === 'win32' && 'checks Linux file ownership' }, async () => {
   const file = path.join(mkdtempSync(path.join(tmpdir(), 'alert-choices-')), 'c.json');
   const alerts = { 'main-disk': { silencedUntil: NOON + 24 * 60 * MIN } };
   const saved = (savedAt) => JSON.stringify({ version: 1, savedAt, alerts });
@@ -789,7 +789,7 @@ test('a missing, old, future or damaged choices file means the alert is sent as 
   for (const bad of [saved(NOON - SAVED_CHOICES_MAX_AGE_MS - MIN), saved(NOON + 10 * MIN), saved('x'), '{broken', 'null', '{}', JSON.stringify({ version: 2, savedAt: NOON, alerts })]) assert.equal(await sent(bad), 2, bad);
 });
 
-test('a choices file can never quiet the stop, a nearly full data disk, sign-in or safety alerts', async () => {
+test('a choices file can never quiet the stop, a nearly full data disk, sign-in or safety alerts', { skip: process.platform === 'win32' && 'checks Linux file ownership' }, async () => {
   const file = path.join(mkdtempSync(path.join(tmpdir(), 'alert-choices-')), 'c.json');
   const quiet = { route: 'telegram', hours: 'day', silencedUntil: NOON + 24 * 60 * MIN };
   const ids = ['stop', 'data-disk', ...new Set(Object.keys(MESSAGES).map((k) => k.split(':')[0]))];
