@@ -809,6 +809,22 @@ export function formatEscalationAlert(items) {
   return lines.join('\n');
 }
 
+// Waiting, unowned or unassigned tasks are for the agents to pick up, so Josh gets one line a day with a count.
+// A first notice whose title touches safety, backups, keys or an approval is still sent by name.
+const ROUTINE_STALE = /^(?:blocked|unowned_backlog|unassigned_todo)_over_\d+h$/;
+const NOT_ROUTINE = /safe|secur|guard|backup|restor|emergency|e-?stop|estop|approv|sign.?off|patient|clinical|\bphi\b|\bkeys?\b|password|credential|secret|leak|breach|payment|outage|\bdown\b/i;
+export const isRoutineStale = (item) => ROUTINE_STALE.test(String(item?.reason ?? '')) &&
+  (item.repeat === true || !NOT_ROUTINE.test(String(item.title ?? '')));
+
+export function routineStaleLine(items) {
+  const latest = new Map(items.map((it) => [it.identifier, it])); // the same task may be held more than once
+  const count = (part) => [...latest.values()].filter((it) => String(it.reason).startsWith(part)).length;
+  const blocked = count('blocked');
+  const unowned = latest.size - blocked;
+  const parts = [blocked ? `${blocked} blocked` : '', unowned ? `${unowned} without an owner` : ''].filter(Boolean).join(' and ');
+  return `📋 Paperclip tasks waiting: ${parts}. For information only. The list is in Paperclip.`;
+}
+
 /** Send one Telegram message using the VM's notify env. Returns {sent, error}. */
 export function sendTelegram(text, env = process.env) {
   const token = env.PAPERCLIP_NOTIFY_TELEGRAM_TOKEN;
@@ -4070,12 +4086,23 @@ export async function sweepOnce(options = {}) {
   }
   const toSend = dryRun ? newEscalations : state.pendingNotify;
   if (toSend.length && !isQuietHoursAWST(nowMs)) {
-    const text = formatEscalationAlert(toSend);
-    report.notified.push({ kind: 'escalations', count: toSend.length });
-    if (!dryRun) {
-      const r = await notify(text);
-      report.notified[report.notified.length - 1].result = r;
-      if (r.sent) state.pendingNotify = [];
+    const today = toAwstParts(nowMs).dateStr;
+    const routine = toSend.filter(isRoutineStale);
+    const news = toSend.filter((it) => !isRoutineStale(it));
+    // The daily line: waiting tasks that turn up later in the day are held for tomorrow's.
+    const daily = routine.length > 0 && state.lastRoutineStaleDate !== today;
+    report.routineStaleHeld = daily ? 0 : routine.length;
+    if (news.length || daily) {
+      const text = [news.length ? formatEscalationAlert(news) : '', daily ? routineStaleLine(routine) : ''].filter(Boolean).join('\n\n');
+      report.notified.push({ kind: 'escalations', count: news.length + (daily ? routine.length : 0) });
+      if (!dryRun) {
+        const r = await notify(text);
+        report.notified[report.notified.length - 1].result = r;
+        if (r.sent) {
+          state.pendingNotify = daily ? [] : routine;
+          if (daily) state.lastRoutineStaleDate = today;
+        }
+      }
     }
   }
 

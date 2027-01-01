@@ -5708,3 +5708,32 @@ test('the morning brief says in one line what was put right automatically', () =
   assert.ok(brief(repairs).includes(`## Put right automatically\n- ${line}`));
   assert.ok(!brief([]).includes('Put right'));
 });
+
+test('waiting tasks become one calm line a day; agent changes and safety-named tasks are still sent by name', async (t) => {
+  const { options } = await mockSweep(t, { '/api/companies/company/issues': [], '/api/companies/company/agents': [] });
+  const stale = (n, extra = {}) => ({ identifier: `JOSA-${n}`, title: `Made-up task ${n}`, reason: 'blocked_over_24h', repeat: false, firstAt: 1, ...extra });
+  const messages = [];
+  let works = true;
+  const state = { rewakes: {}, escalations: {}, pendingNotify: [] };
+  const sweep = async (iso, ...items) => {
+    state.pendingNotify.push(...items);
+    messages.length = 0;
+    await sweepOnce({ ...options, nowMs: Date.parse(iso), state, notify: (m) => { messages.push(m); return { sent: works }; } });
+    return messages.slice();
+  };
+  assert.deepEqual(await sweep('2026-12-12T20:00:00Z', stale(1), stale(1, { repeat: true }), stale(2, { reason: 'unowned_backlog_over_24h' })), [], 'quiet hours');
+  works = false;
+  const line = '📋 Paperclip tasks waiting: 1 blocked and 1 without an owner. For information only. The list is in Paperclip.';
+  assert.deepEqual(await sweep('2026-12-12T23:05:00Z'), [line]);
+  works = true;
+  assert.deepEqual(await sweep('2026-12-12T23:35:00Z'), [line], 'a failed send is tried again');
+  assert.deepEqual(await sweep('2026-12-13T02:00:00Z', stale(3, { reason: 'unassigned_todo_over_4h' })), [], 'held for tomorrow');
+  const news = await sweep('2026-12-13T03:00:00Z',
+    { identifier: 'agent codex', title: 'went into error', reason: 'agent_error' }, stale(4, { title: 'Made-up backup check' }), stale(5, { reason: 'in_review_over_24h' }));
+  assert.equal(news.length, 1);
+  for (const want of ['agent codex', 'JOSA-4', 'JOSA-5']) assert.ok(news[0].includes(want), want);
+  assert.ok(!news[0].includes('JOSA-3') && !news[0].includes('waiting:'));
+  assert.deepEqual(state.pendingNotify.map((i) => i.identifier), ['JOSA-3']);
+  assert.deepEqual(await sweep('2026-12-13T23:05:00Z'), ['📋 Paperclip tasks waiting: 1 without an owner. For information only. The list is in Paperclip.']);
+  assert.deepEqual(state.pendingNotify, []);
+});
