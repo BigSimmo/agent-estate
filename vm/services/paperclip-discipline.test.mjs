@@ -323,3 +323,21 @@ test('PAPERCLIP_WORKING_AGENTS: self-assign gives nothing to a sleeping agent an
   assert.equal(who([one('openclaw-cloud')], 'on', { kvLabels: { size: 'small' } }), 'openclaw-cloud');
   assert.deepEqual(pick(both, 'off', {}, { exclude: () => 'paid_paused' }).skipped, [{ identifier: 'i', reason: 'paid_paused' }]);
 });
+
+test('a skill set as a kvLabel counts, alone or with others, and an empty one adds nothing', () => {
+  assert.deepEqual(requiredSkills({ kvLabels: { skill: 'research, Code-Review' } }), ['research', 'code-review']);
+  assert.deepEqual(requiredSkills({ kvLabels: { skill: '' } }), []);
+  assert.deepEqual(requiredSkills({ kvLabels: {} }), []);
+  const issue = { id: 'i', status: 'todo', projectId: 'p', kvLabels: { skill: 'research' } };
+  const agents = [{ id: 'h', name: 'hermes-cloud', status: 'idle' }];
+  assert.equal(planSelfAssign({ issues: [issue], agents, workingMode: 'off' }).picks[0].agent.id, 'h');
+  assert.equal(planSelfAssign({ issues: [{ ...issue, kvLabels: { skill: 'research', lane: 'clinical' } }], agents, workingMode: 'off' }).picks.length, 0);
+});
+
+test('night=ok as a kvLabel waits for the night window; night=no and urgent work do not', () => {
+  const noon = Date.parse('2027-01-02T04:00:00Z'), night = Date.parse('2027-01-02T15:00:00Z'); // 12:00 and 23:00 Perth
+  assert.equal(nightShiftGate({ kvLabels: { night: 'ok' } }, noon).hold, true);
+  assert.equal(nightShiftGate({ kvLabels: { night: 'ok' } }, night).priority, true);
+  assert.equal(nightShiftGate({ kvLabels: { night: 'no' } }, noon).hold, false);
+  assert.equal(nightShiftGate({ priority: 'urgent', kvLabels: { night: 'ok' } }, noon).hold, false);
+});
