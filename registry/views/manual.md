@@ -341,6 +341,7 @@ Credentials and renewals are shown as counts only.
 | purge-teaching-audit-events | - | not checked |
 | worker-auto-toggle-by-backlog | - | not checked |
 | purge-rag-answer-feedback-notes | - | not checked |
+| Weekly Cloudflare settings export (server) | - | not checked |
 | ChatGPT credit balance reader | - | not checked |
 | Daily Drive copy of the Paperclip backup (server fallback) | - | not checked |
 | VM backup drain of the Edge Hub inbox | - | not checked |
