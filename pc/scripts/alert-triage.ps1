@@ -45,7 +45,7 @@ function Get-TriageLineRule([string]$line, [string]$source) {
   $l = $line.Trim()
   if ($source -eq 'paperclip' -and $l -match '^(\d+) agent run') {
     if ([int]$Matches[1] -lt 10) { return New-TriageRule 'list' 'Some Paperclip agent jobs failed' }
-    return New-TriageRule 'phone' 'Many Paperclip jobs are failing. Agents may not be getting work done.' 'paperclip-many-failed' 6 '' 'paperclip'
+    return New-TriageRule 'phone' 'Many Paperclip jobs are failing. Agents may not be getting work done.' 'paperclip-many-failed' 24 '' 'paperclip'
   }
   if (Test-TriageStop $l '') { return New-TriageRule 'phone' $l '' 0 }
   if ($source -eq 'paperclip') {
@@ -53,17 +53,20 @@ function Get-TriageLineRule([string]$line, [string]$source) {
     if ($l -match '^functional board check') { return New-TriageRule 'list' "The Paperclip watch couldn't read the task board" }
     if ($l -match '(?i)unreachable|not active|health HTTP|status is stale') { return New-TriageRule 'phone' "Paperclip isn't answering. Agents can't pick up work until it's back." 'paperclip-down' 6 '' 'paperclip' 'paperclip' }
   }
-  if (Test-TriageSafety $l 'RED') { return New-TriageRule 'phone' $l (Get-TriageKey $l) 24 }
+  if ($source -eq 'pc' -and $l -match '^cloud-jobs-failed') { return New-TriageRule 'list' 'Hermes Cloud had a background job problem' }
+  $plain = if ($l -cmatch '^([a-z0-9]+(?:-[a-z0-9]+)+):\s*(.+)$') { $w = $Matches[1] -replace '-', ' '; "$($w.Substring(0, 1).ToUpperInvariant() + $w.Substring(1)): $($Matches[2])" } else { $l.Substring(0, 1).ToUpperInvariant() + $l.Substring(1) }
+  if (Test-TriageSafety $l 'RED') { return New-TriageRule 'phone' $plain (Get-TriageKey $l) 24 }
   if ($source -eq 'pc') {
     if ($l -match '^cloud-not-reaching-pc') { return New-TriageRule 'phone' "Hermes Cloud can't be reached from your PC." 'hermes-cloud-down' 6 }
     if ($l -match '^cloud-health-degraded') { return New-TriageRule 'phone' "Part of Hermes Cloud isn't answering." 'hermes-cloud-part' 24 }
-    if ($l -match '^cloud-jobs-failed') { return New-TriageRule 'list' 'Hermes Cloud had a background job problem' }
+    if ($l -match '^cloud-memory-advisory') { return New-TriageRule 'list' 'Hermes Cloud was short of memory' }
+    if ($l -match '^ollama-loopback-down') { return New-TriageRule 'list' "The PC's local AI model stopped" }
     if ($l -match '^connector-signin-needed:?\s*(.*)$') { return New-TriageRule 'list' ('A connector needs signing in again' + $(if ($Matches[1] -match 're-sign-in:\s*([\w, -]+?)\s*(?:\(|$)') { ': ' + $Matches[1] })) }
     if ($l -match '^disk-space-low') { return New-TriageRule 'list' 'PC disk space is getting low' }
     if ($l -match '^(?:pc-ram|antigravity-bloat)') { return New-TriageRule 'list' 'The PC was short of memory for a while' }
     if ($l -match '^task-.*heartbeat') { return New-TriageRule 'list' 'A PC background check missed its turn' }
   }
-  return New-TriageRule 'phone' $l (Get-TriageKey $l) 24
+  return New-TriageRule 'phone' $plain (Get-TriageKey $l) 24
 }
 
 function Get-TriageRule([string]$m, [string]$sev) {
@@ -74,23 +77,28 @@ function Get-TriageRule([string]$m, [string]$sev) {
   if ($head -match '^Task (?:assigned|stale)\b') { return New-TriageRule 'list' $Matches[0] }
   if ($m -match '(?i)(\S+) changed with no claim') {
     $f = $Matches[1] -replace '^.*\]', ''
-    return New-TriageRule 'phone' "Safety file changed: $f" (Get-TriageKey $m -KeepNumbers) 24 (New-TriageText $sev "A safety file on your PC changed without being logged: $f" "This is often an agent's approved update, but nobody has confirmed it. The change was left in place." "if you don't recognise it, tell Claude: ""check the change to $f"".")
+    return New-TriageRule 'phone' "Safety file changed: $f" (Get-TriageKey $m -KeepNumbers) 24 (New-TriageText $sev "A safety file on your PC changed without being logged: $f" "this is often an agent's approved update, but nobody has confirmed it. The change was left in place." "if you don't recognise it, tell Claude: ""check the change to $f"".")
   }
   if ($m -match '(?i)\bbilling alert \(([^)]*)\)') {
-    # The same email gives the same key; a new email is news.
-    return New-TriageRule 'phone' $head (Get-TriageKey $m -KeepNumbers) 336 (New-TriageText $sev $head 'this came from an email in your personal mailbox.' 'check the payment or budget with that company.')
+    # Companies send the same warning in several emails. Each kind is told once, then again only if it is still coming later.
+    $again = if ($Matches[1] -match 'declin|fail|suspend') { 72 } else { 336 }
+    return New-TriageRule 'phone' $head (Get-TriageKey $head -KeepNumbers) $again (New-TriageText $sev $head 'this came from an email in your personal mailbox.' 'check the payment or budget with that company.')
   }
   if ($m -match '(?i)New open port (\d+)') {
     return New-TriageRule 'phone' $head (Get-TriageKey $head -KeepNumbers) 168 (New-TriageText $sev "Something new on your PC is listening for connections (port $($Matches[1]))" 'usually a program you or an agent just installed, but it is worth confirming.' "tell Claude: ""check port $($Matches[1])"".")
   }
   if ($m -match '(?i)Hermes(?:.s email, patient filter| has gone back to its old version)') {
-    return New-TriageRule 'phone' 'Hermes safety fixes are not all in place' 'hermes-fixes-missing' 24 (New-TriageText 'RED' "Hermes on your PC is running without some of its safety fixes" 'its patient filter, email and stop fixes are not all in place, probably after an update.' 'tell Claude: "put the Hermes fixes back".')
+    return New-TriageRule 'phone' 'Hermes safety fixes are not all in place' 'hermes-fixes-missing' 72 (New-TriageText 'RED' "Hermes on your PC is running without some of its safety fixes" 'its patient filter, email and stop fixes are not all in place, probably after an update.' 'tell Claude: "put the Hermes fixes back".')
   }
   if ($m -match '(?i)backup is much smaller') {
     return New-TriageRule 'phone' 'A backup looks too small or out of date' 'backup-small' 24 (New-TriageText $sev 'A backup looks too small or out of date' 'the newest copy may be incomplete. Older copies are kept.' 'tell Claude: "check the small backup".')
   }
   if ($m -match '(?i)^\W*(?:PC\W+)?OpenClaw health\b.*\b(?:failed|down)\b') {
     return New-TriageRule 'phone' "OpenClaw isn't answering" 'openclaw-down' 6 (New-TriageText $sev "OpenClaw isn't answering" 'it has failed two checks in a row, so jobs given to it may not finish.' 'do nothing yet. You will be told when it is back.') 'openclaw' 'openclaw'
+  }
+  if ($m -match '(?i)\b(?:Cloud scheduler error|Local cron silent failure) \(\d+\):\s*([^\r\n]+?)\s*(?:\bWhere:|\r?\n|$)' -and (Test-TriageSafety $m $sev)) {
+    $jobs = $Matches[1].TrimEnd('.')
+    return New-TriageRule 'phone' "A backup or safety job failed: $jobs" (Get-TriageKey $jobs) 24 (New-TriageText $sev "A backup or safety job failed: $jobs" 'its last run did not finish properly. Earlier copies are not affected.' 'tell Claude: "check the failed backup or safety job".')
   }
   if (Test-TriageSafety $m $sev) { return New-TriageRule 'phone' $head (Get-TriageKey $m) 24 }
   if ($m -match '(?i)Document alignment is red') { return New-TriageRule 'list' 'Agent documents or skills are out of step' }
@@ -209,7 +217,7 @@ function Get-AlertDecision([string]$Message, [string]$Sev, [string]$Root, [datet
   $d.keys = @($r.key); if ($r.open) { $d.opens = @($r.open) }
   if ($r.hold -and -not $AfterHold) { $d.route = 'hold'; $d.hold = $r.hold }
   if ($r.text) { $d.text = $r.text }
-  elseif ($m -match '(?is)^(?:\s*\[[^\]]+\]\s*)*(?:RED|CRITICAL|AMBER)\b\s*[:\-]?\s*(.+?)[.\s|]*\bWhere:.*?(?:What to do|Next):\s*(.+?)\.?\s*$') {
+  elseif ($m -match '(?is)^(?:\s*\[[^\]]+\]\s*)*(?:RED|CRITICAL|AMBER)\b\s*[:\-]?\s*(.+?)[.\s|]*\b(?:Where:.*?)?(?:What to do|Next):\s*(.+?)\.?\s*$') {
     $what = $Matches[1].Trim().TrimEnd('.'); $do = $Matches[2].Trim()
     $d.text = New-TriageText $Sev $what $null ($do + '.')
   }
