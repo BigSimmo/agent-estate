@@ -13,12 +13,11 @@
       "tz": "Australia/Perth"
     },
     "purpose": "Fallback for the gateway's 04:45 copy: finds the newest backup already in Drive, or copies it",
-    "maxGapMinutes": 1680,
-    "evidence": "Journal of paperclip-drive-copy.service on the server",
+    "maxGapMinutes": "unknown",
+    "evidence": "The hourly list of the server's own timers names it if it fails, is switched off or is gone",
     "status": "active",
     "undo": "Disable paperclip-drive-copy.timer and set this record to paused",
-    "source": "vm/services/paperclip-drive-copy.timer",
-    "evidenceFrom": "listing"
+    "source": "vm/services/paperclip-drive-copy.timer"
   },
   "checkerOrder": 44
 }

@@ -777,12 +777,11 @@
         "tz": "Australia/Perth"
       },
       "purpose": "Fallback for the gateway's 04:45 copy: finds the newest backup already in Drive, or copies it",
-      "maxGapMinutes": 1680,
-      "evidence": "Journal of paperclip-drive-copy.service on the server",
+      "maxGapMinutes": "unknown",
+      "evidence": "The hourly list of the server's own timers names it if it fails, is switched off or is gone",
       "status": "active",
       "undo": "Disable paperclip-drive-copy.timer and set this record to paused",
-      "source": "vm/services/paperclip-drive-copy.timer",
-      "evidenceFrom": "listing"
+      "source": "vm/services/paperclip-drive-copy.timer"
     },
     {
       "id": "cloudflare-paperclip-drive-copy",
@@ -811,12 +810,11 @@
         "tz": "Australia/Perth"
       },
       "purpose": "Weekly read-only copy of Cloudflare settings, Worker code and database structure, kept on the server",
-      "maxGapMinutes": 11520,
-      "evidence": "Journal of paperclip-cloudflare-export.service on the server",
+      "maxGapMinutes": "unknown",
+      "evidence": "The hourly list of the server's own timers names it if it fails, is switched off or is gone",
       "status": "active",
       "undo": "Disable paperclip-cloudflare-export.timer and set this record to paused",
       "source": "vm/services/paperclip-cloudflare-export.timer",
-      "evidenceFrom": "listing",
       "firstEvidenceDueAt": "2027-01-03T15:00:00+08:00"
     },
     {
@@ -1009,9 +1007,8 @@
         "tz": "Australia/Perth"
       },
       "purpose": "Closes agent runs that lost their owner",
-      "maxGapMinutes": 1680,
-      "evidence": "Last finished run in the hourly list of the server's own timers",
-      "evidenceFrom": "listing",
+      "maxGapMinutes": "unknown",
+      "evidence": "The hourly list of the server's own timers names it if it fails, is switched off or is gone",
       "status": "active",
       "undo": "Set this record to paused",
       "source": "paperclip-orphan-reconciler.timer on the server"
@@ -1046,9 +1043,8 @@
         "tz": "Australia/Perth"
       },
       "purpose": "Clears Paperclip run records past their keep time",
-      "maxGapMinutes": 1680,
-      "evidence": "Last finished run in the hourly list of the server's own timers",
-      "evidenceFrom": "listing",
+      "maxGapMinutes": "unknown",
+      "evidence": "The hourly list of the server's own timers names it if it fails, is switched off or is gone",
       "status": "active",
       "undo": "Set this record to paused",
       "source": "paperclip-trim-90d.timer on the server"
@@ -1065,9 +1061,8 @@
         "tz": "Australia/Perth"
       },
       "purpose": "Checks the server's safety settings",
-      "maxGapMinutes": 1680,
-      "evidence": "Last finished run in the hourly list of the server's own timers",
-      "evidenceFrom": "listing",
+      "maxGapMinutes": "unknown",
+      "evidence": "The hourly list of the server's own timers names it if it fails, is switched off or is gone",
       "status": "active",
       "undo": "Set this record to paused",
       "source": "paperclip-b10-gate.timer on the server"
@@ -1084,9 +1079,8 @@
         "tz": "Australia/Perth"
       },
       "purpose": "Checks that Paperclip is well",
-      "maxGapMinutes": 1680,
-      "evidence": "Last finished run in the hourly list of the server's own timers",
-      "evidenceFrom": "listing",
+      "maxGapMinutes": "unknown",
+      "evidence": "The hourly list of the server's own timers names it if it fails, is switched off or is gone",
       "status": "active",
       "undo": "Set this record to paused",
       "source": "paperclip-doctor.timer on the server"

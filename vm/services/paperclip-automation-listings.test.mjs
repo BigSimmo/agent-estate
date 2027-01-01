@@ -129,18 +129,40 @@ test('the real register carries `known` and watches the installed server list', 
   assert.equal(mine.expected, true);
 });
 
-test('the real server records take evidence only from timers the hourly list cannot catch mid-run', async (t) => {
+test('the real server records take evidence only from timers that must end before the hourly list', async (t) => {
   // The list is taken on the hour. A timer caught running has no finished run to show, which would read as stale.
   const register = loadRegister(fileURLToPath(new URL('../../docs/automation-register.json', import.meta.url)));
+  const find = (id) => register.jobs.find((j) => j.id === id);
   const listed = register.jobs.filter((j) => j.evidenceFrom === 'listing');
   assert.ok(listed.length > 0);
-  for (const j of listed) assert.match(j.schedule.cron, /^([1-9]|[1-5]\d) /, j.id);
-  const railway = register.jobs.find((j) => j.id === 'vm-paperclip-railway-snapshot-pull');
-  const doctor = register.jobs.find((j) => j.id === 'vm-paperclip-doctor');
-  const rows = (lastRunAt) => listing([row(railway.aliases[0], { lastRunAt: null, lastResult: 'unknown' }), row(doctor.aliases[0], { lastRunAt, lastResult: 'worked' })]);
-  const states = async (age) => Object.fromEntries((await check(file(t, render(rows(iso(age)))), { jobs: [job(), railway, doctor] })).report.results.map((r) => [r.id, r.state]));
-  assert.deepEqual([(await states(60))[railway.id], (await states(60))[doctor.id]], ['unmonitored', 'fresh']);
-  assert.equal((await states(Number(doctor.maxGapMinutes) + 60))[doctor.id], 'stale'); // really overdue
+  for (const j of listed) {
+    // Daily or every few hours only, and the service's own time limit must end it before the next hour.
+    const [, minute] = j.schedule.cron.match(/^(\d{1,2}) (?:\d{1,2}|\*\/\d{1,2}) \* \* \*$/) ?? assert.fail(`${j.id}: cadence`);
+    const unit = j.aliases.find((a) => a.endsWith('.timer')).replace(/^server-timer-/, '').replace(/\.timer$/, '.service');
+    const [, limit, unitOfTime] = fs.readFileSync(new URL(unit, import.meta.url), 'utf8').match(/^TimeoutStartSec=(\d+)(min)?$/m) ?? assert.fail(`${j.id}: no time limit`);
+    assert.ok(Number(minute) > 0 && Number(minute) + Number(limit) / (unitOfTime ? 1 : 60) < 60, `${j.id}: can still be running on the hour`);
+  }
+  const timed = listed[0];
+  const midRun = ['vm-paperclip-railway-snapshot-pull', 'vm-paperclip-r2-backup', 'vm-paperclip-drive-copy', 'vm-paperclip-cloudflare-export'].map(find);
+  const states = async (age) => {
+    const rows = [...midRun.map((j) => row(j.aliases[0])), row(timed.aliases[0], { lastRunAt: iso(age), lastResult: 'worked' })];
+    const { report } = await check(file(t, render(listing(rows))), { jobs: [job(), ...midRun, timed] });
+    return Object.fromEntries(report.results.map((r) => [r.id, r.state]));
+  };
+  const now = await states(60);
+  for (const j of midRun) assert.equal(now[j.id], 'unmonitored', j.id);
+  assert.equal(now[timed.id], 'fresh');
+  assert.equal((await states(Number(timed.maxGapMinutes) + 60))[timed.id], 'stale'); // really overdue
+});
+
+test('a timer that gives no run time is still named when it fails or is switched off', () => {
+  const register = loadRegister(fileURLToPath(new URL('../../docs/automation-register.json', import.meta.url)));
+  const label = register.jobs.find((j) => j.id === 'vm-paperclip-drive-copy').aliases[0];
+  const mine = register.known.server.filter((r) => r.labels.includes(label));
+  assert.equal(mine.length, 1);
+  for (const extra of [{ lastRunAt: iso(5), lastResult: 'failed', problems: ['failed'] }, { problems: ['not scheduled'] }]) {
+    assert.ok(text(listingFindings(listing([row(label, extra)]), mine)).includes(label));
+  }
 });
 
 test('the real register tells twin cron rows apart by their own ids', () => {
