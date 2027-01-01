@@ -38,6 +38,7 @@ On confirmed cancellation the same launcher reads back its own terminal response
 ## Tasks of an agent that is out of usage
 
 A refused or held job no longer stays open for Paperclip to restart. The PC adapter or the VM launcher sets the task to blocked with an unblock action that starts "<agent> has run out of usage." (USAGE_PARKED). At the next sweep:
+A job held before its agent started, whose task is read back as parked, ends cleanly (exit 0, last line `[remote-run] never started: out of usage, task parked`). Ended as a failure, Paperclip marks the outcome unknown and no other agent can start the task. The sweep accepts the clean ending only from the run's own full record. A refusal by the provider itself still ends as a failure, because that is how the sweep learns that the agent is out of usage; that one task stays parked.
 
 - The task moves once to a suitable agent that has usage, and returns to to-do. A task a person assigned moves too (josh, 31 Dec 2026). Pinned, clinical, private and single-agent tasks stay. So does a task whose earlier run lasted over 10 minutes or left any comment other than the refusal, because work may have been done.
 - A task that can't move goes back to its own agent when usage returns. While no reset time is known, one such task per allowance is released as the test when the next check is due.

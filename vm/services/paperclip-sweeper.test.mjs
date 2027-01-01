@@ -1,4 +1,5 @@
 import { WorkerKeyStore } from './paperclip-ops-common.mjs';
+import { NEVER_STARTED } from './paperclip-availability.mjs';
 import { keyExpiryWarnings, noProofComment, openclawGuardNotice, openclawVersionNotice } from './paperclip-sweeper.mjs';
 import { DEFAULT_CONTINUATION_WINDOW_MS, DEFAULT_MAX_CONTINUATIONS_PER_ISSUE, resolveMaxContinuationsPerIssue, countRecentIssueRuns } from './paperclip-sweeper.mjs';
 import { runBoardCadence } from './paperclip-sweeper.mjs';
@@ -5611,7 +5612,7 @@ test('a task parked for lack of usage moves once, unless work was done, and goes
   const parked = { owner:{agentId:'ag-codex'}, action:'This agent has run out of usage. The task moves to another agent.' };
   const saved = {};
   t.after(() => { for (const [k,v] of Object.entries(saved)) if (v == null) delete process.env[k]; else process.env[k] = v; });
-  const setup = async ({ comments=[refusal], reason='no_credit', nextCheck=now+3600000, ran=60000, status='failed', errorCode, extra, laterLeases, beat, polled, local, pcHealth={ok:true,checkedAt:iso(0)} }={}) => {
+  const setup = async ({ comments=[refusal], reason='no_credit', nextCheck=now+3600000, ran=60000, status='failed', errorCode, extra, record, laterLeases, beat, polled, local, pcHealth={ok:true,checkedAt:iso(0)} }={}) => {
     const issue = { id:'parked-task', identifier:'JOSA-22222', title:'Read public notes', status:'blocked', projectId:'ops',
       assigneeAgentId:'ag-codex', startedAt:iso(-400000), updatedAt:iso(-280000), unblockDescriptor:parked, ...extra };
     const mock = await reassignSweep(t, { issues:[issue], runs:[],
@@ -5628,6 +5629,7 @@ test('a task parked for lack of usage moves once, unless work was done, and goes
     mock.routes['/api/issues/parked-task/runs'] = [{id:'r1',agentId:'ag-codex',status,errorCode,startedAt:iso(-300000-ran),finishedAt:iso(-300000)}];
     mock.routes['/api/issues/parked-task/activity'] = [];
     mock.routes['/api/issues/parked-task/comments'] = comments;
+    if (record) mock.routes['/api/heartbeat-runs/r1'] = record;
     let leaseReads = 0;
     if (laterLeases) mock.routes['/worker-leases/status'] = () => ({ activeLeases: ++leaseReads === 1 ? [] : laterLeases });
     const report = await sweepOnce({...mock.options, nowMs:now, stuckReassignApply:true, pcHealth});
@@ -5644,6 +5646,12 @@ test('a task parked for lack of usage moves once, unless work was done, and goes
   }
   // JOSA-2512: with no health record, the PC worker's own poll shows the PC is on, whatever Hermes Local's last job did.
   const quietPc = { pcHealth:null, beat:-3*3600000 };
+  // A job that the launcher held ends cleanly, and its full record must prove that nothing was started.
+  const record = { id:'r1', agentId:'ag-codex', status:'succeeded', resultJson:{ stderr:`[remote-run] availability_hold\n${NEVER_STARTED}\n` } };
+  const clean = { status:'succeeded', ran:4000, comments:[] };
+  assert.equal((await setup({ ...clean, record })).report.stuckReassign.reassigned.length,1);
+  for (const weak of [undefined,{...record,id:'r2'},{...record,agentId:'ag-other'},{...record,resultJson:{stderr:`${NEVER_STARTED}\nmore`}},{...record,resultJson:null}])
+    assert.deepEqual((await setup({ ...clean, record:weak })).report.stuckReassign.held.map(h => h.reason),['has_started_before']);
   assert.equal((await setup({ ...quietPc, polled:-60000 })).report.stuckReassign.reassigned.length,1);
   assert.equal((await setup({ pcHealth:null, beat:-60000, local:{ status:'error' }, polled:-60000 })).report.stuckReassign.reassigned.length,1);
   assert.deepEqual((await setup({ ...quietPc, polled:-3600000 })).report.stuckReassign.refused.map(r => r.reason),['no_eligible_fallback_agent']);

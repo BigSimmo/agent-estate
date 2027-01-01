@@ -4,14 +4,18 @@ import { createServer } from 'node:http';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { once } from 'node:events';
+import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { NEVER_STARTED } from './paperclip-availability.mjs';
 
 // Only the stalled-body cases should exercise a deliberately short deadline.
-async function runShim(handler, onSpawn, requestMs = 1000, extraEnv = {}) {
+async function runShim(handler, onSpawn, requestMs = 1000, extraEnv = {}, shim = fileURLToPath(new URL('./paperclip-remote-run.mjs', import.meta.url))) {
   const server = createServer((req, res) => { req.resume(); handler(req, res); });
   server.listen(0, '127.0.0.1');
   await once(server, 'listening');
   try {
-    const child = spawn(process.execPath, [fileURLToPath(new URL('./paperclip-remote-run.mjs', import.meta.url))], {
+    const child = spawn(process.execPath, [shim], {
       timeout: 8000, killSignal: 'SIGKILL', env: {
         PAPERCLIP_REMOTE_RUN_SIDECAR: `http://127.0.0.1:${server.address().port}`,
         PAPERCLIP_REMOTE_RUN_REQUEST_TIMEOUT_MS: String(requestMs), PAPERCLIP_REMOTE_RUN_POLL_MS: '5', PAPERCLIP_RUN_ID: 'synthetic', PAPERCLIP_API_KEY: 'fixture', ...extraEnv,
@@ -244,8 +248,8 @@ test('only confirmed cancellation is collected once, never a racing completion',
   }
 });
 
-test('a job refused for lack of usage parks its task instead of being restarted', async () => {
-  const board = async ({ summary, reason, exitCode = 1, issue = {}, lifts = 0, run, refuse, env = { PAPERCLIP_TASK_ID: 'job' } }) => {
+test('a job refused for lack of usage parks its task instead of being restarted', async (t) => {
+  const board = async ({ summary, reason, exitCode = 1, issue = {}, lifts = 0, run, refuse, env = { PAPERCLIP_TASK_ID: 'job' }, shim }) => {
     const task = { id: 'job', status: 'in_progress', assigneeAgentId: 'seat', ...issue };
     const writes = [];
     let output = '';
@@ -256,7 +260,7 @@ test('a job refused for lack of usage parks its task instead of being restarted'
       if (refuse && req.method === 'PATCH') return res.writeHead(refuse).end('{}');
       if (req.method === 'PATCH') {
         writes.push(JSON.parse(body));
-        if (lifts-- <= 0) task.status = 'blocked';
+        if (lifts-- <= 0) Object.assign(task, writes.at(-1));
       }
       res.end(JSON.stringify(task));
     });
@@ -266,7 +270,7 @@ test('a job refused for lack of usage parks its task instead of being restarted'
       if (req.method === 'POST') queued(res);
       else status(res, { status: 'failed', exitCode, reason, summary });
     }, (child) => child.stderr.on('data', (chunk) => { output += chunk; }), 1000,
-    { PAPERCLIP_REMOTE_RUN_BOARD: `http://127.0.0.1:${server.address().port}`, PAPERCLIP_AGENT_ID: 'seat', ...env });
+    { PAPERCLIP_REMOTE_RUN_BOARD: `http://127.0.0.1:${server.address().port}`, PAPERCLIP_AGENT_ID: 'seat', ...env }, shim);
     server.closeAllConnections();
     await new Promise((resolve) => server.close(resolve));
     return { code, writes, output };
@@ -291,4 +295,27 @@ test('a job refused for lack of usage parks its task instead of being restarted'
     assert.match(left.output, /task not parked: no task named/);
   }
   assert.match((await board({ summary: 'Insufficient credits', refuse: 422 })).output, /task could not be parked: HTTP 422/);
+
+  // JOSA-2512: a job whose agent never started ends cleanly once its task is parked, so another agent can take it.
+  const dir = mkdtempSync(join(tmpdir(), 'launcher-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  cpSync(fileURLToPath(new URL('.', import.meta.url)), join(dir, 'services'), { recursive: true });
+  const availability = join(dir, 'services', 'paperclip-availability.mjs');
+  writeFileSync(availability, readFileSync(availability, 'utf8').replace("'/var/lib/paperclip-launch-gate'", JSON.stringify(join(dir, 'gate'))));
+  mkdirSync(join(dir, 'gate', 'view'), { recursive: true });
+  writeFileSync(join(dir, 'gate', 'view', 'status.json'), JSON.stringify({ checkedAt: Date.now(),
+    agents: [{ id: 'seat', key: 'agent:seat', status: 'idle', availability: { blocked: true, nextCheck: Date.now() + 3600000 } }] }));
+  const shim = join(dir, 'services', 'paperclip-remote-run.mjs');
+  const hold = { summary: 'availability_hold', reason: 'availability_hold', exitCode: 69, shim };
+  const clean = await board(hold);
+  assert.equal(clean.code, 0, clean.output);
+  assert.equal(clean.writes.length, 1);
+  assert.equal(clean.output.trimEnd().split('\n').at(-1), NEVER_STARTED);
+  for (const unsafe of [{ lifts: 5 }, { refuse: 422 }, { issue: { assigneeAgentId: 'other' } }, { env: {} }]) {
+    const failed = await board({ ...hold, ...unsafe });
+    assert.equal(failed.code, 69);
+    assert.doesNotMatch(failed.output, /never started/);
+  }
+  // A refusal from the provider itself still ends as a failure: that is how the agent is found to be out of usage.
+  assert.equal((await board({ summary: 'Insufficient credits', shim })).code, 1);
 });
