@@ -1,0 +1,98 @@
+"""Tells the Hub once a day how many minor alerts the 7 am summary listed: fixed labels and counts, never alert text.
+
+Second step of the scheduled task Hermes_MorningQueue. Sends no message to Josh, and a failure changes nothing else.
+"""
+import collections
+import datetime as dt
+import importlib.util
+import json
+import re
+import sys
+import urllib.request
+from pathlib import Path
+
+ALERTS = Path.home() / "hermes-cloud-inbox" / "alerts"
+HUB_URL = "https://edge.joshsimpson.me/api/checkin"
+HUB_CRED = "HermesSecrets/CLOUDFLARE_EDGE_HUB_TOKEN"
+DAILY_BACKUP = Path.home() / "Tools/OpenClaw/BrowserNode/daily_backup.py"
+LABEL = re.compile(r"[A-Za-z][A-Za-z ,'-]{2,70}")
+OTHER = "Other minor alerts"
+LIMIT = 200
+
+
+def build_note(lines):
+    """The exact format the Hub accepts. Anything that doesn't fit is counted under OTHER."""
+    counts = collections.Counter()
+    for line in lines:
+        if not line.strip():
+            continue
+        try:
+            row = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(row, dict) or row.get("reason") != "list":
+            continue  # alerts held overnight are not minor
+        label = str(row.get("label") or "").replace(" (brief, fixed itself)", ", fixed itself").split(":")[0].strip()
+        counts[label if LABEL.fullmatch(label) else OTHER] += 1
+    total = sum(counts.values())
+    if not total:
+        return "No minor alerts"
+    head = f"{total} minor alert{'' if total == 1 else 's'}: "
+    other = counts.pop(OTHER, 0)
+    ranked = counts.most_common()
+    for keep in range(len(ranked), -1, -1):
+        rest = other + sum(n for _, n in ranked[keep:])
+        items = ranked[:keep] + ([(OTHER, rest)] if rest else [])
+        note = head + "; ".join(f"{label} ({n})" for label, n in items)
+        if len(note) <= LIMIT:
+            return note
+    raise AssertionError("unreachable: the last try holds one short item")
+
+
+def todays_note(alerts, today):
+    """None means the summary hasn't gone yet, so try again on the task's next turn."""
+    sent = sorted((alerts / "morning-sent").glob(f"{today:%Y%m%d}-*.jsonl"))
+    if sent:
+        return build_note(line for f in sent for line in f.read_text(encoding="utf-8-sig").splitlines())
+    if any((alerts / name).exists() for name in ("morning-queue.jsonl", "morning-queue.sending.jsonl")):
+        return None
+    return "No minor alerts"
+
+
+def post(note):
+    spec = importlib.util.spec_from_file_location("openclaw_daily_backup", DAILY_BACKUP)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    token = mod._read_credman_token(HUB_CRED)
+    if not token:
+        raise RuntimeError("no Hub key")
+    body = {"agent": "pc-minor-alerts", "kind": "timer", "host": "windows-pc", "status": "ok", "interval_min": 1440, "note": note}
+    req = urllib.request.Request(HUB_URL, data=json.dumps(body).encode(), method="POST", headers={
+        "Authorization": f"Bearer {token}", "Content-Type": "application/json", "User-Agent": "pc-minor-alerts"})
+    with urllib.request.urlopen(req, timeout=20) as res:
+        if res.status != 200:
+            raise RuntimeError(f"Hub answered {res.status}")
+
+
+def main(argv):
+    now = dt.datetime.now(dt.timezone(dt.timedelta(hours=8)))
+    marker = ALERTS / "minor-alerts-told.txt"
+    if "--dry-run" in argv:
+        print(todays_note(ALERTS, now))
+        return 0
+    if now.hour < 7 or (marker.exists() and marker.read_text().strip() == f"{now:%Y-%m-%d}"):
+        return 0
+    note = todays_note(ALERTS, now)
+    if note is None:
+        return 0
+    try:
+        post(note)
+    except Exception as err:  # the next turn tries again; the type only, so no address or key is logged
+        print(f"Hub check-in failed ({type(err).__name__})")
+        return 1
+    marker.write_text(f"{now:%Y-%m-%d}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
