@@ -9,7 +9,8 @@ import time
 HOME = '/opt/data'
 COMPOSIO = HOME + '/.composio/composio'
 ACCOUNT = 'googledrive_varda-flag'
-FOLDER = '1Xf_aSrSOS-QY5TmUm7BQPm9JJen3AudT'  # "paperclip-daily"
+# josh's existing Drive folders, both under "Estate Backups": "paperclip-daily" and "Hermes".
+FOLDERS = {'paperclip': '1Xf_aSrSOS-QY5TmUm7BQPm9JJen3AudT', 'hermes': '1Yq6hgldnl4KyOYUUFeL-aBOC_tYDIRDS'}
 LOOKS, WAIT = 12, 10
 
 
@@ -41,17 +42,17 @@ def composio(tool, arguments, timeout=60):
 
 # ---- End of the swappable part.
 
-def look(name, size, md5):
+def look(folder, name, size, md5):
     """None when the name is free, True when the same file is there. Anything unclear stops the copy."""
     data = composio('GOOGLEDRIVE_LIST_FILES', {
-        'q': "name = '%s' and '%s' in parents and trashed = false" % (name, FOLDER), 'corpora': 'user', 'pageSize': 100,
+        'q': "name = '%s' and '%s' in parents and trashed = false" % (name, folder), 'corpora': 'user', 'pageSize': 100,
         'fields': 'nextPageToken,incompleteSearch,files(id,name,size,md5Checksum,parents)'})
     files = data.get('files') if isinstance(data, dict) else None
     # A page token means the filter was not applied, so "not found" could be wrong.
     if not isinstance(files, list) or data.get('nextPageToken') or data.get('incompleteSearch'):
         raise Failure('lookup_failed')
     for file in files:
-        if file.get('name') != name or FOLDER not in (file.get('parents') or []):
+        if file.get('name') != name or folder not in (file.get('parents') or []):
             raise Failure('lookup_failed')
         if not file.get('md5Checksum') or not file.get('size'):
             raise Failure('lookup_failed')
@@ -60,14 +61,15 @@ def look(name, size, md5):
     return True if files else None
 
 
-def copy(name, size, md5, link=None):
+def copy(set, name, size, md5, link=None):
+    folder = FOLDERS[set]
     done = {'ok': True, 'md5': md5, 'size': size}
-    if look(name, size, md5):
+    if look(folder, name, size, md5):
         return {**done, 'result': 'present'}
     if not link:
         return {'ok': True, 'result': 'absent'}
     try:
-        composio('GOOGLEDRIVE_UPLOAD_FROM_URL', {'name': name, 'source_url': link, 'parent_folder_id': FOLDER,
+        composio('GOOGLEDRIVE_UPLOAD_FROM_URL', {'name': name, 'source_url': link, 'parent_folder_id': folder,
                                                  'mime_type': 'application/octet-stream'}, 540)
     except Failure:
         pass  # A slow upload can still land, so only what Drive shows decides. It is never sent twice.
@@ -76,7 +78,7 @@ def copy(name, size, md5, link=None):
         if attempt:
             time.sleep(WAIT)
         try:
-            if look(name, size, md5):
+            if look(folder, name, size, md5):
                 return {**done, 'result': 'uploaded'}
         except Failure as failure:
             if str(failure) == 'conflict':

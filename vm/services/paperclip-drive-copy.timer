@@ -1,5 +1,5 @@
 [Unit]
-Description=Daily Google Drive copy of the Paperclip backup at 05:15 Perth, after the gateway copy
+Description=Daily Google Drive copy of the Paperclip and Hermes Cloud backups at 05:15 Perth, after the gateway copy
 
 [Timer]
 OnCalendar=*-*-* 05:15:00 Australia/Perth

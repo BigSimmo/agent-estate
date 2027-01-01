@@ -27,14 +27,15 @@ export function readKey({ env = process.env, exec = execFileSync } = {}) {
   if (!file) throw new Error('no 1Password sign-in file was given');
   const signIn = fs.readFileSync(file, 'utf8').trim();
   if (!signIn) throw new Error('the 1Password sign-in file is empty');
-  let key = '';
+  let key = '', why = '';
   try {
     key = String(exec('op', ['read', '--no-newline', REF], {
-      env: { PATH: env.PATH, HOME: env.HOME, OP_SERVICE_ACCOUNT_TOKEN: signIn },
+      // Without USER, op can't tell who owns its own folder and refuses to run.
+      env: { PATH: env.PATH, HOME: env.HOME, USER: env.USER, OP_SERVICE_ACCOUNT_TOKEN: signIn },
       encoding: 'utf8', timeout: 60_000, stdio: ['ignore', 'pipe', 'pipe'],
     })).trim();
-  } catch { /* never forward op output */ }
-  if (!key) throw new Error('could not read the Cloudflare export key from 1Password');
+  } catch (e) { why = ` (op exit ${e.status ?? e.signal ?? e.code})`; } // never forward op output
+  if (!key) throw new Error(`could not read the Cloudflare export key from 1Password${why}`);
   return { key, signIn };
 }
 
