@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { applyTaskChanges, changesProof, MAX_TASK_CHANGES, notAsked } from "./peer-task-changes.mjs";
+import { applyTaskChanges, changesProof, MAX_TASK_CHANGES, notAsked, looksPrivate } from "./peer-task-changes.mjs";
 import { completionProof } from "./paperclip-run-helper.mjs";
 
 const job = { id: "j1", identifier: "JOSA-1", companyId: "c1", assigneeAgentId: "me", title: "Tidy", description: "Close JOSA-20. Hand JOSA-21 to codex." };
@@ -201,4 +201,14 @@ test("looks again just before the change", async () => {
   };
   assert.match((await applyTaskChanges(CLOSE, { job, fetchImpl: moved, frozen: () => false, env: {} })).lines[0], /changed while/);
   assert.deepEqual(f.writes.map((w) => w.route), ["/x"]);
+});
+
+test("the private-comment check works with the server's older helper, and a check that is off or missing refuses", () => {
+  const on = (text) => ({ blocked: /UMRN|sk-ant/.test(text) });
+  const number = ["Patient Jane Citizen UMRN ", "A1", "234567"].join("");
+  for (const source of [undefined, { hasSensitiveContent: on }, { hasExternalSensitiveContent: on, hasSensitiveContent: () => ({ blocked: false }) }]) {
+    assert.equal(looksPrivate("No longer needed.", source), false);
+    assert.equal(looksPrivate(number, source), true);
+  }
+  for (const source of [{}, { hasSensitiveContent: () => ({ blocked: false }) }, { hasSensitiveContent: (text) => ({ blocked: /UMRN/.test(text) }) }]) assert.equal(looksPrivate("No longer needed.", source), true);
 });

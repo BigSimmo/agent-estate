@@ -3,7 +3,9 @@
 // the run's own Paperclip identity, so the guard proxy judges it like any other agent's write. No key goes to the agent.
 import { existsSync } from "node:fs";
 import { fileURLToPath } from "node:url";
-import { agentTaskOpsAllowed, checkFreezeMarker, hasExternalSensitiveContent, ownerClosesOnly, paperclipFetch } from "./paperclip-run-helper.mjs";
+import * as helper from "./paperclip-run-helper.mjs";
+
+const { agentTaskOpsAllowed, checkFreezeMarker, ownerClosesOnly, paperclipFetch } = helper;
 
 // The guard proxy's own checks, from the server's services folder, this repository, or a copy beside this file (the PC). Without them no change is made.
 const GUARD = ["../../services/paperclip-ops-common.mjs", "../../vm/services/paperclip-ops-common.mjs", "./paperclip-ops-common.mjs"].map((path) => new URL(path, import.meta.url));
@@ -14,6 +16,16 @@ const loadGuard = () => guard ??= (async () => {
   return ["clinicalOrPrivateMarks", "doubtMarks", "ownerClosesOnly", "takenFromOwner"].every((name) => typeof checks[name] === "function") ? checks : null;
 })().catch(() => null);
 
+/**
+ * Whether a comment looks private. The server's run helper has this scan only as hasSensitiveContent, where it is always on; in
+ * newer copies that name can be switched off, so hasExternalSensitiveContent is used when it exists. Either way the scan must
+ * first catch a made-up patient number and a made-up key, or no comment is posted.
+ */
+export function looksPrivate(text, source = helper) {
+  const scan = source.hasExternalSensitiveContent ?? source.hasSensitiveContent;
+  const made = [["Patient Jane Citizen UMRN ", "A1", "234567"], ["sk-", "ant-", "api03-", "x".repeat(40)]].map((parts) => parts.join(""));
+  return typeof scan !== "function" || !made.every((sample) => scan(sample)?.blocked === true) || scan(text)?.blocked !== false;
+}
 const JOSH_DECIDES = /\b(wait\w*|needs?|ask\w*|awaiting|pending|held|holds?|blocked)\b[^.!?\n]{0,40}\b(josh|owner)\b|\b(josh|owner)\b[^.!?\n]{0,40}\b(decid\w*|answer\w*|approv\w*|only|must|needs? to|has to|to (do|close|check|confirm|sign))\b/i;
 const ON_HOLD = /\b(awaiting|private|confidential|patients?|do not share|on hold|hold(ing)? (until|for)|(wait\w*|await\w*|paus\w*|park\w*) (on|for|until)|sign(ed)?[- ]?off|do not (close|touch|change)|don['\u2018\u2019]?t (close|touch|change))\b/i;
 const HOLD_WORD = /(^|[^a-z])(paus\w*|human|person|people|user|manual\w*|wait\w*|await\w*|pending|block\w*|freez\w*|frozen|lock\w*|keep|touch|dont|do[^a-z]not|needs?|park\w*|stop\w*)([^a-z]|$)/i;
@@ -138,7 +150,7 @@ async function applyOne(identifier, json, { job, fetchImpl, checks }) {
   if (!keys.length || keys.some((key) => !FIELDS.has(key) || typeof want[key] !== "string" || !want[key].trim())) return "not made: only status, priority, assignee and comment can be set";
   if (want.status && !STATUSES.has(want.status)) return "not made: status must be backlog, todo, done or cancelled";
   if (want.priority && !PRIORITIES.has(want.priority)) return "not made: unknown priority";
-  if (want.comment && hasExternalSensitiveContent(want.comment).blocked) return "not made: the comment looks private";
+  if (want.comment && looksPrivate(want.comment)) return "not made: the comment looks private";
   if (identifier.toUpperCase() === String(job.identifier ?? "").toUpperCase()) return "not made: that is this job's own task";
   const unasked = notAsked(job, identifier);
   if (unasked) return `not made: ${unasked}`;
