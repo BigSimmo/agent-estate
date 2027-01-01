@@ -1,0 +1,9 @@
+[Unit]
+Description=Weekly Cloudflare settings export, Sunday 11:20 Perth
+
+[Timer]
+OnCalendar=Sun *-*-* 11:20:00 Australia/Perth
+Persistent=true
+
+[Install]
+WantedBy=timers.target

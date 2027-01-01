@@ -786,6 +786,21 @@
       "status": "active",
       "undo": "Remove the gateway's 45 20 * * * schedule and set this record to paused",
       "source": "josh-mcp-gateway src/paperclipDriveCopy.ts"
+    },
+    {
+      "id": "vm-paperclip-cloudflare-export",
+      "owner": "paperclip-ops",
+      "host": "paperclip-vm",
+      "schedule": {
+        "cron": "20 11 * * 0",
+        "tz": "Australia/Perth"
+      },
+      "purpose": "Weekly read-only copy of Cloudflare settings, Worker code and database structure, kept on the server",
+      "maxGapMinutes": "unknown",
+      "evidence": "Journal of paperclip-cloudflare-export.service on the server",
+      "status": "paused",
+      "undo": "Disable paperclip-cloudflare-export.timer and set this record to paused",
+      "source": "vm/services/paperclip-cloudflare-export.timer"
     }
   ],
   "known": {
@@ -844,6 +859,14 @@
           "server-timer-paperclip-schedule-list.timer"
         ],
         "name": "hourly list of server timers and cron jobs (not installed yet)",
+        "expected": false,
+        "checked": true
+      },
+      {
+        "labels": [
+          "vm-paperclip-cloudflare-export"
+        ],
+        "name": "weekly cloudflare settings export (server)",
         "expected": false,
         "checked": true
       },

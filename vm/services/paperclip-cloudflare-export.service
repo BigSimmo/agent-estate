@@ -1,0 +1,30 @@
+[Unit]
+Description=Weekly read-only export of Cloudflare settings and Worker code
+After=network-online.target
+Wants=network-online.target
+OnFailure=paperclip-alert@%n.service
+
+[Service]
+Type=oneshot
+DynamicUser=true
+StateDirectory=paperclip-cloudflare-export
+StateDirectoryMode=0700
+Environment=HOME=/tmp
+LoadCredential=op-token:/etc/paperclip/op-service-account.token
+ExecStart=/usr/bin/node /opt/paperclip/cloudflare-export/paperclip-cloudflare-export.mjs
+TimeoutStartSec=40min
+UMask=0077
+CapabilityBoundingSet=
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+InaccessiblePaths=-/run/paperclip-secrets
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true
+LimitCORE=0

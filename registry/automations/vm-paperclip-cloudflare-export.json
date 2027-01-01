@@ -1,0 +1,20 @@
+{
+  "name": "Weekly Cloudflare settings export (server)",
+  "source": "https://github.com/BigSimmo/agent-estate/blob/review-base/vm/services/paperclip-cloudflare-export.mjs",
+  "checker": {
+    "id": "vm-paperclip-cloudflare-export",
+    "owner": "paperclip-ops",
+    "host": "paperclip-vm",
+    "schedule": {
+      "cron": "20 11 * * 0",
+      "tz": "Australia/Perth"
+    },
+    "purpose": "Weekly read-only copy of Cloudflare settings, Worker code and database structure, kept on the server",
+    "maxGapMinutes": "unknown",
+    "evidence": "Journal of paperclip-cloudflare-export.service on the server",
+    "status": "paused",
+    "undo": "Disable paperclip-cloudflare-export.timer and set this record to paused",
+    "source": "vm/services/paperclip-cloudflare-export.timer"
+  },
+  "checkerOrder": 46
+}
