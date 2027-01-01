@@ -166,7 +166,7 @@ map_repo_to_live() {
 is_guard_file() {
   case "${1,,}" in
     # Guard, emergency stop, patient filter and approval files or units, by name.
-    *guard*|*estop*|*runaway-stop*|*filter*|*phi*|*patient*|*sensitive-patterns*|*upload-scan*|*approval*|*/vendor/*) return 0 ;;
+    *guard*|*estop*|*runaway-stop*|*filter*|*light-finder*|*phi*|*patient*|*sensitive-patterns*|*upload-scan*|*approval*|*/vendor/*) return 0 ;;
     # The rest of what paperclip-guard-proxy.mjs imports (docs/guard-proxy-install.md).
     */paperclip-ops-common.mjs|*/paperclip-me-cache.mjs|*/paperclip-pdf-parser.mjs) return 0 ;;
     # Drop-ins that systemd applies to every service, the guard included.
