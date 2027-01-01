@@ -3,7 +3,7 @@
   "source": "https://github.com/BigSimmo/agent-estate/blob/27cfe481/docs/automation-register.json",
   "checker": {
     "id": "openclaw-cloud-cron-jobs",
-    "owner": "openclaw",
+    "owner": "openclaw-cloud",
     "host": "openclaw-cloud",
     "schedule": {
       "cron": "unknown",

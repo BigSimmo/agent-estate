@@ -6,7 +6,7 @@
     "aliases": [
       "ae024a63ebf6"
     ],
-    "owner": "hermes",
+    "owner": "hermes-cloud",
     "host": "hermes-cloud",
     "schedule": {
       "cron": "0 10 * * 0",

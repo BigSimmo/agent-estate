@@ -3,7 +3,7 @@
   "source": "https://github.com/BigSimmo/agent-estate/blob/27cfe481/docs/automation-register.json",
   "checker": {
     "id": "hermes-cloud-cron-jobs",
-    "owner": "hermes",
+    "owner": "hermes-cloud",
     "host": "hermes-cloud",
     "schedule": {
       "cron": "unknown",

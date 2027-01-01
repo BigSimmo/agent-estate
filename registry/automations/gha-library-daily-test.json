@@ -3,7 +3,7 @@
   "source": "https://github.com/BigSimmo/agent-estate/blob/review-base/.github/workflows/library-daily-test.yml",
   "checker": {
     "id": "gha-library-daily-test",
-    "owner": "github-actions",
+    "owner": "codex",
     "host": "github-actions",
     "schedule": {
       "cron": "47 22 * * *",

@@ -3,7 +3,7 @@
   "source": "https://github.com/BigSimmo/agent-estate/blob/27cfe481/docs/automation-register.json",
   "checker": {
     "id": "pc-agent-admin-broker",
-    "owner": "hermes",
+    "owner": "hermes-local",
     "host": "pc",
     "schedule": {
       "cron": "* * * * *",

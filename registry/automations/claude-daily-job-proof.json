@@ -4,7 +4,7 @@
   "checkedOn": "2027-01-01",
   "checker": {
     "id": "claude-daily-job-proof",
-    "owner": "paperclip-ops",
+    "owner": "hermes-cloud",
     "host": "claude-routine",
     "schedule": {
       "cron": "13 6 * * *",

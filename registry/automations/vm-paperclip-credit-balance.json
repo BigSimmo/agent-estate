@@ -3,7 +3,7 @@
   "source": "https://github.com/BigSimmo/agent-estate/blob/review-base/vm/services/paperclip-credit-balance.timer",
   "checker": {
     "id": "vm-paperclip-credit-balance",
-    "owner": "paperclip-ops",
+    "owner": "hermes-cloud",
     "host": "paperclip-vm",
     "schedule": {
       "cron": "4-59/10 * * * *",

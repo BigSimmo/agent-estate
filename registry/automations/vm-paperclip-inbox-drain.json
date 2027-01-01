@@ -3,7 +3,7 @@
   "source": "https://github.com/BigSimmo/agent-estate/blob/review-base/vm/services/paperclip-inbox-drain.mjs",
   "checker": {
     "id": "vm-paperclip-inbox-drain",
-    "owner": "paperclip-ops",
+    "owner": "hermes-cloud",
     "host": "paperclip-vm",
     "schedule": { "cron": "*/10 * * * *", "tz": "UTC" },
     "purpose": "If the hub inbox drain pulse is stale, flush the Edge Hub inbox from the VM without the PC",

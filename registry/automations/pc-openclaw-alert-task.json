@@ -6,7 +6,7 @@
     "aliases": [
       "OpenClaw Integration Health Alerts"
     ],
-    "owner": "openclaw",
+    "owner": "openclaw-local",
     "host": "pc",
     "schedule": {
       "cron": "0 9 * * *",
