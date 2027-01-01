@@ -487,6 +487,8 @@ test('a finished read-only task needs no reviewer: proof closes it, no proof is 
   for (const [name, issue, comments, extra] of [
     ['waiting for a review', readOnly({ status: 'in_review', unblockDescriptor: null }), answer('[paperclip-wrapper] Waiting for review.')],
     ['asks for a decision', readOnly(), answer('Status: in_review\nPlease decide which copy to keep.')],
+    ['done, but asks for a review', readOnly(), answer(`Status: done\nTwelve backups. Please review the result.\n${PROOF}`)],
+    ['done, but needs a second review', readOnly(), answer('Status: done\nThis needs an independent review.')],
     ["the agent's own block", readOnly({ unblockDescriptor: { action: 'Needs a reviewer to approve the firewall result.' } }), proved],
     ['a person spoke after it', readOnly(), later({ authorUserId: 'josh', body: 'Leave this one open, I want to read it first.' })],
     ['another agent spoke after it', readOnly(), later({ authorAgentId: 'a2', body: 'Two are missing.' })],
@@ -501,6 +503,7 @@ test('a finished read-only task needs no reviewer: proof closes it, no proof is 
     { description: 'PAPERCLIP_ESTOP_FILE' }, { description: 'List MRNs' }, { description: 'discharge summary' }, { description: 'medication chart' }, { projectId: 'p1' }, { description: 'Is ESTOP clear?' },
     { description: 'Stop-test sheet' }, { title: 'Clinical wording check' }, { description: 'lithium 400 mg' }, { labels: [{ name: 'Clinical' }] },
     { project: { name: 'Clinical library' } }, { visibility: 'private' }, { kvLabels: { read_only: 'true', needs: 'josh' } },
+    { kvLabels: { read_only: 'true', revisit: '2099-01-01' } }, { labels: [{ name: 'deferred-until:2099-01-01' }] }, { labels: [{ name: 'deferred' }] },
     { kvLabels: { read_only: 'true', reviewer: 'codex' } }, { executionPolicy: { stages: [{ type: 'approval' }] } }, { reviewPolicy: 'human_only' },
     { assigneeUserId: 'josh' }]) {
     const held = await go(readOnly(over), answer(`Status: done\n${PROOF}`));

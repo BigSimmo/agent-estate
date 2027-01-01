@@ -93,11 +93,15 @@ export function missingProofBlock(issue) {
 const KEEPS_REVIEWER = /clinic|patient|medic|prescri|diagnos|discharge|referral|\bward\b|wa[\s_-]*health|(?:^|[^a-z])(?:phi|u?mrns?)(?:[^a-z]|$)|e[\s_-]?stop|(?:emergency|safety)[\s_-]*(?:stop|brake)|stop[\s_-]*(?:test|drill|check)|kill[\s_-]*switch/i;
 const REVIEWER_BLOCK = 'Needs a reviewer: assign one or give a review path before resuming.';
 const REVIEW_PARKED = '[paperclip-wrapper] Completion not recorded: explicit task proof or approval is missing.';
+// Put off until later, by key or label. Any such mark keeps the old path, even once its date has passed.
+const PUT_OFF = /^(?:revisit|deferred(?:-until:.*)?|put[-_]?off|parked|snoozed)$/i;
+const ASKS_REVIEW = /\b(?:please|kindly|can (?:you|someone)|could (?:you|someone)) (?:\w+ ){0,2}(?:re-?)?review\b|\b(?:needs?|awaiting|waiting (?:for|on)|ready for|request(?:ing|s)?|requires?) (?:(?:an?|your|another|independent|second|further|final|josh's|peer|human) ){0,3}(?:re-?)?review(?:er|ed|ing)?\b|\b(?:re-?)?review (?:is )?(?:requested|required|needed|pending)\b/i;
 export function closesWithoutReviewer(issue) {
   const kv = issue?.kvLabels && typeof issue.kvLabels === 'object' ? issue.kvLabels : {};
   const names = (Array.isArray(issue?.labels) ? issue.labels : []).map((l) => String(l?.name ?? l ?? '').trim().toLowerCase());
   if (String(kv.read_only ?? '').toLowerCase() !== 'true' && !names.includes('read-only')) return false;
   if (kv.reviewer || kv.reviewPolicy || kv.review_policy || issue.reviewPolicy || issue.executionPolicy?.stages?.length) return false;
+  if (Object.entries(kv).some(([key, value]) => PUT_OFF.test(key) && value) || names.some((name) => PUT_OFF.test(name))) return false;
   if (!issue.assigneeAgentId || issue.assigneeUserId || trackingOnly(issue)) return false;
   if (issue.projectId && !issue.project?.name) return false; // it could be a clinical project
   if (clinicalOrPrivateMarks(issue).length > 0 || ownerMarks(issue).length > 0) return false;
@@ -118,6 +122,7 @@ function finishedReply(issue, comments) {
   const last = liveComments(comments).filter((c) => c.authorAgentId || c.authorUserId).sort((a, b) => commentMs(a) - commentMs(b)).at(-1);
   if (!last || last.authorUserId || last.authorAgentId !== issue.assigneeAgentId) return null;
   if (/^[\s*_`]*status[*_`]*\s*:[\s*_`]*(?:in[_ ]review|blocked)\b/im.test(last.body)) return null;
+  if (ASKS_REVIEW.test(last.body.replace(/^\[paperclip-wrapper\] Completion not recorded:.*$/gm, ''))) return null; // the wrapper's own note says "Waiting for review"
   return last.body.includes(REVIEW_PARKED) || /^[\s*_`]*status[*_`]*\s*:[\s*_`]*done\b/im.test(last.body) ? last : null;
 }
 
