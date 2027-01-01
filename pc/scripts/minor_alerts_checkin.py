@@ -15,7 +15,28 @@ ALERTS = Path.home() / "hermes-cloud-inbox" / "alerts"
 HUB_URL = "https://edge.joshsimpson.me/api/checkin"
 HUB_CRED = "HermesSecrets/CLOUDFLARE_EDGE_HUB_TOKEN"
 DAILY_BACKUP = Path.home() / "Tools/OpenClaw/BrowserNode/daily_backup.py"
-LABEL = re.compile(r"[A-Za-z][A-Za-z ,'-]{2,70}")
+# The only labels that may leave the PC, copied from alert-triage.ps1. Its other labels can be an alert's own
+# heading, so they are counted, never sent.
+LABELS = {
+    "A PC background check missed its turn",
+    "A PC history file has grown large",
+    "A connector may need signing in again",
+    "A connector needs signing in again",
+    "Agent documents or skills are out of step",
+    "Dot didn't pick up a job in time",
+    "Hermes Cloud had a background job problem",
+    "Hermes Cloud was short of memory",
+    "Hermes Cloud was slow to answer a test",
+    "PC disk space is getting low",
+    "PC health checks ran a repair",
+    "Paperclip has blocked, waiting or overdue tasks",
+    "Some Paperclip agent jobs failed",
+    "The PC was short of memory for a while",
+    "The PC's local AI model stopped",
+    "The Paperclip watch couldn't read the task board",
+    "The agents' rules check found a mismatch",
+}
+BRIEF = {"Paperclip isn't answering": "Paperclip was down briefly", "OpenClaw isn't answering": "OpenClaw was down briefly"}
 OTHER = "Other minor alerts"
 LIMIT = 200
 
@@ -32,8 +53,12 @@ def build_note(lines):
             continue
         if not isinstance(row, dict) or row.get("reason") != "list":
             continue  # alerts held overnight are not minor
-        label = str(row.get("label") or "").replace(" (brief, fixed itself)", ", fixed itself").split(":")[0].strip()
-        counts[label if LABEL.fullmatch(label) else OTHER] += 1
+        label = re.split(r"[:.]", str(row.get("label") or ""))[0].strip()
+        if str(row.get("label") or "").endswith("(brief, fixed itself)"):
+            label = next((text for start, text in BRIEF.items() if label.startswith(start)), OTHER)
+        elif label not in LABELS:
+            label = OTHER
+        counts[label] += 1
     total = sum(counts.values())
     if not total:
         return "No minor alerts"

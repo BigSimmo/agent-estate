@@ -27,16 +27,22 @@ class Note(unittest.TestCase):
     def test_formats(self):
         self.assertEqual(self.check([]), "No minor alerts")
         self.assertEqual(self.check(rows(("PC disk space is getting low", 1))), "1 minor alert: PC disk space is getting low (1)")
-        self.assertEqual(self.check(rows(("Low disk", 3), ("Cloud job", 11))), "14 minor alerts: Cloud job (11); Low disk (3)")
+        self.assertEqual(self.check(rows(("PC disk space is getting low", 3), ("PC health checks ran a repair", 11))),
+                         "14 minor alerts: PC health checks ran a repair (11); PC disk space is getting low (3)")
 
     def test_odd_labels_are_counted_not_shown(self):
-        self.assertEqual(self.check(rows(("A connector needs signing in again: gmail", 2), ("Port 8080 / x", 1), (None, 1)) + ["not json"]),
+        self.assertEqual(self.check(rows(("A connector needs signing in again: gmail", 2), ("Made-up private heading", 1), (None, 1)) + ["not json"]),
                          "4 minor alerts: A connector needs signing in again (2); Other minor alerts (2)")
-        self.assertEqual(self.check(rows(("Hub was down (brief, fixed itself)", 1))), "1 minor alert: Hub was down, fixed itself (1)")
+        self.assertEqual(self.check(rows(("OpenClaw isn't answering (brief, fixed itself)", 1))), "1 minor alert: OpenClaw was down briefly (1)")
+        self.assertEqual(self.check(rows(("Private heading (brief, fixed itself)", 1))), "1 minor alert: Other minor alerts (1)")
         self.assertEqual(self.check(rows(("Held one", 2), reason="quiet")), "No minor alerts")
 
+    def test_labels_match_the_sorter(self):
+        text = (Path(__file__).parent / "alert-triage.ps1").read_text(encoding="utf-8-sig")
+        self.assertEqual({a or b for a, b in re.findall(r"""'list' (?:\(?'([^']+)'|"([^"$]+)")""", text)}, m.LABELS)
+
     def test_long_lists_keep_whole_items_and_the_total(self):
-        note = self.check(rows(*[("A fairly long made-up label " + "abcdefghij"[i] * 12, 2) for i in range(10)]))
+        note = self.check(rows(*[(label, 2) for label in sorted(m.LABELS)[:10]]))
         self.assertTrue(note.startswith("20 minor alerts: "))
         self.assertEqual(sum(map(int, re.findall(r"\((\d+)\)", note))), 20)
         self.assertIn("Other minor alerts (", note)
@@ -48,8 +54,8 @@ class Note(unittest.TestCase):
             (root / "morning-queue.jsonl").write_text("x")
             self.assertIsNone(m.todays_note(root, day))
             (root / "morning-sent").mkdir()
-            (root / "morning-sent/20270102-070012.jsonl").write_text("\n".join(rows(("Low disk", 2))))
-            self.assertEqual(m.todays_note(root, day), "2 minor alerts: Low disk (2)")
+            (root / "morning-sent/20270102-070012.jsonl").write_text("\n".join(rows(("PC disk space is getting low", 2))))
+            self.assertEqual(m.todays_note(root, day), "2 minor alerts: PC disk space is getting low (2)")
 
 
 if __name__ == "__main__":
