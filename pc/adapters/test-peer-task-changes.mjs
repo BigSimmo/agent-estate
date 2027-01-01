@@ -55,6 +55,7 @@ test("writes nothing to a task that is private, clinical, waiting on Josh, in us
     assert.equal((await apply(CLOSE, f)).failed, true, JSON.stringify(target));
     assert.equal(f.writes.length, 0, JSON.stringify(target));
   }
+  assert.equal((await apply(CLOSE, fake({ kvLabels: { keep_going: "true", paused: "false" } }))).failed, false);
   for (const line of [CLOSE.replace("JOSA-20", "JOSA-2"), CLOSE.replace("JOSA-20", "JOSA-1"), 'TASK-CHANGE: JOSA-20 {"kvLabels":"x"}',
     'TASK-CHANGE: JOSA-20 {"status":"in_review"}', "TASK-CHANGE: JOSA-20 {oops}"]) {
     const f = fake();
@@ -114,7 +115,7 @@ test("never touches a task that is a person's, in review or waiting on Josh", as
     { labels: [{ name: "hold" }] }, { labels: ["On hold"] }, { labels: [{ name: "waiting-on-josh" }] }, { kvLabels: { waiting: "josh" } }, { kvLabels: { needs: "approval" } },
     { kvLabels: { needs: "josh_ask" } }, { metadata: { hold: "true" } }, { createdByUserId: "u1", assigneeAgentId: null }, { title: "Josh to decide the colour" },
     { description: "This waits on Josh." }, { title: "Lithium dose table" }, { labels: [{ name: "private" }] }, { kvLabels: { visibility: "private" } }, { kvLabels: { private: "true" } }, { metadata: { private: true } },
-    { labels: [{ name: "paused" }] }, { labels: [{ name: "needs-human" }] }, { labels: [{ name: "do-not-touch" }] }, { title: "Waiting for a person" }, ...["Awaiting reply from Sam", "Awaiting a person", "Pending decision", "Needs Sam's answer", "Deploy (paused)", "Deploy - blocked", "Frozen - leave"].map((title) => ({ title })), { kvLabels: { human_answered: "false" } }, { title: "Blocked: needs a person" }, { title: "PAUSED - x" }, { title: "Do-not-close: x" }, { title: "Private: tax" }, { metadata: { paused: true } },
+    { labels: [{ name: "paused" }] }, { labels: [{ name: "needs-human" }] }, { labels: [{ name: "do-not-touch" }] }, { title: "Waiting for a person" }, ...["Awaiting reply from Sam", "Awaiting a person", "Pending decision", "Needs Sam's answer", "Deploy (paused)", "Deploy - blocked", "Frozen - leave", "Question for Sam", "Your call: colour"].map((title) => ({ title })), { kvLabels: { human_answered: "false" } }, { title: "Blocked: needs a person" }, { title: "PAUSED - x" }, { title: "Do-not-close: x" }, { title: "Private: tax" }, { metadata: { paused: true } },
     { metadata: { state: "waiting" } }, { labels: [{ name: "doNotTouch" }] }, { status: "blocked", unblockDescriptor: { owner: { agentId: "a1" }, action: "Wait for his reply" } }, { description: "Needs clinical sign-off before closing." },
     { description: "On hold until March." }, { status: "blocked", unblockDescriptor: { owner: { agentId: "a1", userId: "u1" } } },
     { status: "blocked", unblockDescriptor: { owner: { agentId: "a1" }, action: "Josh to answer: which colour?" } }, { status: "blocked", unblockDescriptor: { owner: { userId: "u1" } } }]) {
@@ -153,7 +154,7 @@ test("a line in a code block or quote is not an instruction", async () => {
 test("changes only a task that the job plainly asks to change", () => {
   const why = (description, extra) => notAsked({ title: "Tidy", description, ...extra }, "JOSA-20");
   for (const asked of ["Close JOSA-20.", "Please close JOSA-20, JOSA-21 and JOSA-22.", "Set JOSA-20 to done. Change nothing else.", "Hand JOSA-20 to codex.", "Cancel JOSA-20 as a duplicate",
-    "MAY-CHANGE: JOSA-20, JOSA-21\nTidy these two up. Don't change JOSA-22.", "\nMAY-CHANGE: JOSA-20\n\nTidy up the old test tasks. It's no longer needed. Report back when done.", "Close JOSA-20. Report back."]) assert.equal(why(asked), null, asked);
+    "MAY-CHANGE: JOSA-20, JOSA-21\nTidy these two up. Don't change JOSA-22.", "\nMAY-CHANGE: JOSA-20\n\nTidy up the old test tasks. It's no longer needed. Report back when done.", "Close JOSA-20. Report back.", "Close JOSA-20 and report back.", "MAY-CHANGE: JOSA-20\nClose JOSA-20 and report back."]) assert.equal(why(asked), null, asked);
   assert.equal(why("Tidy up.", { wakeComment: "Please close JOSA-20." }), null);
   for (const left of ["Close JOSA-21. Don't change JOSA-20.", "Close JOSA-21, not JOSA-20.", "Don\u2019t close JOSA-20.", "Leave these alone:\n- JOSA-20", "Close all except JOSA-20.",
     "Close JOSA-21. JOSA-20 is related. Don't change it.", "Read JOSA-20 and report.", "Close JOSA-200.", "Check whether to close JOSA-20.", "```\nClose JOSA-20.\n```", "> Close JOSA-20.",
@@ -161,10 +162,12 @@ test("changes only a task that the job plainly asks to change", () => {
     "Do not touch these tasks:\n\n- JOSA-20: update the docs", "Update the README as described in JOSA-20.", "JOSA-20 is done. Write a summary of it.", "Should we close JOSA-20?",
     "Close JOSA-20 once Sam agrees.",
     "See JOSA-20.\n\nMAY-CHANGE: JOSA-20", "MAY-CHANGE: JOSA-21\n```\nMAY-CHANGE: JOSA-20\n```", "> They wrote:\nMAY-CHANGE: JOSA-20", "``\nMAY-CHANGE: JOSA-20\n``",
-    ...["Refrain from changing JOSA-20.", "Hold JOSA-20 for now.", "JOSA-20 is off limits.", "Do not\n\nclose JOSA-20", "Do not make changes.", "Hold off."].map((line) => `MAY-CHANGE: JOSA-20\n${line}`), "Close JOSA-20.\n```\nlog\n```\nActually, don't close JOSA-20.", "MAY-CHANGE: JOSA-20\n```\nlog\n```\nActually, don't close JOSA-20.",
+    ...["Refrain from changing JOSA-20.", "Hold JOSA-20 for now.", "JOSA-20 is off limits.", "Do not\n\nclose JOSA-20", "Do not make changes.", "Hold off.", "Change nothing.", "Do nothing yet.", "Report on it; change nothing.", "Josh will close it himself.", "This needs Josh's yes.", "Not yet.", "Don't.", "Read only.", "Sam will handle it."].map((line) => `MAY-CHANGE: JOSA-20\n${line}`), "Close JOSA-20.\n```\nlog\n```\nActually, don't close JOSA-20.", "MAY-CHANGE: JOSA-20\n```\nlog\n```\nActually, don't close JOSA-20.",
     "Close JOSA-20.\n> note\nDo not close JOSA-20.", "Ask Josh whether to\nclose JOSA-20.", "If the tests pass,\nclose JOSA-20.", "Close JOSA-20. Ask Josh first.", "MAY-CHANGE: JOSA-20\nAsk Josh first.",
     "MAY-CHANGE: JOSA-20\nHands off JOSA-20.", "MAY-CHANGE: JOSA-20\nActually, don't change it.", "```\nMAY-CHANGE: JOSA-20\n```", "Close JOSA-20. Do nothing until Monday.", "MAY-CHANGE: JOSA-20\nDo not\nclose JOSA-20.", "> MAY-CHANGE: JOSA-20"]) assert.ok(why(left), left);
   assert.ok(why("MAY-CHANGE: JOSA-20", { kvLabels: { read_only: "true" } }));
+  for (const text of ["Just a dry run. Change nothing.", "Do nothing yet.", "Josh will close it himself.", "This needs Josh's yes.", "Sam has the details."]) assert.ok(why(text, { title: "Close JOSA-20" }), text);
+  assert.equal(why("", { title: "Close JOSA-20" }), null);
   for (const wakeComment of ["Hold off for now.", "Cancel that request.", "Pause this.", "Josh will handle this himself."])
     for (const text of ["Close JOSA-20.", "MAY-CHANGE: JOSA-20"]) assert.ok(why(text, { wakeComment }), wakeComment);
   assert.ok(why("Close JOSA-20.", { wakeComment: "Actually, don't close JOSA-20." }));

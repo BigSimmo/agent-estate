@@ -17,7 +17,7 @@ const loadGuard = () => guard ??= (async () => {
 const JOSH_DECIDES = /\b(wait\w*|needs?|ask\w*|awaiting|pending|held|holds?|blocked)\b[^.!?\n]{0,40}\b(josh|owner)\b|\b(josh|owner)\b[^.!?\n]{0,40}\b(decid\w*|answer\w*|approv\w*|only|must|needs? to|has to|to (do|close|check|confirm|sign))\b/i;
 const ON_HOLD = /\b(on hold|hold(ing)? (until|for)|(wait\w*|await\w*|paus\w*|park\w*) (on|for|until)|sign(ed)?[- ]?off|do not (close|touch|change)|don['\u2018\u2019]?t (close|touch|change))\b/i;
 const HOLD_WORD = /(^|[^a-z])(paus\w*|human|person|people|user|manual\w*|wait\w*|await\w*|pending|block\w*|freez\w*|frozen|lock\w*|keep|touch|dont|do[^a-z]not|needs?|park\w*|stop\w*)([^a-z]|$)/i;
-const HOLD_TITLE = /^\W*(hold|keep|stop|leave)\b|\b(await\w*|pending|paused?|blocked|frozen|parked|held|on hold|waiting|private|do[- ]?not|don['\u2018\u2019]?t|leave|decides?)\b|\bneeds? [^.!?]*\b(person|human|someone|answer|decision|reply|yes|approval|sign\w*)\b/i;
+const HOLD_TITLE = /^\W*(hold|keep|stop|leave)\b|\b(await\w*|pending|paused?|blocked|frozen|parked|held|on hold|waiting|private|do[- ]?not|don['\u2018\u2019]?t|leave|decides?|question for|your call)\b|\bneeds? [^.!?]*\b(person|human|someone|answer|decision|reply|yes|approval|sign\w*)\b/i;
 /** Marks that say only true or false; for these, "false" means the task isn't held. */
 const YES_NO = /^(on_?)?(hold|held|paused?|blocked|frozen|parked|waiting|private|clinical)$/i;
 /** Why a person, not an agent, decides this task, or null. Stricter than the guard, which lets agents tidy tasks marked for Josh. */
@@ -28,7 +28,7 @@ export function personHolds(target, activity, checks) {
   const block = target.unblockDescriptor;
   if (block && (!block.owner?.agentId || block.owner.userId || /\b(josh|owner|person|human|user|approv\w*|sign\w*|decid\w*|decision|answer\w*|reply|his|her|their|someone)\b/i.test(JSON.stringify(block.action ?? "")))) return "that task waits on a person";
   const pairs = [target.kvLabels, target.metadata].flatMap((set) => Object.entries(set ?? {}))
-    .filter(([key, value]) => !YES_NO.test(key) || !["", "false", "0", "no", "none", "null"].includes(String(value ?? "").trim().toLowerCase()))
+    .filter(([key, value]) => key !== "keep_going" && (!YES_NO.test(key) || !["", "false", "0", "no", "none", "null"].includes(String(value ?? "").trim().toLowerCase())))
     .map(([key, value]) => `${key} ${typeof value === "object" ? JSON.stringify(value) : value}`);
   const marks = [...(target.labels ?? []).map((label) => String(label?.name ?? label)), ...pairs];
   if (HOLD_TITLE.test(target.title ?? "") || marks.some((mark) => HOLD_WORD.test(mark.replace(/([a-z0-9])([A-Z])/g, "$1 $2").replace(/_/g, " ")))) return "that task is marked as held or waiting";
@@ -75,14 +75,14 @@ const WORD = "[a-z0-9-]{1,40}";
 const ASKS = [`(?:close|cancel|reopen|finish|complete|resolve) ${IDS}(?: as (?:done|finished|cancelled|a duplicate))?`,
   `(?:hand|give|assign|reassign|move) ${IDS}(?: over)? to ${WORD}`, `(?:set|mark|move|change|put) ${IDS} (?:to|as|in|back to) (?:backlog|to-?do|done|cancelled)`,
   `(?:set|change|raise|lower) (?:the )?priority of ${IDS} to (?:critical|high|medium|low)`, `(?:comment on|add a comment to) ${IDS}`]
-  .map((ask) => new RegExp(`^(?:please )?${ask}$`, "i"));
+  .map((ask) => new RegExp(`^(?:please )?${ask}(?:,? (?:and|then|and then) report back)?$`, "i"));
 const MAY = new RegExp(`^MAY-CHANGE:[ \\t]*(${IDS})[ \\t]*$`);
-const NOT = /n['\u2018\u2019]t\b|\b(not|dont|never|no|nor|without|unless|until|except\w*|exclud\w*|but|leav\w*|skip\w*|avoid\w*|ignor\w*|stays?|untouched|unchanged|alone|keep\w*|cannot|cant|instead|rather|only|hands off|stop|wait\w*|ask\w*|if|once|after|before|first|whether|when)\b/i;
+const NOT = /n['\u2018\u2019]t\b|\b(not|dont|never|no|nothing|none|nor|without|unless|until|except\w*|exclud\w*|but|leav\w*|skip\w*|avoid\w*|ignor\w*|stays?|untouched|unchanged|alone|keep\w*|cannot|cant|instead|rather|only|hands off|stop|wait\w*|ask\w*|if|once|after|before|first|whether|when)\b/i;
 const ASK_JOSH = /\b(ask|check with|wait for|confirm with|tell)\b[^.!?]{0,40}\b(josh|owner|me)\b|\b(josh|owner)\b[^.!?]{0,40}\b(first|before|agrees?|says|approv\w*|decid\w*)\b/i;
-const AGAINST = /\b(refrain\w*|hold|held|paus\w*|cancel (that|this|it|the (request|change|job))|off[- ]limits|call\w* off|scrap\w*|forget|revok\w*|withdr[ae]w\w*|for now)\b/i;
+const AGAINST = /\b(nothing|read[- ]only|dry run|josh\w*|owner\w*|not yet|(will|should|must|to) (handle|do|close|decide|sort)|refrain\w*|hold|held|paus\w*|cancel (that|this|it|the (request|change|job))|off[- ]limits|call\w* off|scrap\w*|forget|revok\w*|withdr[ae]w\w*|for now)\b/i;
 const CHANGE = /\b(chang\w*|clos\w*|touch\w*|edit\w*|alter\w*|modif\w*|updat\w*|mov\w*|cancel\w*|reopen\w*|reassign\w*|tasks?)\b(?! else)/i;
 const ALL_OF_IT = /\b(it|this|that|them|those|these|both|either|any|anything|all|tasks?)\b(?! else)/i;
-const FINE = /^(?:change nothing else|then finish(?: this task)?|(?:then )?report back(?: when (?:it is |it's )?done)?|(?:it is|it's|they are|they're) (?:no longer needed|finished|done|out of date|duplicates?|a duplicate)|thanks?|thank you)$/i;
+const FINE = /^(?:change nothing else|(?:please )?go ahead|then finish(?: this task)?|(?:then )?report back(?: when (?:it is |it's )?done)?|(?:it is|it's|they are|they're) (?:no longer needed|finished|done|out of date|duplicates?|a duplicate)|thanks?|thank you)$/i;
 const sentences = (line) => line.split(/(?<=[.!?;])\s+/).map((part) => part.trim().replace(/[.!]$/, "").replace(/\s+/g, " ")).filter(Boolean);
 /**
  * Why this job doesn't ask for a change to that task, or null. Either the description or the waking comment opens with
@@ -107,13 +107,15 @@ export function notAsked(job, identifier) {
   if (!woke.lines.every(plain)) return "the comment that started this run says something besides a plain request";
   const against = (part) => AGAINST.test(part) || ASK_JOSH.test(part) ||
     // "Don't change JOSA-22" speaks only of JOSA-22; "Don't change it" or "Make no changes" may mean this task.
-    (NOT.test(part) && (ALL_OF_IT.test(part) || (CHANGE.test(part) && !/\bJOSA-\d+\b/i.test(part))));
+    (NOT.test(part) && (ALL_OF_IT.test(part) || ((CHANGE.test(part) || part.split(" ").length < 4) && !/\bJOSA-\d+\b/i.test(part))));
   if (description.allows || woke.allows) {
     return [title, description].some((text) => text.joined.some((part) => !plain(part) && (has(part) || against(part))))
       ? "this job may also say to leave that task alone" : null;
   }
-  // The title or the description that names the task must be nothing but plain requests; the other must hold no word against it.
-  return [title, description].every(({ lines }) => lines.some(has) ? lines.every(plain) : !lines.some((part) => NOT.test(part) || AGAINST.test(part) || ASK_JOSH.test(part)))
+  // Without that line the whole description must be plain requests, unless the plain comment that started this run names the task.
+  // Any other text, the title included, must hold no word against it.
+  const quiet = ({ lines }) => lines.every(plain) || !lines.some((part) => has(part) || NOT.test(part) || against(part));
+  return quiet(title) && (description.lines.every(plain) || (woke.lines.some(has) && quiet(description)))
     ? null : `this job doesn't plainly ask for that change and nothing else; ${how}`;
 }
 // The comment that woke this run is part of the job (as in the brief). Other comments are not, nor is one the agent wrote itself.
