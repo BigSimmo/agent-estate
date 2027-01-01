@@ -306,6 +306,31 @@ test('apply reports a write that does not read back, and report-only actions nev
   assert.equal(api.calls.length, before);
 });
 
+test('a silent block is written in two steps, because Paperclip refuses the reason and a comment together', async () => {
+  const i = issue({ status: 'blocked', unblockDescriptor: null });
+  const [action] = plan([i]);
+  const run = async ({ postStatus = 201, ...opts } = {}) => {
+    const api = fakeApi({ i1: { ...i } });
+    const writes = [];
+    const call = async (method, route, body) => {
+      if (method !== 'GET') writes.push([method, route, body]);
+      if (method === 'PATCH' && body.unblockDescriptor && 'comment' in body) return { statusCode: 422, json: {} };
+      if (method === 'POST') return { statusCode: postStatus, json: {} };
+      return api.call(method, route, body);
+    };
+    return { writes, r: await applyFreshness({ actions: [action], call, nowMs: NOW, state: {}, dryRun: false, ...opts }) };
+  };
+  const ok = await run();
+  assert.deepEqual(ok.r.failed, []);
+  assert.deepEqual(ok.r.applied, ['JOSA-1:silent_block']);
+  assert.deepEqual(ok.writes.map(([m, route]) => [m, route]), [['PATCH', '/api/issues/i1'], ['POST', '/api/issues/i1/comments']]);
+  assert.match(ok.writes[1][2].body, /blocked without a reason/);
+  assert.deepEqual((await run({ postStatus: 422 })).r.failed, [{ id: 'JOSA-1', kind: 'silent_block', reason: 'HTTP 422' }]);
+  const stopped = await run({ estopNow: () => true });
+  assert.equal(stopped.writes.length, 1);
+  assert.deepEqual(stopped.r.skipped, ['JOSA-1:silent_block:note:estop_active']);
+});
+
 // Review round 2 on #78.
 const replanWith = (issues, opts = {}) => (fresh) => planFreshness({ issues: issues.map((i) => (i.id === fresh.id ? fresh : i)),
   agents: opts.agents || AGENTS, nowMs: NOW, state: opts.state || {}, pcHealth: opts.pcHealth ?? PC_OK }).find((a) => a.issueId === fresh.id) || null;
