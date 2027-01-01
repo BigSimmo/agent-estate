@@ -88,7 +88,7 @@ function Get-TriageRule([string]$m, [string]$sev) {
     return New-TriageRule 'phone' $head (Get-TriageKey $head -KeepNumbers) 168 (New-TriageText $sev "Something new on your PC is listening for connections (port $($Matches[1]))" 'usually a program you or an agent just installed, but it is worth confirming.' "tell Claude: ""check port $($Matches[1])"".")
   }
   if ($m -match '(?i)Hermes(?:.s email, patient filter| has gone back to its old version)') {
-    return New-TriageRule 'phone' 'Hermes safety fixes are not all in place' 'hermes-fixes-missing' 72 (New-TriageText 'RED' "Hermes on your PC is running without some of its safety fixes" 'its patient filter, email and stop fixes are not all in place, probably after an update.' 'tell Claude: "put the Hermes fixes back".')
+    return New-TriageRule 'phone' 'Hermes safety fixes are not all in place' 'hermes-fixes-missing' 24 (New-TriageText 'RED' "Hermes on your PC is running without some of its safety fixes" 'its patient filter, email and stop fixes are not all in place, probably after an update.' 'tell Claude: "put the Hermes fixes back".')
   }
   if ($m -match '(?i)backup is much smaller') {
     return New-TriageRule 'phone' 'A backup looks too small or out of date' 'backup-small' 24 (New-TriageText $sev 'A backup looks too small or out of date' 'the newest copy may be incomplete. Older copies are kept.' 'tell Claude: "check the small backup".')
