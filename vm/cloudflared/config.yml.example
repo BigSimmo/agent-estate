@@ -1,0 +1,15 @@
+# Non-secret cloudflared ingress template for the Paperclip VM.
+# ZERO secrets, ZERO real tunnel UUIDs or credentials belong in this file.
+# Reconcile every entry marked `# NEEDS-LIVE-CONFIRMATION` against /etc/cloudflared/config.yml on the live VM.
+
+# NEEDS-LIVE-CONFIRMATION: replace with the non-secret tunnel UUID or name from `cloudflared tunnel list`.
+tunnel: <tunnel-id-placeholder>
+# NEEDS-LIVE-CONFIRMATION: path only; never commit the JSON credentials file or any tunnel token.
+credentials-file: /etc/cloudflared/<tunnel-id-placeholder>.json
+
+ingress:
+  # NEEDS-LIVE-CONFIRMATION: confirm whether live ingress routes to guard proxy (http://127.0.0.1:3101)
+  # or Caddy (run-staging-qa.sh lists caddy as active). Never route public ingress straight to :3100.
+  - hostname: paperclip.joshsimpson.me
+    service: http://127.0.0.1:3101
+  - service: http_status:404

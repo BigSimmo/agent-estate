@@ -3,18 +3,19 @@
   "source": "https://github.com/BigSimmo/agent-estate/blob/27cfe481/docs/automation-register.json",
   "checker": {
     "id": "openclaw-cloud-cron-jobs",
-    "owner": "openclaw",
+    "owner": "openclaw-cloud",
     "host": "openclaw-cloud",
     "schedule": {
       "cron": "unknown",
       "tz": "unknown"
     },
     "purpose": "OpenClaw cloud cron jobs: only the failure-alert policy is in config backups (alert after 2 failures, 1h cooldown); job list not captured",
-    "maxGapMinutes": "unknown",
+    "maxGapMinutes": 1560,
     "evidence": "OpenClaw failureAlert",
     "status": "active",
     "undo": "unknown",
-    "source": "openclaw-hermes-config-backups openclaw-cloud/snapshots"
+    "source": "openclaw-hermes-config-backups openclaw-cloud/snapshots",
+    "listing": true
   },
   "checkerOrder": 31
 }

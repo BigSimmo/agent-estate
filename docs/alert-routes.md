@@ -15,8 +15,9 @@ It is separate from the sweeper on purpose. The sweeper, and its outside ping, s
 | Event | Route | When |
 | --- | --- | --- |
 | Emergency stop on, data disk under 0.5 GB, or a private page that opens without sign-in | Both. Pushover repeats until tapped | Any hour |
+| A safety service (the guard, the stop relay, the runaway stop or the firewall) a main part of the Paperclip server not working, or a failed or overdue server backup | Both, once | Any hour |
 | Either disk under 1 GB, disks unreadable, Telegram failing, or the hub not answering or unable to read its stop | Both that work | 07:00 to 21:00 |
-| Either disk under 2 GB, a worker key within 14 days of running out, worker key dates that can't be read, Pushover failing, the tool gateway not answering, or no outside signal | Telegram, or Pushover if Telegram is down | 07:00 to 21:00 |
+| Either disk under 2 GB, a worker key within 14 days of running out, worker key dates that can't be read, a failed server job that is not a backup or a safety service, services that can't be checked, Pushover failing, the tool gateway not answering, or no outside signal | Telegram, or Pushover if Telegram is down | 07:00 to 21:00 |
 | Fixed (two good checks in a row) | Telegram, or Pushover if Telegram is down | 07:00 to 21:00 |
 
 A route, the hub or the tool gateway must fail twice in a row before it counts as broken. If a route passes its check but refuses a real message, the other route carries the message straight away, and the refusing route must pass a silent test before it is trusted again. Each problem is sent once, and again only if it gets worse. At 06:30 each route gets one silent test. Telegram's is deleted straight away and Pushover's expires after a minute. All wording is fixed in the script, so no task text, error text or stop reason leaves the server.
@@ -27,7 +28,15 @@ Each attempt is saved before it is sent, so a disk that fills part-way through c
 
 The job reads only the expiry dates in the worker key file, and the shared worker token's date if that token is in use. It warns once for each date, 14 days ahead. A key that has been replaced is still raised until it runs out or is marked revoked, because a worker may still be using it. A missing or empty key file, or a key without a good date, is raised after two passes. It can't tell which key a worker is really using.
 
+## Server services and jobs
+
+Added 2 Jan 2027 so that a failed server job no longer needs Josh's PC to be noticed. Each pass reads the watchdog's `status.json` and asks systemd for failed `paperclip*` units. Safety services, main parts, backups and other jobs are told apart and raised separately, so one can't hide another. An answer that is missing or over 30 minutes old is never taken as fine. Each needs three passes in a row (two if the services can't be checked), so a planned restart or one odd run says nothing. Names and error text are never sent.
+
 ## Josh's choices from the hub
+
+**The live setup gives this job no hub key.** The sweeper already holds one, so with `PAPERCLIP_ALERT_CHOICES_FILE` set for both services it saves his choices there after each full sweep (every 30 minutes), and this job reads the file. The file holds only the checked choices. If it is missing, more than two hours old, damaged or written by another account, no choice applies and every alert follows the table above. So a new choice, or ending a silence, can take about half an hour to reach the server. Undo: remove the setting from both services; the alert job then ignores the file.
+
+The rest of this section also covers the older direct link, which needs the hub's main key and is not used:
 
 If `EDGE_HUB_TOKEN_FILE` names a readable token file, each pass asks the hub's `/api/alert-settings` for his choices: silenced until a date, which route, and daytime only or any hour. Without that setting, nothing is asked, any saved choices are dropped and the table above applies. If the hub gives no answer, the last good copy stays in use. The emergency stop, a data disk under 0.5 GB and the worker key warnings ignore every choice, and a silence never lasts more than 90 days. If his chosen route refuses a message, the other route carries it.
 

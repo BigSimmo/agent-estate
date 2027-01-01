@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import {
-  asksForSignIn, FIXED, LOUD_TEST_TEXT, MESSAGES, SITES, TEST_TEXT, fetchChoices, loudTest, readChoices, pushoverRoute, renderMessage, runPass, telegramRoute, watcherAddress,
+  asksForSignIn, FIXED, LOUD_TEST_TEXT, MESSAGES, SERVER_PARTS, serverFaults, SITES, TEST_TEXT, fetchChoices, loudTest, readChoices, SAVED_CHOICES_MAX_AGE_MS, pushoverRoute, renderMessage, runPass, telegramRoute, watcherAddress,
 } from './paperclip-alert-routes.mjs';
 import { WorkerKeyStore } from './paperclip-ops-common.mjs';
 
@@ -28,6 +28,7 @@ function rig(overrides = {}) {
     freeGb: async (dir) => { const v = dir === '/' ? w.main : w.data; if (v === null) throw new Error('unreadable'); return v; },
     estop: () => ({ active: w.stop, reason: 'synthetic private reason' }),
     locked: async () => w.signIn ?? true,
+    serverParts: async () => w.parts ?? { status: { problems: [], generatedAt: new Date(nowMs).toISOString() }, failedUnits: [] },
     siteUp: async (site) => !w.down.includes(site.id),
     telegram: route('telegram'), pushover: route('pushover'),
     choices: async () => w.choices ?? null,
@@ -699,4 +700,103 @@ test('single odd answers from a page that is otherwise healthy never add up, eve
     await w.pass(at += 5 * MIN, { locked: async (host) => (host.startsWith('browser') ? browser : null) });
   }
   assert.deepEqual(w.take(), []);
+});
+
+test('a server fault is sorted as safety, main part, backup or other job', () => {
+  const at = new Date(NOON).toISOString();
+  const found = (problems, failedUnits = [], generatedAt = at) => {
+    const faults = serverFaults({ status: problems && { problems, generatedAt }, failedUnits }, NOON);
+    return SERVER_PARTS.map((id) => faults[id] ?? '?').join('');
+  };
+  const unit = (name) => [`paperclip-${name}.service loaded failed failed x`];
+  assert.equal(found([]), '0000');
+  assert.equal(found(['disk / 93%']), '0000', 'disks have their own alert');
+  assert.equal(found(['job paperclip-r2-backup last result exit-code', 'last R2 backup 30h ago']), '0010');
+  for (const name of ['r2-backup', 'drive-copy', 'cloudflare-export', 'railway-snapshot-pull']) assert.equal(found([], unit(name)), '0010', name);
+  assert.equal(found(['job paperclip-trim-90d last result exit-code'], unit('credit-limit')), '0001');
+  assert.equal(found(['service paperclip not active']), '0100');
+  assert.equal(found(['lease sidecar HTTP 000']), '0100');
+  for (const name of ['guard-proxy', 'hub-estop-relay', 'runaway-stop', 'loopback-fw']) assert.equal(found([], unit(name)), '1000', name);
+  assert.equal(found(['service paperclip-guard-proxy not active', 'guard/api health HTTP 000'], null), '11??', 'a known fault counts even if the other check fails');
+  assert.equal(found([], null), '????');
+  assert.equal(found(null, unit('drive-copy')), '??1?');
+  assert.equal(found([], [], new Date(NOON - 31 * MIN).toISOString()), '????', 'an old answer proves nothing');
+  assert.equal(serverFaults({}, NOON)['server-job'], null);
+});
+
+test('server faults are told on the third pass, once each; a backup is not hidden by another failed job', async () => {
+  const w = rig();
+  let t = NOON;
+  const pass = async (problems) => {
+    w.parts = problems ? { status: { problems, generatedAt: new Date(t).toISOString() }, failedUnits: [] } : {};
+    await w.pass(t); t += 5 * MIN; return w.take();
+  };
+  const job = 'job synthetic-private-name last result exit-code';
+  const backup = 'last R2 backup 30h ago';
+  assert.deepEqual(await pass([job]), []);
+  assert.deepEqual(await pass([job]), []);
+  assert.deepEqual(await pass([job]), [{ name: 'telegram', text: renderMessage('server-job:1'), level: 'amber' }]);
+  assert.deepEqual(await pass([job, backup]), []);
+  assert.deepEqual(await pass([job, backup]), []);
+  assert.deepEqual(await pass([job, backup]), ['telegram', 'pushover'].map((name) => ({ name, text: renderMessage('server-backup:1'), level: 'urgent' })));
+  assert.deepEqual(await pass([job, backup]), []);
+  assert.deepEqual(await pass([]), []);
+  assert.deepEqual(await pass(null), [], 'an unknown answer is not a fix');
+  assert.deepEqual(await pass([]), []);
+  assert.deepEqual((await pass([])).map((m) => m.text).sort(), [FIXED['server-backup'], FIXED['server-job']].sort());
+  const saved = JSON.parse(readFileSync(w.stateFile, 'utf8'));
+  assert.ok(!Object.keys(saved.faults).some((id) => id.startsWith('server-')));
+});
+
+test('at night a safety service, a main part or a failed backup is told at once on both routes; another job waits for the morning', async () => {
+  const w = rig();
+  const at = (t, problems) => { w.parts = { status: { problems, generatedAt: new Date(t).toISOString() }, failedUnits: [] }; return w.pass(t); };
+  const all = ['service paperclip-guard-proxy not active', 'service paperclip not active', 'last R2 backup 30h ago', 'job paperclip-trim-90d last result exit-code'];
+  await at(NIGHT, all); await at(NIGHT + 5 * MIN, all); assert.deepEqual(w.take(), []); await at(NIGHT + 10 * MIN, all);
+  assert.deepEqual(w.take().map((m) => `${m.name} ${m.level} ${m.text}`).sort(), ['server-safety:1', 'server-part:1', 'server-backup:1']
+    .flatMap((key) => ['telegram', 'pushover'].map((name) => `${name} urgent ${renderMessage(key)}`)).sort());
+});
+
+test('a planned restart says nothing, and a server that cannot check itself is raised on the second pass', async () => {
+  const w = rig();
+  w.parts = { status: { problems: ['service paperclip not active'], generatedAt: new Date(NOON).toISOString() }, failedUnits: [] };
+  await w.pass(NOON); w.parts = undefined;
+  for (const i of [1, 2, 3]) await w.pass(NOON + i * 5 * MIN);
+  assert.deepEqual(w.take(), []);
+  w.parts = {};
+  await w.pass(NOON + 20 * MIN);
+  assert.deepEqual(w.take(), []);
+  await w.pass(NOON + 25 * MIN);
+  assert.deepEqual(w.take(), [{ name: 'telegram', text: renderMessage('server-part-check:1'), level: 'amber' }]);
+  assert.ok(Object.keys(JSON.parse(readFileSync(w.stateFile, 'utf8')).serverFaults).includes('server-part-check'), 'kept where an older version will not look');
+});
+
+test('a missing, old, future or damaged choices file means the alert is sent as standard', { skip: process.platform === 'win32' && 'checks Linux file ownership' }, async () => {
+  const file = path.join(mkdtempSync(path.join(tmpdir(), 'alert-choices-')), 'c.json');
+  const alerts = { 'main-disk': { silencedUntil: NOON + 24 * 60 * MIN } };
+  const saved = (savedAt) => JSON.stringify({ version: 1, savedAt, alerts });
+  const sent = async (content) => {
+    if (content !== null) writeFileSync(file, content);
+    const w = rig({ main: 0.9 });
+    // A silence used on the pass before must not linger either.
+    await w.pass(NOON - 5 * MIN, { choices: async () => pick(alerts) });
+    assert.deepEqual(w.take(), []);
+    await w.pass(NOON, { env: { ...ENV, PAPERCLIP_ALERT_CHOICES_FILE: file }, choices: undefined });
+    return w.take().length;
+  };
+  assert.equal(await sent(null), 2, 'missing');
+  assert.equal(await sent(saved(NOON - 30 * MIN)), 0, 'fresh: his silence holds');
+  for (const bad of [saved(NOON - SAVED_CHOICES_MAX_AGE_MS - MIN), saved(NOON + 10 * MIN), saved('x'), '{broken', 'null', '{}', JSON.stringify({ version: 2, savedAt: NOON, alerts })]) assert.equal(await sent(bad), 2, bad);
+});
+
+test('a choices file can never quiet the stop, a nearly full data disk, sign-in or safety alerts', { skip: process.platform === 'win32' && 'checks Linux file ownership' }, async () => {
+  const file = path.join(mkdtempSync(path.join(tmpdir(), 'alert-choices-')), 'c.json');
+  const quiet = { route: 'telegram', hours: 'day', silencedUntil: NOON + 24 * 60 * MIN };
+  const ids = ['stop', 'data-disk', ...new Set(Object.keys(MESSAGES).map((k) => k.split(':')[0]))];
+  writeFileSync(file, JSON.stringify({ version: 1, savedAt: NOON, alerts: Object.fromEntries(ids.map((id) => [id, quiet])) }));
+  const got = await fetchChoices({ PAPERCLIP_ALERT_CHOICES_FILE: file }, NOON, () => assert.fail('no hub call'));
+  assert.deepEqual(Object.keys(got).sort(), ['data-disk', 'disk-check', 'main-disk', 'pushover', 'telegram', 'watcher']);
+  const w = rig({ stop: true, data: 0.4 });
+  await w.pass(NOON, { env: { ...ENV, PAPERCLIP_ALERT_CHOICES_FILE: file }, choices: undefined });
+  assert.equal(w.take().filter((m) => m.level === 'now').length, 4);
 });

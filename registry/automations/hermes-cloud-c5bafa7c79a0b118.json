@@ -2,5 +2,6 @@
   "name": "Daily PC CLI checks (no models)",
   "source": "Paperclip JOSA-770 Schedule directory (agents), 2026-12-19 AWST",
   "host": "Hermes Cloud",
-  "cadence": "Map estimate \u00b7 daily 09:17 Australia/Perth."
+  "cadence": "Map estimate · daily 09:17 Australia/Perth.",
+  "scheduled": false
 }

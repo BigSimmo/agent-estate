@@ -6,7 +6,7 @@
     "aliases": [
       "server-timer-paperclip-schedule-list.timer"
     ],
-    "owner": "paperclip-ops",
+    "owner": "hermes-cloud",
     "host": "paperclip-vm",
     "schedule": {
       "cron": "0 * * * *",

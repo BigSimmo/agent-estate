@@ -5,5 +5,6 @@
   "cadence": "Map estimate \u00b7 every 30m Australia/Perth.",
   "owner": "hermes-cloud",
   "removeOn": "2026-12-18",
-  "deletion": "needs-you"
+  "deletion": "needs-you",
+  "scheduled": false
 }

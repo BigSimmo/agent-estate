@@ -171,7 +171,12 @@ Credentials and renewals are shown as counts only.
 | Cloud error collector | - | not checked |
 | OpenClaw Cloud Phone Relay keep-alive | - | not checked |
 | Cloud health watch | - | not checked |
+| Cloud rules pull (ai-rules main, canary) | - | not checked |
+| Outgoing message check watcher | - | not checked |
 | PC tunnel keep-alive | - | not checked |
+| Cloud CPU slowdown recorder | - | not checked |
+| Cloud queue watchdog (PC inbox age + copy freshness) | - | not checked |
+| System ledger - JOSA done | - | not checked |
 | Gateway idle restart queue | - | not checked |
 | PC inbox TTL unwedge [R38b] | - | not checked |
 | PR Autopilot Sweep | - | not checked |
@@ -182,6 +187,7 @@ Credentials and renewals are shown as counts only.
 | Monthly memory hygiene | - | not checked |
 | Josh decisions inbox | - | not checked |
 | Rollback reconciler | - | not checked |
+| Rules canary session report (JOSA-1219) | - | not checked |
 | Nightly synthetic canary [R37] | - | not checked |
 | disk-guard | - | not checked |
 | pc-snapshot | - | not checked |
@@ -197,12 +203,14 @@ Credentials and renewals are shown as counts only.
 | Hermes Cloud cron jobs: not enumerable from repos; inventory needed | - | not checked |
 | Backup mirror (PC to Cloud) | - | not checked |
 | PC alert relay | - | not checked |
+| Cloud encrypted backup second try | - | not checked |
 | Cloud plugin maintenance | - | not checked |
 | Subscriptions 648 — coverage age | - | not checked |
 | Cloud housekeeping (memory + kanban tidy) | - | not checked |
 | Cloud encrypted backup (daily) | - | not checked |
 | Subscriptions 648 — register and calendar shadow | - | not checked |
-| PC route health check (pc_route_health.py) | - | not checked |
+| AUD 60 warning only · JOSA-1010 | - | not checked |
+| PC routes health (JOSA-1894) | - | not checked |
 | notion-long | - | not checked |
 | inbox-results-forwarder | - | not checked |
 | chat-export-then-prune | - | not checked |
@@ -211,17 +219,23 @@ Credentials and renewals are shown as counts only.
 | chat-limit-20 | - | not checked |
 | codex-skills-guard | - | not checked |
 | long-task-resume | - | not checked |
+| OpenClaw daily copy to Google Drive | - | not checked |
+| Cloud rules pull (ai-rules main) | - | not checked |
 | openclaw-health-watch | - | not checked |
 | openclaw-log-archive | - | not checked |
+| Josh proactive check | - | not checked |
 | heartbeat-main | - | not checked |
 | model-drift-guard | - | not checked |
+| crosswalk-poll | - | not checked |
 | main-stuck-watchdog | - | not checked |
 | OpenClaw Gateway Readiness sender | - | not checked |
 | memory-watch | - | not checked |
+| main-stuck-watchdog (2 Jan copy) | - | not checked |
 | supermemory-privacy-ensure | - | not checked |
 | openclaw-offsite-weekly | - | not checked |
 | OpenClaw cloud cron jobs: only the failure-alert policy is in config backups (alert after 2 failures, 1h cooldown); job list not captured | - | not checked |
 | Josh daily config and workspace backup | - | not checked |
+| OpenClaw Drive backup check | - | not checked |
 | trigger-prechecks | - | not checked |
 | Checks this register against JOSA-770 evidence, raises 'Automation stale: <id>' issues, refreshes Automation freshness | - | not checked |
 | Agent Ops · Daily brief (codex Paperclip routine; writes morning-brief-<YYYY-MM-DD> on JOSA-839) | - | not checked |

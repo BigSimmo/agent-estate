@@ -3,10 +3,12 @@
 // publishes a read-only list and the sweeper, which may close tasks, does the closing.
 // Off unless the hub token file is set (EDGE_HUB_TOKEN_FILE). PAPERCLIP_HUB_CLEARED_ALERTS=off|report|on
 // (default report: lists what it would close). Any doubt leaves the task open. At most 10 closes a pass.
-import { readFileSync } from 'node:fs';
+import { readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { readChoices } from './paperclip-alert-routes.mjs';
 import { latestHumanStatusChange } from './paperclip-ops-common.mjs';
 
 export const CLEARED_ALERTS_URL = 'https://edge.joshsimpson.me/api/alerts/cleared';
+export const ALERT_SETTINGS_URL = 'https://edge.joshsimpson.me/api/alert-settings';
 export const MAX_LIST_AGE_MS = 15 * 60_000;
 export const MIN_CLEAR_MS = 20 * 60_000;
 export const MAX_CLOSES = 10;
@@ -25,10 +27,10 @@ export function clearedAlertsMode(options = {}, env = process.env) {
   return raw === 'on' ? 'on' : 'report';
 }
 
-export async function fetchClearedAlerts(token, fetchImpl = globalThis.fetch) {
+export async function fetchClearedAlerts(token, fetchImpl = globalThis.fetch, url = CLEARED_ALERTS_URL) {
   try {
     // Fixed address and no redirects: the hub's key goes nowhere else.
-    const res = await fetchImpl(CLEARED_ALERTS_URL, { method: 'GET', redirect: 'manual', credentials: 'omit',
+    const res = await fetchImpl(url, { method: 'GET', redirect: 'manual', credentials: 'omit',
       headers: { accept: 'application/json', authorization: `Bearer ${token}` }, signal: AbortSignal.timeout(10_000) });
     if (res.status !== 200) return { error: `http_${res.status}` };
     const body = await res.text();
@@ -37,6 +39,21 @@ export async function fetchClearedAlerts(token, fetchImpl = globalThis.fetch) {
   } catch (error) {
     return { error: error?.name === 'TimeoutError' ? 'timeout' : 'network_error' };
   }
+}
+
+// Saves Josh's alert choices for the alert routes job, which has no hub key. Only the checked choices are written,
+// never the key. On any failure the old file stays, and that job stops using it after two hours.
+export async function saveAlertChoices(token, file, nowMs, fetchImpl) {
+  const got = await fetchClearedAlerts(token, fetchImpl, ALERT_SETTINGS_URL);
+  if (got.error) return got.error;
+  const alerts = readChoices(got.list, nowMs);
+  if (!alerts) return 'bad_shape';
+  try {
+    const next = `${file}.${process.pid}.tmp`;
+    writeFileSync(next, JSON.stringify({ version: 1, savedAt: nowMs, alerts }), { mode: 0o600 });
+    renameSync(next, file);
+    return 'saved';
+  } catch { return 'not_written'; }
 }
 
 // The entries that may be acted on, or an error when the list as a whole can't be trusted.
@@ -74,11 +91,14 @@ export async function runHubClearedAlertsPass({ report, issues, call, dryRun, wr
   const mode = clearedAlertsMode(options, env);
   const out = report.hubClearedAlerts = { mode, listed: 0, candidates: [], closed: [], held: [], error: null };
   const tokenFile = options.edgeHubTokenFile ?? env.EDGE_HUB_TOKEN_FILE;
-  if (mode === 'off' || !tokenFile) { out.mode = 'off'; return; }
+  const choicesFile = dryRun ? '' : env.PAPERCLIP_ALERT_CHOICES_FILE;
+  if (!tokenFile || (mode === 'off' && !choicesFile)) { out.mode = 'off'; return; }
   let token = '';
   try { token = readFileSync(tokenFile, 'utf8').trim(); } catch { /* reported below */ }
   if (!token) { out.error = 'token_unavailable'; return; }
   const clock = options.hubClock ?? Date.now; // not the sweep's start: a long sweep would call a fresh list stale
+  if (choicesFile) out.alertChoices = await saveAlertChoices(token, choicesFile, clock(), options.hubFetch);
+  if (mode === 'off') return;
   const readHub = async () => {
     const got = await fetchClearedAlerts(token, options.hubFetch);
     try { return got.error ? got : readList(got.list, clock()); } catch { return { error: 'bad_shape' }; }

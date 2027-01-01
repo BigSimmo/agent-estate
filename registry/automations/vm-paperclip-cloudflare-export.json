@@ -3,7 +3,7 @@
   "source": "https://github.com/BigSimmo/agent-estate/blob/review-base/vm/services/paperclip-cloudflare-export.mjs",
   "checker": {
     "id": "vm-paperclip-cloudflare-export",
-    "owner": "paperclip-ops",
+    "owner": "hermes-cloud",
     "host": "paperclip-vm",
     "schedule": {
       "cron": "20 11 * * 0",

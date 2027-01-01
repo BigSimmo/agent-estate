@@ -3,8 +3,9 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { fetchChoices } from './paperclip-alert-routes.mjs';
 import { completeProofList, issueReplayHold, STALE_LOCK_TERMINAL } from './paperclip-sweeper.mjs';
-import { CLEARED_ALERTS_URL, hubOpened, MAX_CLOSES, readList, runHubClearedAlertsPass } from './paperclip-hub-cleared-alerts.mjs';
+import { ALERT_SETTINGS_URL, CLEARED_ALERTS_URL, hubOpened, MAX_CLOSES, readList, runHubClearedAlertsPass } from './paperclip-hub-cleared-alerts.mjs';
 
 const NOW = Date.parse('2026-12-25T02:00:00Z');
 const ago = (min) => new Date(NOW - min * 60_000).toISOString();
@@ -123,4 +124,29 @@ test('stops at the cap', async () => {
   const { out } = await pass({ tasks: many.map((n) => task(n)), list: listOf(many.map((n) => entry(n))) });
   assert.equal(out.closed.length, MAX_CLOSES);
   assert.equal(out.held.filter((h) => h.reason === 'close_cap_reached').length, 2);
+});
+
+test('saves his alert choices for the alert job: no key in the file, nothing on a dry run, old copy kept on failure', { skip: process.platform === 'win32' && 'checks Linux file ownership' }, async () => {
+  const file = path.join(dir, 'alert-choices.json');
+  const until = NOW + 60 * 60_000;
+  const settings = { version: 1, note: 'made-up-extra', alerts: { 'main-disk': { route: 'telegram', hours: 'day', silencedUntil: until, x: 'made-up-extra' }, stop: { silencedUntil: until } } };
+  const run = (over = {}, reply = settings, status = 200) => {
+    const asked = [];
+    return pass({ env: { PAPERCLIP_ALERT_CHOICES_FILE: file }, options: { hubClearedAlerts: 'off', hubClock: () => NOW, edgeHubTokenFile: tokenFile,
+      hubFetch: async (url, init) => { asked.push([url, init.redirect]); return { status, text: async () => JSON.stringify(reply) }; } }, ...over }).then((r) => ({ ...r, asked }));
+  };
+  assert.deepEqual((await run({ dryRun: true })).asked, []);
+  assert.equal(fs.existsSync(file), false);
+  const { out, asked } = await run();
+  assert.deepEqual([out.alertChoices, asked], ['saved', [[ALERT_SETTINGS_URL, 'manual']]]);
+  const text = fs.readFileSync(file, 'utf8');
+  assert.doesNotMatch(text, /made-up|stop/);
+  assert.equal(fs.statSync(file).mode & 0o777, 0o600);
+  const env = { PAPERCLIP_ALERT_CHOICES_FILE: file };
+  const noCall = () => assert.fail('the alert job must not call the hub');
+  assert.deepEqual(await fetchChoices(env, NOW, noCall), { 'main-disk': { route: 'telegram', hours: 'day', silencedUntil: until } });
+  assert.equal((await run({}, settings, 503)).out.alertChoices, 'http_503');
+  assert.equal((await run({}, { version: 2 })).out.alertChoices, 'bad_shape');
+  assert.equal(fs.readFileSync(file, 'utf8'), text);
+  assert.deepEqual(fs.readdirSync(dir).filter((f) => f.endsWith('.tmp')), []);
 });

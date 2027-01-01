@@ -7,7 +7,7 @@
       "1ec45bdc96952b55",
       "PC_Monitor"
     ],
-    "owner": "hermes",
+    "owner": "hermes-local",
     "host": "pc",
     "schedule": {
       "cron": "@logon",

@@ -9,8 +9,9 @@
 // the emergency stop is on, because the sweeper and its outside ping do not.
 //
 // Only the fixed wording below is ever sent. Never add task titles, error text or stop reasons.
+import { execFile } from 'node:child_process';
 import https from 'node:https';
-import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { closeSync, fstatSync, mkdirSync, openSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { statfs } from 'node:fs/promises';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -22,10 +23,14 @@ const HOUR_MS = 60 * 60 * 1000;
 const KEY_WARNING_MS = 14 * 24 * HOUR_MS;
 const DAILY_TEST_MINUTE = 6 * 60 + 30; // 06:30 AWST
 const FAILS_BEFORE_ALERT = 2;
+const SERVER_FAILS_BEFORE_ALERT = 3; // some server jobs run every 5 to 10 minutes, so one failed run can be seen twice
 const PASSES_BEFORE_CLEAR = 2;
 const MAX_UNCONFIRMED_SENDS = 2; // a message whose result was never saved is repeated at most once
 const HUB = 'https://edge.joshsimpson.me';
+const STATUS_FILE = '/var/lib/paperclip-control/status.json'; // written every 5 minutes by the server's watchdog
+const STATUS_STALE_MS = 30 * 60 * 1000;
 const MAX_SILENCE_MS = 90 * 24 * HOUR_MS;
+export const SAVED_CHOICES_MAX_AGE_MS = 2 * HOUR_MS; // the sweeper saves them every 30 minutes
 
 export const DEFAULT_STATE_FILE = '/var/lib/paperclip-alert-routes/state.json';
 // `any` levels: 1 = low, 2 = nearly full (daytime), 3 = any hour. clearGb stops a reading that hovers from flapping.
@@ -50,7 +55,36 @@ export function asksForSignIn({ status, location }) {
   return status >= 200 && status < 300 ? false : null; // an error page or no answer proves nothing about the sign-in
 }
 
-/** level: amber = Telegram in the daytime; red = both routes in the daytime; now = both routes at any hour. */
+const SAFETY_PART = /paperclip-(guard-proxy|hub-estop-relay|estop-relay|runaway-stop|loopback-fw)\b/;
+const BACKUP_PART = /r2[ -]backup|paperclip-(drive-copy|cloudflare-export|railway-snapshot-pull)\b/i;
+const MAIN_PART = /^(service |guard\/api health|lease sidecar)/;
+export const SERVER_PARTS = ['server-safety', 'server-part', 'server-backup', 'server-job'];
+
+/**
+ * How is the rest of the server? For each kind: 1 = at fault, 0 = fine, null = can't tell.
+ * Disks and the stop have their own alerts, so they are left out. Names never leave here: only the fixed wording is sent.
+ */
+export function serverFaults({ status, failedUnits } = {}, nowMs) {
+  const age = nowMs - Date.parse(status?.generatedAt ?? '');
+  const known = Array.isArray(status?.problems) && age < STATUS_STALE_MS && age > -STATUS_STALE_MS;
+  const faults = [...(known ? status.problems.map(String) : []), ...(failedUnits ?? [])].filter((name) => !name.startsWith('disk '));
+  const kind = (name) => (SAFETY_PART.test(name) ? 'server-safety' : BACKUP_PART.test(name) ? 'server-backup' : MAIN_PART.test(name) ? 'server-part' : 'server-job');
+  const found = new Set(faults.map(kind));
+  const clear = known && Array.isArray(failedUnits) ? 0 : null;
+  return Object.fromEntries(SERVER_PARTS.map((id) => [id, found.has(id) ? 1 : clear]));
+}
+
+async function readServerParts() {
+  let status = null;
+  try { status = JSON.parse(readFileSync(STATUS_FILE, 'utf8')); } catch { /* null: can't tell */ }
+  const failedUnits = await new Promise((resolve) => {
+    execFile('/usr/bin/systemctl', ['list-units', '--failed', '--plain', '--no-legend', '--full', 'paperclip*'], { timeout: 10_000 },
+      (error, stdout) => resolve(error ? null : stdout.split('\n').filter((line) => line.trim())));
+  });
+  return { status, failedUnits };
+}
+
+/** level: amber = Telegram in the daytime; red = both routes in the daytime; urgent = both routes at any hour; now = the same, and Pushover repeats until tapped. */
 export const MESSAGES = {
   'data-disk:1': ['amber', 'AMBER: The server data disk is getting low, under 2 GB free.',
     'Paperclip and its backups stop if it fills.', 'Nothing yet. Agents should make room today.'],
@@ -73,6 +107,16 @@ export const MESSAGES = {
     'Agents may not be able to use your mail, library or other tools.', 'Nothing yet. Ask Claude in the main chat to check it.'],
   'sign-in:1': ['now', 'RED: A private page opened without asking for sign-in.',
     'Someone else may be able to open the hub or your PC browser page.', 'Ask Claude in the main chat to check the sign-in now.'],
+  'server-safety:1': ['urgent', 'RED: A safety service on the server is not working.',
+    'It is one that guards the server or passes on the emergency stop.', 'Ask Claude in the main chat to check the server safety services now.'],
+  'server-part:1': ['urgent', 'RED: A main part of the Paperclip server is not working.',
+    'Agents on the server may not be able to take or finish jobs.', 'Ask Claude in the main chat to check the server now.'],
+  'server-backup:1': ['urgent', 'RED: A backup on the server failed.',
+    'The newest copy may be missing. Older copies are not changed.', 'Ask Claude in the main chat to run the server backup again.'],
+  'server-job:1': ['amber', 'AMBER: A background job on the server failed.',
+    'It is not a backup or a safety service. Other work carries on.', 'Nothing yet. Ask Claude in the main chat to check the server jobs.'],
+  'server-part-check:1': ['amber', 'AMBER: The server cannot check its own services.',
+    'A failed job could go unnoticed.', 'Nothing yet. Ask Claude in the main chat to check the server.'],
   'worker-key:1': ['amber', 'AMBER: A worker key runs out within 14 days, or has already run out.',
     'The PC or server worker can no longer take jobs once its key runs out.', 'Ask Claude in the main chat to renew the worker key, or retire it if it has been replaced.'],
   'worker-key-check:1': ['amber', 'AMBER: The server cannot read when its worker keys run out.',
@@ -92,6 +136,11 @@ export const FIXED = {
   hub: 'FIXED: The hub is answering again.',
   'tool-gateway': 'FIXED: The tool gateway is answering again.',
   'sign-in': 'FIXED: The private pages ask for sign-in again.',
+  'server-safety': 'FIXED: The safety services on the server are working again.',
+  'server-part': 'FIXED: The main parts of the Paperclip server are working again.',
+  'server-backup': 'FIXED: The server backups are working again.',
+  'server-job': 'FIXED: The background jobs on the server are working again.',
+  'server-part-check': 'FIXED: The server can check its own services again.',
   'worker-key': 'FIXED: No worker key is close to running out.',
   'worker-key-check': 'FIXED: The server can read when its worker keys run out.',
   telegram: 'FIXED: Telegram is taking alerts from the server again.',
@@ -159,6 +208,7 @@ export function pushoverRoute(env, call = httpsCall) {
   const good = (r) => r.ok && r.json?.status === 1;
   const PRIORITY = {
     now: { priority: 2, retry: 60, expire: 3600 }, // repeats each minute until tapped, for up to 50 minutes
+    urgent: { priority: 1 },
     red: { priority: 1 },
     amber: { priority: 0 },
     fixed: { priority: -1 },
@@ -206,10 +256,32 @@ export function readChoices(json, nowMs) {
 }
 
 /**
+ * His choices as the sweeper last saved them (PAPERCLIP_ALERT_CHOICES_FILE), so this job needs no hub key.
+ * Missing, old, damaged, or not written by this job's own account: no choices, so every alert follows the standard rules.
+ */
+export function savedChoices(file, nowMs) {
+  let fd;
+  try {
+    fd = openSync(file, 'r');
+    const info = fstatSync(fd);
+    if (!info.isFile() || info.uid !== process.getuid() || info.size > 64 * 1024) return {};
+    const saved = JSON.parse(readFileSync(fd, 'utf8'));
+    const age = nowMs - saved.savedAt;
+    if (!Number.isFinite(saved.savedAt) || age < -2 * 60_000 || age > SAVED_CHOICES_MAX_AGE_MS) return {};
+    return readChoices(saved, nowMs) ?? {};
+  } catch {
+    return {};
+  } finally {
+    if (fd !== undefined) closeSync(fd);
+  }
+}
+
+/**
  * Asks the hub for his choices. A failure gives null, and the last good copy stays in use. With no token file
  * set the link is turned off, so old choices are dropped and the standard behaviour applies.
  */
 export async function fetchChoices(env, nowMs, call = httpsCall) {
+  if (env.PAPERCLIP_ALERT_CHOICES_FILE) return savedChoices(env.PAPERCLIP_ALERT_CHOICES_FILE, nowMs);
   if (!env.EDGE_HUB_TOKEN_FILE) return {};
   let token = '';
   try { token = readFileSync(env.EDGE_HUB_TOKEN_FILE, 'utf8').trim(); } catch { return null; }
@@ -221,7 +293,7 @@ export async function fetchChoices(env, nowMs, call = httpsCall) {
 /** How one message goes out: the routes in order, how many must take it, and whether it waits. */
 export function plan(id, fault, choice, nowMs, hold) {
   const level = fault.fixed ? 'fixed' : MESSAGES[`${id}:${fault.level}`][0];
-  const standard = { level, order: ['telegram', 'pushover'], needed: level === 'amber' || level === 'fixed' ? 1 : 2, wait: level !== 'now' && hold('amber', nowMs) };
+  const standard = { level, order: ['telegram', 'pushover'], needed: level === 'amber' || level === 'fixed' ? 1 : 2, wait: !['now', 'urgent'].includes(level) && hold('amber', nowMs) };
   if (!choice || level === 'now' || !ADJUSTABLE.includes(id)) return standard;
   // The chosen route goes first. The other is used only if it refuses, so a choice can't lose an alert.
   const route = level === 'fixed' && choice.route === 'both' ? null : choice.route;
@@ -279,21 +351,22 @@ export function loadState(file) {
     const saved = JSON.parse(readFileSync(file, 'utf8'));
     if (!saved || typeof saved !== 'object' || Array.isArray(saved)) return emptyState();
     const base = emptyState();
-    return { ...base, ...saved, faults: { ...saved.faults, ...saved.keyFaults, ...saved.siteFaults }, lastDailyTest: { ...base.lastDailyTest, ...saved.lastDailyTest } };
+    return { ...base, ...saved, faults: { ...saved.faults, ...saved.keyFaults, ...saved.siteFaults, ...saved.serverFaults }, lastDailyTest: { ...base.lastDailyTest, ...saved.lastDailyTest } };
   } catch {
     return emptyState();
   }
 }
 
-/** Key and site faults are kept apart, so putting back a version of this job that has no wording for them can't stop its alerts. */
+/** Key, site and server faults are kept apart, so putting back a version of this job that has no wording for them can't stop its alerts. */
 export function saveState(file, state) {
   mkdirSync(path.dirname(file), { recursive: true });
   const tmp = `${file}.tmp`;
   const isKey = ([id]) => id.startsWith('worker-key');
   const isSite = ([id]) => id === 'sign-in' || SITES.some((site) => site.id === id);
+  const isServer = ([id]) => id.startsWith('server-');
   const all = Object.entries(state.faults);
-  const saved = { ...state, faults: Object.fromEntries(all.filter((f) => !isKey(f) && !isSite(f))), keyFaults: Object.fromEntries(all.filter(isKey)),
-    siteFaults: Object.fromEntries(all.filter(isSite)) };
+  const saved = { ...state, faults: Object.fromEntries(all.filter((f) => !isKey(f) && !isSite(f) && !isServer(f))), keyFaults: Object.fromEntries(all.filter(isKey)),
+    siteFaults: Object.fromEntries(all.filter(isSite)), serverFaults: Object.fromEntries(all.filter(isServer)) };
   writeFileSync(tmp, JSON.stringify(saved), { mode: 0o600 });
   renameSync(tmp, file);
 }
@@ -317,6 +390,7 @@ export async function runPass({
   siteUp = async (site) => { const r = await httpsCall({ ...site, timeoutMs: 10_000, headers: { 'user-agent': 'paperclip-alert-routes' } }); return r.ok && site.good(r.json); },
   workerKeys = new WorkerKeyStore(env.PAPERCLIP_WORKER_KEYS_FILE || undefined),
   locked = async (host) => asksForSignIn(await httpsCall({ host, reqPath: '/', timeoutMs: 10_000, headers: { 'user-agent': 'paperclip-alert-routes' } })),
+  serverParts = readServerParts,
   telegram = telegramRoute(env),
   pushover,
   ping = async (address, suffix) => (await httpsCall({ host: address.host, reqPath: `${address.reqPath}${suffix}`, timeoutMs: 10_000 })).ok,
@@ -415,8 +489,15 @@ export async function runPass({
   if (opened.includes(true)) levels['sign-in'] = 1;
   else if (signIn.every(Boolean)) levels['sign-in'] = 0;
   else notClear('sign-in'); // unknown is not an alarm, and never "fixed"
-  for (const name of [...Object.keys(routes), 'disk-check', 'worker-key-check', ...SITES.map((site) => site.id)]) {
-    if (state.fails[name] >= FAILS_BEFORE_ALERT) levels[name] = 1;
+  // Several passes in a row, so a planned restart or one odd run says nothing.
+  const parts = serverFaults(await serverParts().catch(() => ({})), nowMs);
+  for (const id of SERVER_PARTS) {
+    if (parts[id] === null) notClear(id); // unknown is never "fixed"
+    else state.fails[id] = parts[id] ? (state.fails[id] ?? 0) + 1 : 0;
+  }
+  state.fails['server-part-check'] = Object.values(parts).includes(null) ? (state.fails['server-part-check'] ?? 0) + 1 : 0;
+  for (const name of [...Object.keys(routes), 'disk-check', 'worker-key-check', ...SERVER_PARTS.filter((id) => parts[id] !== null), 'server-part-check', ...SITES.map((site) => site.id)]) {
+    if (state.fails[name] >= (SERVER_PARTS.includes(name) ? SERVER_FAILS_BEFORE_ALERT : FAILS_BEFORE_ALERT)) levels[name] = 1;
     else if (state.fails[name] === 0) levels[name] = 0;
     else notClear(name); // one failure is not yet an alert, and it is not proof of a fix either
   }

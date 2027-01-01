@@ -1,0 +1,6 @@
+{
+  "name": "OpenClaw Drive backup check",
+  "source": "Read-only list of the scheduler itself, 2027-01-02 AWST",
+  "host": "OpenClaw Cloud",
+  "cadence": "30 7 * * *"
+}

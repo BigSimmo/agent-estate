@@ -7,7 +7,7 @@
       "48128d5c0f6c2b91",
       "Paperclip_R2_Backup_Pull"
     ],
-    "owner": "unknown",
+    "owner": "hermes-local",
     "host": "pc",
     "schedule": {
       "cron": "15 4 * * *",

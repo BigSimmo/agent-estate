@@ -7,7 +7,7 @@
       "7d189f586d809c6e",
       "SearchEverywhere_SavedAlerts"
     ],
-    "owner": "hermes",
+    "owner": "hermes-local",
     "host": "pc",
     "schedule": {
       "cron": "30 7 * * *",
