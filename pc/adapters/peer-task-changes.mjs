@@ -15,7 +15,7 @@ const loadGuard = () => guard ??= (async () => {
 })().catch(() => null);
 
 const JOSH_DECIDES = /\b(wait\w*|needs?|ask\w*|awaiting|pending|held|holds?|blocked)\b[^.!?\n]{0,40}\b(josh|owner)\b|\b(josh|owner)\b[^.!?\n]{0,40}\b(decid\w*|answer\w*|approv\w*|only|must|needs? to|has to|to (do|close|check|confirm|sign))\b/i;
-const ON_HOLD = /\b(on hold|hold(ing)? (until|for)|(wait\w*|await\w*|paus\w*|park\w*) (on|for|until)|sign(ed)?[- ]?off|do not (close|touch|change)|don['\u2018\u2019]?t (close|touch|change))\b/i;
+const ON_HOLD = /\b(awaiting|private|confidential|patients?|do not share|on hold|hold(ing)? (until|for)|(wait\w*|await\w*|paus\w*|park\w*) (on|for|until)|sign(ed)?[- ]?off|do not (close|touch|change)|don['\u2018\u2019]?t (close|touch|change))\b/i;
 const HOLD_WORD = /(^|[^a-z])(paus\w*|human|person|people|user|manual\w*|wait\w*|await\w*|pending|block\w*|freez\w*|frozen|lock\w*|keep|touch|dont|do[^a-z]not|needs?|park\w*|stop\w*)([^a-z]|$)/i;
 const HOLD_TITLE = /^\W*(hold|keep|stop|leave)\b|\b(await\w*|pending|paused?|blocked|frozen|parked|held|on hold|waiting|private|do[- ]?not|don['\u2018\u2019]?t|leave|decides?|question for|your call)\b|\bneeds? [^.!?]*\b(person|human|someone|answer|decision|reply|yes|approval|sign\w*)\b/i;
 /** Marks that say only true or false; for these, "false" means the task isn't held. */
@@ -25,6 +25,7 @@ export function personHolds(target, activity, checks) {
   if (!checks) return "the check for tasks that wait on a person isn't available here";
   if (target.assigneeUserId) return "that task is assigned to a person";
   if (target.status === "in_review") return "that task is in review";
+  if (/"userId":\s*"/.test(JSON.stringify(target.executionState ?? ""))) return "that task waits on a person";
   const block = target.unblockDescriptor;
   if (block && (!block.owner?.agentId || block.owner.userId || /\b(josh|owner|person|human|user|approv\w*|sign\w*|decid\w*|decision|answer\w*|reply|his|her|their|someone)\b/i.test(JSON.stringify(block.action ?? "")))) return "that task waits on a person";
   const pairs = [target.kvLabels, target.metadata].flatMap((set) => Object.entries(set ?? {}))
