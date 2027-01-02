@@ -641,6 +641,39 @@ export function onlyMedicineWords(issue) {
     !STAYS_HIS_RE.test(plain(`${JSON.stringify([issue.kvLabels, issue.labels, issue.metadata])}\n${issue.project?.name ?? ''}`));
 }
 
+// josh, 2 Jan 2027, 21:16 AWST: "any agent can mark a task done or cancelled when I ask for that task, including private tasks and ones
+// marked for me, with my words and a link recorded on it. Clinical, patient and emergency stop tasks stay mine."
+// The record is one line of a comment: JOSH-ASKED: JOSA-711 "<his words>" (2 Jan 2027, 21:16 AWST) <link>
+const ASKED_RE = /^JOSH-ASKED: ([A-Z][A-Z0-9]*-\d+) "([^"]{3,})" \((\d{1,2} (?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) \d{4}), (\d{2}:\d{2}) AWST\) (?:https:\/\/\S+|cmsg_\w+)\s*$/;
+const ASKED_CLINICAL_RE = /clinic|medic(?:al|at|in)|\bdoctors?\b|psychiatr|prescri|diagnos|\bconsultants?\b|\bnurs(?:e|es|ing)\b|safety plan/i;
+const ASKED_MS = 24 * 3_600_000;
+
+/** True when a comment records that Josh asked, in the last 24 hours, for this very task to be closed. Lines in a code block are quotes. */
+export function askedByJosh(issue, comments, now = Date.now()) {
+  if (!issue?.identifier || !Array.isArray(comments)) return false;
+  return comments.some((comment) => {
+    if (typeof comment?.body !== 'string' || comment.deletedAt || comment.body.includes('<!--') || !(now - Date.parse(comment.createdAt) < ASKED_MS)) return false;
+    let fence = '';
+    return comment.body.split(/\r?\n/).some((line) => {
+      const marker = line.match(/^\s*(`{3,}|~{3,})/)?.[1] ?? '';
+      if (marker && !fence) fence = marker;
+      else if (marker.startsWith(fence)) fence = '';
+      const [, id, , day, time] = (!fence && line.match(ASKED_RE)) || [];
+      const age = now - Date.parse(`${day} ${time} GMT+0800`);
+      return id === issue.identifier && age > -300_000 && age < ASKED_MS;
+    });
+  });
+}
+
+/** True when nothing on the task reads as clinical, a sign-off, a patient or the emergency stop. Private and owner marks don't count here. */
+export function closableWhenAsked(issue) {
+  const project = issue?.project ? { ...issue.project, personalOwnerUserId: null, name: String(issue.project.name ?? '').replace(/private/gi, ' ') } : undefined;
+  if (clinicalOrPrivateMarks({ ...issue, project }).some((mark) => mark !== 'private' && mark !== 'private-label')) return false;
+  const plain = (value) => String(value ?? '').normalize('NFKC').replace(/\p{Cf}/gu, '').replaceAll('_', ' ').replace(NO_PATIENT_RE, ' ').replace(/non-?clinical|private matter/gi, ' ');
+  const text = plain(`${issue?.title}\n${issue?.description}\n${JSON.stringify([issue?.kvLabels, issue?.labels, issue?.metadata])}\n${issue?.project?.name}`);
+  return !STAYS_HIS_RE.test(text) && !ASKED_CLINICAL_RE.test(text) && !CLINICAL_TITLE_RE.test(text) && !/\bECT\b/.test(text) && !SIGN_OFF_RE.test(plain(issue?.title));
+}
+
 // Words that could mean a patient, clinical work, a sign-off, an approval, a hold or Josh. Read as stems on purpose, so
 // plurals and joined-up spellings count. They matter only on a task with a private label.
 const DOUBT_RE = /patient|clinic|medic|doctor|referral|diagnos|prescri|josh|owner|approv|signature|consent|sign(s|ed|ing)?-?off|(^|-)sign(s|ed|ing)?-([a-z0-9]+-){1,5}off(-|$)|(^|-)(on)?(holds?|holding|held)(-|$)/g;

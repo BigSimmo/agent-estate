@@ -1728,6 +1728,18 @@ test('no agent or connector finishes, cancels or unmarks a clinical task or one 
   assert.equal(await tool('paperclip_finish_task', { taskId: 'x' }), 'open_child_issues');
   assert.equal(await tool('paperclip_call_api', raw), 'open_child_issues');
 
+  // A connector closes a private task Josh asked for on the record of his words, with no proof, and no other one.
+  const at = new Date(Date.now() + 8 * 3_600_000).toUTCString();
+  issue = { ...base, identifier: 'JOSA-9', visibility: 'private', status: 'in_review', kvLabels: { owner_only: 'true' } };
+  stored = [{ createdAt: new Date().toISOString(), body: `JOSH-ASKED: JOSA-9 "please close this one" (${Number(at.slice(5, 7))} ${at.slice(8, 16)}, ${at.slice(17, 22)} AWST) cmsg_01Ab` }];
+  for (const [name, args] of [['paperclip_finish_task', { taskId: 'x' }], ['paperclip_update_task', { taskId: 'x', changes: { status: 'cancelled' } }], ['paperclipUpdateIssue', { issueId: 'x', status: 'done' }]]) {
+    assert.equal(await tool(name, args), 200, name);
+  }
+  issue = { ...issue, identifier: 'JOSA-8' };
+  assert.equal(await tool('paperclip_finish_task', { taskId: 'x' }), 'owner_closes_only');
+  issue = { ...issue, identifier: 'JOSA-9', description: 'About a patient' };
+  assert.equal(await tool('paperclip_finish_task', { taskId: 'x' }), 'owner_closes_only');
+
   // The server would read these bytes differently from the guard.
   const utf7 = '{"status":"+AGQAbwBuAGU-"}';
   for (const type of ['application/json; charset=utf-7', 'application/json;charset="UTF-7"', 'application/json; charset=utf-16']) {
@@ -2574,6 +2586,7 @@ test('default PAPERCLIP_GUARD_ALLOW_AGENT_TASK_OPS lets any authenticated caller
   let tree = null;
   let activityLog = [];
   let children = null;
+  let notes = [];
   let clinicalIssue = {
     id: 'issue-clinical',
     companyId: 'company',
@@ -2606,7 +2619,7 @@ test('default PAPERCLIP_GUARD_ALLOW_AGENT_TASK_OPS lets any authenticated caller
     }
     if (req.method === 'GET' && url.pathname.endsWith('/comments')) {
       res.writeHead(200, { 'content-type': 'application/json' });
-      res.end(JSON.stringify([]));
+      res.end(JSON.stringify(notes));
       return;
     }
     if (req.method === 'GET' && url.pathname.endsWith('/activity')) {
@@ -2812,6 +2825,54 @@ test('default PAPERCLIP_GUARD_ALLOW_AGENT_TASK_OPS lets any authenticated caller
     assert.equal(await close(), 'owner_closes_only', `${where} activity unreadable`);
     activityLog = [];
   }
+  // josh, 2 Jan 2027: any agent closes a task he asked for, private and his own included. Clinical, patient and emergency stop tasks stay his.
+  const perth = (at) => { const d = new Date(at + 8 * 3_600_000).toUTCString(); return `${Number(d.slice(5, 7))} ${d.slice(8, 16)}, ${d.slice(17, 22)} AWST`; };
+  const asked = (at = Date.now(), id = 'JOSA-9') => `JOSH-ASKED: ${id} "please close this one" (${perth(at)}) https://claude.ai/code/x`;
+  const note = (body, extra = {}) => ({ body, createdAt: new Date().toISOString(), authorAgentId: 'agent-1', ...extra });
+  const his = { identifier: 'JOSA-9', title: 'Old spend wording', description: 'Ready for Josh to close.', status: 'in_review', visibility: 'private', labels: [], kvLabels: { owner_only: 'true' }, assigneeUserId: 'josh', assigneeAgentId: null };
+  const closeHis = async (extra = {}, body = { status: 'done' }, tail, method) => {
+    clinicalIssue = { ...locked, projectId: undefined, project: undefined, ...his, ...extra };
+    return send('issue-clinical', body, tail, method);
+  };
+  children = null;
+  notes = [];
+  assert.equal(await closeHis(), 'owner_closes_only', 'no record');
+  notes = [note(`Done.\n${asked()}`)];
+  for (const body of [{ status: 'done' }, { status: 'cancelled' }, { status: 'done', comment: 'Closed as he asked.' }]) {
+    for (const extra of [{}, { labels: [{ id: 'l1', name: 'Private' }] }, { projectId: 'p', project: { id: 'p', name: 'My private', personalOwnerUserId: 'josh' } }, { needsJosh: true }, { visibility: 'company' }]) {
+      assert.equal(await closeHis(extra, body), 200, JSON.stringify([extra, body]));
+    }
+  }
+  for (const extra of [{ title: 'Clinical review' }, { labels: [{ id: 'l2', name: 'Clinical' }] }, { kvLabels: { lane: 'clinical' } }, { projectId: 'p', project: { id: 'p', name: 'Clinical library' } },
+    { projectId: 'p', project: { id: 'p', name: 'Private clinical', personalOwnerUserId: 'josh' } }, { kvLabels: { signoff: 'pending' } }, { title: 'Sign-off of the page' }, { description: 'Lithium 400 mg' },
+    { description: 'Patient Jane Citizen' }, { description: 'Referral from the ward' }, { title: 'ESTOP relay' }, { description: 'Emergency stop test' }, { metadata: { about: 'patient' } }, { identifier: 'JOSA-10' }, { identifier: undefined }]) {
+    for (const status of ['done', 'cancelled']) assert.equal(await closeHis(extra, { status }), 'owner_closes_only', JSON.stringify([extra, status]));
+  }
+  // Clinical wording counts in the description too, and no agent can edit what locks a private task off it, in one change or in steps.
+  for (const description of ['Doctor to sign off the safety plan leaflet', 'Suicide risk assessment wording', 'Prescribing advice page', 'Mental Health Act form answers', 'Waiting on the consultant', 'Psychiatrist to check']) {
+    assert.equal(await closeHis({ description }), 'owner_closes_only', description);
+    assert.equal(await closeHis({ description }, { description: 'Tidy' }), 'owner_mark_removal', description);
+  }
+  for (const [extra, change, tail, method] of [[{ description: 'Patient Jane Citizen letter' }, { description: 'Letter' }], [{ title: 'Sign-off of the page' }, { title: 'The page' }], [{ title: 'Sign-off of the page' }, { title: 'The page' }, '/title', 'PUT'],
+    [{ title: 'ESTOP relay' }, { title: 'Relay', priority: 'low' }], [{ metadata: { about: 'patient' } }, { metadata: {} }], [{ kvLabels: { about: 'patient' } }, { kvLabels: { about: null } }], [{ kvLabels: { about: 'patient' } }, { unset: ['about'] }, '/kv-labels'],
+    [{ projectId: 'p', project: { id: 'p', name: 'Patient leaflets' } }, { projectId: 'personal' }]]) {
+    assert.equal(await closeHis(extra, change, tail, method), 'owner_mark_removal', JSON.stringify([extra, change]));
+  }
+  assert.equal(await closeHis({ description: 'Patient Jane Citizen letter' }, { description: 'Patient Jane Citizen letter, page 2' }), 200);
+  assert.equal(await closeHis({}, { description: 'Old limits' }), 200);
+  // His request closes the task and nothing else.
+  for (const [body, tail, method] of [[{ status: 'done', hiddenAt: '2027-01-02T00:00:00Z' }], [{ status: 'done', visibility: 'company' }], [{ status: 'done', kvLabels: { owner_only: null } }], [{ status: 'cancelled', assigneeUserId: null }], [{ body: 'CLOSE-REQUEST: done' }, '/comments', 'POST']]) {
+    assert.equal(await closeHis({}, body, tail, method), 'owner_closes_only', JSON.stringify(body));
+  }
+  assert.notEqual(await closeHis({}, { status: 'done', comment: '[PROOF] pr_merged_url=https://github.com/a/b/pull/1 [github-webhook]' }), 200);
+  const hour = 3_600_000;
+  for (const bad of [note(asked(Date.now() - 25 * hour)), note(asked(Date.now() + hour)), note(asked(), { createdAt: new Date(Date.now() - 25 * hour).toISOString() }), note(asked(), { deletedAt: new Date().toISOString() }),
+    note(`\`\`\`\n${asked()}\n\`\`\``), note(`> ${asked()}`), note(`\`\`\`\n~~~\n${asked()}\n~~~\n\`\`\``), note(`<!--\n${asked()}\n-->`), note(` ${asked()}`), note(asked(Date.now(), 'JOSA-99')), note(asked().replace(/ https.*/, '')), note(asked().replace(/"[^"]*"/, '""')), note(asked().replace(/\(.*\)/, '(today)'))]) {
+    notes = [bad];
+    assert.equal(await closeHis(), 'owner_closes_only', bad.body);
+  }
+  notes = [];
+  children = [];
   // Nor can an agent turn a locked task into such a check, in one change or in steps.
   for (const [extra, change, tail, method] of [[{}, { kvLabels: { test: 'true' } }], [{}, { set: { read_only: 'true' } }, '/kv-labels'], [{}, { kvLabels: { test: 'true' }, title: 'Tidy 5 mg' }],
     [{ kvLabels: { test: 'true', needs: 'josh' } }, { kvLabels: { test: 'true', needs: null } }], [{ kvLabels: { test: 'true', owner_only: 'true' } }, { unset: ['owner_only'] }, '/kv-labels'],
