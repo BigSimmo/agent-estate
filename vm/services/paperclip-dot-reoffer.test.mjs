@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { reofferOnce, settings, memoryState, DEFAULT_DOT_AGENT_ID as DOT } from './paperclip-dot-reoffer.mjs';
+import { reofferOnce, settings, memoryState, reofferText, DEFAULT_DOT_AGENT_ID as DOT } from './paperclip-dot-reoffer.mjs';
 
 const NOW = Date.parse('2026-12-21T10:00:00Z');
 const min = (m) => new Date(NOW - m * 60_000).toISOString();
@@ -193,4 +193,21 @@ test('a lapsed task Dot already answered still has its stalled run cancelled, wi
   assert.deepEqual(f.writes.map((w) => w.path), ['/api/heartbeat-runs/s2/cancel']);
   assert.equal(rep.skipped[0].reason, 'dot_already_replied');
   assert.equal(state.load().i1, undefined);
+});
+
+test('a routine note after Dot\'s answer does not start the offers again, but a real request does (JOSA-2575)', async () => {
+  const issue = () => openIssue({ status: 'blocked', unblockDescriptor: { owner: 'board', action: 'Dot did not accept this offer before it expired. Reassign the task to a suitable agent.' } });
+  const answer = { body: 'Done', authorAgentId: DOT, createdAt: min(50) };
+  const stage = { body: 'Sweeper: review stage added for codex (josa-board-rules rule 15).', authorUserId: 'board', createdAt: min(45) };
+  const go = async (...comments) => { const f = fake({ runs: [missed('r1', 'i1')], issues: { i1: issue() }, comments: { i1: comments } }); return [await run(f), f.writes.length]; };
+  const offered = { body: reofferText(1, 3, false), authorUserId: 'board', createdAt: min(40) };
+  for (const notes of [[answer, stage], [answer, stage, offered]]) {
+    const [rep, writes] = await go(...notes);
+    assert.equal(writes, 0);
+    assert.equal(rep.skipped[0].reason, 'dot_already_replied');
+  }
+  for (const body of ['Please also check the second page.', 'Sweeper: every blocking task reads done or cancelled, so this task is resumed.']) {
+    assert.equal((await go(answer, stage, { body, authorUserId: 'board', createdAt: min(40) }))[1], 1, body);
+  }
+  assert.equal((await go(stage))[1], 1, 'Dot never answered');
 });

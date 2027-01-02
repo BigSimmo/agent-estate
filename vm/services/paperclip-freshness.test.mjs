@@ -68,7 +68,7 @@ test('reviewer routing never picks the author and skips silent reviewers', () =>
   assert.equal(pickReviewer('codex', byName, NOW).name, 'hermes-local', 'route exhausted: first other runnable agent A–Z');
   byName.set('claude-duet', agent('a-duet', 'claude-duet'));
   byName.set('hermes-local', agent('a-local', 'hermes-local', 30));
-  assert.equal(pickReviewer('codex', byName, NOW).name, 'openclaw-cloud', 'self-polling claude-duet is never a wake-based reviewer');
+  assert.equal(pickReviewer('codex', byName, NOW), null, 'self-polling claude-duet and OpenClaw are never wake-based reviewers');
 });
 
 test('review policy keeps every existing field and stage', () => {

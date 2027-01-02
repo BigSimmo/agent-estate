@@ -188,10 +188,10 @@ export function pickReviewer(authorName, agentsByName, nowMs, limits = FRESHNESS
     const agent = agentsByName.get(name);
     if (agent && agentRunnable(agent, nowMs, limits)) return agent;
   }
-  // Deterministic fallback: any other runnable non-author agent, A–Z by name.
+  // Deterministic fallback: any other runnable non-author agent, A–Z by name. OpenClaw's adapters refuse every review wake.
   const fallback = [...agentsByName.values()]
     .filter((agent) => agent && String(agent.name || '').toLowerCase() !== author && agentRunnable(agent, nowMs, limits) &&
-      !['switchboard', 'summarizer', 'claude-desktop', 'claude-duet', 'dot'].includes(String(agent.name || '').toLowerCase()))
+      !['switchboard', 'summarizer', 'claude-desktop', 'claude-duet', 'dot', 'openclaw-cloud', 'openclaw-local'].includes(String(agent.name || '').toLowerCase()))
     .sort((a, b) => String(a.name || '').localeCompare(String(b.name || ''), 'en'));
   return fallback[0] ?? null;
 }

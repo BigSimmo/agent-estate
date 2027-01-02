@@ -25,6 +25,9 @@ export const MISSED_CODE = 'dot_offer_unaccepted';
 // missed offer, not a person parking the task.
 const LAPSED_BLOCK = 'Dot did not accept this offer before it expired.';
 export const EXHAUSTED_MARKER = '[dot-reoffer exhausted]';
+// Notes that ask Dot for nothing new: this service's own, and the sweep adding a reviewer (paperclip-freshness.mjs).
+// Any other note, such as "every blocking task reads done", does ask, so it still counts as the last word.
+const ROUTINE_NOTE_RE = /^\s*(?:Written by the Dot re-offer service \(automation\)|Sweeper: review stage added for )/;
 const SKIP_STATUSES = new Set([...TERMINAL_ISSUE_STATUSES, 'in_review']);
 const MARKER_RE = /\[dot-reoffer (\d+)\/\d+\]/g;
 const REQUEST_TIMEOUT_MS = 15_000;
@@ -188,8 +191,8 @@ export async function reofferOnce({ api, env = process.env, apply = false, nowMs
       const { count, exhausted, latestMarkerMs } = countMarkers(comments);
       const lapsed = status === 'blocked' && m.length > 0 &&
         String(pick(pick(issue, 'unblockDescriptor', 'unblock_descriptor'), 'action') ?? '').startsWith(LAPSED_BLOCK);
-      // Dot had the last word on this task: the lapsed offer was a repeat, so there is nothing to offer again.
-      const last = comments.reduce((a, c) => ((ms(pick(c, 'createdAt', 'created_at')) ?? 0) >= (ms(pick(a, 'createdAt', 'created_at')) ?? 0) ? c : a), {});
+      // Dot had the last word on this task, routine notes aside: the lapsed offer was a repeat, so there is nothing to offer again.
+      const last = comments.filter((c) => !ROUTINE_NOTE_RE.test(String(pick(c, 'body', 'content') ?? ''))).reduce((a, c) => ((ms(pick(c, 'createdAt', 'created_at')) ?? 0) >= (ms(pick(a, 'createdAt', 'created_at')) ?? 0) ? c : a), {});
       const replied = lapsed && pick(last, 'authorAgentId', 'author_agent_id') === cfg.dotAgentId;
       const parked = exhausted || replied || (status === 'blocked' && !lapsed);
 
