@@ -14,7 +14,7 @@ import {
 } from './paperclip-owner-approval-v2.mjs';
 import {
   readEstop, estopFile, isWeakSecret, requireStrongSecret, textHasValidProof, findStoredAssigneeProof, commentsSinceCheckout, completeProofList, hasStalledClosure,
-  allowAgentTaskOps, clinicalOrPrivateMarks, doubtMarks, hasPrivateLabel, onlyPrivateLabel, storedAssigneeProofRefusal, isCompletionProof, terminalStatusRefusal, latestHumanStatusChange, TERMINAL_ISSUE_STATUSES, ownerClosesOnly, ownerMarks, takenFromOwner,
+  allowAgentTaskOps, clinicalOrPrivateMarks, doubtMarks, hasPrivateLabel, onlyPrivateLabel, onlyMedicineWords, storedAssigneeProofRefusal, isCompletionProof, terminalStatusRefusal, latestHumanStatusChange, TERMINAL_ISSUE_STATUSES, ownerClosesOnly, ownerMarks, takenFromOwner,
 } from './paperclip-ops-common.mjs';
 let redactObjectPatientData;
 try {
@@ -188,6 +188,21 @@ function keepsMarks(issue, tail, body, marksOf = ownerMarks) {
   // A sign-off in the wording locks only with a needs-Josh mark, so those marks are also tested against short wording.
   if (marksOf(issue).includes('signoff-text') && !survives({ ...wordless, title: 'Sign off' }, [...MARK_FIELDS, 'needsJosh'])) return false;
   return survives(issue, TEXT_FIELDS) && survives(wordless, MARK_FIELDS) && survives(wordless, ['needsJosh']) && survives(wordless, ['visibility']) && survives(wordless, ['projectId']);
+}
+
+/**
+ * True when a change would turn a task locked by its wording into a test or read-only check an agent can close: adding the
+ * label, or dropping the words or marks that keep it Josh's. Any mix of the fields counts, since Paperclip may act on only some.
+ */
+function opensMedicineCheck(issue, tail, body) {
+  if (!clinicalOrPrivateMarks(issue).includes('text') || onlyMedicineWords(issue)) return false;
+  const fields = [...TEXT_FIELDS, ...MARK_FIELDS, 'needsJosh', 'visibility', 'projectId'].filter((key) => Object.hasOwn(body, key));
+  if (fields.length > 5) return true;
+  for (let mix = 1; mix < 2 ** fields.length; mix += 1) {
+    const after = issueAfterChange(issue, tail, Object.fromEntries(fields.filter((_, i) => mix & (2 ** i)).map((key) => [key, body[key]])));
+    if (after && (onlyMedicineWords(after) || (after.project === null && onlyMedicineWords({ ...after, project: issue.project })))) return true;
+  }
+  return false;
 }
 
 /**
@@ -899,7 +914,8 @@ function parseTaskOpsList(raw) {
  * - With PAPERCLIP_GUARD_ALLOW_AGENT_TASK_OPS on (the default) and no allow/deny list set, ANY authenticated agent, MCP connector,
  *   automation caller or board caller gets the fast path on any ordinary or owner-marked admin task.
  * - Clinical and private tasks (clinicalOrPrivateMarks) ALWAYS fail closed (false): only Josh closes them, except
- *   that a finished task whose only mark is a private label closes with proof (ownerCloseRefusal).
+ *   that a finished task whose only mark is a private label, or a finished test or read-only check that only mentions a
+ *   medicine or dose, closes with proof (ownerCloseRefusal).
  *   The hard safety guards (PHI/secret scanning, ESTOP, restricted admin routes, sign-in allowlists,
  *   forged webhook proof, hard DELETE) are separate stages and are not affected by this function.
  * - With the flag off (PAPERCLIP_GUARD_ALLOW_AGENT_TASK_OPS=0) the whole fast path is off, so the legacy
@@ -1382,8 +1398,16 @@ export function createGuardProxyServer(userOptions = {}) {
     // Clinical and private tasks are ALWAYS Josh's to close, whatever the flag, allowlist or signed approval says.
     // One that only carries a private label closes as done once it is finished: valid proof and no open child tasks.
     // Callers pass finishBody only for a close as done, so cancelling or hiding one is still refused.
-    if (clinicalOrPrivateMarks(fullIssue).length > 0 &&
-      !(finishBody && onlyPrivateLabel(fullIssue) && await hasFinishedEvidence(fullIssue.id, finishBody, caller, reqHeaders))) return OWNER_CLOSES_REFUSAL;
+    // So does a test or read-only check that only a medicine name or dose locks (josh, 2 Jan 2027), unless an agent took it off a person.
+    if (clinicalOrPrivateMarks(fullIssue).length > 0) {
+      const medicineOnly = onlyMedicineWords(fullIssue);
+      if (!finishBody || !(medicineOnly || onlyPrivateLabel(fullIssue)) ||
+        !(await hasFinishedEvidence(fullIssue.id, finishBody, caller, reqHeaders))) return OWNER_CLOSES_REFUSAL;
+      if (medicineOnly) {
+        const activity = fullIssue.assigneeUserId ? null : await readIssueActivity(fullIssue.id, lookupHeaders(caller, reqHeaders));
+        if (!activity || takenFromOwner(fullIssue, activity)) return OWNER_CLOSES_REFUSAL;
+      }
+    }
     // With agent task ops open to this caller no other owner mark, takenFromOwner or signed approval stands in the way.
     if (taskOpen(caller, { projectId: fullIssue.projectId, project: fullIssue.project })) return null;
     // Legacy strict mode (the flag is off, or an F18 list leaves this caller or project out): explicitly owner-marked
@@ -1511,6 +1535,7 @@ export function createGuardProxyServer(userOptions = {}) {
     // private one that locks the task.
     const scoped = await ensureProjectForTaskOps(ctx, caller, reqHeaders);
     const open = taskOpen(caller, { projectId: scoped.projectId, project: scoped.project });
+    if (opensMedicineCheck(ctx.issue, tail, body)) return MARK_REFUSAL;
     const marksOf = open ? clinicalOrPrivateMarks : (it) => [...ownerMarks(it), ...clinicalOrPrivateMarks(it)];
     return keepsMarks(ctx.issue, tail, body, marksOf) ? null : MARK_REFUSAL;
   }

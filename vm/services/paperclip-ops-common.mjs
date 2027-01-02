@@ -602,6 +602,30 @@ export function clinicalOrPrivateMarks(issue) {
   return marks;
 }
 
+// josh, 2 Jan 2027, 15:26 AWST: "any agent can set a finished test or read-only check to Done, with proof, even if it mentions a
+// medicine or dose ... Clinical sign-off, patient, private and emergency stop tasks stay mine."
+const MEDICINE_WORD_RE = new RegExp(String.raw`${DRUG_RE.source}|\bdos(?:es?|ed|ing|ages?)\b|\bmedicat(?:ions?|ed)\b|\bmedicines?\b`, 'gi');
+// Any of these, in the title, description, labels or project, keeps the task his. "No patient details" is a promise, not a patient.
+const STAYS_HIS_RE = /patient|inpatient|diagnos|discharge|referral|\bward\b|wa[\s_-]*health|(?:^|[^a-z])(?:phi|u?mrns?)(?:[^a-z]|$)|e[\s_-]?stop|(?:emergency|safety)[\s_-]*(?:stop|brake)|stop[\s_-]*(?:test|drill|check)|kill[\s_-]*switch|clinical[\s_-]*(?:sign|approv|decision|content|wording|text|guideline|template)|sign(?:s|ed|ing)?[\s_-]?off[\s_-]*(?:on|for|by|of|needed|required)\b|\b(?:needs?|waiting|awaiting|pending|requires?)\b[^.\n]{0,40}\bsign(?:s|ed|ing)?[\s_-]?off/i;
+const NO_PATIENT_RE = /\b(?:no|without)(?: real)? patient (?:details?|data|information)\b/gi;
+const YES_RE = /^(?:true|1|yes)$/i;
+
+/**
+ * True for a test or read-only check that only a medicine name or a dose locks. The label must be on the task as a key
+ * (test, read_only, or kind=test / read-only). Any owner, clinical, sign-off or private mark, or other clinical wording, and it stays Josh's.
+ */
+export function onlyMedicineWords(issue) {
+  const kv = issue?.kvLabels && typeof issue.kvLabels === 'object' ? issue.kvLabels : {};
+  const check = ['test', 'read_only', 'read-only'].some((key) => YES_RE.test(String(kv[key] ?? '').trim())) ||
+    /^(?:test|read[-_ ]only)$/i.test(String(kv.kind ?? '').trim());
+  if (!check || [...ownerMarks(issue), ...clinicalOrPrivateMarks(issue)].some((mark) => mark !== 'text')) return false;
+  const title = String(issue?.title ?? '').replaceAll('_', ' ').replace(MEDICINE_WORD_RE, ' ');
+  if (ownerMarks({ title }).length > 0) return false;
+  const labels = (Array.isArray(issue?.labels) ? issue.labels : []).map((label) => label?.name ?? label);
+  return !STAYS_HIS_RE.test([issue?.title, issue?.description, JSON.stringify(kv), JSON.stringify(issue?.metadata ?? {}), labels.join(' '), issue?.project?.name]
+    .map((value) => String(value ?? '').normalize('NFKC')).join('\n').replace(NO_PATIENT_RE, ' '));
+}
+
 // Words that could mean a patient, clinical work, a sign-off, an approval, a hold or Josh. Read as stems on purpose, so
 // plurals and joined-up spellings count. They matter only on a task with a private label.
 const DOUBT_RE = /patient|clinic|medic|doctor|referral|diagnos|prescri|josh|owner|approv|signature|consent|sign(s|ed|ing)?-?off|(^|-)sign(s|ed|ing)?-([a-z0-9]+-){1,5}off(-|$)|(^|-)(on)?(holds?|holding|held)(-|$)/g;
