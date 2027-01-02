@@ -180,6 +180,20 @@ class HeldAlertTests(unittest.TestCase):
         self.assertEqual(self.sent(), [])
         self.assertEqual(self.at(13), "delivered 2 held alert(s)")
 
+    def test_minor_alerts_stay_for_the_seven_am_summary(self):
+        minor = {"severity": "AMBER", "reason": "list", "until": None, "label": "Disk is low", "text": "Disk é low"}
+        self.hold(minor)
+        before = self.queue.read_bytes()
+        self.assertEqual(self.at(9), "no held alerts due")
+        self.assertEqual(self.queue.read_bytes(), before)
+        self.hold(minor, {"severity": "RED", "reason": "mode-ward", "until": None, "text": "Held one"})
+        self.assertEqual(self.at(10), "delivered 1 held alert(s)")
+        self.assertIn("Held one", self.sent()[0])
+        self.assertNotIn("Disk", self.sent()[0])
+        self.assertEqual(held._read(self.queue), ([minor], 0))
+        self.assertEqual(self.at(11), "no held alerts due")
+        self.assertEqual(len(self.sent()), 1)
+
     def test_waits_for_calm_time_started_after_the_alert_was_held(self):
         calm = self.alerts / "calm-mute.json"
         self.hold({"until": "2026-12-23T07:00:00+08:00", "text": "a"})

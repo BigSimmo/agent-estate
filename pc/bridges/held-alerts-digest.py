@@ -3,7 +3,8 @@
 
 notify-josh.ps1 writes them to alerts/morning-queue.jsonl, and nothing read that file. This turns everything waiting
 into one summary on the normal alert route, between 7 am and 9 pm Perth, once every hold in the file has ended. The
-queue is renamed rather than deleted, so nothing is lost. Run hourly by openclaw-health-probe.py.
+queue is renamed rather than deleted, so nothing is lost. Minor alerts in the same file (reason "list", written by
+alert-triage.ps1) stay there for the 7 am summary that send-morning-queue.ps1 sends. Run hourly by openclaw-health-probe.py.
 Usage: python held-alerts-digest.py [--dry-run]
 """
 from __future__ import annotations
@@ -61,6 +62,10 @@ def _read(path: Path) -> tuple[list[dict], int]:
     return entries, damaged
 
 
+def _is_minor(entry: dict) -> bool:
+    return entry.get("reason") == "list"
+
+
 def _mode(path: Path) -> str:
     """The current mode, read as notify-josh.ps1 reads it: anything missing or odd means the ordinary "build"."""
     try:
@@ -104,6 +109,7 @@ def deliver(alerts: Path, now: datetime | None = None, dry_run: bool = False, mo
     if not queue.exists() or not 7 <= now.hour < 21:
         return "no held alerts due"
     entries, damaged = _read(queue)
+    entries = [e for e in entries if not _is_minor(e)]
     if not entries and not damaged:
         return "no held alerts due"
     if _on_hold(entries, now, mode_file, calm_file):
@@ -117,6 +123,8 @@ def deliver(alerts: Path, now: datetime | None = None, dry_run: bool = False, mo
     os.rename(queue, sent)
     try:
         entries, damaged = _read(sent)
+        minor = [e for e in entries if _is_minor(e)]
+        entries = [e for e in entries if not _is_minor(e)]
         if _on_hold(entries, now, mode_file, calm_file):  # the late alert may itself be held
             _put_back(sent, queue)
             return "held alerts still on hold"
@@ -127,6 +135,9 @@ def deliver(alerts: Path, now: datetime | None = None, dry_run: bool = False, mo
     except BaseException:
         _put_back(sent, queue)
         raise
+    if minor:
+        with queue.open("a", encoding="utf-8") as fh:
+            fh.writelines(json.dumps(e, ensure_ascii=False) + "\n" for e in minor)
     return f"delivered {len(entries)} held alert(s)"
 
 
