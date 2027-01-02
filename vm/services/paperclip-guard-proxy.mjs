@@ -217,14 +217,23 @@ function opensMedicineCheck(issue, tail, body) {
   if (issue.assigneeUserId && ((Object.hasOwn(body, 'assigneeUserId') && body.assigneeUserId !== issue.assigneeUserId) || body.assigneeAgentId)) return true;
   if (waitsOnPerson(issue) && (Object.hasOwn(body, 'unblockDescriptor') || (Object.hasOwn(body, 'status') && lower(body.status) !== lower(issue.status)))) return true;
   if (onlyMedicineWords(issue)) return false;
+  return anyMixPasses(issue, tail, body, onlyMedicineWords);
+}
+
+// True when some mix of the changed fields would make the task pass the test given.
+function anyMixPasses(issue, tail, body, passes) {
   const fields = [...TEXT_FIELDS, ...MARK_FIELDS, 'needsJosh', 'visibility', 'projectId'].filter((key) => Object.hasOwn(body, key));
   if (fields.length > 5) return true;
   for (let mix = 1; mix < 2 ** fields.length; mix += 1) {
     const after = issueAfterChange(issue, tail, Object.fromEntries(fields.filter((_, i) => mix & (2 ** i)).map((key) => [key, body[key]])));
-    if (after && (onlyMedicineWords(after) || (after.project === null && onlyMedicineWords({ ...after, project: issue.project })))) return true;
+    if (after && (passes(after) || (after.project === null && passes({ ...after, project: issue.project })))) return true;
   }
   return false;
 }
+
+// True when a change would take off a private task what stops it closing when Josh asks: clinical, sign-off, patient or emergency stop wording or marks.
+const opensAskedClose = (issue, tail, body) => clinicalOrPrivateMarks(issue).length > 0 && !closableWhenAsked(issue) &&
+  anyMixPasses(issue, tail, body, closableWhenAsked);
 
 // Moves that take a task off a person, or clear who it waits on, without a trace: refused on such a check as on a private task.
 const hidesWhoHolds = (issue, move) => wordingLocks(issue) && isCheckLabelled(issue) &&
@@ -1576,7 +1585,7 @@ export function createGuardProxyServer(userOptions = {}) {
     // private one that locks the task.
     const scoped = await ensureProjectForTaskOps(ctx, caller, reqHeaders);
     const open = taskOpen(caller, { projectId: scoped.projectId, project: scoped.project });
-    if (opensMedicineCheck(ctx.issue, tail, body)) return MARK_REFUSAL;
+    if (opensMedicineCheck(ctx.issue, tail, body) || opensAskedClose(ctx.issue, tail, body)) return MARK_REFUSAL;
     const marksOf = open ? clinicalOrPrivateMarks : (it) => [...ownerMarks(it), ...clinicalOrPrivateMarks(it)];
     return keepsMarks(ctx.issue, tail, body, marksOf) ? null : MARK_REFUSAL;
   }
