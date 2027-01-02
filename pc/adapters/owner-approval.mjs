@@ -210,7 +210,7 @@ export function checkComment(comment, { issueId, issueIdentifier, now = Date.now
     return { ok: false, reason: "task changed after approval" };
   }
   if (condition && !conditionMet(condition, met, said, now)) return { ok: false, reason: `condition not met yet: ${condition}` };
-  return { ok: true, approval: { ...f, commentId: useId(comment, f) } };
+  return { ok: true, approval: { ...f, commentId: useId(comment, f), sourceCommentId: String(comment.id) } };
 }
 
 // The server/tool pair an MCP approval prompt is about, from the run's pending approval event.
@@ -254,6 +254,9 @@ function useId(comment, fields) {
   return "msg-" + createHash("sha256").update(ref).digest("hex");
 }
 
+// Short ways of taking a yes back that don't open with a no.
+const TAKEN_BACK_RE = /\b(?:revok\w*|withdr[ae]w\w*|rescind\w*|retract\w*|(?:take|taking|took) (?:(?:it|that|this|my \w+|the \w+) )+back|take back|ignor\w*|disregard\w*|chang\w* my mind|scrap\w*|abandon\w*|park(?:ed|ing)?|paus\w*|kill\w*|skip\w*|forget|drop (?:it|this|that)|leave (?:it|this|that|them)|second thoughts?|(?:too|bit|very|sounds|looks|seems) risky|abort\w*|halt\w*|postpon\w*|defer\w*|delay\w*|shelv\w*|changed? (?:the )?plans?|bad idea|rather you didn t|no longer)\b/;
+
 // When a comment from Josh's account says no (ms), or null. A block whose words aren't a yes counts from when he said it. Other comments
 // count when a line opens with a no, or a short comment holds one. A misread only means he is asked again.
 function saidNoAt(comment) {
@@ -270,7 +273,7 @@ function saidNoAt(comment) {
   const lines = body.split(/\r?\n/).filter(line => !/^\s*>/.test(line)).map(v2Norm).filter(Boolean);
   const text = lines.join(" ");
   const no = lines.some(line => TYPED_NO_START_RE.test(line) || TYPED_DONT_RE.test(line) || TYPED_REFUSE_RE.test(line)) ||
-    (text.split(" ").length <= 25 && CARD_NO_RE.test(text));
+    (text.split(" ").length <= 25 && (CARD_NO_RE.test(text) || TAKEN_BACK_RE.test(text)));
   return no ? at : null;
 }
 
@@ -299,7 +302,8 @@ export function findCoveringApproval(comments, { issueId, issueIdentifier, event
     if (said < V1_APPROVALS_FROM_MS) { last = "approval had already lapsed"; continue; }
     if (endedAt > said) { last = "Josh said no, or the task was cancelled, after this approval"; continue; }
     if (!r.approval.allow.map(p => p.toLowerCase()).includes(pair)) { last = `approval does not cover ${pair}`; continue; }
-    if (used.has(`${r.approval.commentId}|${pair}`)) { last = `approval already used for ${pair}`; continue; }
+    // Older copies of this file record a use under the comment's own id, so both names are checked.
+    if ([r.approval.commentId, r.approval.sourceCommentId].some(id => used.has(`${id}|${pair}`))) { last = `approval already used for ${pair}`; continue; }
     return { ok: true, pair, approval: r.approval };
   }
   return { ok: false, pair, reason: last };

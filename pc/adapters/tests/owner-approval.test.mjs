@@ -365,6 +365,16 @@ test("relay binds the run, generation and prompt, claims before sending, and nev
   assert.deepEqual(rows("c6"), ["sending"]);
   assert.equal(await noticeOutcome(Promise.resolve(true), 1000), true);
   assert.equal((await relay({ claim: async () => false }, "c5")).ok, false);
+  // A passed-on yes is reserved under Josh's message and under the comment; either one already taken refuses it.
+  const passedOn = { ...c, id: "c5b", body: body({ allow, said_at: createdAt, said_in: "Codex", relayed_by: "claude", message: "cmsg_0123456789abcdef" }) };
+  const reserved = [];
+  const sentBefore = sent.length;
+  const taken = await relayApproval(receipt, issue, [passedOn], {}, { ...options,
+    claim: async (_issue, found) => { reserved.push(found.approval.commentId); return found.approval.commentId !== "c5b"; } });
+  assert.equal(taken.ok, false);
+  assert.equal(sent.length, sentBefore);
+  assert.match(reserved[0], /^msg-/);
+  assert.equal(reserved[1], "c5b");
   assert.equal(notices.length, 3);
   assert.ok(activityReads.some(u => u.startsWith(ACTIVITY_PATH)), "the relay reads the activity log");
   // A task whose title or description changed after the approval is refused, and nothing is sent.
@@ -485,6 +495,19 @@ test("Josh's later no, in a block or plainly, ends an earlier yes", () => {
   assert.match(find([comment(), plain("No, leave it"), again]).reason, /said no/);
   const fresh = comment({ id: "c-fresh", createdAt: "2027-01-13T05:00:00.000Z", body: body({ said_at: "2027-01-13T12:59:00+08:00" }) });
   assert.equal(find([comment(), plain("No, leave it"), fresh]).ok, true);
+});
+
+test("taking a yes back in other words ends it too", () => {
+  for (const text of ["Revoke that approval", "Withdraw my yes", "Approval withdrawn", "I take that back", "Ignore my earlier approval",
+    "Please ignore the approval above", "Actually, I've changed my mind", "Scrap this", "Abandon this", "Park this", "Pause this", "Kill this",
+    "Skip this one", "Leave this for now", "On second thoughts, leave it", "Too risky", "I'm withdrawing this", "I withdrew it", "Taking my yes back"]) {
+    assert.match(find([comment(), plain(text)]).reason ?? "", /said no/, text);
+  }
+});
+
+test("a passed-on yes used under the comment's own id, as older copies record it, is used", async t => {
+  const relay = comment({ body: body({ relayed_by: "claude", message: "cmsg_0123456789abcdef" }) });
+  assert.match(find([relay], { used: new Set(["c1|crosswalk/post"]) }).reason, /already used/);
 });
 
 test("an ordinary later comment, an agent's comment and an earlier no leave the yes in place", () => {
