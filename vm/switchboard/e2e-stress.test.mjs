@@ -705,14 +705,14 @@ test('6b. owner-approval.mjs v1/v2 verification, single-use ledger, hard-line/he
     return { ...rec, sig }
   }
 
-  const now = Date.parse('2026-12-29T12:00:00Z')
+  const now = Date.parse('2027-01-29T12:00:00Z')
   const v1Ledger = join(dir, 'v1.jsonl')
   const v2Ledger = join(dir, 'v2.jsonl')
 
   // v1 checkComment + findCoveringApproval + recordUsed.
   const issueId = randomUUID()
-  const v1Body = `${MARKER}\nplan: JOSA-42\nallow: github/get_issue\nscope: read one issue\nwords: "yes proceed"\nsaid_in: claude-cli, project, thread\nsaid_at: 2026-12-29T11:30:00Z`
-  const goodV1 = { id: 'c-1', issueId, authorUserId: JOSH_USER_ID, authorAgentId: null, createdAt: '2026-12-29T11:35:00Z', body: v1Body }
+  const v1Body = `${MARKER}\nplan: JOSA-42\nallow: github/get_issue\nscope: read one issue\nwords: "yes proceed"\nsaid_in: claude-cli, project, thread\nsaid_at: 2027-01-29T11:30:00Z`
+  const goodV1 = { id: 'c-1', issueId, authorUserId: JOSH_USER_ID, authorAgentId: null, createdAt: '2027-01-29T11:35:00Z', body: v1Body }
   assert.equal(checkComment(goodV1, { issueId, issueIdentifier: 'JOSA-42', now, activity: UNCHANGED }).ok, true)
   // A missing activity history cannot show the task is unchanged, so it fails closed (PR 598).
   assert.equal(checkComment(goodV1, { issueId, issueIdentifier: 'JOSA-42', now }).ok, false)
@@ -731,17 +731,17 @@ test('6b. owner-approval.mjs v1/v2 verification, single-use ledger, hard-line/he
   // v2 verification & hard-line/held-command enforcement.
   const lowTyped = signV2({
     id: 'rec-low-typed', kind: 'typed', words: 'yes proceed',
-    said_at: '2026-12-29T11:50:00Z', expires_at: '2026-12-29T13:50:00Z',
+    said_at: '2027-01-29T11:50:00Z', expires_at: '2027-01-29T13:50:00Z',
     scope: { targets: ['JOSA-42'], steps: [RUN_STEP] }, risk: 'low',
   })
   const hardTyped = signV2({
     id: 'rec-hard-typed', kind: 'typed', words: 'yes format disk',
-    said_at: '2026-12-29T11:50:00Z', expires_at: '2026-12-29T13:50:00Z',
+    said_at: '2027-01-29T11:50:00Z', expires_at: '2027-01-29T13:50:00Z',
     scope: { targets: ['JOSA-42'], steps: [RUN_STEP] }, risk: 'hard_line',
   })
   const cardRec = signV2({
     id: 'rec-card', kind: 'card', card: { id: 'card-1', question: 'Proceed?', option: 'Approve' },
-    said_at: '2026-12-29T11:50:00Z', expires_at: '2026-12-29T13:50:00Z',
+    said_at: '2027-01-29T11:50:00Z', expires_at: '2027-01-29T13:50:00Z',
     scope: { targets: ['JOSA-42'], steps: [RUN_STEP] }, risk: 'low',
   })
 
@@ -759,13 +759,13 @@ test('6b. owner-approval.mjs v1/v2 verification, single-use ledger, hard-line/he
   // ESTOP / owner-only & obfuscation rejected (both text patterns and fused identifier checks).
   const estopRec = signV2({
     id: 'rec-estop', kind: 'typed', words: 'un\u200bpause agent now',
-    said_at: '2026-12-29T11:50:00Z', expires_at: '2026-12-29T13:50:00Z',
+    said_at: '2027-01-29T11:50:00Z', expires_at: '2027-01-29T13:50:00Z',
     scope: { targets: ['JOSA-42'], steps: [RUN_STEP] }, risk: 'hard_line',
   })
   assert.equal(verifyOwnerApprovalV2(estopRec, { target: 'JOSA-42', activity: UNCHANGED, step: RUN_STEP }, { publicKeys, agent: 'openclaw-cloud', now }).reason, 'estop-josh-only')
   const fusedEstopRec = signV2({
     id: 'rec-estop-fused', kind: 'typed', words: 'yes proceed',
-    said_at: '2026-12-29T11:50:00Z', expires_at: '2026-12-29T13:50:00Z',
+    said_at: '2027-01-29T11:50:00Z', expires_at: '2027-01-29T13:50:00Z',
     scope: { targets: ['JOSA-42'], steps: ['EStopRelease'] }, risk: 'hard_line',
   })
   assert.equal(verifyOwnerApprovalV2(fusedEstopRec, { target: 'JOSA-42', activity: UNCHANGED, step: 'EStopRelease' }, { publicKeys, agent: 'openclaw-cloud', now }).reason, 'estop-josh-only')

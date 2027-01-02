@@ -531,4 +531,10 @@ test("one message of Josh's passed on twice counts once", () => {
     assert.match(find([relay("c-b", ref)], { used }).reason, /already used/, ref);
   }
   assert.equal(find([relay("c-c", "cmsg_fedcba9876543210")], { used }).ok, true);
+  // Two messages in one conversation stay two messages.
+  const link = n => `https://chatgpt.com/c/0123456789abcdef#message-${n}`;
+  const one = find([relay("c-d", link(1))]);
+  const spent = new Set([`${one.approval.commentId}|${one.pair}`]);
+  assert.match(find([relay("c-e", link(1))], { used: spent }).reason, /already used/);
+  assert.equal(find([relay("c-f", link(2))], { used: spent }).ok, true);
 });

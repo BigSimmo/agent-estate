@@ -250,7 +250,7 @@ export const V1_APPROVALS_FROM_MS = Date.parse("2027-01-02T22:00:00+08:00");
 // The name a use is recorded under. Two agents passing on one message of Josh's share it, so that message counts once.
 function useId(comment, fields) {
   if (!fields.message) return String(comment.id);
-  const ref = /cmsg_\w{10,200}/.exec(fields.message)?.[0] ?? fields.message.replace(/[?#].*$/, "").replace(/\/+$/, "").toLowerCase();
+  const ref = /cmsg_\w{10,200}/.exec(fields.message)?.[0] ?? fields.message; // other links whole: the part after # or ? may be what names the message
   return "msg-" + createHash("sha256").update(ref).digest("hex");
 }
 
