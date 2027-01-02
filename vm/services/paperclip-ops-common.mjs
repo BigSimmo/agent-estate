@@ -606,24 +606,37 @@ export function clinicalOrPrivateMarks(issue) {
 // medicine or dose ... Clinical sign-off, patient, private and emergency stop tasks stay mine."
 const MEDICINE_WORD_RE = new RegExp(String.raw`${DRUG_RE.source}|\bdos(?:es?|ed|ing|ages?)\b|\bmedicat(?:ions?|ed)\b|\bmedicines?\b`, 'gi');
 // Any of these, in the title, description, labels or project, keeps the task his. "No patient details" is a promise, not a patient.
-const STAYS_HIS_RE = /patient|inpatient|diagnos|discharge|referral|\bward\b|wa[\s_-]*health|(?:^|[^a-z])(?:phi|u?mrns?)(?:[^a-z]|$)|(?:^|[^a-z])e[\s_-]?stop|(?:emergency|safety)[\s_-]*(?:stop|brake)|stop[\s_-]*(?:test|drill|check)|kill[\s_-]*switch|clinical[\s_-]*(?:sign|approv|decision|content|wording|text|guideline|template)|sign(?:s|ed|ing)?[\s_-]?off[\s_-]*(?:on|for|by|of|needed|required)\b|\b(?:needs?|waiting|awaiting|pending|requires?)\b[^.\n]{0,40}\bsign(?:s|ed|ing)?[\s_-]?off/i;
-const NO_PATIENT_RE = /\b(?:no|without)(?: real)? patient (?:details?|data|information)\b/gi;
+const STAYS_HIS_RE = /patient|diagnos|discharge|referral|\bward\b|\bconsumers?\b|\bd\.?o\.?b\b|date of birth|wa[\s_-]*health|(?:^|[^a-z])(?:phi|u?mrns?)(?:[^a-z]|$)|(?:^|[^a-z])e[\s_-]?stop|(?:emergency|safety|hard)[\s_-]*(?:stop|brake|shut[\s_-]?down)|stop[\s_-]*(?:test|drill|check)|kill[\s_-]*switch|clinical[\s_-]*(?:sign|approv|decision|review|content|wording|text|guideline|template)/i;
+// Sign-off or approval wording in a title is his. A description may say "greeting and sign-off", so there it must name who signs or be asked for.
+const TITLE_HIS_RE = /\bsign(?:s|ed|ing)?[\s_-]?off|\bsign\b|\bapprov|\bprivate\b|\bjosh\b|\bowner\b/i;
+const SIGNER = String.raw`\b(?:josh|owner|clinicians?|doctors?|consultants?|psychiatrists?)\b`;
+const SIGNS = String.raw`\b(?:approv(?:e|es|al)|sign(?:s|ed|ing)?|sign(?:s|ed|ing)?[\s_-]?off|signature)\b`;
+const ASKS_SIGNER_RE = new RegExp(String.raw`${SIGNER}[^.\n]{0,50}${SIGNS}|${SIGNS}[^.\n]{0,40}${SIGNER}|\b(?:needs?|waiting|awaiting|pending|requires?|subject to)\b[^.\n]{0,40}${SIGNS}|${SIGNS}[\s_-]*(?:is |still )*(?:needed|required|pending)\b`, 'i');
+const NO_PATIENT_RE = /\b(?:no|without)(?: real)? patient (?:details?|data|information)\b(?! (?:leaflet|sheet|handout|brochure))/gi;
 const YES_RE = /^(?:true|1|yes)$/i;
 
+/** True when a key on the task says it is a test or a read-only check: test, read_only, or kind=test / read-only. */
+export function isCheckLabelled(issue) {
+  const kv = issue?.kvLabels && typeof issue.kvLabels === 'object' ? issue.kvLabels : {};
+  return ['test', 'read_only', 'read-only'].some((key) => YES_RE.test(String(kv[key] ?? '').trim())) ||
+    /^(?:test|read[-_ ]only)$/i.test(String(kv.kind ?? '').trim());
+}
+
 /**
- * True for a test or read-only check that only a medicine name or a dose locks. The label must be on the task as a key
- * (test, read_only, or kind=test / read-only). Any owner, clinical, sign-off or private mark, or other clinical wording, and it stays Josh's.
+ * True for a test or read-only check that only a medicine name or a dose locks. Any owner, clinical, sign-off or private mark,
+ * anything else that says it waits on Josh, or other clinical wording, and it stays his. Who it is assigned to is checked on closing.
  */
 export function onlyMedicineWords(issue) {
-  const kv = issue?.kvLabels && typeof issue.kvLabels === 'object' ? issue.kvLabels : {};
-  const check = ['test', 'read_only', 'read-only'].some((key) => YES_RE.test(String(kv[key] ?? '').trim())) ||
-    /^(?:test|read[-_ ]only)$/i.test(String(kv.kind ?? '').trim());
-  if (!check || [...ownerMarks(issue), ...clinicalOrPrivateMarks(issue)].some((mark) => mark !== 'text')) return false;
-  const title = String(issue?.title ?? '').replaceAll('_', ' ').replace(MEDICINE_WORD_RE, ' ');
-  if (ownerMarks({ title }).length > 0) return false;
-  const labels = (Array.isArray(issue?.labels) ? issue.labels : []).map((label) => label?.name ?? label);
-  return !STAYS_HIS_RE.test([issue?.title, issue?.description, JSON.stringify(kv), JSON.stringify(issue?.metadata ?? {}), labels.join(' '), issue?.project?.name]
-    .map((value) => String(value ?? '').normalize('NFKC')).join('\n').replace(NO_PATIENT_RE, ' '));
+  if (!isCheckLabelled(issue) || [...ownerMarks(issue), ...clinicalOrPrivateMarks(issue)].some((mark) => mark !== 'text')) return false;
+  // The label, metadata, needsJosh and unblock checks a private-labelled task gets. An agent as reviewer is no doubt; Josh as one is.
+  const kvLabels = Object.fromEntries(Object.entries(issue.kvLabels).filter(([key, value]) => key !== 'reviewer' || doubtWords(value).search(DOUBT_RE) >= 0));
+  if (doubtMarks({ ...issue, kvLabels, title: '', description: '', status: '', assigneeUserId: null }).length > 0) return false;
+  const plain = (value) => String(value ?? '').normalize('NFKC').replace(/\p{Cf}/gu, '').replaceAll('_', ' ').replace(NO_PATIENT_RE, ' ');
+  const title = plain(issue.title);
+  if (TITLE_HIS_RE.test(title) || ownerMarks({ title: title.replace(MEDICINE_WORD_RE, ' ') }).length > 0) return false;
+  const text = `${title}\n${plain(issue.description)}`;
+  return !STAYS_HIS_RE.test(text) && !ASKS_SIGNER_RE.test(text) &&
+    !STAYS_HIS_RE.test(plain(`${JSON.stringify([issue.kvLabels, issue.labels, issue.metadata])}\n${issue.project?.name ?? ''}`));
 }
 
 // Words that could mean a patient, clinical work, a sign-off, an approval, a hold or Josh. Read as stems on purpose, so

@@ -2782,7 +2782,7 @@ test('default PAPERCLIP_GUARD_ALLOW_AGENT_TASK_OPS lets any authenticated caller
       return send('issue-clinical', body, tail, method);
     };
     for (const extra of [{}, { status: 'blocked' }, { status: 'in_review' }, { title: 'Is the dose block switched on?' }, { title: 'Display test with an invented medicine' },
-      { description: 'Lithium 400 mg. No patient details.' }, { description: 'If a rule stops that line, leave 5 mg out' }]) assert.equal(await close(extra), 200, `${where} ${JSON.stringify(extra)}`);
+      { description: 'Lithium 400 mg. No patient details.' }, { description: 'If a rule stops that line, leave 5 mg out' }, { kvLabels: { reviewer: 'hermes-cloud' } }]) assert.equal(await close(extra), 200, `${where} ${JSON.stringify(extra)}`);
     assert.equal(await close({}, { outcome: 'resolved', proof }, '/recovery-actions/resolve', 'POST'), 200, where);
     for (const [body, tail, method] of [[{ status: 'done' }], [{ status: 'done', comment: '[PROOF] command=verify exit_code=1' }], [{ status: 'cancelled', comment: proof }],
       [{ status: 'done', comment: proof, hiddenAt: '2026-12-31T00:00:00Z' }], [{ body: `CLOSE-REQUEST: done\n${proof}` }, '/comments', 'POST']]) {
@@ -2793,7 +2793,12 @@ test('default PAPERCLIP_GUARD_ALLOW_AGENT_TASK_OPS lets any authenticated caller
       { visibility: 'private' }, { labels: [{ id: 'l2', name: 'Private' }] }, { kvLabels: { signoff: 'pending' } },
       { title: 'Clinical sign-off for the dose leaflet' }, { title: 'Dose wording for patients' }, { title: 'Suicide risk assessment dose test' }, { title: 'Prescribing review' },
       { description: 'Patient Jane Citizen takes lithium' }, { description: 'Emergency stop test, 5 mg' }, { description: 'ESTOP check, 5 mg' },
-      { description: 'Lithium 400 mg needs Josh to sign off' }, { description: 'Referral for clozapine' }, { description: 'Lithium: clinical wording' }]) {
+      { description: 'Lithium 400 mg needs Josh to sign off' }, { description: 'Referral for clozapine' }, { description: 'Lithium: clinical wording' },
+      { title: 'Sign off the lithium dose table' }, { title: 'Lithium dose table: sign-off' }, { title: 'Josh to approve lithium dose', status: 'in_review' }, { title: 'Approve the lithium dose' },
+      { description: 'Josh must sign this off. Lithium 400 mg' }, { description: 'Waiting on Josh to approve lithium 400 mg' }, { description: 'Lithium 400 mg needs approval' },
+      { status: 'blocked', unblockDescriptor: { owner: { userId: 'josh' }, action: 'confirm dose' } }, { metadata: { needs: 'josh' } }, { metadata: { owner_only: true } }, { needsJosh: 'true' },
+      { kvLabels: { reviewer: 'josh' } }, { kvLabels: { approver: 'josh' } }, { kvLabels: { josh_ask: 'ok?' } }, { labels: [{ id: 'l2', name: 'awaiting-approval' }] },
+      { description: 'DOB 1/1/1970, lithium 400 mg' }, { title: 'Private: my sertraline dose' }, { description: 'No patient information leaflet, lithium 400 mg' }]) {
       assert.equal(await close(extra), 'owner_closes_only', `${where} ${JSON.stringify(extra)}`);
     }
     children = null;
@@ -2809,9 +2814,17 @@ test('default PAPERCLIP_GUARD_ALLOW_AGENT_TASK_OPS lets any authenticated caller
   for (const [extra, change, tail, method] of [[{}, { kvLabels: { test: 'true' } }], [{}, { set: { read_only: 'true' } }, '/kv-labels'], [{}, { kvLabels: { test: 'true' }, title: 'Tidy 5 mg' }],
     [{ kvLabels: { test: 'true', needs: 'josh' } }, { kvLabels: { test: 'true', needs: null } }], [{ kvLabels: { test: 'true', owner_only: 'true' } }, { unset: ['owner_only'] }, '/kv-labels'],
     [{ kvLabels: { test: 'true' }, description: 'Patient Jane, lithium 400 mg' }, { description: 'lithium 400 mg' }],
-    [{ kvLabels: { test: 'true' }, title: 'Dose wording for patients' }, { title: 'Dose wording' }, '/title', 'PUT'], [{ kvLabels: { test: 'true' }, needsJosh: true }, { needsJosh: false }]]) {
+    [{ kvLabels: { test: 'true' }, title: 'Dose wording for patients' }, { title: 'Dose wording' }, '/title', 'PUT'], [{ kvLabels: { test: 'true' }, needsJosh: true }, { needsJosh: false }],
+    [{}, { kvLabels: { ' test': 'true' } }], [{}, { labels: ['test:true'] }], [{}, { kvLabels: ['read_only=true'] }],
+    [{ kvLabels: { test: 'true' }, assigneeUserId: 'josh' }, { assigneeUserId: null }], [{ kvLabels: { test: 'true' }, assigneeUserId: 'josh' }, { assigneeAgentId: 'agent-1' }],
+    ...['/checkout', '/release', '/assign', '/handoff'].map((move) => [{ kvLabels: { test: 'true' }, assigneeUserId: 'josh', assigneeAgentId: null }, {}, move, 'POST']),
+    [{ kvLabels: { test: 'true' }, status: 'blocked', unblockDescriptor: { owner: 'board', action: 'x' } }, { status: 'todo' }]]) {
     clinicalIssue = { ...locked, ...dose, ...extra };
     assert.equal(await send('issue-clinical', change, tail, method), 'owner_mark_removal', JSON.stringify([extra, change]));
+  }
+  clinicalIssue = { ...locked, ...dose, kvLabels: { test: 'true' }, assigneeUserId: 'josh', assigneeAgentId: null };
+  for (const [name, args] of [['paperclipCheckoutIssue', { issueId: 'issue-clinical', agentId: 'agent-1' }], ['paperclipReleaseIssue', { issueId: 'issue-clinical' }]]) {
+    assert.equal(await call('POST', '/mcp/paperclip', { jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } }), 'owner_mark_removal', name);
   }
   clinicalIssue = { ...locked, ...dose };
   assert.equal(await send('issue-clinical', { priority: 'high', kvLabels: { size: 'small' } }), 200);
