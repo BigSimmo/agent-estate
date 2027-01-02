@@ -211,7 +211,7 @@ try {
     'SwitchboardSession.exe'=@{Source='D:\Worktrees\switchboard-host-7d630568\build\switchboard-host-fixes\SwitchboardSession.exe';Hash='0C5B184F0C2A47A319F05E493B164C9356D22542E65B3B2442ECBF5D2C82DD8C'}
     'SwitchboardSend.exe'=@{Source='D:\Worktrees\switchboard-host-7d630568\build\switchboard-host-fixes\SwitchboardSend.exe';Hash='AADC85DDC2F37B5BC0A7E533E4B65D00E10A5C741E79E144364B566A5FF01E07'}
     'release1\guards\sender-paths.txt'=@{Source='C:\Users\joshs\Documents\Codex\2026-12-21\build-job-the-switchboard-direct-agent\work\sender-paths.txt';Hash='52499605337213D7AC870A9845B9A74FEEA6602B5F64953ED90CC1B7AB5C729D'}
-    'release1\pc\worker\vendor\light-filter.mjs'=@{Source='D:\Worktrees\switchboard-host-7d630568\pc\worker\vendor\light-filter.mjs';Hash='538756506860C12FE68C60BF14586F159BAA86403894CC794AF6036543EF3C97'}
+    'release1\pc\worker\vendor\light-filter.mjs'=@{Source='D:\Worktrees\switchboard-host-7d630568\pc\worker\vendor\light-filter.mjs';Hash='4B06F93CF45BDDE88C214AC21BF7F564FA91D6C91644281787ED744277585467'}
     'release1\pc\worker\vendor\light-finder.mjs'=@{Source='D:\Worktrees\switchboard-host-7d630568\pc\worker\vendor\light-finder.mjs';Hash='C0A73D48E230D6B6009DF472FA9828327322CFC25B1383BCA28BCFDFD3DB6FBE'}
     'release1\pc\worker\vendor\patient-filter.mjs'=@{Source='D:\Worktrees\switchboard-host-7d630568\pc\worker\vendor\patient-filter.mjs';Hash='7CA833C313E552EEFCBDF718FCC312E097789E2C6DB96F2272A305FC1623AB04'}
     'release1\pc\worker\vendor\sensitive-patterns.json'=@{Source='D:\Worktrees\switchboard-host-7d630568\pc\worker\vendor\sensitive-patterns.json';Hash='239560081FA3505E54B12ED05B603EE0D8E4618177E355D00F5FCD8538ECB6AA'}
