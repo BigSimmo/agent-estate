@@ -1,5 +1,5 @@
 {
-  "name": "Hourly list of server timers and cron jobs (not installed yet)",
+  "name": "Hourly list of server timers and cron jobs",
   "source": "https://github.com/BigSimmo/agent-estate/blob/review-base/vm/services/paperclip-schedule-list.mjs",
   "checker": {
     "id": "server-schedule-listing",
@@ -15,8 +15,8 @@
     "purpose": "Compares the server's timers and cron jobs with this registry",
     "maxGapMinutes": 180,
     "evidence": "Read time inside the local server schedule list, accepted only when its digest matches",
-    "status": "paused",
-    "undo": "Timer not installed; once installed, disable paperclip-schedule-list.timer and set this record to paused",
+    "status": "active",
+    "undo": "Disable paperclip-schedule-list.timer and set this record to paused",
     "source": "vm/services/paperclip-schedule-list.timer"
   },
   "checkerOrder": 39

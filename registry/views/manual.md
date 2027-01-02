@@ -338,7 +338,24 @@ Credentials and renewals are shown as counts only.
 | Ward Flow offsite backup | - | not checked |
 | Postgres daily | - | not checked |
 | Postgres weekly | - | not checked |
-| Hourly list of server timers and cron jobs (not installed yet) | - | not checked |
+| cron crontab | - | not checked |
+| cron crontab | - | not checked |
+| cron crontab | - | not checked |
+| cron crontab | - | not checked |
+| apport (cron.daily) | - | not checked |
+| apt-compat (cron.daily) | - | not checked |
+| dpkg (cron.daily) | - | not checked |
+| logrotate (cron.daily) | - | not checked |
+| man-db (cron.daily) | - | not checked |
+| sysstat (cron.daily) | - | not checked |
+| cron e2scrub_all | - | not checked |
+| cron e2scrub_all | - | not checked |
+| cron sysstat | - | not checked |
+| cron sysstat | - | not checked |
+| man-db (cron.weekly) | - | not checked |
+| Hourly list of server timers and cron jobs | - | not checked |
+| paperclip-cloud-schedule-list.timer | - | not checked |
+| paperclip-credit-limit.timer | - | not checked |
 | work-bookings-retention-purge | - | not checked |
 | purge-stale-teaching-epa-magic-links | - | not checked |
 | purge-expired-rag-queries | - | not checked |
@@ -356,11 +373,25 @@ Credentials and renewals are shown as counts only.
 | purge-teaching-audit-events | - | not checked |
 | worker-auto-toggle-by-backlog | - | not checked |
 | purge-rag-answer-feedback-notes | - | not checked |
+| Fetch the latest agent rules | - | not checked |
+| Keep Dot connected | - | not checked |
+| Server alerts by two routes | - | not checked |
+| Daily server safety gate | - | not checked |
 | Weekly Cloudflare settings export (server) | - | not checked |
 | ChatGPT credit balance reader | - | not checked |
+| Server health check | - | not checked |
+| Offer waiting jobs to Dot | - | not checked |
 | Daily Drive copy of the Paperclip backup (server fallback) | - | not checked |
+| Pass on the emergency stop | - | not checked |
 | VM backup drain of the Edge Hub inbox | - | not checked |
+| Clear abandoned runs | - | not checked |
+| Paperclip nightly backup | - | not checked |
 | Monthly Paperclip R2 restore drill | - | not checked |
+| Fetch the Railway spending reading | - | not checked |
+| Record which rules are installed | - | not checked |
+| Stop runaway jobs | - | not checked |
+| Trim run records | - | not checked |
+| Server watchdog | - | not checked |
 | Weekly shared memory check | claude | not checked |
 
 ## connections

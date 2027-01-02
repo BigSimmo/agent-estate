@@ -89,7 +89,7 @@ After repairing a connector, run the task by hand so its alert closes without wa
 
 ## Server timers and cron
 
-`vm/services/paperclip-schedule-list.mjs` is built to list this server's timers and cron jobs hourly. It is not installed yet, so `server-schedule-listing` is `paused`. While `server-schedule-listing` is `active`, the checker compares that list with every `paperclip-vm` record (the register's `known` section) by id or alias, then name. A record is expected on the server only if it has a `server-timer-` or `server-cron-` label and is not paused or retired. A record with `"evidenceFrom": "listing"` also takes its last run from the list. A list over 3 hours old is stale, and one that cannot be trusted alerts after a day. Install and undo steps are in `README.md`.
+`vm/services/paperclip-schedule-list.mjs` lists this server's timers and cron jobs hourly (installed 2 Jan 2027). While `server-schedule-listing` is `active`, the checker compares that list with every `paperclip-vm` record (the register's `known` section) by id or alias, then name. A record is expected on the server only if it has a `server-timer-` or `server-cron-` label and is not paused or retired. A record with `"evidenceFrom": "listing"` also takes its last run from the list. A list over 3 hours old is stale, and one that cannot be trusted alerts after a day. Install and undo steps are in `README.md`.
 
 ## Cloud and PC job lists
 
