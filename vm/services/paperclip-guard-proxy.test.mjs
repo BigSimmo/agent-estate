@@ -2782,7 +2782,7 @@ test('default PAPERCLIP_GUARD_ALLOW_AGENT_TASK_OPS lets any authenticated caller
       return send('issue-clinical', body, tail, method);
     };
     for (const extra of [{}, { status: 'blocked' }, { status: 'in_review' }, { title: 'Is the dose block switched on?' }, { title: 'Display test with an invented medicine' },
-      { description: 'Lithium 400 mg. No patient details.' }]) assert.equal(await close(extra), 200, `${where} ${JSON.stringify(extra)}`);
+      { description: 'Lithium 400 mg. No patient details.' }, { description: 'If a rule stops that line, leave 5 mg out' }]) assert.equal(await close(extra), 200, `${where} ${JSON.stringify(extra)}`);
     assert.equal(await close({}, { outcome: 'resolved', proof }, '/recovery-actions/resolve', 'POST'), 200, where);
     for (const [body, tail, method] of [[{ status: 'done' }], [{ status: 'done', comment: '[PROOF] command=verify exit_code=1' }], [{ status: 'cancelled', comment: proof }],
       [{ status: 'done', comment: proof, hiddenAt: '2026-12-31T00:00:00Z' }], [{ body: `CLOSE-REQUEST: done\n${proof}` }, '/comments', 'POST']]) {

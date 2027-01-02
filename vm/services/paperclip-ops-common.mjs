@@ -606,7 +606,7 @@ export function clinicalOrPrivateMarks(issue) {
 // medicine or dose ... Clinical sign-off, patient, private and emergency stop tasks stay mine."
 const MEDICINE_WORD_RE = new RegExp(String.raw`${DRUG_RE.source}|\bdos(?:es?|ed|ing|ages?)\b|\bmedicat(?:ions?|ed)\b|\bmedicines?\b`, 'gi');
 // Any of these, in the title, description, labels or project, keeps the task his. "No patient details" is a promise, not a patient.
-const STAYS_HIS_RE = /patient|inpatient|diagnos|discharge|referral|\bward\b|wa[\s_-]*health|(?:^|[^a-z])(?:phi|u?mrns?)(?:[^a-z]|$)|e[\s_-]?stop|(?:emergency|safety)[\s_-]*(?:stop|brake)|stop[\s_-]*(?:test|drill|check)|kill[\s_-]*switch|clinical[\s_-]*(?:sign|approv|decision|content|wording|text|guideline|template)|sign(?:s|ed|ing)?[\s_-]?off[\s_-]*(?:on|for|by|of|needed|required)\b|\b(?:needs?|waiting|awaiting|pending|requires?)\b[^.\n]{0,40}\bsign(?:s|ed|ing)?[\s_-]?off/i;
+const STAYS_HIS_RE = /patient|inpatient|diagnos|discharge|referral|\bward\b|wa[\s_-]*health|(?:^|[^a-z])(?:phi|u?mrns?)(?:[^a-z]|$)|(?:^|[^a-z])e[\s_-]?stop|(?:emergency|safety)[\s_-]*(?:stop|brake)|stop[\s_-]*(?:test|drill|check)|kill[\s_-]*switch|clinical[\s_-]*(?:sign|approv|decision|content|wording|text|guideline|template)|sign(?:s|ed|ing)?[\s_-]?off[\s_-]*(?:on|for|by|of|needed|required)\b|\b(?:needs?|waiting|awaiting|pending|requires?)\b[^.\n]{0,40}\bsign(?:s|ed|ing)?[\s_-]?off/i;
 const NO_PATIENT_RE = /\b(?:no|without)(?: real)? patient (?:details?|data|information)\b/gi;
 const YES_RE = /^(?:true|1|yes)$/i;
 
