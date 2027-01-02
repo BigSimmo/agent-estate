@@ -1667,8 +1667,8 @@ export const REVIEW_ROUND_MS = 6 * HOUR_MS;
 export const REVIEW_MAX_ASKS_PER_SWEEP = 5;
 // After this many review_no_answer hand-offs, stop cycling the rota (JOSA-1629 ping-pong).
 export const REVIEW_MAX_HANDOFFS = 5;
-// Cheapest or cloud first. Override with SWEEPER_REVIEW_ROTA (comma list of agent names).
-export const REVIEW_ROTA_DEFAULT = Object.freeze(['hermes-cloud', 'codex', 'claude-cli', 'antigravity', 'openclaw-cloud']);
+// Cheapest or cloud first. OpenClaw is left out: its adapters refuse every review wake. Override with SWEEPER_REVIEW_ROTA (comma list of agent names).
+export const REVIEW_ROTA_DEFAULT = Object.freeze(['hermes-cloud', 'codex', 'claude-cli', 'antigravity']);
 // pending_approval agents cannot run yet (freshness agentRunnable() excludes them too).
 const REVIEW_UNUSABLE_STATUSES = new Set(['paused', 'error', 'terminated', 'pending_approval']);
 

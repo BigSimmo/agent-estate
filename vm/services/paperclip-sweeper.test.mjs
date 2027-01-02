@@ -2168,7 +2168,7 @@ const LIVE_AGENTS = [
 const agentsMap = (list = LIVE_AGENTS) => new Map(list.map((a) => [a.id, a]));
 
 test('the default review rota leaves out grokbot, which is out of credit; a setting can still name it', () => {
-  assert.deepEqual(reviewRota({}, {}), ['hermes-cloud', 'codex', 'claude-cli', 'antigravity', 'openclaw-cloud']);
+  assert.deepEqual(reviewRota({}, {}), ['hermes-cloud', 'codex', 'claude-cli', 'antigravity']);
   assert.deepEqual(reviewRota({}, { SWEEPER_REVIEW_ROTA: 'grokbot,codex' }), ['grokbot', 'codex']);
 });
 
@@ -4240,7 +4240,7 @@ test('review router: no reassignment inside 30 minutes, reassignment to the next
   assert.equal(m.reviewerName(), 'claude-cli', 'codex is the author so the rota moves on to claude-cli');
   assert.equal(late.reviewRouter.reassigned[0].from, 'hermes-cloud');
   assert.equal(late.reviewRouter.reassigned[0].to, 'claude-cli');
-  assert.match(m.comments.at(-1).body, /Sweeper hand-off \(reassignment 2\/5\): reassigned from hermes-cloud to claude-cli/);
+  assert.match(m.comments.at(-1).body, /Sweeper hand-off \(reassignment 2\/4\): reassigned from hermes-cloud to claude-cli/);
   // The replaced reviewer's stage participant is swapped, not duplicated.
   assert.deepEqual(m.issue().executionPolicy.stages.map((s) => s.participants.map((p) => p.agentId)), [['id-claude-cli']]);
 });
@@ -5001,7 +5001,7 @@ test('review handover: the sweeper moves an opted-in job, and the older router l
   const head = 'c'.repeat(40);
   const issue = rrIssue({ status: 'todo', project: { name: 'Tools' }, assigneeAgentId: 'id-hermes-cloud', description: `Check ${head}. AUTHOR-AGENT: codex\nhttps://github.com/example/repo/pull/1`,
     kvLabels: { kind: 'review', handover: 'auto', author: 'codex', head, size: 'small', reviewer: 'hermes-cloud', risk: 'high' } });
-  const m = await routerSweep(t, { issue, routerOptions: { reviewHandover: 'on' } });
+  const m = await routerSweep(t, { issue, agents: [...rrAgents(), rrAgent('openclaw-cloud')], routerOptions: { reviewHandover: 'on' } });
   const first = await m.sweep();
   assert.deepEqual(first.reviewHandover.failures, []);
   assert.deepEqual(first.reviewHandover.onTime, ['JOSA-1']);
