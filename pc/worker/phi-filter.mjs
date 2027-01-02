@@ -247,7 +247,7 @@ export function redactForStoreSend(rawText) {
   }
 
   // Labelled numbers, Medicare numbers and passwords are hidden; the rest is logged as is (Josh, 1 Jan 2027).
-  return lightText(text);
+  return lightText(text, { mayBeOff: true });
 }
 
 // Item 8: Explicit server-side allowlist of Josh's own agents (mirrors vm/services/paperclip-phi.mjs).

@@ -11,7 +11,7 @@ import {
   isFilterEnabled,
   readSwitches,
 } from './filter-switches.mjs';
-import { applyItem8RoutePolicy, checkPaperclipPhi, checkSecrets } from './paperclip-phi.mjs';
+import { applyItem8RoutePolicy, checkPaperclipPhi, checkSecrets, hidePrivate } from './paperclip-phi.mjs';
 import {
   applyItem8RoutePolicy as pcApplyItem8RoutePolicy,
   checkPaperclipPhiTier,
@@ -233,4 +233,25 @@ test('outbound store_send masking ignores the switch file (outbound_secret_filte
     assert.ok(!redactForStoreSend(`token ${sampleToken}`).includes(sampleToken));
     assert.ok(!redactForStoreSend(samplePatient).includes('A1234567'));
   });
+});
+
+test('the patient filter off switch: numbers pass, passwords stay hidden, anything unclear means on', async () => {
+  const text = 'Jane Example UMRN A1234567, lithium 400 mg, password: Hunter2abc!x';
+  const old = process.env.JOSH_FILTER_SWITCHES_PATH;
+  const dir = mkdtempSync(path.join(os.tmpdir(), 'light-switch-'));
+  const file = path.join(dir, 'switches.json');
+  process.env.JOSH_FILTER_SWITCHES_PATH = file;
+  try {
+    for (const [setting, off] of [[null, false], ['{', false], ['{"light_filter": "false"}', false], ['{"light_filter": true}', false], ['{"light_filter": false}', true]]) {
+      if (setting === null) rmSync(file, { force: true }); else writeFileSync(file, setting, 'utf8');
+      await sleep(2100); // the filter reads the file at most every two seconds
+      for (const out of [JSON.stringify(hidePrivate({ body: text }).value), redactForStoreSend(text)]) {
+        assert.equal(out.includes('A1234567'), off, String(setting));
+        assert.ok(out.includes('lithium 400 mg') && !out.includes('Hunter2abc'), String(setting));
+      }
+    }
+  } finally {
+    if (old === undefined) delete process.env.JOSH_FILTER_SWITCHES_PATH; else process.env.JOSH_FILTER_SWITCHES_PATH = old;
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

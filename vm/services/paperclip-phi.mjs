@@ -340,7 +340,7 @@ function extraSecretSpans(text) {
  * passwords or keys, and let the rest through. Returns { value, changed, hits }; it never refuses.
  */
 export function hidePrivate(payload) {
-  return lightFilter(payload, { extraSecrets: extraSecretSpans });
+  return lightFilter(payload, { extraSecrets: extraSecretSpans, mayBeOff: true });
 }
 
 /** True only when hidePrivate would hide something. Callers hide it and carry on; they don't refuse. */
@@ -780,7 +780,7 @@ export function applyItem8RoutePolicy(payload, callerAuth, options = {}) {
   const inSettings = (path) => path.some((k) => SETTINGS_KEY_RE.test(k) || (api && MORE_SETTINGS_RE.test(k)));
   // A key in a setting or a sign-in is left as it is: hiding it there would save a broken setting. Numbers are still hidden.
   const keep = (path, kind) => kind === 'secret' && (inSettings(path) || (api && SECRET_FIELD_RE.test(path.at(-1) ?? '')) || routes.some((r) => SECRET_ROUTE_RE.test(r)));
-  const { value, changed, hits } = lightFilter(payload, { extraSecrets: extraSecretSpans, keep });
+  const { value, changed, hits } = lightFilter(payload, { extraSecrets: extraSecretSpans, keep, mayBeOff: true });
   // The older refusal of a raw key in a setting stays as it was: same check, same switch, same callers, nothing new.
   const guard = paperclipSwitchOn(caller.ownAgent ? 'paperclip_secret_filter' : 'outbound_secret_filter');
   if (guard && hits.some((h) => h.kept && h.kind === 'secret') && checkSecrets(payload).blocked) {
