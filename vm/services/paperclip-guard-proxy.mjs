@@ -14,7 +14,7 @@ import {
 } from './paperclip-owner-approval-v2.mjs';
 import {
   readEstop, estopFile, isWeakSecret, requireStrongSecret, textHasValidProof, findStoredAssigneeProof, commentsSinceCheckout, completeProofList, hasStalledClosure,
-  allowAgentTaskOps, clinicalOrPrivateMarks, doubtMarks, hasPrivateLabel, onlyPrivateLabel, onlyMedicineWords, isCheckLabelled, storedAssigneeProofRefusal, isCompletionProof, terminalStatusRefusal, latestHumanStatusChange, TERMINAL_ISSUE_STATUSES, ownerClosesOnly, ownerMarks, takenFromOwner,
+  allowAgentTaskOps, clinicalOrPrivateMarks, doubtMarks, hasPrivateLabel, onlyPrivateLabel, askedByJosh, closableWhenAsked, onlyMedicineWords, isCheckLabelled, storedAssigneeProofRefusal, isCompletionProof, terminalStatusRefusal, latestHumanStatusChange, TERMINAL_ISSUE_STATUSES, ownerClosesOnly, ownerMarks, takenFromOwner,
 } from './paperclip-ops-common.mjs';
 let redactObjectPatientData;
 try {
@@ -940,7 +940,8 @@ function parseTaskOpsList(raw) {
  *   automation caller or board caller gets the fast path on any ordinary or owner-marked admin task.
  * - Clinical and private tasks (clinicalOrPrivateMarks) ALWAYS fail closed (false): only Josh closes them, except
  *   that a finished task whose only mark is a private label, or a finished test or read-only check that only mentions a
- *   medicine or dose, closes with proof (ownerCloseRefusal).
+ *   medicine or dose, closes with proof (ownerCloseRefusal), and one Josh asked for by name closes on the record of
+ *   his words unless it is clinical, about a patient or the emergency stop (closesWhenAsked).
  *   The hard safety guards (PHI/secret scanning, ESTOP, restricted admin routes, sign-in allowlists,
  *   forged webhook proof, hard DELETE) are separate stages and are not affected by this function.
  * - With the flag off (PAPERCLIP_GUARD_ALLOW_AGENT_TASK_OPS=0) the whole fast path is off, so the legacy
@@ -1515,6 +1516,15 @@ export function createGuardProxyServer(userOptions = {}) {
     return anyCloseRefusal(tree.filter((it) => it.id !== root.id && it.skipped !== true).map((it) => it.id), caller, reqHeaders);
   }
 
+  // A plain done or cancelled on a task Josh asked for by name, with his words and a link recorded on it (askedByJosh).
+  // The change may carry a comment and nothing else, so it can't also drop a mark or move the task.
+  async function closesWhenAsked(ctx, tail, body, caller, reqHeaders) {
+    if (tail !== '' || !['done', 'cancelled'].includes(lower(body.status)) || Object.keys(body).some((key) => !['status', 'comment', 'issueId', 'taskId', 'companyId', 'requestId'].includes(key)) ||
+      !askedByJosh(ctx.issue, ctx.comments)) return false;
+    const resolved = await resolveFullIssueForPolicy(ctx.issue, caller, reqHeaders);
+    return !resolved.failed && closableWhenAsked(resolved.issue);
+  }
+
   // Closes, cancels and mark changes that do not go through the PATCH, approval and recovery checks below.
   async function inspectOwnerTask(method, pathname, body, caller, reqHeaders, known, pendingApprovals = null) {
     const match = pathname.match(/^\/(?:api\/)?issues\/([^/]+)(|\/(?:comments|title|kv-labels|handoff|cancel|close|tree-holds|stalled-review-decision|claim\/(?:release|complete)))$/i);
@@ -1537,6 +1547,12 @@ export function createGuardProxyServer(userOptions = {}) {
     if (!closes && !issueAfterChange(null, tail, body)) return null;
     const ctx = known ?? await fetchIssueContext(opts.upstreamHost, opts.upstreamPort, decodeURIComponent(match[1]), lookupHeaders(caller, reqHeaders));
     if (closes) {
+      // No proof or open-children hold either, as on an ordinary task; the forged-proof check still applies.
+      if (ctx.issue && await closesWhenAsked(ctx, tail, request ? {} : body, caller, reqHeaders)) {
+        ctx.asked = true;
+        const proofCheck = checkIssueWideProofAndChildren(ctx, body, caller, { allowMissingProof: true, allowOpenChildren: true });
+        return proofCheck.ok ? null : { status: 422, payload: proofCheck };
+      }
       const closeStep = tail === '/cancel' ? 'cancelled' : done ? 'done' : lower(body.status || request || 'close');
       const fullIssue = await ensureProjectForTaskOps(ctx, caller, reqHeaders);
       const refusal = await ownerCloseRefusal(fullIssue, caller, reqHeaders, closeStep, pendingApprovals, {
@@ -1579,13 +1595,13 @@ export function createGuardProxyServer(userOptions = {}) {
       if (ownerRefusal) return ownerRefusal;
 
       // Status and assignee changes carry no mark of their own, so the check above skips them.
-      if (actorNeedsOwnerGuard(caller) && hasPrivateLabel(ctx.issue) && !keepsDoubtMarks(ctx.issue, '', bodyObj)) return MARK_REFUSAL;
-      if (actorNeedsOwnerGuard(caller) && ctx.issue && opensMedicineCheck(ctx.issue, '', bodyObj)) return MARK_REFUSAL;
+      if (!ctx.asked && actorNeedsOwnerGuard(caller) && hasPrivateLabel(ctx.issue) && !keepsDoubtMarks(ctx.issue, '', bodyObj)) return MARK_REFUSAL;
+      if (!ctx.asked && actorNeedsOwnerGuard(caller) && ctx.issue && opensMedicineCheck(ctx.issue, '', bodyObj)) return MARK_REFUSAL;
 
       const fullIssue = await ensureProjectForTaskOps(ctx, caller, reqHeaders);
       // With agent task ops allowed (the default) no proof or open-children gate applies to an open task;
       // only the forged-webhook proof rejection below survives. A clinical or private task keeps the legacy checks.
-      const taskOpsAllowed = taskOpen(caller, fullIssue);
+      const taskOpsAllowed = Boolean(ctx.asked) || taskOpen(caller, fullIssue);
       // The strict runless-close guards step aside too: a runless agent chat then acts like any other caller.
       const runlessStrict = strictRunless && !taskOpsAllowed;
 
