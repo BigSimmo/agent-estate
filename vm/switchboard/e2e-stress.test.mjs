@@ -269,9 +269,9 @@ test('1b. engine.mjs concurrent ask/tell/cancel burst, duplicate idempotency, mi
 })
 
 // ---------------------------------------------------------------------------
-// 2. capped() rate-limit saturation & recovery (6/10m pair, 60/24h sender)
+// 2. capped() rate-limit saturation & recovery (20/10m pair, 200/24h sender)
 // ---------------------------------------------------------------------------
-test('2. engine.mjs capped() saturates at 6/10m pair & 60/24h sender across cancelled/full/filtered/timeout and recovers', {
+test('2. engine.mjs capped() saturates at 20/10m pair & 200/24h sender across cancelled/full/filtered/timeout and recovers', {
   skip: !HAS_ENGINE && 'external codex-cloud-switchboard-1227 engine.mjs not present',
 }, async () => {
   const { step } = await import(pathToFileURL(ENGINE_PATH).href)
@@ -293,7 +293,7 @@ test('2. engine.mjs capped() saturates at 6/10m pair & 60/24h sender across canc
   const ask = (to, request_id, ms = now) => run({ type: 'call', sender: 'alice', tool: 'ask', args: { to, request_id, question: `q-${request_id}` } }, ms)
   const report = (host, id, status, reason, ms = now) => run({ type: 'report', host, frame: { id, status, reason } }, ms)
 
-  // Saturate 6 asks / 10m pair limit using cancelled, host full, refused by filter, timeout, and answered receipts.
+  // Saturate 20 asks / 10m pair limit using cancelled, host full, refused by filter, timeout, and answered receipts.
   const f0 = ask('r0', 'p-0').sends[0].frame.id
   assert.equal(run({ type: 'call', sender: 'alice', tool: 'cancel', args: { request_id: 'p-0' } }).result.status, 'cancelled')
   assert.ok(f0)
@@ -310,25 +310,31 @@ test('2. engine.mjs capped() saturates at 6/10m pair & 60/24h sender across canc
   const f4 = ask('r0', 'p-4').sends[0].frame.id
   run({ type: 'report', host: 'h0', frame: { id: f4, status: 'answered', text: 'ok4' } })
 
-  // 6th via natural deadline timeout (90s = 90000ms).
-  ask('r0', 'p-5')
-  run({ type: 'tick' }, now + 90_000)
-  assert.equal(run({ type: 'read', sender: 'alice', request_id: 'p-5' }).result.status, 'unresolved')
+  // 6th to 19th, answered.
+  for (let i = 5; i < 19; i++) {
+    const id = ask('r0', `p-${i}`).sends[0].frame.id
+    assert.equal(run({ type: 'report', host: 'h0', frame: { id, status: 'answered', text: 'ok' } }).result.status, 'answered')
+  }
 
-  // 7th within 10m window hits pair rate limit and pauses alice.
-  assert.equal(ask('r0', 'p-6').result.error, 'rate limited')
+  // 20th via natural deadline timeout (90s = 90000ms).
+  assert.equal(ask('r0', 'p-19').result.status, 'waiting')
+  run({ type: 'tick' }, now + 90_000)
+  assert.equal(run({ type: 'read', sender: 'alice', request_id: 'p-19' }).result.status, 'unresolved')
+
+  // 21st within 10m window hits pair rate limit and pauses alice.
+  assert.equal(ask('r0', 'p-20').result.error, 'rate limited')
   assert.equal(ask('r1', 'p-other').result.error, 'rate limited')
 
   // Advance past the 10m (600,000 ms) pair window from p-0 (p-0 was at 10_000_000, now is 10_090_000).
   now = 10_600_000
   assert.equal(ask('r0', 'p-recovered').result.status, 'waiting')
 
-  // Now saturate the 60 asks / 24h per-sender limit across r1..r11 (<= 5 per pair within 10m, mixed outcomes).
-  // Currently receipts from alice within 24h: p-0..p-5 (6) + p-recovered (1) = 7 receipts. Need 53 more to reach 60.
-  let count = 7
-  for (let batch = 0; count < 60; batch++) {
+  // Now saturate the 200 asks / 24h per-sender limit across r1..r10 (1 per pair within 10m, mixed outcomes).
+  // Currently receipts from alice within 24h: p-0..p-19 (20) + p-recovered (1) = 21 receipts. Need 179 more to reach 200.
+  let count = 21
+  for (let batch = 0; count < 200; batch++) {
     now += 600_001 // step past 10m so pair limit never fires
-    for (let r = 1; r <= 10 && count < 60; r++) {
+    for (let r = 1; r <= 10 && count < 200; r++) {
       const reqId = `day-${batch}-${r}`
       const res = ask(`r${r}`, reqId)
       assert.equal(res.result.status, 'waiting', `failed at count=${count}: ${res.result.error}`)
@@ -342,11 +348,11 @@ test('2. engine.mjs capped() saturates at 6/10m pair & 60/24h sender across canc
       count++
     }
   }
-  assert.equal(count, 60)
+  assert.equal(count, 200)
 
-  // 61st ask (even to fresh r11 and after another 10m window!) hits 60/24h sender cap.
+  // 201st ask (even to fresh r11 and after another 10m window!) hits 200/24h sender cap.
   now += 600_001
-  assert.equal(ask('r11', 'day-61').result.error, 'rate limited')
+  assert.equal(ask('r11', 'day-201').result.error, 'rate limited')
 
   // Recover once oldest receipt (p-0 at 10_000_000) exits 24h (86,400,000 ms) window.
   now = 10_000_000 + 86_400_000
