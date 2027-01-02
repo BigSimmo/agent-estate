@@ -606,11 +606,13 @@ export function clinicalOrPrivateMarks(issue) {
 // medicine or dose ... Clinical sign-off, patient, private and emergency stop tasks stay mine."
 const MEDICINE_WORD_RE = new RegExp(String.raw`${DRUG_RE.source}|\bdos(?:es?|ed|ing|ages?)\b|\bmedicat(?:ions?|ed)\b|\bmedicines?\b`, 'gi');
 // Any of these, in the title, description, labels or project, keeps the task his. "No patient details" is a promise, not a patient.
-const STAYS_HIS_RE = /patient|diagnos|discharge|referral|\bward\b|\bconsumers?\b|\bd\.?o\.?b\b|date of birth|wa[\s_-]*health|(?:^|[^a-z])(?:phi|u?mrns?)(?:[^a-z]|$)|(?:^|[^a-z])e[\s_-]?stop|(?:emergency|safety|hard)[\s_-]*(?:stop|brake|shut[\s_-]?down)|stop[\s_-]*(?:test|drill|check)|kill[\s_-]*switch|clinical[\s_-]*(?:sign|approv|decision|review|content|wording|text|guideline|template)/i;
-// Sign-off or approval wording in a title is his. A description may say "greeting and sign-off", so there it must name who signs or be asked for.
+const STAYS_HIS_RE = /patient|diagnos|discharge|referral|\bward\b|\bconsumers?\b|\bd\.?o\.?b\b|date of birth|wa[\s_-]*health|(?:^|[^a-z])(?:phi|u?mrns?)(?:[^a-z]|$)|(?:^|[^a-z])e[\s_-]?stop|(?:emergency|safety|hard)[\s_-]*(?:stop|brake|shut[\s_-]?down)|stop[\s_-]*(?:test|drill|check)|kill[\s_-]*switch|private matter|clinical[\s_-]*(?:sign|check|approv|decision|review|content|wording|text|guideline|template)/i;
+// Sign-off or approval wording in a title is his. A description may say "greeting and sign-off" (how a letter ends); any other sign-off there is his too, and an approval there must name who gives it or be asked for.
 const TITLE_HIS_RE = /\bsign(?:s|ed|ing)?[\s_-]?off|\bsign\b|\bapprov|\bprivate\b|\bjosh\b|\bowner\b/i;
+const LETTER_ENDING_RE = /\b(?:greetings?|salutations?|opening)(?:,| and| or|\/|\s)+sign[\s_-]?offs?\b/gi;
+const SIGN_OFF_RE = /\bsign(?:s|ed|ing)?[\s_-]*(?:\w+[\s_-]+)?off\b/i;
 const SIGNER = String.raw`\b(?:josh|owner|clinicians?|doctors?|consultants?|psychiatrists?)\b`;
-const SIGNS = String.raw`\b(?:approv(?:e|es|al)|sign(?:s|ed|ing)?|sign(?:s|ed|ing)?[\s_-]?off|signature)\b`;
+const SIGNS = String.raw`\b(?:approv(?:e|es|al)|sign(?:s|ed|ing)?|sign(?:s|ed|ing)?[\s_-]?off|signature|to (?:confirm|decide|check))\b`;
 const ASKS_SIGNER_RE = new RegExp(String.raw`${SIGNER}[^.\n]{0,50}${SIGNS}|${SIGNS}[^.\n]{0,40}${SIGNER}|\b(?:needs?|waiting|awaiting|pending|requires?|subject to)\b[^.\n]{0,40}${SIGNS}|${SIGNS}[\s_-]*(?:is |still )*(?:needed|required|pending)\b`, 'i');
 const NO_PATIENT_RE = /\b(?:no|without)(?: real)? patient (?:details?|data|information)\b(?! (?:leaflet|sheet|handout|brochure))/gi;
 const YES_RE = /^(?:true|1|yes)$/i;
@@ -635,7 +637,7 @@ export function onlyMedicineWords(issue) {
   const title = plain(issue.title);
   if (TITLE_HIS_RE.test(title) || ownerMarks({ title: title.replace(MEDICINE_WORD_RE, ' ') }).length > 0) return false;
   const text = `${title}\n${plain(issue.description)}`;
-  return !STAYS_HIS_RE.test(text) && !ASKS_SIGNER_RE.test(text) &&
+  return !STAYS_HIS_RE.test(text) && !SIGN_OFF_RE.test(text.replace(LETTER_ENDING_RE, ' ')) && !ASKS_SIGNER_RE.test(text) &&
     !STAYS_HIS_RE.test(plain(`${JSON.stringify([issue.kvLabels, issue.labels, issue.metadata])}\n${issue.project?.name ?? ''}`));
 }
 

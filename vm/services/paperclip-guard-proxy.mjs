@@ -126,6 +126,16 @@ function toolIssueCall(name, args, depth = 0) {
   return null;
 }
 
+// The task and move behind a checkout, release, assign, handoff or reopen tool, also inside a tool that carries another one.
+function toolMove(name, args, depth = 0) {
+  if (!isObject(args) || depth > 4) return null;
+  if (/(?:dot|grok)_tool$/i.test(name)) return toolMove(String(args.name ?? '').trim(), args.arguments, depth + 1);
+  if (/call_?api$/i.test(name)) return toolMove(String(args.operationId ?? '').trim(), { ...args, ...args.pathParams, ...args.body, ...args.arguments }, depth + 1);
+  const move = name.match(/(checkout|release|assign|handoff|reopen)_?(?:issue|task)$/i)?.[1];
+  const id = move && (args.issueId ?? args.taskId ?? args.id);
+  return id ? { move, id: String(id) } : null;
+}
+
 const NATIVE_RUN_RE = /^\/mcp\/native-runs\/([^/]+)$/i;
 const RUN_TOOL_RE = /_(dot|grok)_(?:tool|finish)$/i;
 
@@ -2047,11 +2057,10 @@ export function createGuardProxyServer(userOptions = {}) {
           }
 
           // Checkout and release tools name their task like the other issue tools. Only the check above is added for them.
-          const move = toolName.match(/(checkout|release|assign|handoff|reopen)_?(?:issue|task)$/i)?.[1];
-          const moveId = move && (args?.issueId ?? args?.taskId ?? args?.id);
-          if (moveId && actorNeedsOwnerGuard(connector)) {
-            const { issue } = await fetchIssueContext(opts.upstreamHost, opts.upstreamPort, String(moveId), lookupHeaders(connector, req.headers));
-            if (issue && hidesWhoHolds(issue, move)) return sendRefusal(res, MARK_REFUSAL.status, MARK_REFUSAL.payload, { method, pathname, caller, req, tool: toolName });
+          const moved = toolMove(toolName, args);
+          if (moved && actorNeedsOwnerGuard(connector)) {
+            const { issue } = await fetchIssueContext(opts.upstreamHost, opts.upstreamPort, moved.id, lookupHeaders(connector, req.headers));
+            if (issue && hidesWhoHolds(issue, moved.move)) return sendRefusal(res, MARK_REFUSAL.status, MARK_REFUSAL.payload, { method, pathname, caller, req, tool: toolName });
           }
 
           // The connector's own task tools, and any tool that wraps one.
