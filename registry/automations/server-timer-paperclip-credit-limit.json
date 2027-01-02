@@ -1,0 +1,23 @@
+{
+  "name": "paperclip-credit-limit.timer",
+  "source": "Read-only list of the scheduler itself, 2027-01-02 AWST",
+  "checker": {
+    "id": "server-timer-paperclip-credit-limit",
+    "aliases": [
+      "server-timer-paperclip-credit-limit.timer"
+    ],
+    "owner": "hermes-cloud",
+    "host": "paperclip-vm",
+    "schedule": {
+      "cron": "4-59/10 * * * *",
+      "tz": "UTC"
+    },
+    "purpose": "Credit limit watch, off on purpose",
+    "maxGapMinutes": "unknown",
+    "evidence": "The hourly list of the server's own timers names it if it fails, is switched off or is gone",
+    "status": "paused",
+    "undo": "Set this record to paused",
+    "source": "The server's own schedule list"
+  },
+  "checkerOrder": 64
+}

@@ -3,6 +3,9 @@
   "source": "https://github.com/BigSimmo/agent-estate/blob/review-base/vm/services/paperclip-cloudflare-export.mjs",
   "checker": {
     "id": "vm-paperclip-cloudflare-export",
+    "aliases": [
+      "server-timer-paperclip-cloudflare-export.timer"
+    ],
     "owner": "hermes-cloud",
     "host": "paperclip-vm",
     "schedule": {
@@ -11,10 +14,11 @@
     },
     "purpose": "Weekly read-only copy of Cloudflare settings, Worker code and database structure, kept on the server",
     "maxGapMinutes": "unknown",
-    "evidence": "Journal of paperclip-cloudflare-export.service on the server",
-    "status": "paused",
+    "evidence": "The hourly list of the server's own timers names it if it fails, is switched off or is gone",
+    "status": "active",
     "undo": "Disable paperclip-cloudflare-export.timer and set this record to paused",
-    "source": "vm/services/paperclip-cloudflare-export.timer"
+    "source": "vm/services/paperclip-cloudflare-export.timer",
+    "firstEvidenceDueAt": "2027-01-03T15:00:00+08:00"
   },
   "checkerOrder": 46
 }

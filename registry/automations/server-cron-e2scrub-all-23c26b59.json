@@ -1,0 +1,23 @@
+{
+  "name": "cron e2scrub_all",
+  "source": "Read-only list of the scheduler itself, 2027-01-02 AWST",
+  "checker": {
+    "id": "server-cron-e2scrub-all-23c26b59",
+    "aliases": [
+      "server-cron-e2scrub_all-23c26b59"
+    ],
+    "owner": "hermes-cloud",
+    "host": "paperclip-vm",
+    "schedule": {
+      "cron": "30 3 * * 0",
+      "tz": "UTC"
+    },
+    "purpose": "Operating system upkeep: weekly disk check",
+    "maxGapMinutes": "unknown",
+    "evidence": "The hourly list of the server's own timers names it if it fails, is switched off or is gone",
+    "status": "active",
+    "undo": "Set this record to paused",
+    "source": "The server's own schedule list"
+  },
+  "checkerOrder": 62
+}

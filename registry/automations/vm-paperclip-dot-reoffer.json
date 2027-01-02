@@ -1,0 +1,23 @@
+{
+  "name": "Offer waiting jobs to Dot",
+  "source": "Read-only list of the scheduler itself, 2027-01-02 AWST",
+  "checker": {
+    "id": "vm-paperclip-dot-reoffer",
+    "aliases": [
+      "server-timer-paperclip-dot-reoffer.timer"
+    ],
+    "owner": "hermes-cloud",
+    "host": "paperclip-vm",
+    "schedule": {
+      "cron": "*/3 * * * *",
+      "tz": "UTC"
+    },
+    "purpose": "Offers Dot jobs it has not picked up",
+    "maxGapMinutes": "unknown",
+    "evidence": "The hourly list of the server's own timers names it if it fails, is switched off or is gone",
+    "status": "active",
+    "undo": "Set this record to paused",
+    "source": "paperclip-dot-reoffer.timer on the server"
+  },
+  "checkerOrder": 52
+}

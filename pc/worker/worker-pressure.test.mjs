@@ -49,7 +49,7 @@ test("shared reads, immediate memory pressure and recovery after sleep", () => {
   assert.equal(f.reads(),1);
   recover(f);
   assert.equal(f.tick(15,1.04),true); // 27 Dec measured pressure, despite cool CPU
-  assert.equal(f.tick(15,3.99),true);
+  assert.equal(f.tick(15,1.99),true);
   assert.equal(f.tick(15),true);
   for (let i=0;i<1000;i++) assert.equal(f.check(),true);
   assert.equal(f.tick(15),true);
@@ -86,8 +86,8 @@ test("pressure hold logs once on close, about every 10 minutes while closed, onc
 });
 test("a hold that never reached the hot limit and a lasting read failure are logged too", () => {
   const f = fixture();
-  f.tick(80,3);
-  assert.match(f.messages[0], /CPU 80% busy, memory 3\.0 GiB free/);
+  f.tick(80,1.8);
+  assert.match(f.messages[0], /CPU 80% busy, memory 1\.8 GiB free/);
   for (let i=0;i<121;i++) f.tick(0,-1);
   assert.equal(f.messages.length,3);
   assert.match(f.messages[2], /read failed/);
@@ -251,6 +251,29 @@ test("all slots defer new claims on overload, retain active leases, recover afte
   running=false;
   await pump(()=>pending.length===0);
   await done;
+});
+
+test("under lasting pressure the first slot takes one job every 15 minutes, the others none", async () => {
+  let now = 0, running = true, seq = 0;
+  const claims = [], pending = [];
+  const worker = { logFn() {}, async pollOnce({ deferClaim = false, canClaim = () => true }) {
+    if (deferClaim || !canClaim()) return { status: "waiting_for_capacity" };
+    claims.push(Math.round(now / 60_000));
+    return { status: "completed", leaseId: `l${claims.length}` };
+  } };
+  const sleep = (ms) => new Promise((resolve) => { pending.push({ at: now + ms, seq: seq++, resolve }); });
+  const done = runPollSlots(worker, { slots: 3, underPressure: Object.assign(() => true, { limited: () => true }), running: () => running, sleep, clock: () => now });
+  const step = async () => {
+    await new Promise((resolve) => setImmediate(resolve));
+    pending.sort((a, b) => a.at - b.at || a.seq - b.seq);
+    const next = pending.shift();
+    if (next) { now = Math.max(now, next.at); next.resolve(); }
+  };
+  while (now < 50 * 60_000) await step();
+  running = false;
+  while (pending.length) await step();
+  await done;
+  assert.deepEqual(claims, [15, 30, 45]);
 });
 
 test("pressure does not add or suppress existing explicitly configured cloud-only lane", async () => {

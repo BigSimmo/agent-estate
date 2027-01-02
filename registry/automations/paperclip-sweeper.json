@@ -3,6 +3,9 @@
   "source": "https://github.com/BigSimmo/agent-estate/blob/27cfe481/docs/automation-register.json",
   "checker": {
     "id": "paperclip-sweeper",
+    "aliases": [
+      "server-timer-paperclip-sweeper.timer"
+    ],
     "owner": "hermes-cloud",
     "host": "paperclip-vm",
     "schedule": {

@@ -1487,10 +1487,12 @@ const PRESSURE_SAMPLE_MS = 5000;
 const PRESSURE_STALE_MS = 60000;
 const PRESSURE_HOT_CPU = 0.90;
 const PRESSURE_COOL_CPU = 0.75;
-const PRESSURE_HOT_FREE_GIB = 2;
-const PRESSURE_COOL_FREE_GIB = 4;
+// Josh's PC usually has 2 to 5 GiB free, so a higher bar would hold its jobs for hours.
+const PRESSURE_HOT_FREE_GIB = 1.5;
+const PRESSURE_COOL_FREE_GIB = 2;
 const PRESSURE_COOL_SAMPLES = 3;
 const PRESSURE_REMIND_MS = 600_000;
+const PRESSURE_FIRST_SLOT_MAX_HOLD_MS = 15 * 60_000;
 const PRESSURE_TIMER_PAD_MS = 50;
 
 function sampleWorkerLoad() {
@@ -1614,6 +1616,7 @@ export async function runPollSlots(worker, {
   pauseMs = 2000,
   running = () => true,
   jitter = jitter250,
+  clock = () => performance.now(),
 } = {}) {
   const limited = () => (typeof underPressure.limited === "function" ? underPressure.limited() : underPressure());
   const sample = async () => {
@@ -1650,8 +1653,20 @@ export async function runPollSlots(worker, {
       }
     }
   };
-  const loop = (slot) => backoffLoop(`slot ${slot}`, () =>
-    worker.pollOnce({ deferClaim: limited(), canClaim: () => !limited(), running, lane: cloudSlots > 0 ? "pc" : null }), slot * staggerMs);
+  // Lasting pressure, or load that can't be read, must not stop PC jobs for good: after 15 minutes the first slot
+  // takes one job, then waits again. The stop is checked before any claim, as always.
+  let heldSince;
+  const firstSlotMayClaim = () => {
+    if (!limited()) { heldSince = undefined; return true; }
+    heldSince ??= clock();
+    return clock() - heldSince >= PRESSURE_FIRST_SLOT_MAX_HOLD_MS;
+  };
+  const loop = (slot) => backoffLoop(`slot ${slot}`, async () => {
+    const mayClaim = slot === 0 ? firstSlotMayClaim : () => !limited();
+    const result = await worker.pollOnce({ deferClaim: !mayClaim(), canClaim: mayClaim, running, lane: cloudSlots > 0 ? "pc" : null });
+    if (slot === 0 && result?.leaseId) heldSince = undefined; // it took a job, so a new wait starts
+    return result;
+  }, slot * staggerMs);
   const cloudLoop = (slot) => backoffLoop(`cloud slot ${slot}`, () => worker.pollOnce({ lane: "cloud", running }));
   await Promise.all([
     sample(),

@@ -1,0 +1,23 @@
+{
+  "name": "Stop runaway jobs",
+  "source": "Read-only list of the scheduler itself, 2027-01-02 AWST",
+  "checker": {
+    "id": "vm-paperclip-runaway-stop",
+    "aliases": [
+      "server-timer-paperclip-runaway-stop.timer"
+    ],
+    "owner": "hermes-cloud",
+    "host": "paperclip-vm",
+    "schedule": {
+      "cron": "*/5 * * * *",
+      "tz": "UTC"
+    },
+    "purpose": "Stops an agent job that keeps repeating",
+    "maxGapMinutes": "unknown",
+    "evidence": "The hourly list of the server's own timers names it if it fails, is switched off or is gone",
+    "status": "active",
+    "undo": "Set this record to paused",
+    "source": "paperclip-runaway-stop.timer on the server"
+  },
+  "checkerOrder": 51
+}
