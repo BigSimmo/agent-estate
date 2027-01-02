@@ -210,7 +210,7 @@ export function checkComment(comment, { issueId, issueIdentifier, now = Date.now
     return { ok: false, reason: "task changed after approval" };
   }
   if (condition && !conditionMet(condition, met, said, now)) return { ok: false, reason: `condition not met yet: ${condition}` };
-  return { ok: true, approval: { commentId: String(comment.id), ...f } };
+  return { ok: true, approval: { ...f, commentId: useId(comment, f), sourceCommentId: String(comment.id) } };
 }
 
 // The server/tool pair an MCP approval prompt is about, from the run's pending approval event.
@@ -244,6 +244,48 @@ export function approvalTarget(event) {
   return "cmd:" + createHash("sha256").update(event.command.replace(/\r\n/g, "\n")).digest("hex");
 }
 
+// This unsigned approval used to lapse after 2 hours. One given before that limit went was never meant to last, so it stays lapsed.
+export const V1_APPROVALS_FROM_MS = Date.parse("2027-01-02T22:00:00+08:00");
+
+// The name a use is recorded under. Two agents passing on one message of Josh's share it, so that message counts once.
+function useId(comment, fields) {
+  if (!fields.message) return String(comment.id);
+  const ref = /cmsg_\w{10,200}/.exec(fields.message)?.[0] ?? fields.message; // other links whole: the part after # or ? may be what names the message
+  return "msg-" + createHash("sha256").update(ref).digest("hex");
+}
+
+// Short ways of taking a yes back that don't open with a no.
+const TAKEN_BACK_RE = /\b(?:revok\w*|withdr[ae]w\w*|rescind\w*|retract\w*|(?:take|taking|took) (?:(?:it|that|this|my \w+|the \w+) )+back|take back|ignor\w*|disregard\w*|chang\w* my mind|scrap\w*|abandon\w*|park(?:ed|ing)?|paus\w*|kill\w*|skip\w*|forget|drop (?:it|this|that)|leave (?:it|this|that|them)|second thoughts?|(?:too|bit|very|sounds|looks|seems) risky|abort\w*|halt\w*|postpon\w*|defer\w*|delay\w*|shelv\w*|changed? (?:the )?plans?|bad idea|rather you didn t|no longer)\b/;
+
+// When a comment from Josh's account says no (ms), or null. A block whose words aren't a yes counts from when he said it. Other comments
+// count when a line opens with a no, or a short comment holds one. A misread only means he is asked again.
+function saidNoAt(comment) {
+  if (!comment || comment.authorAgentId || comment.authorUserId !== JOSH_USER_ID) return null;
+  const body = String(comment.body || "");
+  const written = Math.max(...[comment.createdAt, comment.updatedAt].map(t => Date.parse(t)).filter(Number.isFinite));
+  const at = Number.isFinite(written) ? written : Infinity;
+  if (body.includes(MARKER)) {
+    const words = /^\s*words:\s*(.*?)\s*$/im.exec(body)?.[1].replace(/^["'\u201c](.*)["'\u201d]$/, "$1");
+    if (words === undefined || typedOwnerYes(words) || typedCondition(words)) return null;
+    const said = parseTime(/^\s*said_at:\s*(\S+)\s*$/im.exec(body)?.[1]);
+    return Number.isFinite(said) ? said : at;
+  }
+  const lines = body.split(/\r?\n/).filter(line => !/^\s*>/.test(line)).map(v2Norm).filter(Boolean);
+  const text = lines.join(" ");
+  const no = lines.some(line => TYPED_NO_START_RE.test(line) || TYPED_DONT_RE.test(line) || TYPED_REFUSE_RE.test(line)) ||
+    (text.split(" ").length <= 25 && (CARD_NO_RE.test(text) || TAKEN_BACK_RE.test(text)));
+  return no ? at : null;
+}
+
+const CANCELLED_RE = /^cancell?ed$/i;
+// When the task was last cancelled (ms), or null. Reopening it does not bring an older yes back.
+function cancelledAt(issue, activity) {
+  if (CANCELLED_RE.test(issue?.status ?? "")) return Infinity;
+  const times = (Array.isArray(activity) ? activity : []).filter(event => CANCELLED_RE.test(changeFields(event).changes.status ?? ""))
+    .map(event => Date.parse(event.createdAt)).map(t => (Number.isFinite(t) ? t : Infinity));
+  return times.length ? Math.max(...times) : null;
+}
+
 // Pick the newest valid approval covering the pending prompt, skipping pairs already used for that comment.
 export function findCoveringApproval(comments, { issueId, issueIdentifier, event, used = new Set(), now = Date.now(), issue, activity, approvedDigest, conditionMet: met } = {}) {
   const pair = approvalTarget(event);
@@ -251,12 +293,17 @@ export function findCoveringApproval(comments, { issueId, issueIdentifier, event
   const list = (Array.isArray(comments) ? comments : [])
     .slice()
     .sort((a, b) => Date.parse(b?.createdAt || 0) - Date.parse(a?.createdAt || 0));
+  const endedAt = Math.max(-Infinity, ...[...list.map(saidNoAt), cancelledAt(issue, activity)].filter(t => t !== null));
   let last = "no approval from Josh on this issue";
   for (const c of list) {
     const r = checkComment(c, { issueId, issueIdentifier, now, issue, activity, approvedDigest, conditionMet: met });
     if (!r.ok) { if (String(c?.body || "").includes(MARKER)) last = r.reason; continue; }
+    const said = parseTime(r.approval.said_at);
+    if (said < V1_APPROVALS_FROM_MS) { last = "approval had already lapsed"; continue; }
+    if (endedAt > said) { last = "Josh said no, or the task was cancelled, after this approval"; continue; }
     if (!r.approval.allow.map(p => p.toLowerCase()).includes(pair)) { last = `approval does not cover ${pair}`; continue; }
-    if (used.has(`${r.approval.commentId}|${pair}`)) { last = `approval already used for ${pair}`; continue; }
+    // Older copies of this file record a use under the comment's own id, so both names are checked.
+    if ([r.approval.commentId, r.approval.sourceCommentId].some(id => used.has(`${id}|${pair}`))) { last = `approval already used for ${pair}`; continue; }
     return { ok: true, pair, approval: r.approval };
   }
   return { ok: false, pair, reason: last };

@@ -727,7 +727,14 @@ export async function relayApproval(receipt, issue, comments, env, {
     if (!recordUsed(ledger, { comment_id: found.approval.commentId, pair: found.pair, run_id: runId,
       request_id: event.request_id, issue: issue.identifier, used_at: new Date().toISOString() }))
       return { ok: false, reason: "approval already used" };
-    if (!await claim(issue, found, env) || freeze({ env }).frozen) return { ok: false, reason: "shared decision reservation unavailable or used" };
+    // A passed-on yes is reserved under Josh's message and under the comment, because an older copy elsewhere knows only the comment.
+    const { commentId, sourceCommentId } = found.approval;
+    const names = [...new Set([commentId, sourceCommentId ?? commentId])];
+    for (const name of names) {
+      if (!await claim(issue, { ...found, approval: { ...found.approval, commentId: name } }, env))
+        return { ok: false, reason: "shared decision reservation unavailable or used" };
+    }
+    if (freeze({ env }).frozen) return { ok: false, reason: "shared decision reservation unavailable or used" };
   } catch { return { ok: false, reason: "approval ledger unavailable" }; }
   const { request_id, execution_generation: generation } = event;
   // Sent whatever the answer below turns out to be: from here the yes has been used.
