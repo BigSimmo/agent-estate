@@ -59,6 +59,8 @@
     "vm/services/paperclip-guard-proxy.mjs",
     "pc/adapters/owner-approval.mjs",
     "pc/worker/phi-filter.mjs",
+    "pc/worker/vendor/light-filter.mjs",
+    "pc/worker/vendor/light-finder.mjs",
     ".github/codeowners",
     "agents.md",
     "claude.md",
@@ -133,6 +135,8 @@
     "pc/adapters/tests/held-commands.test.mjs",
     "pc/adapters/owner-approval.mjs",
     "vm/services/paperclip-phi.mjs",
+    "pc/worker/vendor/light-filter.mjs",
+    "pc/worker/vendor/light-finder.mjs",
     "pc/worker/phi-filter.mjs"
   ],
   "ownerWordsBasenames": [

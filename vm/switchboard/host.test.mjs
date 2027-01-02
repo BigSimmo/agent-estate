@@ -78,7 +78,12 @@ test('T4, T16, T17, T25: unknown safety, failed load sample and exhausted subscr
     assert.equal(receive(question()), false)
   }
   const { receive } = bench(t)
-  assert.equal(receive(question('password is synthetic-bench-value')), false)
+  // A password no longer refuses the question: it reaches the agent with the password hidden.
+  const child = Object.assign(new PassThrough(), { stdin: new PassThrough(), stdout: new PassThrough() })
+  const hiding = bench(t, { start: () => child })
+  assert.equal(hiding.receive(question('password is synthetic-bench-value, give 12.5 mg nocte')), true)
+  child.emit('spawn')
+  assert.equal(child.stdin.read().toString(), 'password is [password hidden], give 12.5 mg nocte')
   for (const [name, reason] of [['signedIn', 'signed out'], ['limited', 'limited']]) {
     const host = bench(t, { [name]: () => name === 'limited' })
     assert.equal(host.receive(question()), false)

@@ -9,7 +9,6 @@ import {
   checkPaperclipPhiTier,
   OWN_AGENT_ALLOWLIST,
   redactForStoreSend,
-  STORE_SEND_REDACTION_STUB,
 } from "../phi-filter.mjs";
 
 // These tests cover the masking itself, so they run with josh's Paperclip patient switch on (its default is off).
@@ -80,9 +79,11 @@ test("canonical-only block reports canonicalReasons instead of umrn_and_name_det
 });
 
 test("redactForStoreSend still redacts existing cases", () => {
-  assert.equal(redactForStoreSend("Patient: Avery Example | UMRN: A1234567"), STORE_SEND_REDACTION_STUB);
-  assert.equal(redactForStoreSend("Admitted to ward 4 under mental health act"), STORE_SEND_REDACTION_STUB);
-  assert.equal(redactForStoreSend("clozapine review"), STORE_SEND_REDACTION_STUB);
+  assert.equal(redactForStoreSend("Patient: Avery Example | UMRN: A1234567"), "Patient: Avery Example | UMRN: [patient number hidden]");
+  assert.equal(redactForStoreSend("Medicare no: 2123 45678 1"), "Medicare no: [Medicare number hidden]");
+  assert.equal(redactForStoreSend("password: Zebra-Quartz-8841"), "password: [password hidden]");
+  assert.equal(redactForStoreSend("Admitted to ward 4 under mental health act"), "Admitted to ward 4 under mental health act");
+  assert.equal(redactForStoreSend("clozapine review, 12.5 mg nocte"), "clozapine review, 12.5 mg nocte");
   assert.match(redactForStoreSend("key sk-abcdefghijklmnopqrstuvwxyz123456 here"), /\[SECRET_REDACTED\]/);
   assert.equal(redactForStoreSend("hello world"), "hello world");
 });
@@ -318,8 +319,11 @@ test("Josh #12: only a verified own-agent route may bypass patient masking", asy
   try {
     const patient = "Patient: Avery Example | UMRN: A1234567";
     assert.equal(checkPaperclipPhiTier(patient).allowed, false);
-    assert.equal(redactForStoreSend("Avery Example A1234567"), STORE_SEND_REDACTION_STUB);
-    assert.equal(formatExternalLog("Avery Example A1234567"), STORE_SEND_REDACTION_STUB);
+    assert.equal(redactForStoreSend("Avery Example UMRN A1234567"), "Avery Example UMRN [patient number hidden]");
+    const logged = formatExternalLog("Avery Example UMRN A1234567");
+    assert.match(logged, /Avery Example UMRN \[patient number hidden\]/);
+    assert.doesNotMatch(logged, /A1234567/);
+    assert.equal(redactForStoreSend("Avery Example A1234567"), "Avery Example A1234567", "unlabelled numbers pass");
     const nowMs = Date.now();
     const own = { verified: true, verificationMethod: "bearer_token", agentId: "hermes-cloud", expiresAt: nowMs + 60_000 };
     assert.equal(applyItem8RoutePolicy(patient, own, { nowMs }).outcome, "pass_filter_off");

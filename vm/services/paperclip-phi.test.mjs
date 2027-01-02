@@ -8,9 +8,9 @@ import {
   checkPaperclipPhi,
   checkSecrets,
   checkStoreSendEgress,
+  hidePrivate,
   OWN_AGENT_ALLOWLIST,
   redactForStoreSend,
-  STORE_SEND_REDACTION_STUB,
 } from './paperclip-phi.mjs';
 
 // These tests cover the masking itself, so they run with josh's Paperclip patient switch on (its default is off).
@@ -24,6 +24,10 @@ const toolList = 'Re: Check connectors (Lumen, Ripple, orbit-agent)';
 const requestId = 'a7654321-1234-4321-8abc-123456789abc';
 const agentConfig = '**Role:** Maintainer\n**Runtime Host:** worker\n**Canonical Hub:** Paperclip';
 
+const H = '[patient number hidden]';
+const hiddenNumber = { blocked: true, tier: 'paperclip', reasons: ['hidden_number'] };
+const nothing = { blocked: false, tier: 'paperclip', reasons: [] };
+
 test('a UUID segment does not supply a record number for an agent instruction update', () => {
   const content = `${agentConfig}\nBefore continuing, re-check each \`review\` step.`;
   for (const payload of [
@@ -32,44 +36,34 @@ test('a UUID segment does not supply a record number for an agent instruction up
     `${content}\nFilename: instruction_${requestId}_draft.md`,
     { content: 'Patient name: tavi marnell', requestId },
     { content: 'status: ok', reference: fictionalReference },
+    { content: agentConfig, reference: fictionalReference },
   ]) {
     assert.equal(checkPaperclipPhi(payload).blocked, false);
+    assert.deepEqual(hidePrivate(payload).value, payload);
   }
-  // Under the canonical ai-rules filter (JOSA-1092), capitalised bigrams beside a bare UMRN are tightened to block.
-  assert.deepEqual(checkPaperclipPhi({ content: agentConfig, reference: fictionalReference }), {
-    blocked: true,
-    tier: 'paperclip',
-    reasons: ['paperclip_umrn_and_name'],
-  });
 });
 
 test('a UUID beside a genuine record number does not suppress the patient check', () => {
+  assert.deepEqual(hidePrivate(`MRN: 7654321 ${requestId}`).value, `MRN: ${H} ${requestId}`);
+  // Without a label the code is not a patient number under the light rule.
   for (const reference of [
     `${requestId} ${fictionalReference}`,
     `${fictionalReference}_${requestId}`,
     `${requestId}_${fictionalReference}`,
-    `MRN: 7654321 ${requestId}`,
     requestId.slice(0, -1),
   ]) {
-    assert.deepEqual(checkPaperclipPhi({ content: 'Patient name: tavi marnell', reference }).reasons, [
-      'umrn_and_labelled_name',
-    ]);
+    const payload = { content: 'Patient name: tavi marnell', reference };
+    assert.deepEqual(checkPaperclipPhi(payload), nothing, reference);
+    assert.deepEqual(hidePrivate(payload).value, payload);
   }
 });
 
-test('Paperclip accepts a bracketed tool list alongside a task ID; canonical filter blocks it beside a UMRN', () => {
-  assert.deepEqual(
-    checkPaperclipPhi({ description: toolList, taskId: 'a7654321-1234-4321-8abc-123456789abc' }),
-    { blocked: false, tier: 'paperclip', reasons: [] },
-  );
-  // Under the canonical ai-rules filter (JOSA-1092), "Re: List" / "Lumen, Ripple" beside a UMRN is tightened to block.
-  assert.deepEqual(
-    checkPaperclipPhi({ description: 'Re: List agents [Lumen, Ripple]', reference: fictionalReference }),
-    { blocked: true, tier: 'paperclip', reasons: ['paperclip_umrn_and_name'] },
-  );
+test('Paperclip accepts a bracketed tool list alongside a task ID, with or without an unlabelled code', () => {
+  assert.deepEqual(checkPaperclipPhi({ description: toolList, taskId: requestId }), nothing);
+  assert.deepEqual(checkPaperclipPhi({ description: 'Re: List agents [Lumen, Ripple]', reference: fictionalReference }), nothing);
 });
 
-test('Paperclip still blocks a fictional patient name and reference', () => {
+test('Paperclip passes a fictional patient name and unlabelled reference, and hides a labelled one', () => {
   for (const description of [
     'Re: tavi marnell (Lumen, Ripple)',
     'Re: check connectors (Lumen, Ripple)',
@@ -77,12 +71,11 @@ test('Paperclip still blocks a fictional patient name and reference', () => {
     `${toolList}\nPatient name: tavi marnell`,
     'Patient name: Check connectors (Lumen, Ripple)',
   ]) {
-    const result = checkPaperclipPhi({ description, reference: fictionalReference });
-    assert.deepEqual(result, {
-      blocked: true,
-      tier: 'paperclip',
-      reasons: ['umrn_and_labelled_name'],
-    }, description);
+    const payload = { description, reference: fictionalReference };
+    assert.deepEqual(checkPaperclipPhi(payload), nothing, description);
+    const labelled = { description: `${description}\nUMRN: ${fictionalReference}` };
+    assert.deepEqual(checkPaperclipPhi(labelled), hiddenNumber, description);
+    assert.deepEqual(hidePrivate(labelled).value, { description: `${description}\nUMRN: ${H}` });
   }
 });
 
@@ -95,23 +88,30 @@ test('JOSA task ids and random UUIDs are not counted as a patient number (JOSA-9
   }
 });
 
-test('real UMRN/MRN beside a name is still blocked, even next to a JOSA id or UUID', () => {
-  for (const text of [
-    'Name: Jane Citizen UMRN A1234567',
-    'Name: Jane Citizen A1234567 JOSA-953',
-    'Name: Jane Citizen MRN 1234567 run a1234567-3612-4f2f-8694-3938c1e048e8',
-    'Name: Jane Citizen JOSA-A1234567',
-  ]) {
-    assert.equal(checkPaperclipPhi(text).blocked, true, text);
+// Each case is [text, what should come out].
+const expectHidden = (cases) => {
+  for (const [text, out] of cases) {
+    assert.equal(hidePrivate(text).value, out, text);
+    assert.equal(checkPaperclipPhi(text).blocked, out !== text, text);
   }
+};
+
+test('labelled UMRN/MRN beside a name is hidden, even next to a JOSA id or UUID; unlabelled codes pass', () => {
+  expectHidden([
+    ['Name: Jane Citizen UMRN A1234567', `Name: Jane Citizen UMRN ${H}`],
+    ['Name: Jane Citizen MRN 1234567 run a1234567-3612-4f2f-8694-3938c1e048e8', `Name: Jane Citizen MRN ${H} run a1234567-3612-4f2f-8694-3938c1e048e8`],
+    ['Name: Jane Citizen A1234567 JOSA-953', 'Name: Jane Citizen A1234567 JOSA-953'],
+    ['Name: Jane Citizen JOSA-A1234567', 'Name: Jane Citizen JOSA-A1234567'],
+  ]);
 });
 
-test('a non-RFC UUID-shaped token whose first group is UMRN-shaped does not hide a bare UMRN beside a name', () => {
+test('a non-RFC UUID-shaped token with a UMRN-shaped first group passes unlabelled, and a labelled number is hidden', () => {
   for (const text of ['Name: Jane Citizen A1234567-0000-0000-0000-000000000000',
-    'Name: Jane Citizen a1234567-0000-4000-0000-000000000000', 'Name: Jane Citizen f7654321-1111-2222-3333-444444444444',
-    'Name: Jane a1234567-0000-0000-0000-000000000000 Citizen A1234567']) {
-    assert.equal(checkPaperclipPhi(text).blocked, true, text);
+    'Name: Jane Citizen a1234567-0000-4000-0000-000000000000', 'Name: Jane Citizen f7654321-1111-2222-3333-444444444444']) {
+    expectHidden([[text, text]]);
   }
+  expectHidden([['Name: Jane a1234567-0000-0000-0000-000000000000 Citizen UMRN A1234567',
+    `Name: Jane a1234567-0000-0000-0000-000000000000 Citizen UMRN ${H}`]]);
 });
 test('non-UMRN numbers beside a full name are allowed (issue id, date, time, UUID, port, year)', () => {
   const name = 'Joshua Simpson';
@@ -143,38 +143,34 @@ test('non-UMRN numbers beside a full name are allowed (issue id, date, time, UUI
   }
 });
 
-test('a real UMRN beside a full name stays blocked', () => {
+test('a labelled UMRN beside a full name is hidden', () => {
+  expectHidden([
+    ['Joshua Simpson UMRN A1234567', `Joshua Simpson UMRN ${H}`],
+    ['Joshua Simpson MRN 1234567', `Joshua Simpson MRN ${H}`],
+    ['Jane Citizen UMRN A1234567', `Jane Citizen UMRN ${H}`],
+    ['Joshua Simpson A1234567', 'Joshua Simpson A1234567'],
+    ['Jane Citizen A1234567', 'Jane Citizen A1234567'],
+  ]);
+});
+
+test('a labelled number beside a UUID is still hidden', () => {
   for (const text of [
-    'Joshua Simpson A1234567',
-    'Joshua Simpson UMRN A1234567',
-    'Joshua Simpson MRN 1234567',
-    'Jane Citizen A1234567',
-    'Jane Citizen UMRN A1234567',
-    'Jane Citizen UMRN A1234567-0000-0000-0000-000000000000',
-    'Jane Citizen MRN 1234567-0000-0000-0000-000000000000',
+    'Jane Citizen UMRN A1234567 00000000-0000-0000-0000-000000000000',
+    'Jane Citizen MRN 1234567 00000000-0000-0000-0000-000000000000',
   ]) {
-    const result = checkPaperclipPhi(text);
-    assert.equal(result.blocked, true, text);
-    assert.ok(result.reasons.length > 0, JSON.stringify(result));
+    assert.doesNotMatch(hidePrivate(text).value, /1234567/, text);
   }
 });
 
-test('a short commit id next to a name is never exempted (it may be a real UMRN)', () => {
-  for (const text of [
-    'Name: Jane Citizen commit a1234567',
-    'Patient Jane Citizen sha d5475172',
-    'From: Jane Citizen d5475172',
-    'From: Jane Citizen commit A1234567',
-    'Name: Jane Citizen commit d5475172 UMRN A1234567',
-    'Name: Jane Citizen commit d5475172 UMRN 1234567',
-    'Name: Jane Citizen commit d5475172 d1234567',
-    'Name: Jane Citizen merge b1234567',
-    'Name: Jane Citizen hash a1234567',
-    'Name: Jane Citizen commit\na1234567',
-    'Name: Jane Citizen MRN commit d1234567',
-  ]) {
-    assert.equal(checkPaperclipPhi(text).blocked, true, text);
-  }
+test('a short commit id next to a name passes unless it is labelled or follows a patient word', () => {
+  expectHidden([
+    ['Name: Jane Citizen commit a1234567', 'Name: Jane Citizen commit a1234567'],
+    ['From: Jane Citizen d5475172', 'From: Jane Citizen d5475172'],
+    // A code written just before "UMRN" with no colon after the label counts as labelled too.
+    ['Name: Jane Citizen commit d5475172 UMRN A1234567', `Name: Jane Citizen commit ${H} UMRN ${H}`],
+    ['Name: Jane Citizen commit d5475172 UMRN: A1234567', `Name: Jane Citizen commit d5475172 UMRN: ${H}`],
+    ['Name: Jane Citizen MRN commit d1234567', 'Name: Jane Citizen MRN commit d1234567'],
+  ]);
 });
 
 test('checkSecrets catches labelled credential lines assembled at run time (JOSA-1053)', () => {
@@ -327,52 +323,39 @@ assert.ok(
   'every shared B3 text case must have a payload',
 );
 
+// Under the light rule "bare_id" cases are hidden too, and "must_block" means the number or secret is hidden.
 for (const c of b3Cases) {
   const payload = b3Payload(c);
   test(`B3 shared case ${c.id} (${c.kind}, ${c.expect})`, () => {
     const res = checkPaperclipPhi(payload);
     assert.equal(res.tier, 'paperclip');
-    if (c.expect === 'must_block') {
-      assert.equal(res.blocked, true, `${c.id} must be blocked`);
+    const out = JSON.stringify(hidePrivate(payload).value);
+    if (c.expect === 'must_block' || c.expect === 'bare_id') {
+      assert.equal(res.blocked, true, `${c.id} must have something hidden`);
       assert.ok(res.reasons.length > 0, `${c.id} must report at least one reason`);
-    } else if (c.expect === 'must_pass' || c.expect === 'bare_id') {
-      assert.equal(res.blocked, false, `${c.id} (${c.expect}) must pass on internal class`);
+      const sensitive = c.sensitive ?? c.secret_parts.slice(c.sensitive_from).join('');
+      assert.ok(!out.includes(sensitive), out);
+      if (c.sensitive_name) assert.ok(out.includes(c.sensitive_name), out);
+    } else if (c.expect === 'must_pass') {
+      assert.equal(res.blocked, false, `${c.id} must pass`);
       assert.deepEqual(res.reasons, []);
+      assert.deepEqual(hidePrivate(payload).value, payload);
     } else {
       assert.fail(`unexpected B3 case expectation: ${c.expect}`);
     }
   });
 }
 
-test('checkPaperclipPhi routes through canonical core filter and fails closed (JOSA-1092)', () => {
-  // A lone bank code is held again (31 Dec 2026).
-  const bank = checkPaperclipPhi('Transfer details: BSB 012-345');
-  assert.equal(bank.blocked, true, JSON.stringify(bank));
-
-  // Canonical-only secret block combined with local UMRN+name preserves both signals
+test('checkPaperclipPhi flags only the three hidden kinds', () => {
+  assert.deepEqual(checkPaperclipPhi('Transfer details: BSB 012-345'), nothing);
   const secretCase = b3Cases.find((c) => c.kind === 'secret');
   const secretText = secretCase.secret_parts.join('');
-  const combined = checkPaperclipPhi(`Patient: Avery Example | UMRN: A1234567 | ${secretText}`);
-  assert.equal(combined.blocked, true);
-  assert.ok(combined.reasons.includes('umrn_and_labelled_name'), JSON.stringify(combined));
-  assert.ok(combined.reasons.includes('secret'), JSON.stringify(combined));
-
-  // Fail closed when canonical filter throws or returns malformed output
-  const errRes = checkPaperclipPhi('harmless text', {
-    canonicalCheck: () => { throw new Error('boom'); },
-  });
-  assert.deepEqual(errRes, { blocked: true, tier: 'paperclip', reasons: ['canonical_filter_error'] });
-
-  for (const bad of [null, undefined, {}, { blocked: 'yes' }, { blocked: 1 }, 'blocked']) {
-    const res = checkPaperclipPhi('harmless text', { canonicalCheck: () => bad });
-    assert.deepEqual(res, { blocked: true, tier: 'paperclip', reasons: ['canonical_filter_malformed'] });
-  }
-
-  // Canonical block with empty reasons list still reports a non-empty reason
-  const emptyReasons = checkPaperclipPhi('harmless text', {
-    canonicalCheck: () => ({ blocked: true, reasons: [] }),
-  });
-  assert.deepEqual(emptyReasons, { blocked: true, tier: 'paperclip', reasons: ['canonical_filter_blocked'] });
+  const text = `Patient: Avery Example | UMRN: A1234567 | ${secretText}`;
+  assert.deepEqual([...checkPaperclipPhi(text).reasons].sort(), ['hidden_number', 'hidden_secret']);
+  const out = hidePrivate(text).value;
+  assert.ok(out.startsWith(`Patient: Avery Example | UMRN: ${H} | `), out);
+  assert.ok(out.includes('[password hidden]') && !out.includes(secretText), out);
+  assert.deepEqual(checkPaperclipPhi('Medicare: 2123 45678 1'), { blocked: true, tier: 'paperclip', reasons: ['hidden_medicare'] });
 });
 
 test('checkPaperclipPhi is not slow on 100 KB whitespace after UMRN: or 100 KB of a-b- (ai-rules #666)', () => {
@@ -385,29 +368,33 @@ test('checkPaperclipPhi is not slow on 100 KB whitespace after UMRN: or 100 KB o
   }
 });
 
-test('checkStoreSendEgress and redactForStoreSend stay at least as strict (JOSA-1092)', () => {
+test('checkStoreSendEgress and redactForStoreSend follow the light rule', () => {
   const secretCase = b3Cases.find((c) => c.kind === 'secret');
   const secretText = secretCase.secret_parts.join('');
-  for (const blockedText of [
-    'UMRN: A1234567',
-    'Patient: Avery Example | UMRN: A1234567',
+  for (const [text, out] of [
+    ['UMRN: A1234567', `UMRN: ${H}`],
+    ['Patient: Avery Example | UMRN: A1234567', `Patient: Avery Example | UMRN: ${H}`],
+    ['Medicare: 2123 45678 1', 'Medicare: [Medicare number hidden]'],
+  ]) {
+    assert.equal(checkStoreSendEgress(text).blocked, true, text);
+    assert.equal(redactForStoreSend(text), out, text);
+  }
+  assert.equal(checkStoreSendEgress(secretText).blocked, true);
+  assert.ok(redactForStoreSend(secretText).includes('[password hidden]'));
+  assert.ok(!redactForStoreSend(secretText).includes(secretText));
+  for (const text of [
     'Patient: Avery Example DOB 01/02/1990',
-    'Clozapine clinic follow-up note',
+    'Clozapine clinic follow-up note: 12.5 mg nocte',
     'See https://health.wa.gov.au/example',
-    'Medicare: 2123 45678 1',
     'IHI 800360 1234 5678 90',
     'NDIS participant no: 123456789',
     'DVA file no: WX123456',
     'MHA order ref: MHA-2026-01',
-    secretText,
+    'Routine status update: all green.',
   ]) {
-    const egress = checkStoreSendEgress(blockedText);
-    assert.equal(egress.blocked, true, blockedText);
-    assert.ok(egress.reasons.length > 0, blockedText);
-    assert.equal(redactForStoreSend(blockedText), STORE_SEND_REDACTION_STUB, blockedText);
+    assert.deepEqual(checkStoreSendEgress(text), { blocked: false, reasons: [] }, text);
+    assert.equal(redactForStoreSend(text), text);
   }
-  assert.deepEqual(checkStoreSendEgress('Routine status update: all green.'), { blocked: false, reasons: [] });
-  assert.equal(redactForStoreSend('Routine status update: all green.'), 'Routine status update: all green.');
 });
 
 test('Item 8: 1 synthetic record across 5 callers — only listed signed-in own agent gets masked text', () => {
@@ -419,77 +406,34 @@ test('Item 8: 1 synthetic record across 5 callers — only listed signed-in own 
   };
   assert.ok(OWN_AGENT_ALLOWLIST.includes('hermes-cloud'));
 
-  // 1. Listed signed-in own agent -> masked text returned
-  const ok = applyItem8RoutePolicy(record, {
-    verified: true,
-    verificationMethod: 'bearer_token',
-    agentId: 'hermes-cloud',
-    expiresAt: future,
-  }, { nowMs });
-  assert.equal(ok.allowed, true);
-  assert.equal(ok.hidden, false);
-  assert.equal(ok.masked, true);
-  assert.equal(ok.outcome, 'masked_own_agent');
-  assert.ok(ok.value.note.includes('Follow up plan unchanged.'));
-  assert.ok(!ok.value.note.includes('Z9999999'));
-  assert.ok(!ok.value.note.includes('Test Person'));
-
-  // 2. Unlisted signed-in agent -> hidden
-  const unlisted = applyItem8RoutePolicy(record, {
-    verified: true,
-    verificationMethod: 'bearer_token',
-    agentId: 'external-unlisted-bot',
-    expiresAt: future,
-  }, { nowMs });
-  assert.equal(unlisted.allowed, false);
-  assert.equal(unlisted.hidden, true);
-  assert.equal(unlisted.value, null);
-
-  // 3. No token -> hidden
-  const none = applyItem8RoutePolicy(record, null, { nowMs });
-  assert.equal(none.allowed, false);
-  assert.equal(none.hidden, true);
-  assert.equal(none.value, null);
-
-  // 4. Expired token -> hidden
-  const expired = applyItem8RoutePolicy(record, {
-    verified: true,
-    verificationMethod: 'bearer_token',
-    agentId: 'hermes-cloud',
-    expiresAt: past,
-  }, { nowMs });
-  assert.equal(expired.allowed, false);
-  assert.equal(expired.hidden, true);
-  assert.equal(expired.value, null);
-
-  // 5. Forged header -> hidden
-  const forged = applyItem8RoutePolicy(record, {
-    verified: false,
-    verificationMethod: 'header',
-    agentId: 'hermes-cloud',
-    headers: {
-      'x-edge-client-id': 'hermes-cloud',
-      'x-agent-name': 'hermes-cloud',
-      'user-agent': 'hermes-cloud',
-    },
-    expiresAt: future,
-  }, { nowMs });
-  assert.equal(forged.allowed, false);
-  assert.equal(forged.hidden, true);
-  assert.equal(forged.value, null);
-
-  // Secrets, and lone Medicare, bank and TFN numbers (held again 31 Dec 2026), stay blocked even for caller #1.
-  const listed = { verified: true, verificationMethod: 'bearer_token', agentId: 'hermes-cloud', expiresAt: future };
-  for (const blockedPayload of [
-    { note: 'Medicare: 2123 45678 1' },
-    { note: 'Transfer BSB 012-345' },
-    { note: 'TFN: 123 456 782' },
-    { note: 'api_key = sk-proj-AbCdEfGhIjKlMnOpQrStUvWx012345' },
+  // Every caller gets the same answer: the number is hidden and the rest arrives.
+  const signedIn = { verified: true, verificationMethod: 'bearer_token', agentId: 'hermes-cloud', expiresAt: future };
+  for (const caller of [
+    signedIn,
+    { ...signedIn, agentId: 'external-unlisted-bot' },
+    null,
+    { ...signedIn, expiresAt: past },
+    { verified: false, verificationMethod: 'header', agentId: 'hermes-cloud', expiresAt: future,
+      headers: { 'x-edge-client-id': 'hermes-cloud', 'x-agent-name': 'hermes-cloud', 'user-agent': 'hermes-cloud' } },
   ]) {
-    const res = applyItem8RoutePolicy(blockedPayload, listed, { nowMs });
-    assert.equal(res.allowed, false, JSON.stringify(blockedPayload));
-    assert.equal(res.hidden, true, JSON.stringify(blockedPayload));
-    assert.equal(res.value, null, JSON.stringify(blockedPayload));
+    const res = applyItem8RoutePolicy(record, caller, { nowMs });
+    assert.equal(res.allowed, true);
+    assert.equal(res.hidden, false);
+    assert.equal(res.masked, true);
+    assert.equal(res.outcome, 'masked');
+    assert.deepEqual(res.value, { note: `Patient: Test Person UMRN: ${H}. Follow up plan unchanged.` });
+  }
+
+  // Medicare numbers and keys are hidden; bank and tax file numbers pass.
+  for (const [note, out] of [
+    ['Medicare: 2123 45678 1', 'Medicare: [Medicare number hidden]'],
+    ['api_key = sk-proj-AbCdEfGhIjKlMnOpQrStUvWx012345', 'api_key = [password hidden]'],
+    ['Transfer BSB 012-345', 'Transfer BSB 012-345'],
+    ['TFN: 123 456 782', 'TFN: 123 456 782'],
+  ]) {
+    const res = applyItem8RoutePolicy({ note }, signedIn, { nowMs });
+    assert.equal(res.allowed, true, note);
+    assert.deepEqual(res.value, { note: out });
   }
 });
 
@@ -512,16 +456,21 @@ test('Item 8: a saved write loses both the name and the number, whichever fields
     { description: `Patient: Test Person, UMRN: Z9999999. ${filler}Test Person left. ${filler}Z9999999 filed, test person seen.` },
     { patient: { name: 'jane citizen', umrn: 9999999 }, note: 'Later jane citizen was settled.' },
   ];
+  // Only the labelled number changes; names and every other word stay.
+  const expected = (payload) => JSON.parse(JSON.stringify(payload)
+    .replace(/(UMRN:? )Z9999999/g, `$1${H}`).replace(`"umrn":9999999`, `"umrn":"${H}"`));
   for (const payload of mustSave) {
     const res = applyItem8RoutePolicy(payload, caller);
-    assert.equal(res.outcome, 'masked_own_agent', JSON.stringify(payload));
-    assert.doesNotMatch(JSON.stringify(res.value), /test person|jane|citizen|mary|brien|9999999/i);
+    assert.equal(res.outcome, 'masked', JSON.stringify(payload));
+    const out = JSON.stringify(res.value);
+    assert.ok(out.includes(H), out);
+    assert.doesNotMatch(out, /UMRN:? Z9999999|"umrn":9999999/, out);
+    if (!JSON.stringify(payload).includes('Z9999999 filed')) assert.deepEqual(res.value, expected(payload));
     assert.deepEqual(Object.keys(res.value), Object.keys(payload));
   }
-  // A field name cannot be masked, so an identifier in one is refused.
+  // A name used as a field name is not one of the three kinds, so the write goes on.
   const keyed = applyItem8RoutePolicy({ 'Test Person': 'Seen', note: 'Test Person UMRN Z9999999' }, caller);
-  assert.equal(keyed.allowed, false);
-  assert.equal(keyed.value, null);
+  assert.deepEqual([keyed.allowed, keyed.value], [true, { 'Test Person': 'Seen', note: `Test Person UMRN ${H}` }]);
   // Ids, status words and clinical prose come through unchanged.
   const id = '11111111-1111-4111-8111-111111111111';
   const kept = applyItem8RoutePolicy({ issueId: id, status: 'in_progress', priority: 2, description: `${PAIR_TEXT} ${filler}` }, caller);
@@ -548,10 +497,12 @@ test('Item 8: one hospital number is masked the same way in every text field', (
     { name: 'noop_note', arguments: { taskId: 'JOSA-12', title: labelled, body: 'chart ref 1234567' } },
   ]) {
     const res = applyItem8RoutePolicy(payload, caller);
-    assert.equal(res.outcome, 'masked_own_agent', JSON.stringify(payload));
-    assert.doesNotMatch(JSON.stringify(res.value).replace(/[ -]/g, ''), /123456|testperson/i, JSON.stringify(payload));
-    assert.equal(res.value.name, payload.name);
-    assert.equal(res.value.arguments?.taskId, payload.arguments?.taskId);
+    assert.equal(res.outcome, 'masked', JSON.stringify(payload));
+    // The labelled occurrence is hidden; unlabelled repeats ("chart ref ...") pass unchanged.
+    const expected = JSON.parse(JSON.stringify(payload)
+      .replace(/((?:MRN|umrn) )(?:1234567|123-4567|0123456|z1234567)/g, `$1${H}`).replace('"mrn":1234567', `"mrn":"${H}"`));
+    assert.deepEqual(res.value, expected);
+    assert.notDeepEqual(res.value, payload);
   }
 });
 
@@ -559,8 +510,8 @@ test('Item 8: other numbers, dates and ids are unchanged when a hospital number 
   const caller = { verified: true, verificationMethod: 'bearer_token', agentId: 'hermes-cloud', expiresAt: Date.now() + 60_000 };
   const check = (number, rest) => {
     const res = applyItem8RoutePolicy({ title: `Test Person MRN ${number} seen.`, ...rest }, caller);
-    assert.equal(res.outcome, 'masked_own_agent', number);
-    assert.deepEqual({ ...res.value, title: null }, { title: null, ...rest });
+    assert.equal(res.outcome, 'masked', number);
+    assert.deepEqual(res.value, { title: `Test Person MRN ${H} seen.`, ...rest });
   };
   check('1234567', {
     companyId: '11111111-1111-4111-8111-111111111111', taskId: 'JOSA-1234', status: 'in_progress', priority: 2, size: 12345678,
@@ -570,20 +521,24 @@ test('Item 8: other numbers, dates and ids are unchanged when a hospital number 
   check('20261222', { dueDate: '2026-12-22', description: 'Due 2026-12-22, seen 22-12-2026, at 2026-12-22T10:00:00.000Z.' });
   check('202612', { description: 'Due 2026-12-22.' });
   check('123456', { taskId: 'JOSA-123456', description: 'Filed under JOSA-123456 today.' });
-  check('123 45000', { description: 'Dose 45000 units.' });
+  check('123 4500', { description: 'Dose 4500 units.' });
 });
 
-test('Item 8: a write is refused when a fixed field holds a masked hospital number', () => {
+test('Item 8: a fixed field holding an unlabelled copy of a hidden number no longer refuses the write', () => {
   const caller = { verified: true, verificationMethod: 'bearer_token', agentId: 'hermes-cloud', expiresAt: Date.now() + 60_000 };
   const title = 'Test Person MRN 1234567 seen.';
+  const hidden = `Test Person MRN ${H} seen.`;
   for (const rest of [
     { taskId: '1234567' }, { company_id: 'c-1234567' }, { issueIds: ['x', '1234567'] }, { chart: 1234567 }, { nested: { 'ref 1234567': 'x' } },
     { taskId: 'Z1234567' },
   ]) {
-    for (const payload of [{ title, ...rest }, { name: 'noop_note', arguments: { ...rest, title } }]) {
+    for (const [payload, out] of [
+      [{ title, ...rest }, { title: hidden, ...rest }],
+      [{ name: 'noop_note', arguments: { ...rest, title } }, { name: 'noop_note', arguments: { ...rest, title: hidden } }],
+    ]) {
       const res = applyItem8RoutePolicy(payload, caller);
-      assert.equal(res.allowed, false, JSON.stringify(payload));
-      assert.equal(res.value, null);
+      assert.equal(res.allowed, true, JSON.stringify(payload));
+      assert.deepEqual(res.value, out);
     }
   }
 });
@@ -599,16 +554,47 @@ test('false alarm: a long task description with "Re-run" and short commit ids is
   assert.equal(verdict.blocked, false, verdict.reasons.join(','));
 });
 
-test('still blocks: real patient records next to the new exemptions', () => {
-  for (const record of [
-    'Patient: Jane Citizen, UMRN A1234567, admitted today.',
-    'Name: Jane Citizen\nUMRN: A1234567',
-    'Re: Jane Citizen A1234567 discharge',
-    'Re - Jane Citizen A1234567 discharge',
-    'Patient: Jane Citizen\nmerge A1234567',
-    'Patient: Jane Citizen\nUMRN a1234567',
-    'Patient: Jane Citizen\nnote a1234567',
+test('real patient records next to the new exemptions have the labelled number hidden', () => {
+  for (const [record, out] of [
+    ['Patient: Jane Citizen, UMRN A1234567, admitted today.', `Patient: Jane Citizen, UMRN ${H}, admitted today.`],
+    ['Name: Jane Citizen\nUMRN: A1234567', `Name: Jane Citizen\nUMRN: ${H}`],
+    ['Patient: Jane Citizen\nUMRN a1234567', `Patient: Jane Citizen\nUMRN ${H}`],
+    ['Re: Jane Citizen A1234567 discharge', 'Re: Jane Citizen A1234567 discharge'],
+    ['Re - Jane Citizen A1234567 discharge', 'Re - Jane Citizen A1234567 discharge'],
+    ['Patient: Jane Citizen\nmerge A1234567', 'Patient: Jane Citizen\nmerge A1234567'],
+    ['Patient: Jane Citizen\nnote a1234567', 'Patient: Jane Citizen\nnote a1234567'],
   ]) {
-    assert.equal(checkPaperclipPhi(record).blocked, true, record);
+    assert.equal(hidePrivate(record).value, out, record);
   }
+});
+
+test('a Medicare number is hidden with spaces, dots or none, and the dose beside it is unchanged', () => {
+  for (const number of ['2123 45670 1', '2123.45670.1', '2123456701']) {
+    assert.match(hidePrivate(`Medicare ${number}, olanzapine 10 mg`).value, /^(?:Medicare )?\[Medicare number hidden\], olanzapine 10 mg$/, number);
+  }
+});
+
+test('a labelled Medicare number deep inside nested data is hidden', () => {
+  let value = { b: 'Medicare: 2123 45678 1' };
+  for (let i = 0; i < 70; i++) value = { a: value };
+  const out = JSON.stringify(hidePrivate(value).value);
+  assert.ok(!out.includes('45678'));
+  assert.ok(out.includes('[Medicare number hidden]'));
+});
+
+test('a password written with bold or code marks is hidden', () => {
+  for (const [label, value] of [['**password:**', 'correcthorsebattery'], ['`secret`:', '`Zebra-Quartz-Lamp!`'], ['**token:**', 'hunter2-Example']]) {
+    const out = hidePrivate(`${label} ${value}`).value;
+    assert.ok(!out.includes(value.replace(/`/g, '')), out);
+    assert.ok(out.includes('[password hidden]'), out);
+  }
+});
+
+test('a Medicare number written with dots is hidden in text and in a named field', () => {
+  for (const input of ['Medicare 2345.67890.1', { medicare: '2345.67890.1' }, { medicare_number: '2345.67890.1/2' }, '{"medicare":"2345.67890.1"}']) {
+    const out = JSON.stringify(hidePrivate(input).value);
+    assert.ok(!out.includes('67890'), out);
+    assert.ok(out.includes('[Medicare number hidden]'), out);
+  }
+  assert.deepEqual(hidePrivate({ medicare: 'yes', version: '2345.67890.1', dose: '12.5 mg' }).value, { medicare: 'yes', version: '2345.67890.1', dose: '12.5 mg' });
 });

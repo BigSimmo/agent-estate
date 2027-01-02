@@ -665,17 +665,17 @@ test("poll: 204 is idle, an error status is reported, a lease is executed", asyn
   } finally { sb.done(); }
 });
 
-test("a result that matches the patient-details filter is withheld and the run does not report success", async () => {
+test("a result that matches the patient-details filter has the number hidden and still reports success", async () => {
   const sb = sandbox();
   try {
     writeAdapter(sb.adapters, "run-hermes-cloud.mjs", `console.log("Patient name: Jane Citizen, UMRN A1234567")`);
     const side = fakeSidecar();
     const worker = makeWorker(sb, { fetchFn: side.fetchFn });
     const r = await worker.executeLease(remoteLease());
-    assert.equal(r.status, "withheld");
+    assert.equal(r.status, "completed");
     const body = side.of("complete")[0].body;
-    assert.equal(body.exitCode, 1);
-    assert.doesNotMatch(body.summary, /Citizen|A1234567/);
+    assert.equal(body.exitCode, 0);
+    assert.equal(body.summary.trim(), "Patient name: Jane Citizen, UMRN [patient number hidden]");
   } finally { sb.done(); }
 });
 
@@ -725,7 +725,7 @@ test("oversized stdout still goes through the patient-details filter before size
     assert.equal(r.status, "withheld");
     assert.equal(r.closed, true);
     assert.equal(sent.body.exitCode, 1);
-    assert.match(sent.body.summary, /patient-details filter/);
+    assert.match(sent.body.summary, /withheld.*size limit/i);
     assert.doesNotMatch(sent.body.summary, /Example|A1234567|🌷/);
     assert.ok(sent.bytes <= 256 * 1024);
   } finally { sb.done(); }

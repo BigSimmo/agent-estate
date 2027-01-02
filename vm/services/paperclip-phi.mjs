@@ -42,6 +42,10 @@ if (
   throw new Error('Vendored patient-filter.mjs missing required exports');
 }
 
+const localLightUrl = new URL('./vendor/light-filter.mjs', import.meta.url);
+const repoLightUrl = new URL('../../pc/worker/vendor/light-filter.mjs', import.meta.url);
+const { lightFilter } = await import((existsSync(localLightUrl) ? localLightUrl : repoLightUrl).href);
+
 const ZERO_WIDTH_RE = /[\u200B-\u200D\uFEFF\u00AD]/g;
 
 // --- UMRN / MRN patterns (Option A) ---
@@ -318,55 +322,31 @@ function hasNameSignal(text) {
   return null;
 }
 
-/**
- * Evaluate Option A `paperclip` PHI tier on a payload (string or JSON object).
- * Routes through the canonical ai-rules core filter (`checkObjectCoreContent`)
- * while keeping local heuristics in force (tighten-only: blocked if either
- * the canonical filter or the local check blocks). Fails closed on canonical
- * filter errors or malformed verdicts.
- */
-export function checkPaperclipPhi(payload, { canonicalCheck = checkObjectCoreContent } = {}) {
-  let canonical;
-  try {
-    canonical = canonicalCheck(payload ?? '');
-  } catch {
-    canonical = { blocked: true, reasons: ['canonical_filter_error'] };
-  }
-  if (canonical === null || typeof canonical !== 'object' || typeof canonical.blocked !== 'boolean') {
-    canonical = { blocked: true, reasons: ['canonical_filter_malformed'] };
-  }
-  const canonicalBlocked = canonical.blocked;
-  const canonicalReasons = Array.isArray(canonical.reasons)
-    ? canonical.reasons.filter((r) => typeof r === 'string' && r.length > 0)
-    : [];
-
-  const joined = normalizeForScan(
-    typeof payload === 'string' ? payload : collectPayloadText(payload).join('\n'),
-  );
-  const hasText = Boolean(joined.trim());
-  const umrn = hasText && hasUmrnSignal(joined);
-  const nameKind = hasText ? hasNameSignal(joined) : null;
-  const localBlocked = Boolean(umrn && nameKind);
-
-  if (localBlocked || canonicalBlocked) {
-    const reasons = [];
-    if (localBlocked) reasons.push(`umrn_and_${nameKind}`);
-    if (canonicalBlocked) {
-      if (!localBlocked) {
-        reasons.push(...(canonicalReasons.length ? canonicalReasons : ['canonical_filter_blocked']));
-      } else {
-        for (const r of canonicalReasons) {
-          if (r !== 'paperclip_umrn_and_name') reasons.push(r);
-        }
-      }
+// Spans of the extra secret shapes this file knows (Paperclip keys and the like), for hiding them.
+function extraSecretSpans(text) {
+  const spans = [];
+  for (const { re, keep } of SECRET_PATTERNS) {
+    for (const m of text.matchAll(re.global ? re : new RegExp(re.source, `${re.flags}g`))) {
+      // A key never starts inside a longer word ("task-management-dashboard" holds "sk-management-dashboard"), and a
+      // real one always has a digit in it.
+      if (keep ? keep(m, text) : !/[A-Za-z0-9_-]/.test(text[m.index - 1] ?? '') && /\d|PRIVATE KEY/.test(m[0])) spans.push([m.index, m.index + m[0].length]);
     }
-    return {
-      blocked: true,
-      tier: 'paperclip',
-      reasons: [...new Set(reasons)],
-    };
   }
-  return { blocked: false, tier: 'paperclip', reasons: [] };
+  return spans;
+}
+
+/**
+ * Josh's light rule (typed 1 Jan 2027, 10:55 pm Perth): hide only labelled patient numbers, Medicare numbers and
+ * passwords or keys, and let the rest through. Returns { value, changed, hits }; it never refuses.
+ */
+export function hidePrivate(payload) {
+  return lightFilter(payload, { extraSecrets: extraSecretSpans, mayBeOff: true });
+}
+
+/** True only when hidePrivate would hide something. Callers hide it and carry on; they don't refuse. */
+export function checkPaperclipPhi(payload) {
+  const { changed, hits } = hidePrivate(payload ?? '');
+  return { blocked: changed, tier: 'paperclip', reasons: [...new Set(hits.map((h) => `hidden_${h.kind}`))] };
 }
 
 /**
@@ -396,40 +376,15 @@ export function checkSecrets(payload) {
   };
 }
 
-/**
- * Strict `store_send` egress check for anything leaving Paperclip
- * (e.g. 08:30 AWST Telegram digest, Notion, Crosswalk).
- */
+/** The same light rule for text leaving Paperclip (Telegram digest, Notion, Crosswalk, task notes). */
 export function checkStoreSendEgress(text) {
-  const norm = normalizeForScan(text);
-  const reasons = [];
-
-  const phi = checkPaperclipPhi(norm);
-  if (phi.blocked) reasons.push(...phi.reasons);
-
-  for (const { id, re } of STORE_SEND_PATTERNS) {
-    re.lastIndex = 0;
-    if (re.test(norm)) reasons.push(id);
-  }
-
-  const nameKind = hasNameSignal(norm);
-  if (nameKind && DOB_RE.test(norm)) reasons.push('name_plus_dob');
-  if (nameKind && CLINICAL_DETAIL_RE.test(norm)) reasons.push('name_plus_clinical_detail');
-  if (CLINICAL_DETAIL_RE.test(norm)) reasons.push('wa_health_or_clinical_prose');
-
-  return {
-    blocked: reasons.length > 0,
-    reasons: [...new Set(reasons)],
-  };
+  const { blocked, reasons } = checkPaperclipPhi(String(text ?? ''));
+  return { blocked, reasons };
 }
-
-export const STORE_SEND_REDACTION_STUB = '[WA Health summary redacted — open in Paperclip UI]';
 
 export function redactForStoreSend(text) {
   if (!text) return '';
-  const res = checkStoreSendEgress(text);
-  if (res.blocked) return STORE_SEND_REDACTION_STUB;
-  return String(text);
+  return hidePrivate(String(text)).value;
 }
 
 // Item 8: Explicit server-side allowlist of Josh's own agents (never inferred from caller-supplied headers/UA/args).
@@ -804,87 +759,34 @@ function item8MaskWrite(payload, masked, originals) {
 }
 // --- end Item 8 whole-payload masking
 
+// A password saved into an agent's own settings. Hiding it there would save the words "[password hidden]" as the
+// password and break that agent, so this one write is still refused.
+const SETTINGS_KEY_RE = /^(?:adapterConfig|runtimeConfig|env|envVars|secretRefs|credentials)$/i;
+const SECRET_ROUTE_RE = /\/(?:secrets|secret-providers|secret-provider-configs|cli-auth)(?:\/|$)|^\/(?:api\/)?auth\//i;
+// Everywhere except tasks, comments and documents (people's writing), a field made for a key is a setting too.
+const WRITING_ROUTE_RE = /\/(?:issues|comments|documents|approvals|goals|interactions)(?:[/?]|$)/i;
+const MORE_SETTINGS_RE = /^(?:config|configJson|headers|settings|options|auth|connection)$/i;
+const SECRET_FIELD_RE = /^(?:.*(?:password|passphrase|passcode|secret|token|api_?-?key|private_?-?key)|authorization)$/i;
+
 /**
- * Item 8 route outcome using existing shared filter patterns unchanged:
- * - Bank/card, TFN, Medicare, and passport stay blocked for EVERY caller. Secrets stay blocked for every caller except a
- *   verified own agent while paperclip_secret_filter is off (Josh #12, 23 Dec 2026; the default).
- * - With paperclip_privacy_filter on, verified allowlisted own-agent routes mask name+UMRN and return the rest (fail
- *   closed if unmaskable).
- * - Unknown, unlisted, expired, public, free, or unverifiable callers have patient-bearing items hidden.
- * - While paperclip_privacy_filter is off (the default), a verified own agent's patient text passes unmasked. Every
- *   other caller keeps the checks above, and the shared core refusals still apply to everyone.
+ * Every write, from every caller: hide the three kinds and carry on (Josh, 1 Jan 2027). Nothing is refused, except a
+ * password being saved into an agent's settings or the secrets store through this door, which hiding would break.
  */
 export function applyItem8RoutePolicy(payload, callerAuth, options = {}) {
-  // Switches (Josh #12, 23 Dec 2026, Paperclip has no filter): paperclip_secret_filter and paperclip_privacy_filter act
-  // only for a verified own agent. Every other caller keeps the secret block through outbound_secret_filter, a hard
-  // line, and the patient checks below, whatever the switches say.
   const caller = classifyItem8Caller(callerAuth, options);
-  const secretGuard = paperclipSwitchOn(caller.ownAgent ? 'paperclip_secret_filter' : 'outbound_secret_filter');
-  const secretsIn = (value) => (secretGuard ? checkSecrets(value) : { blocked: false, reasons: [] });
-  const secretRes = secretsIn(payload);
-  if (secretRes.blocked) {
-    return { allowed: false, hidden: true, masked: false, outcome: 'blocked_secret', value: null, reasons: secretRes.reasons };
+  const toolPath = payload?.params?.arguments?.path;
+  const routes = [typeof toolPath === 'string' ? toolPath : options.route].filter((r) => typeof r === 'string');
+  const api = (typeof toolPath === 'string' || routes.some((r) => /^\/?(?:api\/)/i.test(r))) && !routes.some((r) => WRITING_ROUTE_RE.test(r));
+  const inSettings = (path) => path.some((k) => SETTINGS_KEY_RE.test(k) || (api && MORE_SETTINGS_RE.test(k)));
+  // A key in a setting or a sign-in is left as it is: hiding it there would save a broken setting. Numbers are still hidden.
+  const keep = (path, kind) => kind === 'secret' && (inSettings(path) || (api && SECRET_FIELD_RE.test(path.at(-1) ?? '')) || routes.some((r) => SECRET_ROUTE_RE.test(r)));
+  const { value, changed, hits } = lightFilter(payload, { extraSecrets: extraSecretSpans, keep, mayBeOff: true });
+  // The older refusal of a raw key in a setting stays as it was: same check, same switch, same callers, nothing new.
+  const guard = paperclipSwitchOn(caller.ownAgent ? 'paperclip_secret_filter' : 'outbound_secret_filter');
+  if (guard && hits.some((h) => h.kept && h.kind === 'secret') && checkSecrets(payload).blocked) {
+    return { allowed: false, hidden: true, masked: false, outcome: 'blocked_secret', value: null, reasons: ['secret_in_agent_settings'] };
   }
-  const phiRes = checkPaperclipPhi(payload);
-  const masked = redactObjectPatientData(payload, { maskCore: false });
-  const coreReasons = [...new Set([...phiRes.reasons, ...(masked.reasons || [])])];
-  if (hasCoreNonPatientReason(coreReasons)) {
-    return { allowed: false, hidden: true, masked: false, outcome: 'blocked_core', value: null, reasons: coreReasons };
-  }
-  if (caller.ownAgent && !paperclipSwitchOn('paperclip_privacy_filter')) {
-    return {
-      allowed: true,
-      hidden: false,
-      masked: false,
-      outcome: 'pass_filter_off',
-      callerId: caller.callerId,
-      value: payload,
-      reasons: [],
-    };
-  }
-  const hasPatientData = Boolean(phiRes.blocked || masked.blocked || masked.changed);
-  if (!hasPatientData) {
-    return { allowed: true, hidden: false, masked: false, outcome: 'pass_clean', value: payload, reasons: [] };
-  }
-  if (!caller.ownAgent) {
-    return {
-      allowed: false,
-      hidden: true,
-      masked: false,
-      outcome: 'hidden_unverified_caller',
-      callerReason: caller.reason,
-      value: null,
-      reasons: coreReasons,
-    };
-  }
-  if (masked.blocked || !masked.changed) {
-    return { allowed: false, hidden: true, masked: false, outcome: 'blocked_unmaskable', value: null, reasons: coreReasons };
-  }
-  let value;
-  try {
-    value = item8MaskWrite(payload, masked, payload).value;
-  } catch {
-    return { allowed: false, hidden: true, masked: false, outcome: 'blocked_unmaskable', value: null, reasons: coreReasons };
-  }
-  const postSecret = secretsIn(value);
-  const postPhi = checkPaperclipPhi(value);
-  if (postSecret.blocked || postPhi.blocked) {
-    return {
-      allowed: false,
-      hidden: true,
-      masked: false,
-      outcome: 'blocked_unmaskable',
-      value: null,
-      reasons: [...new Set([...postSecret.reasons, ...postPhi.reasons])],
-    };
-  }
-  return {
-    allowed: true,
-    hidden: false,
-    masked: true,
-    outcome: 'masked_own_agent',
-    callerId: caller.callerId,
-    value,
-    reasons: masked.reasons,
-  };
+  if (!changed) return { allowed: true, hidden: false, masked: false, outcome: 'pass_clean', value: payload, reasons: [] };
+  const reasons = [...new Set(hits.filter((h) => !h.kept).map((h) => `hidden_${h.kind}`))];
+  return { allowed: true, hidden: false, masked: true, outcome: 'masked', callerId: caller.callerId, value, reasons };
 }

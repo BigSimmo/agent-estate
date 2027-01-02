@@ -166,9 +166,12 @@ test('CLI refuses synthetic patient details with exit 2', () => {
 
 test('draftFromText throws on the same synthetic patient details', () => {
   assert.throws(
-    () => draftFromText('Look up the synthetic record Q7654321 for Tavi Marnell.', registry),
+    () => draftFromText('Patient name: Tavi Marnell UMRN Q7654321 needs a follow-up letter.', registry),
     (error) => error.code === 'PHI',
   );
+  // Light rule: a name with an unlabelled code is not one of the three hidden kinds, so it is drafted as written.
+  const draft = draftFromText('Look up the synthetic record Q7654321 for Tavi Marnell.', registry);
+  assert.match(JSON.stringify(draft), /Q7654321 for Tavi Marnell/);
 });
 
 test('empty request is rejected', () => {

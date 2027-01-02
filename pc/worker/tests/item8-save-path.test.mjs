@@ -158,15 +158,18 @@ test("the masking block is the same in the PC and VM copies", () => {
   assert.equal(pc, block("../../../vm/services/paperclip-phi.mjs"));
 });
 
+// The VM copy now follows the light rule: only the labelled number is hidden, and every dose stays.
 test("a dose beside a hospital number is masked whole, and the same dose later stays whole", () => {
-  for (const apply of [applyItem8RoutePolicy, applyOnServer]) {
-    const save = (text) => apply({ text }, auth(Date.now() + 60_000)).value.text;
-    const range = save("Test Person MRN 1234567 5-10 mg given. Continue 5-10 mg nocte.");
-    assert.doesNotMatch(range.split("given")[0], /\d/);
-    assert.match(range, /Continue 5-10 mg nocte\.$/);
-    const ratio = save("Test Person MRN 1234567 1:1000 12.5 mL given. Continue 1:1000 12.5 mL nocte.");
-    assert.doesNotMatch(ratio, /1234567/);
-    assert.match(ratio, /Continue 1:1000 12\.5 mL nocte\.$/);
+  const save = (apply, text) => apply({ text }, auth(Date.now() + 60_000)).value.text;
+  const pcRange = save(applyItem8RoutePolicy, "Test Person MRN 1234567 5-10 mg given. Continue 5-10 mg nocte.");
+  assert.doesNotMatch(pcRange.split("given")[0], /\d/);
+  assert.match(pcRange, /Continue 5-10 mg nocte\.$/);
+  const pcRatio = save(applyItem8RoutePolicy, "Test Person MRN 1234567 1:1000 12.5 mL given. Continue 1:1000 12.5 mL nocte.");
+  assert.doesNotMatch(pcRatio, /1234567/);
+  assert.match(pcRatio, /Continue 1:1000 12\.5 mL nocte\.$/);
+  for (const dose of ["5-10 mg", "1:1000 12.5 mL"]) {
+    assert.equal(save(applyOnServer, `Test Person MRN 1234567 ${dose} given. Continue ${dose} nocte.`),
+      `Test Person MRN [patient number hidden] ${dose} given. Continue ${dose} nocte.`);
   }
 });
 
@@ -178,6 +181,11 @@ test("masking a whole dose never leaves part of a spaced hospital number after i
       "Test Person MRN 5778425 1:10,000 1 mL. 57 784 25 reviewed",
     ]) {
       const saved = apply({ text }, auth(Date.now() + 60_000)).value.text;
+      if (apply === applyOnServer) {
+        // Light rule: the labelled number is hidden; the dose and the later unlabelled digits pass unchanged.
+        assert.equal(saved, text.replace("MRN 5778425", "MRN [patient number hidden]"));
+        continue;
+      }
       assert.doesNotMatch(saved, /577|778|784|8425|25/, saved);
       assert.match(saved, /reviewed$/);
     }

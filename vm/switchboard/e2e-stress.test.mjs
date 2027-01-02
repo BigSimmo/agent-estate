@@ -7,6 +7,7 @@ import { join } from 'node:path'
 import { PassThrough } from 'node:stream'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { createHost } from './host.mjs'
+import { answerLabel } from './agents.mjs'
 import { CPU_LIMIT, createPressure, createRecipes, localStop } from './pc-line.mjs'
 import { CLOUD_AGENTS, cloudStop, createCloudRecipes } from './cloud-line.mjs'
 import { HELP, answer as paperclipAnswer, parse as paperclipParse } from './cloud-paperclip.mjs'
@@ -813,18 +814,7 @@ test('6b. owner-approval.mjs v1/v2 verification, single-use ledger, hard-line/he
 // ---------------------------------------------------------------------------
 // 7. Runtime-assembled filter-trigger fixtures (zero static SECRET_PATTERNS literals)
 // ---------------------------------------------------------------------------
-test('7. host.mjs and checkObjectCoreContent block runtime-assembled secret, UMRN+name, card, bank and gov-ID fixtures', t => {
-  const reports = []
-  const host = createHost({
-    agents: ['hermes-local'],
-    stopped: () => false,
-    loaded: () => false,
-    safe: () => true,
-    start: () => makeFakeChild(),
-    send: frame => reports.push(frame),
-  })
-  t.after(() => host.close())
-
+test('7. host.mjs hides secrets, labelled numbers and Medicare numbers; checkObjectCoreContent still blocks every fixture', t => {
   // Assemble all trigger strings dynamically so zero static SECRET_PATTERNS literals exist in this file.
   const luhnValid = [4, 5, 3, 2, 0, 1, 5, 1, 1, 2, 8, 3, 0, 3, 6, 6].join('')
   const luhnParts = [luhnValid.slice(0, 4), luhnValid.slice(4, 8), luhnValid.slice(8, 12), luhnValid.slice(12)].join('-')
@@ -834,7 +824,7 @@ test('7. host.mjs and checkObjectCoreContent block runtime-assembled secret, UMR
     ['github_pat', ['g', 'i', 't', 'h', 'u', 'b', '_', 'p', 'a', 't', '_', 'AbCdEfGhIjKlMnOpQrStUvWx123456'].join('')],
     ['slack_tok', ['x', 'o', 'x', 'b', '-', '123456789012', '-', 'AbCdEfGhIjKlMn'].join('')],
     ['google_key', ['A', 'I', 'z', 'a', 'SyAbCdEfGhIjKlMnOpQrStUvWxYz1234567'].join('')],
-    ['paperclip_tok', ['p', 'c', 'p', '_', 'AbCdEfGhIjKlMnOpQrStUvWxYz'].join('')],
+    ['paperclip_tok', ['p', 'c', 'p', '_', 'AbCdEfGh1234567890QrStUvWx'].join('')],
     ['notion_tok', ['n', 't', 'n', '_', '1234567890AbCdEfGhIjKlMnOpQr'].join('')],
     ['context7_tok', ['c', 't', 'x', '7', 's', 'k', '-', '12345678-1234-4321-abcd-1234567890ab'].join('')],
     ['supabase_tok', ['s', 'b', 'p', '_', '0123456789abcdef0123456789abcdef01234567'].join('')],
@@ -850,15 +840,35 @@ test('7. host.mjs and checkObjectCoreContent block runtime-assembled secret, UMR
     ['passport', ['Pass', 'port ', 'no: ', 'PA', '1234567'].join('')],
   ]
 
+  // What the host now hands to the agent: only the three kinds are replaced. Card, bank, tax file and passport pass.
+  const K = '[password hidden]'
+  const expected = {
+    umrn_name: 'Patient Ochre Swift UMRN: [patient number hidden]',
+    medicare_name: 'Patient Ochre Swift Medicare no: [Medicare number hidden]',
+    medicare: 'Medicare no: [Medicare number hidden]',
+  }
+  for (const label of ['openai_sk', 'github_tok', 'github_pat', 'slack_tok', 'google_key', 'paperclip_tok', 'notion_tok',
+    'context7_tok', 'supabase_tok', 'bearer_hdr', 'pem_block']) expected[label] = K
+  for (const label of ['card_num', 'bank_bsb', 'tfn_num', 'passport']) expected[label] = Object.fromEntries(fixtures)[label]
+
+  const wrong = []
   for (const [label, payload] of fixtures) {
     const verdict = checkObjectCoreContent({ text: payload })
     assert.equal(verdict.blocked, true, `checkObjectCoreContent must block ${label}`)
-    const id = randomUUID()
-    assert.equal(host.receive({ agent: 'hermes-local', id, text: `Synthetic test: ${payload}` }), false, `host must refuse inbound ${label}`)
-    assert.deepEqual(reports.at(-1), { id, status: 'unresolved', reason: 'refused by filter' })
+    const child = makeFakeChild()
+    const host = createHost({
+      agents: ['hermes-local'], stopped: () => false, loaded: () => false, safe: () => true,
+      start: () => child, send: () => {},
+    })
+    t.after(() => host.close())
+    assert.equal(host.receive({ agent: 'hermes-local', id: randomUUID(), text: `Synthetic test: ${payload}` }), true, label)
+    child.emit('spawn')
+    const got = child.stdin.read().toString()
+    if (got !== `Synthetic test: ${expected[label]}`) wrong.push({ label, got })
   }
+  assert.deepEqual(wrong, [])
 
-  // Verify outbound answer filtering too (harmless inbound question, secret-bearing child stdout).
+  // Outbound answers are hidden the same way (harmless inbound question, secret-bearing child stdout).
   const child = makeFakeChild()
   const outReports = []
   const outHost = createHost({
@@ -877,7 +887,7 @@ test('7. host.mjs and checkObjectCoreContent block runtime-assembled secret, UMR
   child.emit('close', 0)
   assert.deepEqual(outReports, [
     { id: outId, status: 'started' },
-    { id: outId, status: 'unresolved', reason: 'refused by filter' },
+    { id: outId, status: 'answered', text: answerLabel('hermes-local') + '[password hidden]' },
   ])
 })
 

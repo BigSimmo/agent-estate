@@ -40,7 +40,8 @@ jobs:
         run: |
           raw=https://raw.githubusercontent.com/BigSimmo/ai-rules
           mkdir -p vm/services/vendor "$RUNNER_TEMP/patient-filter"
-          for name in patient-filter.mjs sensitive-patterns.json; do
+          cp pc/worker/vendor/light-filter.mjs pc/worker/vendor/light-finder.mjs pc/worker/vendor/patient-filter.mjs vm/services/vendor/
+          for name in sensitive-patterns.json; do
             curl --fail --retry 5 --retry-all-errors --silent --show-error --location "$raw/5cf30ead2d040a702cbb19f59525fc6cfe406f3d/$name" --output "vm/services/vendor/$name"
           done
           for name in patient_filter.py patient-filter.mjs sensitive-patterns.json; do
@@ -97,7 +98,7 @@ jobs:
           source_url=https://raw.githubusercontent.com/BigSimmo/ai-rules/5cf30ead2d040a702cbb19f59525fc6cfe406f3d
           vendor_dir=vm/services/vendor
           mkdir -p "$vendor_dir"
-          curl --fail --retry 5 --retry-all-errors --silent --show-error --location "$source_url/patient-filter.mjs" --output "$vendor_dir/patient-filter.mjs"
+          cp pc/worker/vendor/light-filter.mjs pc/worker/vendor/light-finder.mjs pc/worker/vendor/patient-filter.mjs "$vendor_dir/"
           curl --fail --retry 5 --retry-all-errors --silent --show-error --location "$source_url/sensitive-patterns.json" --output "$vendor_dir/sensitive-patterns.json"
           node --test vm/services/paperclip-guard-proxy.test.mjs vm/services/paperclip-estop-nodowngrade.test.mjs vm/services/paperclip-phi.test.mjs vm/scripts/check-signin-passes.test.mjs
       - name: Supermemory guards for Hermes and OpenClaw (made-up data, stand-in plugins)
