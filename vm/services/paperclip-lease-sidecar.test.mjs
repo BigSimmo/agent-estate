@@ -1061,9 +1061,8 @@ test('a worker available after 61 seconds claims the original run only once', as
   });
 });
 
-test('queue deadline is checked at status and claim, independently of execution timeout', async (t) => {
-  // Exercise request-time expiry without the background queue timer racing the injected clock.
-  t.mock.timers.enable({ apis: ['setTimeout'] });
+test('queue deadline is checked at status and claim, independently of execution timeout', async () => {
+  // Real timers on purpose: mocking setTimeout also caught fetch's own timers, which then failed after the test ended on Node 22.
   let now = 1000;
   // TTL is long in real time too: the sidecar also arms a real setTimeout for the deadline, and a 30 ms TTL let
   // that timer expire the run on slow Windows runners before the injected-clock check ran.

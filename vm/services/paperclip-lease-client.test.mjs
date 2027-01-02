@@ -223,9 +223,15 @@ test("poll timeout returns poll_error instead of throwing, with headroom past th
   const client = createLeaseClient({
     sidecarUrl: "http://sidecar.test",
     fetchFn: async (_url, init) => {
-      await new Promise((_, reject) => {
-        init.signal.addEventListener("abort", () => reject(init.signal.reason ?? new Error("aborted")));
-      });
+      // AbortSignal.timeout doesn't keep Node running by itself, as a real open request would.
+      const open = setInterval(() => {}, 1000);
+      try {
+        await new Promise((_, reject) => {
+          init.signal.addEventListener("abort", () => reject(init.signal.reason ?? new Error("aborted")));
+        });
+      } finally {
+        clearInterval(open);
+      }
     },
   });
   const result = await client.poll({ waitSec: 1, timeoutMs: 30 });
