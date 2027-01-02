@@ -14,7 +14,7 @@ import {
 } from './paperclip-owner-approval-v2.mjs';
 import {
   readEstop, estopFile, isWeakSecret, requireStrongSecret, textHasValidProof, findStoredAssigneeProof, commentsSinceCheckout, completeProofList, hasStalledClosure,
-  allowAgentTaskOps, clinicalOrPrivateMarks, doubtMarks, hasPrivateLabel, onlyPrivateLabel, storedAssigneeProofRefusal, isCompletionProof, terminalStatusRefusal, latestHumanStatusChange, TERMINAL_ISSUE_STATUSES, ownerClosesOnly, ownerMarks, takenFromOwner,
+  allowAgentTaskOps, clinicalOrPrivateMarks, doubtMarks, hasPrivateLabel, onlyPrivateLabel, onlyMedicineWords, isCheckLabelled, storedAssigneeProofRefusal, isCompletionProof, terminalStatusRefusal, latestHumanStatusChange, TERMINAL_ISSUE_STATUSES, ownerClosesOnly, ownerMarks, takenFromOwner,
 } from './paperclip-ops-common.mjs';
 let redactObjectPatientData;
 try {
@@ -126,6 +126,16 @@ function toolIssueCall(name, args, depth = 0) {
   return null;
 }
 
+// The task and move behind a checkout, release, assign, handoff or reopen tool, also inside a tool that carries another one.
+function toolMove(name, args, depth = 0) {
+  if (!isObject(args) || depth > 4) return null;
+  if (/(?:dot|grok)_tool$/i.test(name)) return toolMove(String(args.name ?? '').trim(), args.arguments, depth + 1);
+  if (/call_?api$/i.test(name)) return toolMove(String(args.operationId ?? '').trim(), { ...args, ...args.pathParams, ...args.body, ...args.arguments }, depth + 1);
+  const move = name.match(/(checkout|release|assign|handoff|reopen)_?(?:issue|task)$/i)?.[1];
+  const id = move && (args.issueId ?? args.taskId ?? args.id);
+  return id ? { move, id: String(id) } : null;
+}
+
 const NATIVE_RUN_RE = /^\/mcp\/native-runs\/([^/]+)$/i;
 const RUN_TOOL_RE = /_(dot|grok)_(?:tool|finish)$/i;
 
@@ -189,6 +199,36 @@ function keepsMarks(issue, tail, body, marksOf = ownerMarks) {
   if (marksOf(issue).includes('signoff-text') && !survives({ ...wordless, title: 'Sign off' }, [...MARK_FIELDS, 'needsJosh'])) return false;
   return survives(issue, TEXT_FIELDS) && survives(wordless, MARK_FIELDS) && survives(wordless, ['needsJosh']) && survives(wordless, ['visibility']) && survives(wordless, ['projectId']);
 }
+
+const wordingLocks = (issue) => clinicalOrPrivateMarks(issue).includes('text');
+const waitsOnPerson = (issue) => Boolean(issue?.unblockDescriptor?.owner && !issue.unblockDescriptor.owner.agentId);
+// The fields that can carry the label, in any spelling. What cannot be read as one is judged by its text.
+const LABEL_FIELDS = ['kvLabels', 'labels', 'addLabels', 'set', 'metadata'];
+const CHECK_WORD_RE = /(?:^|[^a-z])(?:test|read[\s_-]?only)(?:[^a-z]|$)/i;
+
+/**
+ * True when a change would turn a task locked by its wording into a test or read-only check an agent can close: adding the
+ * label, dropping the words or marks that keep it Josh's, or taking it off a person. Any mix of the fields counts, since
+ * Paperclip may act on only some.
+ */
+function opensMedicineCheck(issue, tail, body) {
+  if (!wordingLocks(issue)) return false;
+  if (!isCheckLabelled(issue)) return LABEL_FIELDS.some((key) => body[key] && CHECK_WORD_RE.test(JSON.stringify(body[key])));
+  if (issue.assigneeUserId && ((Object.hasOwn(body, 'assigneeUserId') && body.assigneeUserId !== issue.assigneeUserId) || body.assigneeAgentId)) return true;
+  if (waitsOnPerson(issue) && (Object.hasOwn(body, 'unblockDescriptor') || (Object.hasOwn(body, 'status') && lower(body.status) !== lower(issue.status)))) return true;
+  if (onlyMedicineWords(issue)) return false;
+  const fields = [...TEXT_FIELDS, ...MARK_FIELDS, 'needsJosh', 'visibility', 'projectId'].filter((key) => Object.hasOwn(body, key));
+  if (fields.length > 5) return true;
+  for (let mix = 1; mix < 2 ** fields.length; mix += 1) {
+    const after = issueAfterChange(issue, tail, Object.fromEntries(fields.filter((_, i) => mix & (2 ** i)).map((key) => [key, body[key]])));
+    if (after && (onlyMedicineWords(after) || (after.project === null && onlyMedicineWords({ ...after, project: issue.project })))) return true;
+  }
+  return false;
+}
+
+// Moves that take a task off a person, or clear who it waits on, without a trace: refused on such a check as on a private task.
+const hidesWhoHolds = (issue, move) => wordingLocks(issue) && isCheckLabelled(issue) &&
+  (waitsOnPerson(issue) || Boolean(issue.assigneeUserId && lower(move) !== 'reopen'));
 
 /**
  * True when a change leaves every doubtful mark on a private-labelled task as it was, so an agent cannot clear one and
@@ -899,7 +939,8 @@ function parseTaskOpsList(raw) {
  * - With PAPERCLIP_GUARD_ALLOW_AGENT_TASK_OPS on (the default) and no allow/deny list set, ANY authenticated agent, MCP connector,
  *   automation caller or board caller gets the fast path on any ordinary or owner-marked admin task.
  * - Clinical and private tasks (clinicalOrPrivateMarks) ALWAYS fail closed (false): only Josh closes them, except
- *   that a finished task whose only mark is a private label closes with proof (ownerCloseRefusal).
+ *   that a finished task whose only mark is a private label, or a finished test or read-only check that only mentions a
+ *   medicine or dose, closes with proof (ownerCloseRefusal).
  *   The hard safety guards (PHI/secret scanning, ESTOP, restricted admin routes, sign-in allowlists,
  *   forged webhook proof, hard DELETE) are separate stages and are not affected by this function.
  * - With the flag off (PAPERCLIP_GUARD_ALLOW_AGENT_TASK_OPS=0) the whole fast path is off, so the legacy
@@ -1382,8 +1423,16 @@ export function createGuardProxyServer(userOptions = {}) {
     // Clinical and private tasks are ALWAYS Josh's to close, whatever the flag, allowlist or signed approval says.
     // One that only carries a private label closes as done once it is finished: valid proof and no open child tasks.
     // Callers pass finishBody only for a close as done, so cancelling or hiding one is still refused.
-    if (clinicalOrPrivateMarks(fullIssue).length > 0 &&
-      !(finishBody && onlyPrivateLabel(fullIssue) && await hasFinishedEvidence(fullIssue.id, finishBody, caller, reqHeaders))) return OWNER_CLOSES_REFUSAL;
+    // So does a test or read-only check that only a medicine name or dose locks (josh, 2 Jan 2027), unless an agent took it off a person.
+    if (clinicalOrPrivateMarks(fullIssue).length > 0) {
+      const medicineOnly = onlyMedicineWords(fullIssue);
+      if (!finishBody || !(medicineOnly || onlyPrivateLabel(fullIssue)) ||
+        !(await hasFinishedEvidence(fullIssue.id, finishBody, caller, reqHeaders))) return OWNER_CLOSES_REFUSAL;
+      if (medicineOnly) {
+        const activity = fullIssue.assigneeUserId ? null : await readIssueActivity(fullIssue.id, lookupHeaders(caller, reqHeaders));
+        if (!activity || takenFromOwner(fullIssue, activity)) return OWNER_CLOSES_REFUSAL;
+      }
+    }
     // With agent task ops open to this caller no other owner mark, takenFromOwner or signed approval stands in the way.
     if (taskOpen(caller, { projectId: fullIssue.projectId, project: fullIssue.project })) return null;
     // Legacy strict mode (the flag is off, or an F18 list leaves this caller or project out): explicitly owner-marked
@@ -1511,6 +1560,7 @@ export function createGuardProxyServer(userOptions = {}) {
     // private one that locks the task.
     const scoped = await ensureProjectForTaskOps(ctx, caller, reqHeaders);
     const open = taskOpen(caller, { projectId: scoped.projectId, project: scoped.project });
+    if (opensMedicineCheck(ctx.issue, tail, body)) return MARK_REFUSAL;
     const marksOf = open ? clinicalOrPrivateMarks : (it) => [...ownerMarks(it), ...clinicalOrPrivateMarks(it)];
     return keepsMarks(ctx.issue, tail, body, marksOf) ? null : MARK_REFUSAL;
   }
@@ -1530,6 +1580,7 @@ export function createGuardProxyServer(userOptions = {}) {
 
       // Status and assignee changes carry no mark of their own, so the check above skips them.
       if (actorNeedsOwnerGuard(caller) && hasPrivateLabel(ctx.issue) && !keepsDoubtMarks(ctx.issue, '', bodyObj)) return MARK_REFUSAL;
+      if (actorNeedsOwnerGuard(caller) && ctx.issue && opensMedicineCheck(ctx.issue, '', bodyObj)) return MARK_REFUSAL;
 
       const fullIssue = await ensureProjectForTaskOps(ctx, caller, reqHeaders);
       // With agent task ops allowed (the default) no proof or open-children gate applies to an open task;
@@ -1661,6 +1712,7 @@ export function createGuardProxyServer(userOptions = {}) {
       const { issue } = await fetchIssueContext(opts.upstreamHost, opts.upstreamPort, decodeURIComponent(moveMatch[1]), readHeaders);
       if (hasPrivateLabel(issue) && doubtMarks(issue).some((mark) => mark === 'in_review' || mark === 'unblockDescriptor' ||
         (mark.startsWith('assigneeUserId=') && lower(moveMatch[2]) !== 'reopen'))) return MARK_REFUSAL;
+      if (issue && hidesWhoHolds(issue, moveMatch[2])) return MARK_REFUSAL;
     }
 
     if (method !== 'GET' && method !== 'HEAD' && BULK_ISSUES_RE.test(pathname) && actorNeedsOwnerGuard(caller)) {
@@ -2002,6 +2054,13 @@ export function createGuardProxyServer(userOptions = {}) {
           if (runSession && finishesRun(toolName, args)) {
             const finishErr = await finishRefusal(toolName, args, pathname, connector, req.headers, pendingApprovals);
             if (finishErr) return sendRefusal(res, finishErr.status, finishErr.payload, { method, pathname, caller, req, tool: toolName });
+          }
+
+          // Checkout and release tools name their task like the other issue tools. Only the check above is added for them.
+          const moved = toolMove(toolName, args);
+          if (moved && actorNeedsOwnerGuard(connector)) {
+            const { issue } = await fetchIssueContext(opts.upstreamHost, opts.upstreamPort, moved.id, lookupHeaders(connector, req.headers));
+            if (issue && hidesWhoHolds(issue, moved.move)) return sendRefusal(res, MARK_REFUSAL.status, MARK_REFUSAL.payload, { method, pathname, caller, req, tool: toolName });
           }
 
           // The connector's own task tools, and any tool that wraps one.

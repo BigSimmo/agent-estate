@@ -2572,6 +2572,7 @@ test('default PAPERCLIP_GUARD_ALLOW_AGENT_TASK_OPS lets any authenticated caller
     assigneeAgentId: null,
   };
   let tree = null;
+  let activityLog = [];
   let children = null;
   let clinicalIssue = {
     id: 'issue-clinical',
@@ -2609,8 +2610,8 @@ test('default PAPERCLIP_GUARD_ALLOW_AGENT_TASK_OPS lets any authenticated caller
       return;
     }
     if (req.method === 'GET' && url.pathname.endsWith('/activity')) {
-      res.writeHead(200, { 'content-type': 'application/json' });
-      res.end(JSON.stringify([]));
+      res.writeHead(activityLog ? 200 : 500, { 'content-type': 'application/json' });
+      res.end(JSON.stringify(activityLog));
       return;
     }
     if (req.method === 'GET' && url.pathname === '/api/companies/company/issues') {
@@ -2771,6 +2772,66 @@ test('default PAPERCLIP_GUARD_ALLOW_AGENT_TASK_OPS lets any authenticated caller
     set();
     assert.equal(await send('issue-clinical', { labelIds: [], kvLabels: { private: null } }), 'owner_mark_removal', where);
   }
+  // josh, 2 Jan 2027: a finished test or read-only check closes with proof even if it mentions a medicine or dose. Nothing else does.
+  children = [];
+  const dose = { title: 'Side-by-side test', description: 'Zelprimine tablets, 5 mg and 25 mg. Warm wording, greeting and sign-off.', assigneeUserId: null, assigneeAgentId: 'agent-1' };
+  for (const label of [{ test: 'true' }, { read_only: 'true' }, { kind: 'read-only' }]) {
+    const where = JSON.stringify(label);
+    const close = async (extra = {}, body = { status: 'done', comment: proof }, tail, method) => {
+      clinicalIssue = { ...locked, ...dose, ...extra, kvLabels: { ...label, ...extra.kvLabels } };
+      return send('issue-clinical', body, tail, method);
+    };
+    for (const extra of [{}, { status: 'blocked' }, { status: 'in_review' }, { title: 'Is the dose block switched on?' }, { title: 'Display test with an invented medicine' },
+      { description: 'Lithium 400 mg. No patient details.' }, { description: 'If a rule stops that line, leave 5 mg out' }, { kvLabels: { reviewer: 'hermes-cloud' } }, { description: 'Draft the 5 mg reminder with a greeting and sign-off' }]) assert.equal(await close(extra), 200, `${where} ${JSON.stringify(extra)}`);
+    assert.equal(await close({}, { outcome: 'resolved', proof }, '/recovery-actions/resolve', 'POST'), 200, where);
+    for (const [body, tail, method] of [[{ status: 'done' }], [{ status: 'done', comment: '[PROOF] command=verify exit_code=1' }], [{ status: 'cancelled', comment: proof }],
+      [{ status: 'done', comment: proof, hiddenAt: '2026-12-31T00:00:00Z' }], [{ body: `CLOSE-REQUEST: done\n${proof}` }, '/comments', 'POST']]) {
+      assert.equal(await close({}, body, tail, method), 'owner_closes_only', `${where} ${JSON.stringify(body)}`);
+    }
+    for (const extra of [{ kvLabels: { test: '', read_only: 'no', kind: 'build' } }, josh, { kvLabels: { owner_only: 'true' } }, { needsJosh: true }, { assigneeUserId: 'josh' },
+      { labels: [{ id: 'l2', name: 'Clinical' }] }, { kvLabels: { lane: 'clinical' } }, { projectId: 'p', project: { id: 'p', name: 'Clinical library' } },
+      { visibility: 'private' }, { labels: [{ id: 'l2', name: 'Private' }] }, { kvLabels: { signoff: 'pending' } },
+      { title: 'Clinical sign-off for the dose leaflet' }, { title: 'Dose wording for patients' }, { title: 'Suicide risk assessment dose test' }, { title: 'Prescribing review' },
+      { description: 'Patient Jane Citizen takes lithium' }, { description: 'Emergency stop test, 5 mg' }, { description: 'ESTOP check, 5 mg' },
+      { description: 'Lithium 400 mg needs Josh to sign off' }, { description: 'Referral for clozapine' }, { description: 'Lithium: clinical wording' },
+      { title: 'Sign off the lithium dose table' }, { title: 'Lithium dose table: sign-off' }, { title: 'Josh to approve lithium dose', status: 'in_review' }, { title: 'Approve the lithium dose' },
+      { description: 'Josh must sign this off. Lithium 400 mg' }, { description: 'Waiting on Josh to approve lithium 400 mg' }, { description: 'Lithium 400 mg needs approval' },
+      { status: 'blocked', unblockDescriptor: { owner: { userId: 'josh' }, action: 'confirm dose' } }, { metadata: { needs: 'josh' } }, { metadata: { owner_only: true } }, { needsJosh: 'true' },
+      { kvLabels: { reviewer: 'josh' } }, { kvLabels: { approver: 'josh' } }, { kvLabels: { josh_ask: 'ok?' } }, { labels: [{ id: 'l2', name: 'awaiting-approval' }] },
+      { description: 'Please sign off on the lithium 400 mg table before release.' }, { description: 'Sign-off of the lithium 400 mg table' }, { description: 'For sign-off by Dr Lee. 5 mg' },
+      { description: 'Final sign-off for the clozapine 25 mg chart' }, { description: 'Must sign off the 5 mg row' }, { description: '5 mg: sign-off outstanding' }, { description: 'Josh to confirm lithium 400 mg' },
+      { description: 'DOB 1/1/1970, lithium 400 mg' }, { title: 'Private: my sertraline dose' }, { description: 'No patient information leaflet, lithium 400 mg' }]) {
+      assert.equal(await close(extra), 'owner_closes_only', `${where} ${JSON.stringify(extra)}`);
+    }
+    children = null;
+    assert.equal(await close(), 'owner_closes_only', `${where} open child`);
+    children = [];
+    activityLog = [{ action: 'issue.updated', actorType: 'agent', createdAt: '2027-01-02T00:00:00Z', details: { changes: { assigneeUserId: { from: 'josh', to: null } } } }];
+    assert.equal(await close(), 'owner_closes_only', `${where} taken off a person`);
+    activityLog = null;
+    assert.equal(await close(), 'owner_closes_only', `${where} activity unreadable`);
+    activityLog = [];
+  }
+  // Nor can an agent turn a locked task into such a check, in one change or in steps.
+  for (const [extra, change, tail, method] of [[{}, { kvLabels: { test: 'true' } }], [{}, { set: { read_only: 'true' } }, '/kv-labels'], [{}, { kvLabels: { test: 'true' }, title: 'Tidy 5 mg' }],
+    [{ kvLabels: { test: 'true', needs: 'josh' } }, { kvLabels: { test: 'true', needs: null } }], [{ kvLabels: { test: 'true', owner_only: 'true' } }, { unset: ['owner_only'] }, '/kv-labels'],
+    [{ kvLabels: { test: 'true' }, description: 'Patient Jane, lithium 400 mg' }, { description: 'lithium 400 mg' }],
+    [{ kvLabels: { test: 'true' }, title: 'Dose wording for patients' }, { title: 'Dose wording' }, '/title', 'PUT'], [{ kvLabels: { test: 'true' }, needsJosh: true }, { needsJosh: false }],
+    [{}, { kvLabels: { ' test': 'true' } }], [{}, { labels: ['test:true'] }], [{}, { kvLabels: ['read_only=true'] }],
+    [{ kvLabels: { test: 'true' }, assigneeUserId: 'josh' }, { assigneeUserId: null }], [{ kvLabels: { test: 'true' }, assigneeUserId: 'josh' }, { assigneeAgentId: 'agent-1' }],
+    ...['/checkout', '/release', '/assign', '/handoff'].map((move) => [{ kvLabels: { test: 'true' }, assigneeUserId: 'josh', assigneeAgentId: null }, {}, move, 'POST']),
+    [{ kvLabels: { test: 'true' }, status: 'blocked', unblockDescriptor: { owner: 'board', action: 'x' } }, { status: 'todo' }]]) {
+    clinicalIssue = { ...locked, ...dose, ...extra };
+    assert.equal(await send('issue-clinical', change, tail, method), 'owner_mark_removal', JSON.stringify([extra, change]));
+  }
+  clinicalIssue = { ...locked, ...dose, kvLabels: { test: 'true' }, assigneeUserId: 'josh', assigneeAgentId: null };
+  for (const [name, args] of [['paperclipCheckoutIssue', { issueId: 'issue-clinical', agentId: 'agent-1' }], ['paperclipReleaseIssue', { issueId: 'issue-clinical' }],
+    ['paperclip_call_api', { operationId: 'paperclipCheckoutIssue', arguments: { issueId: 'issue-clinical' } }], ['paperclip_call_api', { operationId: 'paperclipReleaseIssue', pathParams: { issueId: 'issue-clinical' } }],
+    ['paperclip_dot_tool', { name: 'paperclipCheckoutIssue', arguments: { issueId: 'issue-clinical' } }]]) {
+    assert.equal(await call('POST', '/mcp/paperclip', { jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } }), 'owner_mark_removal', name);
+  }
+  clinicalIssue = { ...locked, ...dose };
+  assert.equal(await send('issue-clinical', { priority: 'high', kvLabels: { size: 'small' } }), 200);
   children = null;
   // Wording that asks for a sign-off locks once the task also needs Josh, and dropping that mark is refused.
   for (const [mark, unmark] of [
